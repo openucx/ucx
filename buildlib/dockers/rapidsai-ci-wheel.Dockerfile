@@ -19,6 +19,6 @@ ARG BASE_IMAGE=rapidsai/ci-wheel:26.12-cuda13.4.3-rockylinux8-py3.12
 FROM ${BASE_IMAGE}
 
 RUN chmod -R o+rwX /pyenv \
- && dnf install -y gdb \
+ && dnf --refresh install -y gdb \
  && dnf clean all \
  && pip config --global unset global.extra-index-url
