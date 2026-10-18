@@ -12,6 +12,9 @@
 ARG BASE_IMAGE=rapidsai/ci-conda:26.12-latest
 FROM ${BASE_IMAGE}
 
+# enroot copies labels into /etc/rc as comments; the base's multi-line description breaks it on Slurm.
+LABEL org.opencontainers.image.description="UCX CI wrapper of a RAPIDS CI image"
+
 # The RAPIDS channels are served from the image, see rapidsai-images.md.
 ARG RAPIDS_CHANNEL_URL=https://conda.anaconda.org/rapidsai/noarch
 ENV UCXX_RAPIDS_CHANNEL=file:///opt/rapids-channels/rapidsai-nightly
