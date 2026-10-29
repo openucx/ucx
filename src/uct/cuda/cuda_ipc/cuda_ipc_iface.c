@@ -72,6 +72,14 @@ static ucs_config_field_t uct_cuda_ipc_iface_config_table[] = {
 /* Forward declaration for the delete function */
 static void UCS_CLASS_DELETE_FUNC_NAME(uct_cuda_ipc_iface_t)(uct_iface_t*);
 
+/* Whether the device address carries the flags, in addition to the system
+ * UUID which is all that older peers expect */
+static int uct_cuda_ipc_iface_has_dev_addr_flags(const uct_cuda_ipc_md_t *md)
+{
+    return md->enable_mnnvl || uct_cuda_ipc_md_fabric_supported(md) ||
+           (md->fd_server != NULL);
+}
+
 ucs_status_t uct_cuda_ipc_iface_get_device_address(uct_iface_t *tl_iface,
                                                    uct_device_addr_t *addr)
 {
@@ -83,7 +91,7 @@ ucs_status_t uct_cuda_ipc_iface_get_device_address(uct_iface_t *tl_iface,
     const uct_cuda_ipc_md_t *md          = ucs_derived_of(iface->super.super.md,
                                                           uct_cuda_ipc_md_t);
 
-    if (md->enable_mnnvl || uct_cuda_ipc_md_fabric_supported(md)) {
+    if (uct_cuda_ipc_iface_has_dev_addr_flags(md)) {
         dev_addr->flags = 0;
         if (md->enable_mnnvl) {
             dev_addr->flags          |= UCT_CUDA_IPC_DEVICE_ADDR_FLAG_MNNVL;
@@ -92,6 +100,10 @@ ucs_status_t uct_cuda_ipc_iface_get_device_address(uct_iface_t *tl_iface,
 
         if (uct_cuda_ipc_md_fabric_supported(md)) {
             dev_addr->flags |= UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FABRIC;
+        }
+
+        if (md->fd_server != NULL) {
+            dev_addr->flags |= UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FD_EXCHANGE;
         }
     }
 
@@ -180,6 +192,27 @@ static int uct_cuda_ipc_iface_fabric_reachable(
     return 1;
 }
 
+/* Whether the peer in another PID namespace passes its POSIX FD handles through
+ * the FD exchange, which both peers must serve on the same machine. Otherwise,
+ * set the reason for the check of fabric handles. */
+static int uct_cuda_ipc_iface_fd_exchange_reachable(
+        const uct_cuda_ipc_md_t *md, const uct_cuda_ipc_device_addr_t *dev_addr,
+        size_t dev_addr_len, int same_uuid, const char **reason_p)
+{
+    if ((md->fd_server == NULL) || !same_uuid) {
+        *reason_p = "different PID namespace";
+        return 0;
+    }
+
+    if (!(uct_cuda_ipc_iface_dev_addr_flags(dev_addr, dev_addr_len) &
+          UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FD_EXCHANGE)) {
+        *reason_p = "different PID namespace, FD exchange local=1 remote=0";
+        return 0;
+    }
+
+    return 1;
+}
+
 static int
 uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
                                    const uct_iface_is_reachable_params_t *params)
@@ -191,6 +224,7 @@ uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
     const uct_cuda_ipc_mnnvl_device_addr_t *mnnvl_addr;
     uct_cuda_ipc_iface_address_t ipc_addr;
     size_t dev_addr_len, iface_addr_len;
+    const char *reason;
     int same_uuid;
 
     if (!uct_iface_is_reachable_params_addrs_valid(params)) {
@@ -254,16 +288,19 @@ uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
         }
     }
 
-    /* Legacy CUDA IPC handles cannot be exchanged across PID namespaces;
-     * both peers must support fabric IPC handles in that case, and use the
-     * same IMEX channel if the peer sent it. */
+    /* Legacy CUDA IPC handles cannot be exchanged across PID namespaces; both
+     * peers must pass POSIX FD handles through a shared directory on the same
+     * machine in that case, or support fabric IPC handles, and use the same
+     * IMEX channel if the peer sent it. */
     /* Older peers do not send pid_ns, so preserve legacy same-node reachability
-     * and apply the cross-namespace fabric check only to extended addresses. */
+     * and apply the cross-namespace check only to extended addresses. */
     if ((iface_addr_len >= sizeof(ipc_addr)) &&
         (ipc_addr.pid_ns != ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID)) &&
+        !uct_cuda_ipc_iface_fd_exchange_reachable(md, dev_addr, dev_addr_len,
+                                                  same_uuid, &reason) &&
         !uct_cuda_ipc_iface_fabric_reachable(md, params, dev_addr,
                                              dev_addr_len, iface_addr_len,
-                                             "different PID namespace")) {
+                                             reason)) {
         return 0;
     }
 
@@ -395,7 +432,7 @@ static size_t uct_cuda_ipc_iface_device_addr_length(const uct_cuda_ipc_md_t *md)
 {
     if (md->enable_mnnvl) {
         return sizeof(uct_cuda_ipc_mnnvl_device_addr_t);
-    } else if (uct_cuda_ipc_md_fabric_supported(md)) {
+    } else if (uct_cuda_ipc_iface_has_dev_addr_flags(md)) {
         return sizeof(uct_cuda_ipc_device_addr_t);
     }
 
