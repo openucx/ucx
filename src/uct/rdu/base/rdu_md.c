@@ -13,6 +13,7 @@
 #include <uct/api/v2/uct_v2.h>
 #include <uct/base/uct_iface.h>
 #include <ucs/debug/log.h>
+#include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
 #include <ucs/memory/memtype_cache.h>
 #include <string.h>
@@ -280,8 +281,8 @@ static ucs_status_t uct_rdu_mem_query(uct_md_h uct_md, const void *address,
 
         if (mem_attr->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) {
             mem_attr->dmabuf_fd = dmabuf_fd;
-        } else if (dmabuf_fd != UCT_DMABUF_FD_INVALID) {
-            close(dmabuf_fd);
+        } else {
+            ucs_close_fd(&dmabuf_fd);
         }
 
         if (mem_attr->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET) {

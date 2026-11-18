@@ -153,7 +153,7 @@ static ucs_status_t uct_perf_rdu_mem_reg(uct_md_h md, void *address,
                                          size_t length, unsigned flags,
                                          uct_mem_h *memh_p)
 {
-    int dmabuf_fd         = UCT_DMABUF_FD_INVALID;
+    int dmabuf_fd          = UCT_DMABUF_FD_INVALID;
     uint64_t dmabuf_offset = 0;
     uct_md_mem_reg_params_t params;
     ucs_status_t status;
@@ -212,16 +212,16 @@ static ucs_status_t uct_perf_rdu_hbm_alloc(const ucx_perf_context_t *perf,
                                            size_t length, unsigned flags,
                                            uct_allocated_memory_t *alloc_mem)
 {
-    return uct_perf_rdu_alloc_reg_mem(perf, length, UCT_RDU_DEVMEM_MEM_HBM, flags,
-                                      alloc_mem);
+    return uct_perf_rdu_alloc_reg_mem(perf, length, UCT_RDU_DEVMEM_MEM_HBM,
+                                      flags, alloc_mem);
 }
 
 static ucs_status_t uct_perf_rdu_ddr_alloc(const ucx_perf_context_t *perf,
                                            size_t length, unsigned flags,
                                            uct_allocated_memory_t *alloc_mem)
 {
-    return uct_perf_rdu_alloc_reg_mem(perf, length, UCT_RDU_DEVMEM_MEM_DDR, flags,
-                                      alloc_mem);
+    return uct_perf_rdu_alloc_reg_mem(perf, length, UCT_RDU_DEVMEM_MEM_DDR,
+                                      flags, alloc_mem);
 }
 
 static void uct_perf_rdu_free(const ucx_perf_context_t *perf,
