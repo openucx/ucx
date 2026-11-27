@@ -188,6 +188,7 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
             channel = &channel_block->channels[channel_index];
             uct_ib_mlx5_devx_destroy_qp_common(&channel->qp.super);
             uct_ib_mlx5_qp_mmio_cleanup(&channel->qp.super, channel->qp.reg);
+            uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
             uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
         }
     }
@@ -238,6 +239,7 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
             if (channel_index == 0) {
                 channel_block->gpu_ptr = (uintptr_t)
                         UCS_PTR_BYTE_OFFSET(mem->gpu_mem, ep_offset);
+                channel_block->ep      = NULL;
             }
 
             channel->cq.devx.mem.mem       = mem->umem;
@@ -254,6 +256,12 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                 goto err_cleanup;
             }
 
+            status = uct_rc_gdaki_iface_subscribe_cq(iface, channel_block,
+                                                     &channel->cq);
+            if (status != UCS_OK) {
+                goto err_destroy_cq;
+            }
+
             qp_attr.umem_offset = ep_offset + ep_wq_offset + ch_wq_offset;
             dbrec.offset        = cq_attr.umem_offset +
                                   ucs_offsetof(uct_rc_gdaki_dev_qp_t, qp_dbrec);
@@ -262,14 +270,17 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                     &iface->super.super.super, &channel->cq, &channel->cq,
                     &channel->qp.super, &channel->qp, &qp_attr);
             if (status != UCS_OK) {
-                uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
-                goto err_cleanup;
+                goto err_remove_cq;
             }
         }
     }
 
     return UCS_OK;
 
+err_remove_cq:
+    uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
+err_destroy_cq:
+    uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
 err_cleanup:
     uct_rc_gdaki_chunk_channels_destroy(iface, mp, elems, num_elems, ep_index,
                                         channel_index);

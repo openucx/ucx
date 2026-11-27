@@ -22,8 +22,10 @@ typedef struct {
 } uct_rc_gdaki_channel_t;
 
 
-typedef struct {
+typedef struct uct_rc_gdaki_channel_block {
     uintptr_t              gpu_ptr;
+    /* Endpoint which uses the channels, protected by the async lock */
+    struct uct_rc_gdaki_ep *ep;
     uct_rc_gdaki_channel_t channels[0];
 } uct_rc_gdaki_channel_block_t;
 
