@@ -898,6 +898,12 @@ ucs_status_t uct_ib_mlx5_get_compact_av(uct_ib_iface_t *iface, int *compact_av);
 void uct_ib_mlx5dv_arm_cq(uct_ib_mlx5_cq_t *cq, int solicited);
 
 /**
+ * Requests completion notification by the doorbell only, without updating the
+ * doorbell record, for a CQ whose doorbell record the host does not own.
+ */
+void uct_ib_mlx5dv_arm_cq_doorbell(const uct_ib_mlx5_cq_t *cq, int solicited);
+
+/**
  * Initialize the CQE unzipping related entities.
  *
  * @param title_cqe The CQE that contains the title of the compression block.

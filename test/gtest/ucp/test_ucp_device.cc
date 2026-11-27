@@ -8,9 +8,16 @@
 #include <ucp/ucp_test.h>
 
 #include <ucp/api/device/ucp_device_types.h>
+extern "C" {
+#include <ucp/core/ucp_ep.inl>
+#include <ucp/wireup/wireup_ep.h>
+}
 
 #include <common/cuda.h>
 #include "cuda/test_kernels.h"
+
+#include <algorithm>
+#include <mutex>
 
 class test_ucp_device : public ucp_test {
 public:
@@ -821,3 +828,177 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_xfer, rc_gda,
                                         "rc,rc_gda")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_xfer, cuda_ipc,
                                         "sm,cuda_ipc")
+
+
+class test_ucp_device_lane_error : public test_ucp_device_xfer {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_values(variants, test_ucp_device_kernel::get_test_variants,
+                           NODELAY_WITH_REQ, "nodelay_with_req");
+    }
+
+protected:
+    virtual void init() override
+    {
+        /* Run out of the transport retries quickly */
+        m_env.push_back(new ucs::scoped_setenv("UCX_RC_GDA_TIMEOUT", "1ms"));
+        m_env.push_back(new ucs::scoped_setenv("UCX_RC_GDA_RETRY_COUNT", "1"));
+        test_ucp_device_xfer::init();
+        m_failures.clear();
+    }
+
+    static constexpr size_t SIZE = 1024;
+
+    void invalidate_device_lanes(ucp_ep_h ep)
+    {
+        auto connected = [ep]() {
+            for (auto uct_ep : device_uct_eps(ep)) {
+                if (ucp_wireup_ep_test(uct_ep)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        wait_for_cond(connected, [this]() { progress(); });
+        ASSERT_TRUE(connected());
+
+        const std::vector<uct_ep_h> uct_eps = device_uct_eps(ep);
+        ASSERT_FALSE(uct_eps.empty());
+        for (auto uct_ep : uct_eps) {
+            ASSERT_UCS_OK(uct_ep_invalidate(uct_ep, NULL));
+        }
+    }
+
+    /* Put of the given length, and check that UCT reports the syndrome and
+     * UCP keeps the lanes */
+    void test_put_failure(mem_list &list, size_t length,
+                          const std::string &syndrome,
+                          const std::string &status)
+    {
+        static const std::string lane_failure = "device lane failed: ";
+        ucp_ep_h ep                           = sender().ep();
+        const std::vector<uct_ep_h> uct_eps   = device_uct_eps(ep);
+
+        ucs::scoped_log_level enable_diag(UCS_LOG_LEVEL_DIAG);
+        scoped_log_handler keep_failures(failure_logger);
+
+        auto params = init_params_put(list, 0, length);
+        EXPECT_NE(UCS_OK, launch_test_ucp_device_kernel(params).status);
+
+        wait_for_cond([]() { return failure_logged(lane_failure); },
+                      [this]() { progress(); });
+        if (failure_logged("does not report the error syndrome")) {
+            /* Without the syndrome, every error is a transport error */
+            EXPECT_TRUE(failure_logged(lane_failure + "Endpoint timeout"))
+                    << failures();
+        } else {
+            EXPECT_TRUE(failure_logged("syndrome " + syndrome)) << failures();
+            EXPECT_TRUE(failure_logged(lane_failure + status)) << failures();
+        }
+
+        /* UCP keeps the lanes, since the memory list still uses them */
+        EXPECT_FALSE(ep->flags & UCP_EP_FLAG_FAILED);
+        EXPECT_EQ(uct_eps, device_uct_eps(ep));
+    }
+
+private:
+    static std::vector<uct_ep_h> device_uct_eps(ucp_ep_h ep)
+    {
+        std::vector<uct_ep_h> uct_eps;
+
+        for (ucp_lane_index_t lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+            if (ucp_ep_config(ep)->key.lanes[lane].lane_types &
+                UCS_BIT(UCP_LANE_TYPE_DEVICE)) {
+                uct_eps.push_back(ucp_ep_get_lane(ep, lane));
+            }
+        }
+
+        return uct_eps;
+    }
+
+    /* Keep the failure messages, and hide the errors among them */
+    static ucs_log_func_rc_t
+    failure_logger(const char *file, unsigned line, const char *function,
+                   ucs_log_level_t level,
+                   const ucs_log_component_config_t *comp_conf,
+                   const char *message, va_list ap)
+    {
+        std::string msg;
+        va_list ap2;
+
+        va_copy(ap2, ap);
+        msg = format_message(message, ap2);
+        va_end(ap2);
+
+        if ((msg.find("device lane failed") == std::string::npos) &&
+            (msg.find("failed, syndrome") == std::string::npos) &&
+            (msg.find("does not report the error syndrome") ==
+             std::string::npos)) {
+            return UCS_LOG_FUNC_RC_CONTINUE;
+        }
+
+        std::lock_guard<std::mutex> lock(m_failures_lock);
+        m_failures.push_back(msg);
+        return (level <= UCS_LOG_LEVEL_ERROR) ? UCS_LOG_FUNC_RC_STOP :
+                                                UCS_LOG_FUNC_RC_CONTINUE;
+    }
+
+    static std::string failures()
+    {
+        std::lock_guard<std::mutex> lock(m_failures_lock);
+        std::string result;
+
+        for (const auto &msg : m_failures) {
+            result += "\n  " + msg;
+        }
+
+        return result;
+    }
+
+    static bool failure_logged(const std::string &text)
+    {
+        std::lock_guard<std::mutex> lock(m_failures_lock);
+
+        return std::any_of(m_failures.begin(), m_failures.end(),
+                           [&text](const std::string &msg) {
+                               return msg.find(text) != std::string::npos;
+                           });
+    }
+
+    static std::vector<std::string> m_failures;
+    static std::mutex m_failures_lock;
+};
+
+std::vector<std::string> test_ucp_device_lane_error::m_failures;
+std::mutex test_ucp_device_lane_error::m_failures_lock;
+
+UCS_TEST_P(test_ucp_device_lane_error, local_qp_error) {
+    mem_list list(*this, SIZE, 1);
+
+    invalidate_device_lanes(sender().ep());
+    test_put_failure(list, SIZE, "0x5", "Endpoint timeout");
+}
+
+UCS_TEST_P(test_ucp_device_lane_error, retry_exceeded) {
+    if (is_loopback()) {
+        UCS_TEST_SKIP_R("the peer lanes are the local lanes");
+    }
+
+    mem_list list(*this, SIZE, 1);
+
+    invalidate_device_lanes(receiver().ep());
+    test_put_failure(list, SIZE, "0x15", "Endpoint timeout");
+}
+
+UCS_TEST_P(test_ucp_device_lane_error, local_length_error) {
+    mem_list list(*this, SIZE, 1);
+
+    /* Longer than the maximal RC message, so the QP fails with a local QP
+     * operation error before accessing memory */
+    test_put_failure(list, 2 * UCS_GBYTE + SIZE, "0x2", "Input/output error");
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_lane_error, rc_gda,
+                                        "rc,rc_gda")
