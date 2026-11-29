@@ -300,10 +300,11 @@ def rate_timeout(nbytes, rate, instances=1):
     return max(180, 3 * expected + 60)
 
 
-def read_bw(label, gid, conn, size, iters, timeout, extra=(), ack_timeout=18):
+def read_bw(label, gid, conn, size, iters, timeout, extra=(), ack_timeout=18,
+            qps=1):
     command = ["taskset", "-c", CPU_PAIRS[0], "stdbuf", "-oL", "ib_read_bw",
                "-d", DEV, "-i", str(IB_PORT), "-x", str(gid), "-c", conn,
-               "-q", "1", "-s", str(size), "-n", str(iters), "-Q", "1",
+               "-q", str(qps), "-s", str(size), "-n", str(iters), "-Q", "1",
                "-u", str(ack_timeout), "--tclass", "106",
                "-p", str(TCP_PORT)] + list(extra)
     result = run_pairs(label, [(TCP_PORT, command, command + ["127.0.0.1"])],
@@ -311,14 +312,14 @@ def read_bw(label, gid, conn, size, iters, timeout, extra=(), ack_timeout=18):
     result["rate"] = None
     client = result["outputs"].get("client", "")
     for line in client.splitlines():
-        match = re.match(r"^\s*%d\s+%d\s+[\d.]+\s+([\d.]+)\s" % (size, iters),
+        match = re.match(r"^\s*%d\s+(\d+)\s+[\d.]+\s+([\d.]+)\s" % size,
                          line)
-        if match:
-            result["rate"] = float(match.group(1))
+        if match and int(match.group(1)) in (iters, iters * qps):
+            result["rate"] = float(match.group(2))
     result["banner"] = sorted(set(
         re.sub(r"\s+", " ", line.strip()) for line in client.splitlines()
         if re.search(r"TX depth|Outstand reads|GID index|Enhanced Reorder|"
-                     r"Connection type|Mtu", line)))
+                     r"Connection type|Number of qps|Mtu", line)))
     log("RATE", label, result["rate"], "MB/s")
     return result
 
@@ -343,7 +344,7 @@ def sample_ack_progress(label, stop):
             previous = progress
 
 
-def raw_ack_timeout():
+def setup_loopback():
     for command in ("hostname", "uname -a", "ib_read_bw -V",
                     "ibv_devinfo -d mlx5_0 | grep -E 'fw_ver|active_mtu|link_layer'"):
         shell(command)
@@ -352,25 +353,32 @@ def raw_ack_timeout():
     if gid is None:
         raise SystemExit("SETUP: expected RoCE v2 GID 3 on ovsbr1")
     log("GID", gid["index"], gid["ndev"], gid["ipv4"])
+    return gid["index"]
 
-    expected_banner = {"Connection type : DC Using SRQ : ON",
-                       "GID index : 3", "Mtu : 1024[B]",
-                       "Outstand reads : 2", "TX depth : 2"}
+
+def raw_dc_sweep(cases):
+    gid = setup_loopback()
     valid = True
-    for repeat, exponent in enumerate((18, 23, 18), start=1):
-        label = "ACK-%d-u%d" % (repeat, exponent)
+    for label, size, iters, mtu, depth, credits, qps, exponent in cases:
+        expected_banner = {"Connection type : DC Using SRQ : ON",
+                           "GID index : 3", "Mtu : %d[B]" % mtu,
+                           "Outstand reads : %d" % credits,
+                           "TX depth : %d" % depth}
         stop = threading.Event()
         sampler = threading.Thread(target=sample_ack_progress,
                                    args=(label, stop))
         sampler.start()
         try:
-            result = read_bw(label, gid["index"], "DC", GIB, 5, 600,
-                             ("-t", "2", "-o", "2"), ack_timeout=exponent)
+            result = read_bw(label, gid, "DC", size, iters, 660,
+                             ("-m", str(mtu), "-t", str(depth), "-o", str(credits)),
+                             ack_timeout=exponent, qps=qps)
         finally:
             stop.set()
             sampler.join()
         client = result["outputs"].get("client", "")
         valid &= expected_banner.issubset(result["banner"])
+        valid &= any(re.match(r"^Number of qps : %d(\s|$)" % qps, line)
+                     for line in result["banner"])
         status = result["status"]
         if status == "PASS":
             valid &= result["rate"] is not None
@@ -379,11 +387,30 @@ def raw_ack_timeout():
                                     client))
         else:
             valid = False
-        log("ACK SUMMARY", label, status, "elapsed=%.1fs" % result["elapsed"],
+        log(label.split("-", 1)[0], "SUMMARY", label, status,
+            "elapsed=%.1fs" % result["elapsed"],
             re.findall(r"Failed status \d+.*|scnt=\d+, ccnt=\d+", client),
             result["banner"])
     if not valid:
         raise SystemExit("SETUP: a case did not complete as a valid control")
+
+
+def raw_ack_timeout():
+    raw_dc_sweep(("ACK-%d-u%d" % (repeat, exponent),
+                  GIB, 5, 1024, 2, 2, 1, exponent)
+                 for repeat, exponent in enumerate((18, 23, 18), start=1))
+
+
+def raw_dc_isolation():
+    # label, bytes/read, iterations per QP, MTU, TX depth, credits, QPs, ACK exponent
+    raw_dc_sweep((
+        ("ISO-1G-MTU1024-2credits", GIB, 5, 1024, 2, 2, 1, 18),
+        ("ISO-512M-MTU1024-2credits", 512 * MIB, 5, 1024, 2, 2, 1, 18),
+        ("ISO-512M-MTU512-2credits", 512 * MIB, 5, 512, 2, 2, 1, 18),
+        ("ISO-256M-MTU512-2credits", 256 * MIB, 5, 512, 2, 2, 1, 18),
+        ("ISO-1G-MTU1024-6iterations", GIB, 6, 1024, 2, 2, 1, 18),
+        ("ISO-1G-MTU1024-2QPs-1credit", GIB, 5, 1024, 1, 1, 2, 18),
+    ))
 
 
 def raw():
@@ -607,11 +634,14 @@ def main():
         raw()
     elif len(sys.argv) == 2 and sys.argv[1] == "ack-timeout":
         raw_ack_timeout()
+    elif len(sys.argv) == 2 and sys.argv[1] == "dc-isolation":
+        raw_dc_isolation()
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
         screen(sys.argv[2])
     else:
-        raise SystemExit("usage: %s raw | ack-timeout | screen <ucx-dir>" %
-                         sys.argv[0])
+        raise SystemExit(
+            "usage: %s raw | ack-timeout | dc-isolation | screen <ucx-dir>" %
+            sys.argv[0])
 
 
 if __name__ == "__main__":
