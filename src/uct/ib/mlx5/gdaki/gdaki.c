@@ -247,7 +247,13 @@ static int uct_gdaki_md_check_uar(const uct_ib_md_t *md)
     struct mlx5dv_devx_uar *uar;
     ucs_status_t status;
 
-    uar = mlx5dv_devx_alloc_uar(md->dev.ibv_context, 0);
+    uar = mlx5dv_devx_alloc_uar(md->dev.ibv_context,
+                                UCT_IB_MLX5_UAR_ALLOC_TYPE_WC);
+    if (uar == NULL) {
+        uar = mlx5dv_devx_alloc_uar(md->dev.ibv_context,
+                                    UCT_IB_MLX5_UAR_ALLOC_TYPE_NC);
+    }
+
     if (uar == NULL) {
         return 0;
     }
@@ -1134,6 +1140,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         dev_ep->atomic_lkey  = htonl(iface->atomic_mr->lkey);
         dev_ep->sq_wqe_num   = uct_ib_mlx5_devx_sq_length(
                 iface->super.super.config.tx_qp_len);
+        dev_ep->sq_fc_mask   = (dev_ep->sq_wqe_num >> 1) - 1;
         dev_ep->channel_mask = iface->num_channels - 1;
         dev_ep->sq_wqe_daddr = (uint8_t*)(ep->channel_block->gpu_ptr +
                                           UCT_GDAKI_DEV_EP_SIZE +
