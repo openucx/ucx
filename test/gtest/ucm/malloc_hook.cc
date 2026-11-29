@@ -594,9 +594,7 @@ static bool is_malloc_reloc_active() {
            !ucm_global_opts.enable_malloc_hooks;
 }
 
-/* Runs in a death test child, so it reports the result by exit code and
- * prints the details to stderr, since gtest assertions are not propagated.
- */
+/* Returns an exit code, since gtest assertions don't propagate from the child */
 static int valloc_check_page_aligned()
 {
     static const size_t sizes[] = {1, 100, 4096, 10000, 1 * UCS_MBYTE};
@@ -625,11 +623,9 @@ class malloc_hook_system : private ucs::clear_dontcopy_regions,
                            public malloc_hook {
 };
 
-/* valloc() is replaced by UCM only when malloc symbols are relocated, so check
- * it in a new process with relocation forced. Otherwise, it would only check
- * libc and pass anyway. The "threadsafe" death test style is needed, since it
- * executes the binary again with the current environment. The default "fast"
- * style only forks, so the child would keep the hooks of the parent.
+/* valloc() is replaced only with malloc relocation, so check it in a new
+ * process. "threadsafe" re-executes the binary, so it picks up the env vars;
+ * the default "fast" style only forks and keeps the parent's hooks.
  */
 UCS_TEST_SKIP_COND_F(malloc_hook_system, valloc_page_aligned,
                      RUNNING_ON_VALGRIND) {
