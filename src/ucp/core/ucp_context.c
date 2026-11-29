@@ -263,9 +263,8 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"HOST_MEM_DEVICE_LANES", "n",
    "Guarantee device API lanes over transports which can also access host\n"
-   "memory (e.g. network transports), for CUDA memory not reachable by\n"
-   "CUDA IPC. If disabled, such lanes are not guaranteed, but fewer resources\n"
-   "are allocated.",
+   "memory (e.g. network transports). If disabled, fewer resources are\n"
+   "allocated.",
    ucs_offsetof(ucp_context_config_t, host_mem_device_lanes),
    UCS_CONFIG_TYPE_BOOL},
 
