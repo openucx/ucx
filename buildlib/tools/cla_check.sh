@@ -24,6 +24,7 @@ usage() {
 
 MARKER='<!-- ucx-cla-check -->'
 CONTRIBUTING=https://github.com/openucx/ucx/blob/master/.github/CONTRIBUTING.md
+EMAIL_SETTINGS=https://github.com/settings/emails
 repo="" pr="" head_sha="" dry_run=""
 while [ $# -gt 0 ]; do
     case $1 in
@@ -152,6 +153,15 @@ failed=$(( ${#missing[@]} + ${#unsigned[@]} > 0 ))
         while IFS= read -r key; do
             echo "  - \`$key\`:${missing[$key]}"
         done < <(printf '%s\n' "${!missing[@]}" | sort)
+        # A private GitHub email cannot be matched to a CLA signer
+        if [[ "${!missing[*]}" == *@users.noreply.github.com* ]]; then
+            echo "- A \`users.noreply.github.com\` address belongs to a GitHub"
+            echo "  account that keeps its email private, so the commit cannot"
+            echo "  be matched to a CLA. Clear \"Keep my email addresses"
+            echo "  private\" in the GitHub [email settings]($EMAIL_SETTINGS),"
+            echo "  with your CLA email as the primary one, and redo the"
+            echo "  commit, or make it locally with your CLA email."
+        fi
     fi
     if [ "$failed" = 1 ]; then
         echo
