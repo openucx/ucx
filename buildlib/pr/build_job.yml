@@ -5,6 +5,9 @@ parameters:
 
 jobs:
   - job: ${{ parameters.name }}
+    ${{ if eq(parameters.name, 'build_musa') }}:
+      # Re-enable once musa_amd64 uses an SDK image with the UCX build tools.
+      condition: false
     pool:
       name: MLNX
       demands: ${{ parameters.demands }}
@@ -89,6 +92,12 @@ jobs:
           centos7_x86_64:
             CONTAINER: centos7
             build_mode: compilers
+      # MUSA contract/configure job
+      ${{ if contains(parameters.name, 'musa') }}:
+        matrix:
+          musa_amd64:
+            CONTAINER: musa_amd64
+            build_mode: musa
       # ARM matrix
       ${{ if contains(parameters.name, 'aarch64') }}:
         matrix:
@@ -150,3 +159,6 @@ jobs:
           # Intentionally unset by the default no-GPU ZE CI lane. Set this as
           # a pipeline variable for manual Intel GPU validation runs.
           require_real_ze: $(require_real_ze)
+          # Intentionally unset by the default no-device MUSA CI lane. Set
+          # this as a pipeline variable for manual MUSA device validation.
+          require_real_musa: $(require_real_musa)

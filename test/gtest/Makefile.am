@@ -11,6 +11,8 @@
 # See file LICENSE for terms.
 #
 
+EXTRA_DIST = uct/musa_one_device.c
+
 if HAVE_GTEST
 
 # Set default configuration for running tests
@@ -55,7 +57,7 @@ VALGRIND_ARGS = \
 
 noinst_PROGRAMS = gtest
 
-EXTRA_DIST = \
+EXTRA_DIST += \
 	ucs/ucx.conf \
 	ucs/ucx_test.conf
 
@@ -391,6 +393,17 @@ noinst_HEADERS = \
 	ucp/test_ucp_wireup.h \
 	ucp/ucp_test.h \
 	ucp/ucp_datatype.h
+
+gtest_SOURCES += \
+	uct/test_musa_contract.cc
+
+if HAVE_MUSA
+CLEANFILES = libmusa_one_device.so
+
+libmusa_one_device.so: $(srcdir)/uct/musa_one_device.c
+	$(AM_V_CC)$(CC) $(CPPFLAGS) $(MUSA_CPPFLAGS) $(CFLAGS) $(LDFLAGS) \
+		-fPIC -shared -o $@ $<
+endif
 
 .PHONY: test test gdb valgrind fix_rpath ucx
 

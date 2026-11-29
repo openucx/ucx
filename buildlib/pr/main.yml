@@ -5,6 +5,8 @@ variables:
   # Set to e.g. "--device=/dev/dri --group-add render --group-add video"
   # when running the ZE lane on Intel GPU hosts.
   DOCKER_OPT_ZE_GPU: ""
+  # Set device passthrough options on a MUSA runner for require_real_musa=yes.
+  DOCKER_OPT_MUSA_GPU: ""
   DOCKER_OPT_ARGS: --cap-add=SYS_PTRACE
   # Persistent pip cache for the UCXX jobs (the wheel test env alone downloads
   # ~2 GB of cuda/rapids wheels). Docker creates the host dir if it is missing,
@@ -288,6 +290,9 @@ resources:
     - container: ucxx_rapidsai_ci_wheel_cuda12_gpu
       image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda12-azp-2
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
+    - container: musa_amd64
+      image: registry.mthreads.com/mcconline/musa_sdk:5.2.0-devel-ubuntu22.04-s5000
+      options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_MUSA_GPU)
 
 stages:
   - stage: Codestyle
@@ -328,6 +333,13 @@ stages:
           demands:
             - ucx_arm64
           displayName: Build on aarch64
+
+      - template: build_job.yml
+        parameters:
+          name: build_musa
+          demands:
+            - ucx_docker
+          displayName: Build with MUSA
 
   - stage: ucx_perftest_mad_rte
     dependsOn: [Basic_compile]
