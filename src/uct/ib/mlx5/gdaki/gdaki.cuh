@@ -284,6 +284,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
             if (comp != nullptr) {
                 comp->wqe_idx    = wqe_base;
                 comp->channel_id = cid;
+                comp->is_read    = (opcode == MLX5_OPCODE_RDMA_READ);
             }
         }
 
@@ -434,9 +435,14 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_check_completion(
 {
     auto ep   = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
     auto comp = &tl_comp->rc_gda;
+    const ucs_status_t status = uct_rc_mlx5_gda_check_cqe(ep, comp->channel_id,
+                                                          comp->wqe_idx);
 
-    return uct_rc_mlx5_gda_completion_acquire(
-            uct_rc_mlx5_gda_check_cqe(ep, comp->channel_id, comp->wqe_idx));
+    if (!comp->is_read) {
+        return status;
+    }
+
+    return uct_rc_mlx5_gda_completion_acquire(status);
 }
 
 template<ucs_device_level_t level>
