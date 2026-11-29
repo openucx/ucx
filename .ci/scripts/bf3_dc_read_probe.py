@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -299,11 +300,11 @@ def rate_timeout(nbytes, rate, instances=1):
     return max(180, 3 * expected + 60)
 
 
-def read_bw(label, gid, conn, size, iters, timeout, extra=()):
+def read_bw(label, gid, conn, size, iters, timeout, extra=(), ack_timeout=18):
     command = ["taskset", "-c", CPU_PAIRS[0], "stdbuf", "-oL", "ib_read_bw",
                "-d", DEV, "-i", str(IB_PORT), "-x", str(gid), "-c", conn,
                "-q", "1", "-s", str(size), "-n", str(iters), "-Q", "1",
-               "-u", "18", "--tclass", "106",
+               "-u", str(ack_timeout), "--tclass", "106",
                "-p", str(TCP_PORT)] + list(extra)
     result = run_pairs(label, [(TCP_PORT, command, command + ["127.0.0.1"])],
                        timeout)[0]
@@ -320,6 +321,69 @@ def read_bw(label, gid, conn, size, iters, timeout, extra=()):
                      r"Connection type|Mtu", line)))
     log("RATE", label, result["rate"], "MB/s")
     return result
+
+
+def sample_ack_progress(label, stop):
+    counters = (
+        "counters/port_rcv_data",
+        "hw_counters/rx_read_requests",
+        "hw_counters/local_ack_timeout_err",
+        "hw_counters/roce_adp_retrans",
+        "hw_counters/req_cqe_error",
+    )
+    started = time.monotonic()
+    before = {key: int(read_text(PORT_PATH / key) or 0) for key in counters}
+    previous = {}
+    while not stop.wait(1):
+        after = {key: int(read_text(PORT_PATH / key) or 0) for key in counters}
+        progress = counter_delta(before, after)
+        if progress != previous:
+            log("PROGRESS", label, "%.1fs" % (time.monotonic() - started),
+                progress)
+            previous = progress
+
+
+def raw_ack_timeout():
+    for command in ("hostname", "uname -a", "ib_read_bw -V",
+                    "ibv_devinfo -d mlx5_0 | grep -E 'fw_ver|active_mtu|link_layer'"):
+        shell(command)
+    gid = next((entry for entry in roce_v2_ipv4(gid_table())
+                if entry["index"] == 3 and entry["ndev"] == "ovsbr1"), None)
+    if gid is None:
+        raise SystemExit("SETUP: expected RoCE v2 GID 3 on ovsbr1")
+    log("GID", gid["index"], gid["ndev"], gid["ipv4"])
+
+    expected_banner = {"Connection type : DC Using SRQ : ON",
+                       "GID index : 3", "Mtu : 1024[B]",
+                       "Outstand reads : 2", "TX depth : 2"}
+    valid = True
+    for repeat, exponent in enumerate((18, 23, 18), start=1):
+        label = "ACK-%d-u%d" % (repeat, exponent)
+        stop = threading.Event()
+        sampler = threading.Thread(target=sample_ack_progress,
+                                   args=(label, stop))
+        sampler.start()
+        try:
+            result = read_bw(label, gid["index"], "DC", GIB, 5, 600,
+                             ("-t", "2", "-o", "2"), ack_timeout=exponent)
+        finally:
+            stop.set()
+            sampler.join()
+        client = result["outputs"].get("client", "")
+        valid &= expected_banner.issubset(result["banner"])
+        status = result["status"]
+        if status == "PASS":
+            valid &= result["rate"] is not None
+        elif status == "ERROR":
+            valid &= bool(re.search(r"Failed status 12:.*syndrom 0x81",
+                                    client))
+        else:
+            valid = False
+        log("ACK SUMMARY", label, status, "elapsed=%.1fs" % result["elapsed"],
+            re.findall(r"Failed status \d+.*|scnt=\d+, ccnt=\d+", client),
+            result["banner"])
+    if not valid:
+        raise SystemExit("SETUP: a case did not complete as a valid control")
 
 
 def raw():
@@ -541,10 +605,13 @@ def screen(ucx_dir):
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "raw":
         raw()
+    elif len(sys.argv) == 2 and sys.argv[1] == "ack-timeout":
+        raw_ack_timeout()
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
         screen(sys.argv[2])
     else:
-        raise SystemExit("usage: %s raw | screen <ucx-dir>" % sys.argv[0])
+        raise SystemExit("usage: %s raw | ack-timeout | screen <ucx-dir>" %
+                         sys.argv[0])
 
 
 if __name__ == "__main__":
