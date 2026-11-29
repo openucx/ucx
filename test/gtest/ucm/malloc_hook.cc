@@ -594,49 +594,54 @@ static bool is_malloc_reloc_active() {
            !ucm_global_opts.enable_malloc_hooks;
 }
 
-static void test_valloc_page_aligned() {
+/* Runs in a death test child, so it reports the result by exit code and
+ * prints the details to stderr, since gtest assertions are not propagated.
+ */
+static int valloc_check_page_aligned()
+{
     static const size_t sizes[] = {1, 100, 4096, 10000, 1 * UCS_MBYTE};
     const size_t page_size      = ucs_get_page_size();
+    void *ptr;
+
+    if (!is_malloc_reloc_active()) {
+        fprintf(stderr, "malloc relocation is not active\n");
+        return 2;
+    }
 
     for (size_t i = 0; i < ucs_static_array_size(sizes); ++i) {
-        void *ptr = valloc(sizes[i]);
-        ASSERT_NE((void*)NULL, ptr) << "size=" << sizes[i];
-        EXPECT_EQ(0u, (uintptr_t)ptr % page_size) << "size=" << sizes[i];
+        ptr = valloc(sizes[i]);
+        if ((ptr == NULL) || (((uintptr_t)ptr % page_size) != 0)) {
+            fprintf(stderr, "valloc(%zu) returned %p\n", sizes[i], ptr);
+            return 1;
+        }
         memset(ptr, 0, sizes[i]);
         free(ptr);
     }
+
+    return 0;
 }
 
-/* valloc() is replaced by UCM only when malloc symbols are relocated. If this
- * is not the current configuration, re-run this test in a child process with
- * relocation forced, otherwise it would only check libc and pass anyway.
- */
 class malloc_hook_system : private ucs::clear_dontcopy_regions,
                            public malloc_hook {
 };
 
+/* valloc() is replaced by UCM only when malloc symbols are relocated, so check
+ * it in a new process with relocation forced. Otherwise, it would only check
+ * libc and pass anyway. The "threadsafe" death test style is needed, since it
+ * executes the binary again with the current environment. The default "fast"
+ * style only forks, so the child would keep the hooks of the parent.
+ */
 UCS_TEST_SKIP_COND_F(malloc_hook_system, valloc_page_aligned,
                      RUNNING_ON_VALGRIND) {
-    static const char *child_env = "UCX_GTEST_VALLOC_CHILD";
+    ucs::scoped_setenv hook_mode("UCX_MEM_MMAP_HOOK_MODE", "reloc");
+    ucs::scoped_setenv malloc_hooks("UCX_MEM_MALLOC_HOOKS", "n");
+    ucs::scoped_setenv malloc_reloc("UCX_MEM_MALLOC_RELOC", "y");
+    std::string style = ::testing::GTEST_FLAG(death_test_style);
 
-    if (is_malloc_reloc_active()) {
-        test_valloc_page_aligned();
-        return;
-    }
-
-    if (getenv(child_env) != NULL) {
-        UCS_TEST_SKIP_R("malloc relocation could not be enabled");
-    }
-
-    std::stringstream cmd;
-    cmd << "env -u GTEST_SHARD_INDEX -u GTEST_TOTAL_SHARDS"
-        << " UCX_MEM_MMAP_HOOK_MODE=reloc UCX_MEM_MALLOC_HOOKS=n"
-        << " UCX_MEM_MALLOC_RELOC=y " << child_env << "=1"
-        << " '" << ucs_get_exe() << "'"
-        << " --gtest_filter=malloc_hook_system.valloc_page_aligned";
-
-    int ret = system(cmd.str().c_str());
-    EXPECT_EQ(0, ret) << cmd.str();
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    EXPECT_EXIT(_exit(valloc_check_page_aligned()),
+                ::testing::ExitedWithCode(0), "");
+    ::testing::GTEST_FLAG(death_test_style) = style;
 }
 
 UCS_TEST_SKIP_COND_F(malloc_hook, fork, "broken") {
