@@ -1,0 +1,21 @@
+#%Module1.0
+#
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
+# See file LICENSE for terms.
+#
+# Pinned HPC-X for the MPI tests, selected by the OS of the image.
+
+set root_dir /hpc/noarch/HPCX/unpacked/hpcx_2.24_rc5
+set os_info  [exec cat /etc/os-release]
+set os       redhat8
+
+foreach {pattern name} {{Ubuntu 22\..*} ubuntu22.04 {Ubuntu 24\..*} ubuntu24.04} {
+    if {[regexp $pattern $os_info]} {
+        set os $name
+    }
+}
+
+set hpcx_dir $root_dir/hpcx-v2.24-gcc-doca_ofed-$os-cuda12-x86_64
+
+module use  $hpcx_dir/modulefiles
+module load hpcx

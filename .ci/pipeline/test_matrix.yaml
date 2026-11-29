@@ -18,9 +18,10 @@ kubernetes:
 empty_volumes:
   - {mountPath: /dev/shm, memory: true}
 
-# MPI modules used by test_jenkins.sh.
+# Modules and the pinned HPC-X used by the MPI tests.
 volumes:
   - {mountPath: /hpc/local, hostPath: /hpc/local}
+  - {mountPath: /hpc/noarch, hostPath: /hpc/noarch}
 
 runs_on_dockers:
   # HCA RoCE (CX7)
@@ -83,8 +84,6 @@ taskName: '${name}/${arch}/w${worker}'
 
 env:
   RUN_TESTS: "yes"
-  # MPI test_memhooks loops on a debug.c assert with the lab HPC-X (Open MPI 5).
-  RUN_MPI_TESTS: "no"
   VALGRIND_CHECK: "no"
   nworkers: "4"
   STEP_TIMEOUT_MINUTES: "210"
@@ -99,4 +98,6 @@ steps:
       source .ci/scripts/cap_output.sh
       # Adds /hpc/local modules for the MPI tests.
       source ./buildlib/az-helpers.sh && az_init_modules
+      # The pinned hpcx-ga-gcc module goes before the lab one.
+      export MODULEPATH="${PWD}/.ci/modulefiles:${MODULEPATH}"
       ./contrib/test_jenkins.sh
