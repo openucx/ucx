@@ -279,6 +279,12 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
 
     if (lane_id == 0) {
         uint16_t wqe_idx = (uint16_t)wqe_base;
+        if (opcode == MLX5_OPCODE_RDMA_READ) {
+            atomicMax(reinterpret_cast<unsigned long long*>(
+                              &uct_rc_mlx5_gda_get_qp(ep, cid)->get_wqe_end),
+                      static_cast<unsigned long long>(wqe_base + 1));
+        }
+
         if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
             cflag = DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
             if (comp != nullptr) {
@@ -445,6 +451,28 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_check_completion(
     return uct_rc_mlx5_gda_completion_acquire(status);
 }
 
+/*
+ * Check if a GET posted before the flush WQE @a flush_wqe_idx still needs a
+ * fence. Clear the pending GET index only if the flush covers it, so a GET
+ * posted after the flush WQE is fenced by a later flush.
+ */
+UCS_F_DEVICE bool uct_rc_mlx5_gda_flush_get_pending(uct_rc_gdaki_dev_qp_t *qp,
+                                                    uint64_t flush_wqe_idx)
+{
+    const uint64_t get_wqe_end = READ_ONCE(qp->get_wqe_end);
+
+    if (get_wqe_end == 0) {
+        return false;
+    }
+
+    if (get_wqe_end <= flush_wqe_idx) {
+        atomicCAS(reinterpret_cast<unsigned long long*>(&qp->get_wqe_end),
+                  get_wqe_end, 0);
+    }
+
+    return true;
+}
+
 template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
                                                    unsigned channel_id,
@@ -453,6 +481,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
     auto ep  = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
     auto cid = channel_id & ep->channel_mask;
     ucs_status_t status = UCS_INPROGRESS;
+    int need_fence      = 0;
     uint64_t wqe_base;
     unsigned lane_id;
     unsigned num_lanes;
@@ -483,12 +512,20 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
         do {
             status = uct_rc_mlx5_gda_check_cqe(ep, cid, wqe_base);
         } while (status == UCS_INPROGRESS);
+
+        need_fence = (status == UCS_OK) &&
+                     uct_rc_mlx5_gda_flush_get_pending(
+                             uct_rc_mlx5_gda_get_qp(ep, cid), wqe_base);
     }
 
     uct_dev_sync<level>();
 
     status = static_cast<ucs_status_t>(
             uct_dev_bcast<level>(static_cast<int>(status), lane_id));
+    if (!uct_dev_bcast<level>(need_fence, lane_id)) {
+        return status;
+    }
+
     return uct_rc_mlx5_gda_completion_acquire(status);
 }
 
