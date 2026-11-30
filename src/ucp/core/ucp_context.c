@@ -314,6 +314,13 @@ static ucs_config_field_t ucp_context_config_table[] = {
    " auto      - runtime automatically chooses optimal scheme to use.",
    ucs_offsetof(ucp_context_config_t, rndv_mode), UCS_CONFIG_TYPE_ENUM(ucp_rndv_modes)},
 
+  {"RNDV_GET_RAIL_BALANCE", "n",
+   "Use the receiving process's NODE_LOCAL_ID to choose the first rail\n"
+   "among equivalent network devices selected for host rendezvous GET.\n"
+   "All selected rails remain available for larger messages.",
+   ucs_offsetof(ucp_context_config_t, rndv_get_rail_balance),
+   UCS_CONFIG_TYPE_BOOL},
+
   {"RKEY_PTR_SEG_SIZE", "512k",
    "Segment size that is used to perform data transfer when doing RKEY PTR progress",
    ucs_offsetof(ucp_context_config_t, rkey_ptr_seg_size), UCS_CONFIG_TYPE_MEMUNITS},

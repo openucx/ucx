@@ -133,6 +133,9 @@ typedef struct {
      * messages that do not use all selected lanes */
     int                            use_single_lane_min_length;
 
+    /* Select the starting lane by node-local ID among equivalent devices */
+    int                            balance_first_lane;
+
     /* MDs on which the buffer is expected to be already registered, so no need
        to account for the overhead of registering on them */
     ucp_md_map_t                   initial_reg_md_map;

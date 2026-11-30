@@ -2474,6 +2474,8 @@ public:
 class test_ucp_proto_mock_rcx_twins_tag : public test_ucp_proto_mock_rcx_twins {
 protected:
     void check_config(const proto_select_data_vec_t &data_vec);
+    void check_rndv_get_rail_order(const char *first_device,
+                                  const char *second_device);
 };
 
 void test_ucp_proto_mock_rcx_twins_tag::check_config(
@@ -2484,6 +2486,91 @@ void test_ucp_proto_mock_rcx_twins_tag::check_config(
     key.param.op_attr          = 0;
 
     check_ep_config(sender(), data_vec, key);
+}
+
+void test_ucp_proto_mock_rcx_twins_tag::check_rndv_get_rail_order(
+        const char *first_device, const char *second_device)
+{
+    const size_t small_size        = 8 * UCS_KBYTE;
+    const size_t chunk_size        = 16 * UCS_KBYTE;
+    ucp_worker_h worker            = receiver().worker();
+    ucp_ep_h send_ep               = sender().ep();
+    uint8_t remote                 = 0;
+    const ucp_memory_info_t mem_info{UCS_MEMORY_TYPE_HOST,
+                                     UCS_SYS_DEVICE_ID_UNKNOWN,
+                                     UCS_MEM_FLAG_REGISTRABLE};
+    ucp_proto_select_param_t select_param;
+    const ucp_proto_threshold_elem_t *small, *large;
+    ucp_ep_h recv_ep;
+
+    sender().ucph()->config.node_local_id =
+            receiver().ucph()->config.node_local_id ^ 1;
+    ASSERT_TRUE(send_ep->flags & UCP_EP_FLAG_REMOTE_ID);
+    ASSERT_UCS_OK(ucp_worker_get_ep_by_id(worker, ucp_ep_remote_id(send_ep),
+                                          &recv_ep));
+
+    auto memh        = mem_map(sender(), &remote, sizeof(remote));
+    auto rkey_packed = rkey_pack(sender(), memh);
+    auto rkey        = rkey_unpack(recv_ep, rkey_packed);
+    auto *rkey_cfg   = ucp_worker_rkey_config(worker, rkey->cfg_index);
+
+    ucp_proto_select_param_init(&select_param, UCP_OP_ID_RNDV_RECV, 0, 0,
+                                UCP_DATATYPE_CONTIG, &mem_info, 1);
+    small = ucp_proto_select_lookup(worker, &rkey_cfg->proto_select,
+                                     recv_ep->cfg_index, rkey->cfg_index,
+                                     &select_param, small_size);
+    large = ucp_proto_select_lookup(worker, &rkey_cfg->proto_select,
+                                     recv_ep->cfg_index, rkey->cfg_index,
+                                     &select_param, UCS_MBYTE);
+    ASSERT_NE(nullptr, small);
+    ASSERT_NE(nullptr, large);
+    ASSERT_STREQ("rndv/get/zcopy", small->proto_config.proto->name);
+    ASSERT_EQ(small->proto_config.priv, large->proto_config.priv);
+
+    const auto &priv = static_cast<const ucp_proto_rndv_bulk_priv_t*>(
+                              small->proto_config.priv)->mpriv;
+
+    ASSERT_EQ(2, priv.num_lanes);
+
+    const auto &first  = priv.lanes[0];
+    const auto &second = priv.lanes[1];
+
+    EXPECT_STREQ(first_device,
+                 ucp_ep_get_tl_rsc(recv_ep, first.super.lane)->dev_name);
+    EXPECT_STREQ(second_device,
+                 ucp_ep_get_tl_rsc(recv_ep, second.super.lane)->dev_name);
+    EXPECT_EQ(UCP_PROTO_MULTI_WEIGHT_MAX / 2, first.weight_sum);
+    EXPECT_EQ(UCP_PROTO_MULTI_WEIGHT_MAX, second.weight_sum);
+    EXPECT_EQ(first.max_frag, first.max_frag_sum);
+    EXPECT_EQ(first.max_frag + second.max_frag, second.max_frag_sum);
+    EXPECT_EQ(priv.max_frag_sum, second.max_frag_sum);
+    EXPECT_EQ(chunk_size, first.min_end_offset);
+    EXPECT_EQ(2 * chunk_size, second.min_end_offset);
+    EXPECT_GE(first.max_frag, small_size);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_rank_0,
+           "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
+           "MIN_RNDV_CHUNK_SIZE=16k", "RNDV_GET_RAIL_BALANCE=y",
+           "NODE_LOCAL_ID=0")
+{
+    check_rndv_get_rail_order("mock_0:1", "mock_2:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_rank_1,
+           "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
+           "MIN_RNDV_CHUNK_SIZE=16k", "RNDV_GET_RAIL_BALANCE=y",
+           "NODE_LOCAL_ID=1")
+{
+    check_rndv_get_rail_order("mock_2:1", "mock_0:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_disabled,
+           "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
+           "MIN_RNDV_CHUNK_SIZE=16k", "RNDV_GET_RAIL_BALANCE=n",
+           "NODE_LOCAL_ID=1")
+{
+    check_rndv_get_rail_order("mock_0:1", "mock_2:1");
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, use_all_net_devices,
@@ -2747,6 +2834,14 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_twins_get, use_single_net_device_rank_1,
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_get, use_single_net_device_rank_2,
            "IB_NUM_PATHS?=2", "SINGLE_NET_DEVICE=y", "NODE_LOCAL_ID=2")
+{
+    check_config({{0, 624, "copy-out", "rc_mlx5/mock_0:1/path0"},
+                  {625, INF, "zero-copy", "rc_mlx5/mock_0:1/path0"}});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_get, rndv_rail_balance_keeps_rma_get,
+           "IB_NUM_PATHS?=2", "SINGLE_NET_DEVICE=n", "RNDV_GET_RAIL_BALANCE=y",
+           "NODE_LOCAL_ID=1")
 {
     check_config({{0, 624, "copy-out", "rc_mlx5/mock_0:1/path0"},
                   {625, INF, "zero-copy", "rc_mlx5/mock_0:1/path0"}});
