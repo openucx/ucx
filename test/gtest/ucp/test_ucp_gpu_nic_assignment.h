@@ -50,9 +50,13 @@ static const char *gpu_nic_assignment_group_by[] = {
 /* Helpers for tests that move GPU memory with a gpu-nic assignment */
 class gpu_nic_assignment_checks {
 protected:
-    static std::string no_assignable_devices_error()
+    /* ucp_init() errors of hosts that cannot run the test: no assignable
+     * NICs, or a GPU that is assigned no NICs. The tests skip on a GPU
+     * without NICs because test_ucp_gpu_nic_assignment's gpus_without_nics
+     * and hidden_gpus_without_nics check which GPUs are left without NICs. */
+    static std::vector<std::string> init_skip_errors()
     {
-        return "no assignable network devices";
+        return {"no assignable network devices", "0 nics assigned to"};
     }
 
     gpu_nic_assignment_checks() :
