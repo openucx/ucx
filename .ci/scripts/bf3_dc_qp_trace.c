@@ -26,6 +26,7 @@ static bool trace_stop;
 static bool trace_devx;
 static unsigned read_number;
 static unsigned short_read_number;
+static unsigned fifth_read_delay;
 static void (*set_sge)(struct ibv_qp_ex *, uint32_t, uint64_t, uint32_t);
 
 static void trace_set_read_sge(struct ibv_qp_ex *qp, uint32_t lkey,
@@ -34,6 +35,13 @@ static void trace_set_read_sge(struct ibv_qp_ex *qp, uint32_t lkey,
     struct timespec now;
 
     ++read_number;
+    if ((read_number == 5) && (fifth_read_delay != 0)) {
+        struct timespec remaining = {.tv_sec = fifth_read_delay};
+
+        while ((nanosleep(&remaining, &remaining) == -1) &&
+               (errno == EINTR)) {
+        }
+    }
     if (read_number == short_read_number) {
         length = 1024;
     }
@@ -47,7 +55,7 @@ struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
 {
     struct ibv_qp_ex *(*qp_to_ex)(struct ibv_qp *);
     struct ibv_qp_ex *qp_ex;
-    const char *short_read;
+    const char *short_read, *delay;
 
     qp_to_ex = dlsym(RTLD_NEXT, "ibv_qp_to_qp_ex");
     if (qp_to_ex == NULL) {
@@ -57,9 +65,11 @@ struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
 
     qp_ex      = qp_to_ex(qp);
     short_read = getenv("BF3_DC_SHORT_READ");
+    delay      = getenv("BF3_DC_FIFTH_READ_DELAY");
     if ((short_read != NULL) && (qp == trace_qp) && (qp_ex != NULL) &&
         (qp_ex->wr_set_sge != NULL) && (set_sge == NULL)) {
         short_read_number = strtoul(short_read, NULL, 10);
+        fifth_read_delay  = (delay == NULL) ? 0 : strtoul(delay, NULL, 10);
         set_sge           = qp_ex->wr_set_sge;
         qp_ex->wr_set_sge = trace_set_read_sge;
     }

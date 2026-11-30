@@ -500,31 +500,50 @@ def raw_dc_qp_trace(library):
             raise SystemExit("SETUP: no valid large DC READ trace")
 
 
-def raw_dc_tail_timing(library):
+def trace_dc_posts(library, iters, cases):
     gid = setup_loopback()
     preload = str(Path(library).resolve(strict=True))
-    command = read_bw_command(gid, "DC", GIB, 6,
+    command = read_bw_command(gid, "DC", GIB, iters,
                               ("-m", "1024", "-t", "2", "-o", "2"))
-    for label, short_read in (("TAIL-ALL-LARGE", 0), ("TAIL-SHORT-FIRST", 1),
-                              ("TAIL-SHORT-LAST", 6)):
+    for label, short_read, delay in cases:
         client = ["env", "LD_PRELOAD=" + preload,
-                  "BF3_DC_SHORT_READ=%d" % short_read, *command, "127.0.0.1"]
+                  "BF3_DC_SHORT_READ=%d" % short_read,
+                  "BF3_DC_FIFTH_READ_DELAY=%d" % delay, *command, "127.0.0.1"]
         result = run_pairs(label, [(TCP_PORT, command, client)], 660)[0]
         output = result["outputs"].get("client", "")
-        reads = re.findall(r"^QPC READ t=[\d.]+ number=(\d+) bytes=(\d+)$",
+        posts = re.findall(r"^QPC READ t=([\d.]+) number=(\d+) bytes=(\d+)$",
                            output, re.MULTILINE)
+        reads = [(number, size) for _, number, size in posts]
         expected = [(str(index), str(1024 if index == short_read else GIB))
-                    for index in range(1, 7)]
+                    for index in range(1, iters + 1)]
         traced = re.search(r"^QPC sample devx .*last_acked_psn=0x[0-9a-f]+",
                            output, re.MULTILINE)
         passed = (result["status"] == "PASS" and
-                  re.search(r"^\s*%d\s+6\s+[\d.]+" % GIB, output,
+                  re.search(r"^\s*%d\s+%d\s+[\d.]+" % (GIB, iters), output,
                             re.MULTILINE))
         reproduced = (result["status"] == "ERROR" and
                       re.search(r"Failed status 12:.*syndrom 0x81", output))
         log("TAIL SUMMARY", label, result["status"], "posted", reads)
         if reads != expected or not traced or not (passed or reproduced):
             raise SystemExit("SETUP: no valid DC READ trace for %s" % label)
+        if delay:
+            third, fourth, fifth = (float(post[0]) for post in posts[2:5])
+            observed_delay = (fifth - fourth) - (fourth - third)
+            log("TAIL POST DELAY", label, "%.3fs" % observed_delay)
+            if abs(observed_delay - delay) > 1:
+                raise SystemExit("SETUP: incorrect fifth READ delay")
+
+
+def raw_dc_tail_timing(library):
+    trace_dc_posts(library, 6, (("TAIL-ALL-LARGE", 0, 0),
+                                ("TAIL-SHORT-FIRST", 1, 0),
+                                ("TAIL-SHORT-LAST", 6, 0)))
+
+
+def raw_dc_tail_delay(library):
+    trace_dc_posts(library, 5, (("TAIL-DELAY-0", 0, 0),
+                                ("TAIL-DELAY-8", 0, 8),
+                                ("TAIL-DELAY-16", 0, 16)))
 
 
 def raw_dc_traffic_class():
@@ -781,6 +800,8 @@ def main():
         raw_dc_qp_trace(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "dc-tail-timing":
         raw_dc_tail_timing(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "dc-tail-delay":
+        raw_dc_tail_delay(sys.argv[2])
     elif len(sys.argv) == 2 and sys.argv[1] == "dc-traffic-class":
         raw_dc_traffic_class()
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
@@ -789,7 +810,8 @@ def main():
         raise SystemExit(
             ("usage: %s raw | ack-timeout | dc-isolation | "
              "dc-window | dc-qp-trace <library> | dc-tail-timing <library> | "
-             "dc-traffic-class | screen <ucx-dir>") % sys.argv[0])
+             "dc-tail-delay <library> | dc-traffic-class | "
+             "screen <ucx-dir>") % sys.argv[0])
 
 
 if __name__ == "__main__":

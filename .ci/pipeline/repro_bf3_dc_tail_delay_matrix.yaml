@@ -1,0 +1,50 @@
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
+# See file LICENSE for terms.
+---
+job: ucx-bf3-dc-tail-delay
+failFast: false
+timeout_minutes: 45
+
+kubernetes:
+  cloud: il-ipp-blossom-prod-nbu-swx-ucx
+  namespace: nbu-swx-ucx
+  activeDeadlineSeconds: 4500
+  limits: "{memory: 10Gi, cpu: 6000m}"
+  requests: "{memory: 10Gi, cpu: 2000m}"
+  tolerations: "[{key: 'hardware.node.kubernetes.io', operator: 'Equal', value: 'BF3', effect: 'NoSchedule'}]"
+  caps_add: "[ IPC_LOCK, NET_RAW ]"
+  privileged: true
+  hostNetwork: true
+
+volumes:
+  - {mountPath: /dev/infiniband, hostPath: /dev/infiniband}
+
+runs_on_dockers:
+  - name: bf3-01
+    url: &builder harbor.mellanox.com/hpcx/aarch64/ubuntu24.04/builder:doca-2.9.0
+    arch: aarch64
+    nodeSelector: kubernetes.io/hostname=yok-t-ipp-blossom-prod-bf3-01
+  - name: bf3-02
+    url: *builder
+    arch: aarch64
+    nodeSelector: kubernetes.io/hostname=yok-t-ipp-blossom-prod-bf3-02
+
+matrix:
+  axes:
+    arch: [aarch64]
+
+taskName: '${name}/${arch}'
+
+steps:
+  - name: Delay the fifth full-size DC READ
+    parallel: false
+    timeout: 40
+    run: |
+      ulimit -c 0
+      test -w "${WORKSPACE}" || exit 1
+      set -e
+      cc -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -shared -Wl,-z,defs \
+          -Isrc .ci/scripts/bf3_dc_qp_trace.c \
+          -o "${WORKSPACE}/bf3_dc_qp_trace.so" -lmlx5 -libverbs -ldl -pthread
+      python3 .ci/scripts/bf3_dc_read_probe.py dc-tail-delay \
+          "${WORKSPACE}/bf3_dc_qp_trace.so"
