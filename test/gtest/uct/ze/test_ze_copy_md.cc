@@ -188,24 +188,7 @@ UCS_TEST_P(test_ze_copy_md, mem_query_base_and_length) {
 
 
 /*
- * Registering host memory imports it into the driver; deregistering releases
- * the import.
- */
-UCS_TEST_P(test_ze_copy_md, host_import_reg_dereg, "ZE_COPY_HOST_IMPORT=try") {
-    const uct_ze_copy_host_import_t *hi = ze_copy_host_import_or_skip();
-    std::vector<char> buf(2 * CHUNK);
-    char *ptr = buf.data();
-
-    uct_mem_h memh = mem_reg(md(), ptr, buf.size());
-    EXPECT_EQ(ptr, import_base(hi, ptr));
-    EXPECT_EQ(ptr, import_base(hi, ptr + buf.size() - 1));
-
-    mem_dereg(md(), memh);
-    EXPECT_TRUE(import_base(hi, ptr) == NULL);
-}
-
-
-/*
+ * Registering host memory imports the whole range into the driver.
  * Registrations of the same range, and of a range inside it, share one
  * import that stays until the last of them is deregistered. They get the
  * same memory handle, so the order of deregistration makes no difference.
@@ -216,6 +199,9 @@ UCS_TEST_P(test_ze_copy_md, host_import_shared, "ZE_COPY_HOST_IMPORT=try") {
     char *ptr = buf.data();
 
     uct_mem_h whole = mem_reg(md(), ptr, buf.size());
+    EXPECT_EQ(ptr, import_base(hi, ptr));
+    EXPECT_EQ(ptr, import_base(hi, ptr + buf.size() - 1));
+
     uct_mem_h again = mem_reg(md(), ptr, buf.size());
     uct_mem_h inner = mem_reg(md(), ptr + (CHUNK / 2), CHUNK);
     EXPECT_EQ(whole, again);
@@ -231,33 +217,10 @@ UCS_TEST_P(test_ze_copy_md, host_import_shared, "ZE_COPY_HOST_IMPORT=try") {
 
 
 /*
- * Imports are process-wide: two MDs registering the same range share one
- * import.
- */
-UCS_TEST_P(test_ze_copy_md, host_import_shared_by_mds,
-           "ZE_COPY_HOST_IMPORT=try") {
-    const uct_ze_copy_host_import_t *hi = ze_copy_host_import_or_skip();
-    std::vector<char> buf(2 * CHUNK);
-    char *ptr = buf.data();
-    ucs::handle<uct_md_h> md2;
-
-    ASSERT_NO_FATAL_FAILURE(open_md(md2));
-
-    uct_mem_h memh1 = mem_reg(md(), ptr, buf.size());
-    uct_mem_h memh2 = mem_reg(md2, ptr, buf.size());
-    EXPECT_EQ(memh1, memh2);
-
-    mem_dereg(md(), memh1);
-    EXPECT_EQ(ptr, import_base(hi, ptr));
-    mem_dereg(md2, memh2);
-    EXPECT_TRUE(import_base(hi, ptr) == NULL);
-}
-
-
-/*
- * Two threads registering the same range at the same time, each through its
- * own MD, share one import. It stays until the last registration is released,
- * including when both are released at the same time.
+ * Imports are process-wide: two threads registering the same range at the
+ * same time, each through its own MD, share one import. It stays until the
+ * last registration is released, including when both are released at the
+ * same time.
  */
 UCS_TEST_P(test_ze_copy_md, host_import_shared_mt, "ZE_COPY_HOST_IMPORT=try") {
     const uct_ze_copy_host_import_t *hi = ze_copy_host_import_or_skip();
