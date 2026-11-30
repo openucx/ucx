@@ -150,13 +150,15 @@ def finish(process, deadline, conn_type, size, is_client, oom_before):
                         output, re.IGNORECASE)
     counts = re.findall(r"scnt=(\d+), ccnt=(\d+)", output)
     oom = probe.oom_kills() - oom_before
-    if oom or not data_phase:
+    # The passive peer prints the bandwidth report it receives from the
+    # client. Check the negotiated settings on the initiator.
+    if oom or (is_client and not data_phase):
         status = "SETUP"
     elif rc is None:
         status = "HANG"
     elif rc != 0:
         status = "ERROR"
-    elif is_client and rate is None:
+    elif rate is None:
         status = "SETUP"
     else:
         status = "PASS"
