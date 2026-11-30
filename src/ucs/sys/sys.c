@@ -23,28 +23,24 @@
 #include <ucm/util/sys.h>
 
 #include <unistd.h>
-#include <limits.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
+#if defined(__linux__)
 #include <sys/prctl.h>
+#endif
 #include <sys/types.h>
 #include <sys/resource.h>
 #include <netinet/in.h>
 #include <net/if.h>
-#include <pthread.h>
 #include <dirent.h>
 #include <sched.h>
 #include <ctype.h>
-#include <sys/syscall.h>
 #if defined(__FreeBSD__)
 #include <ifaddrs.h>
 #include <net/if_dl.h>
-#include <net/if_types.h>
 #include <pthread_np.h>
-#include <sys/param.h>
-#include <sys/cpuset.h>
 #endif
 #ifdef HAVE_SYS_THR_H
 #include <sys/thr.h>
@@ -1466,65 +1462,61 @@ double ucs_get_cpuinfo_clock_freq(const char *header, double scale)
 }
 
 #if defined(__FreeBSD__)
-void *ucs_sys_realloc(void *old_ptr, size_t old_length, size_t new_length)
+static void *ucs_sys_mmap(size_t length)
 {
-    void *ptr;
-    size_t copy_length;
-
-    /* __syscall() preserves pointer width and bypasses UCM mmap hooks. */
-    new_length = ucs_align_up_pow2(new_length, ucs_get_page_size());
-    if (old_ptr == NULL) {
-        ptr = (void*)(uintptr_t)__syscall(SYS_mmap, NULL, new_length,
-                                          PROT_READ | PROT_WRITE,
-                                          MAP_PRIVATE | MAP_ANON, -1, (off_t)0);
-        if (ptr == MAP_FAILED) {
-            ucs_log_fatal_error("mmap(NULL, %zu, READ|WRITE, PRIVATE|ANON) failed: %m",
-                                new_length);
-            return NULL;
-        }
-        return ptr;
-    }
-
-    old_length = ucs_align_up_pow2(old_length, ucs_get_page_size());
-    ptr = (void*)(uintptr_t)__syscall(SYS_mmap, NULL, new_length,
-                                      PROT_READ | PROT_WRITE,
-                                      MAP_PRIVATE | MAP_ANON, -1, (off_t)0);
-    if (ptr == MAP_FAILED) {
-        ucs_log_fatal_error("mmap(NULL, %zu, READ|WRITE, PRIVATE|ANON) failed: %m",
-                            new_length);
-        return NULL;
-    }
-
-    copy_length = ucs_min(old_length, new_length);
-    memcpy(ptr, old_ptr, copy_length);
-
-    if (syscall(SYS_munmap, old_ptr, old_length) != 0) {
-        ucs_log_fatal_error("munmap(%p, %zu) failed: %m", old_ptr, old_length);
-        if (syscall(SYS_munmap, ptr, new_length) != 0) {
-            ucs_log_fatal_error("munmap(%p, %zu) failed: %m", ptr, new_length);
-        }
-        return NULL;
-    }
-
-    return ptr;
+    /* __syscall() preserves pointer width and bypasses UCM mmap hooks */
+    return (void*)(uintptr_t)__syscall(SYS_mmap, NULL, length,
+                                       PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON, -1, (off_t)0);
 }
 #else
+static void *ucs_sys_mmap(size_t length)
+{
+    /* Note: Must pass the 0 offset as "long", otherwise it will be
+     * partially undefined when converted to syscall arguments */
+    return (void*)syscall(SYS_mmap, NULL, length, PROT_READ|PROT_WRITE,
+                          MAP_PRIVATE|MAP_ANONYMOUS, -1, 0ul);
+}
+#endif
+
 void *ucs_sys_realloc(void *old_ptr, size_t old_length, size_t new_length)
 {
     void *ptr;
 
     new_length = ucs_align_up_pow2(new_length, ucs_get_page_size());
     if (old_ptr == NULL) {
-        /* Note: Must pass the 0 offset as "long", otherwise it will be
-         * partially undefined when converted to syscall arguments */
-        ptr = (void*)syscall(SYS_mmap, NULL, new_length, PROT_READ|PROT_WRITE,
-                             MAP_PRIVATE|MAP_ANONYMOUS, -1, 0ul);
+        ptr = ucs_sys_mmap(new_length);
         if (ptr == MAP_FAILED) {
             ucs_log_fatal_error("mmap(NULL, %zu, READ|WRITE, PRIVATE|ANON) failed: %m",
                                 new_length);
             return NULL;
         }
-    } else {
+    }
+#if defined(__FreeBSD__)
+    else {
+        size_t copy_length;
+
+        old_length = ucs_align_up_pow2(old_length, ucs_get_page_size());
+        ptr = ucs_sys_mmap(new_length);
+        if (ptr == MAP_FAILED) {
+            ucs_log_fatal_error("mmap(NULL, %zu, READ|WRITE, PRIVATE|ANON) failed: %m",
+                                new_length);
+            return NULL;
+        }
+
+        copy_length = ucs_min(old_length, new_length);
+        memcpy(ptr, old_ptr, copy_length);
+
+        if (syscall(SYS_munmap, old_ptr, old_length) != 0) {
+            ucs_log_fatal_error("munmap(%p, %zu) failed: %m", old_ptr, old_length);
+            if (syscall(SYS_munmap, ptr, new_length) != 0) {
+                ucs_log_fatal_error("munmap(%p, %zu) failed: %m", ptr, new_length);
+            }
+            return NULL;
+        }
+    }
+#else
+    else {
         old_length = ucs_align_up_pow2(old_length, ucs_get_page_size());
         ptr = (void*)syscall(SYS_mremap, old_ptr, old_length, new_length,
                              MREMAP_MAYMOVE);
@@ -1534,10 +1526,10 @@ void *ucs_sys_realloc(void *old_ptr, size_t old_length, size_t new_length)
             return NULL;
         }
     }
+#endif
 
     return ptr;
 }
-#endif
 
 void ucs_sys_free(void *ptr, size_t length)
 {
