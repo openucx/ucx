@@ -18,6 +18,7 @@
 #include <ucs/datastruct/array.h>
 #include <ucs/datastruct/queue.h>
 #include <ucs/sys/sock.h>
+#include <ucs/sys/topo/base/topo.h>
 #include <ucp/core/ucp_ep.inl>
 #include <string.h>
 #include <inttypes.h>
@@ -28,6 +29,16 @@
 #define UCP_WIREUP_PATH_INDEX_UNDEFINED    UINT_MAX
 #define UCP_WIREUP_KA_SCORE_TOLERANCE      0.02
 #define UCP_WIREUP_NO_SCORE_TIEBREAK       (-1.0)
+
+/* Factor applied to the RMA_BW score of a same-device loopback lane when its
+ * device's peer-to-peer traffic goes through the root complex. It is small
+ * enough to outweigh any bandwidth difference from device distances (e.g. to
+ * the GPU of the process), so the RMA_BW selection pairs different devices
+ * first. ucp_wireup_add_rma_bw_same_device_lanes() then adds the loopback
+ * lanes for host memory. Scaling the score rather than the bandwidth keeps
+ * the gaps between the transports of a device above the tolerance of
+ * ucs_fp_compare(), so a tie does not select the first one. */
+#define UCP_WIREUP_P2P_REDIRECT_SCORE_RATIO     1e-3
 
 /* 6 for the string format constant length */
 #define UCP_WIREUP_TLS_INFO_SIZE       (UCP_WIREUP_UCT_INFO_SIZE + \
@@ -81,6 +92,14 @@ typedef struct {
     uint8_t local_skip[UCP_MAX_RESOURCES];
     uint8_t remote_skip[UCP_MAX_RESOURCES];
 } ucp_wireup_dev_usage_count;
+
+
+/* Device of a same-host endpoint which gets lanes looping back through it */
+typedef struct {
+    ucs_sys_device_t sys_dev;          /* Local system device */
+    ucp_rsc_index_t  dev_index;        /* Local device index */
+    ucp_rsc_index_t  remote_dev_index; /* Same device in the remote address */
+} ucp_wireup_same_device_t;
 
 
 /**
@@ -1476,6 +1495,119 @@ ucp_wireup_is_connect_all_to_all(const ucp_worker_h worker,
             UCP_MIN_DST_VERSION_WIREUP_CONNECT_ALL_TO_ALL);
 }
 
+/* Check whether the remote address is of the same transport on the same
+ * device as the local iface */
+static int ucp_wireup_is_same_device(const ucp_worker_iface_t *wiface,
+                                     const ucp_address_entry_t *ae)
+{
+    ucp_context_h context                  = wiface->worker->context;
+    uct_iface_is_reachable_params_t params = {
+        .field_mask         = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
+                              UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
+                              UCT_IFACE_IS_REACHABLE_FIELD_SCOPE |
+                              UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
+                              UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH,
+        .device_addr        = ae->dev_addr,
+        .iface_addr         = ae->iface_addr,
+        .device_addr_length = ae->dev_addr_len,
+        .iface_addr_length  = ae->iface_addr_len,
+        .scope              = UCT_IFACE_REACHABILITY_SCOPE_DEVICE
+    };
+
+    return (context->tl_rscs[wiface->rsc_index].tl_name_csum ==
+            ae->tl_name_csum) &&
+           (wiface->attr.device_addr_len != 0) &&
+           uct_iface_is_reachable_v2(wiface->iface, &params);
+}
+
+/*
+ * Whether a remote address entry of a same-host peer is on the device of a
+ * local iface. Different devices can have the same device address, e.g. IB
+ * ports of different fabrics with the same subnet prefix and LID, so the system
+ * devices must be the same as well. The processes of a host number its system
+ * devices alike when they find them in the same order; otherwise the lanes of
+ * the devices are selected as without redirected peer-to-peer traffic.
+ */
+static int ucp_wireup_is_same_host_device(const ucp_worker_iface_t *wiface,
+                                          const ucp_address_entry_t *ae)
+{
+    ucp_context_h context = wiface->worker->context;
+
+    return (ae->sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) &&
+           (ae->sys_dev ==
+            context->tl_rscs[wiface->rsc_index].tl_rsc.sys_device) &&
+           ucp_wireup_is_same_device(wiface, ae);
+}
+
+/* Find a local resource on the device of a remote address on the same host */
+static ucp_rsc_index_t
+ucp_wireup_find_same_device_rsc(ucp_worker_h worker,
+                                const ucp_address_entry_t *ae)
+{
+    ucp_context_h context = worker->context;
+    ucp_rsc_index_t rsc_index;
+
+    UCP_TL_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
+        if (ucp_wireup_is_same_host_device(ucp_worker_iface(worker, rsc_index),
+                                           ae)) {
+            return rsc_index;
+        }
+    }
+
+    return UCP_NULL_RESOURCE;
+}
+
+/*
+ * Whether a local resource is a network device which accesses registered
+ * memory and whose peer-to-peer traffic goes through the root complex. A system
+ * device shared by several such network devices of a transport (see
+ * ucp_context_t::shared_net_sys_dev_map) is left out: the lane selection pairs
+ * these devices as one device, while their loopback lanes are told apart by the
+ * network device.
+ */
+static int ucp_wireup_is_p2p_redirected(ucp_context_h context,
+                                        ucp_rsc_index_t rsc_index)
+{
+    const ucp_tl_resource_desc_t *rsc = &context->tl_rscs[rsc_index];
+    ucs_sys_device_t sys_dev          = rsc->tl_rsc.sys_device;
+
+    return (rsc->tl_rsc.dev_type == UCT_DEVICE_TYPE_NET) &&
+           (context->tl_mds[rsc->md_index].attr.flags & UCT_MD_FLAG_REG) &&
+           (sys_dev < UCP_MAX_SYS_DEVICES) &&
+           !(context->shared_net_sys_dev_map & UCS_BIT(sys_dev)) &&
+           ucs_topo_sys_device_is_p2p_redirected(sys_dev);
+}
+
+/*
+ * When the peer-to-peer traffic between a network device and another PCI
+ * device (e.g. GPU) under its root port goes through the root complex, a lane
+ * looping back through the network device between host memory and the memory
+ * of that device moves the data over the root port link twice. Lowering the
+ * score of such lanes pairs different devices on same-host endpoints. Both
+ * ends of a loopback lane are the same device, so both peers lower the score
+ * of the same lanes.
+ */
+static double
+ucp_wireup_get_p2p_redirect_ratio(const ucp_worker_iface_t *wiface,
+                                  const ucp_unpacked_address_t *unpacked_addr,
+                                  const ucp_address_entry_t *remote_addr)
+{
+    ucp_context_h context = wiface->worker->context;
+
+    if (!ucp_wireup_is_p2p_redirected(context, wiface->rsc_index) ||
+        !ucp_wireup_is_same_host_device(wiface, remote_addr)) {
+        return 1.0;
+    }
+
+    ucs_trace(UCT_TL_RESOURCE_DESC_FMT "->addr[%d] : loopback with "
+              "redirected peer-to-peer traffic, scaling score by %g",
+              UCT_TL_RESOURCE_DESC_ARG(
+                      &context->tl_rscs[wiface->rsc_index].tl_rsc),
+              ucp_unpacked_address_index(unpacked_addr, remote_addr),
+              UCP_WIREUP_P2P_REDIRECT_SCORE_RATIO);
+    return UCP_WIREUP_P2P_REDIRECT_SCORE_RATIO;
+}
+
 static double
 ucp_wireup_iface_avail_bandwidth(const ucp_worker_iface_t *wiface,
                                  const ucp_unpacked_address_t *unpacked_addr,
@@ -1582,6 +1714,18 @@ ucp_wireup_rma_bw_score_func(const ucp_worker_iface_t *wiface,
                 wiface->attr.overhead +
                 ucs_linear_func_apply(mem_reg_cost,
                                       UCP_WIREUP_RMA_BW_TEST_MSG_SIZE));
+}
+
+static double ucp_wireup_rma_bw_p2p_redirect_score_func(
+        const ucp_worker_iface_t *wiface, const uct_md_attr_v2_t *md_attr,
+        const ucp_unpacked_address_t *unpacked_addr,
+        const ucp_address_entry_t *remote_addr, int is_prioritized_ep,
+        void *arg)
+{
+    return ucp_wireup_get_p2p_redirect_ratio(wiface, unpacked_addr,
+                                             remote_addr) *
+           ucp_wireup_rma_bw_score_func(wiface, md_attr, unpacked_addr,
+                                        remote_addr, is_prioritized_ep, arg);
 }
 
 static inline int
@@ -2263,6 +2407,125 @@ ucp_wireup_is_rma_bw_needed(ucp_context_h context, unsigned ep_init_flags)
     return 0;
 }
 
+static int ucp_wireup_same_device_cmp(const void *elem1, const void *elem2,
+                                      void *UCS_V_UNUSED arg)
+{
+    const ucp_wireup_same_device_t *device1 = elem1;
+    const ucp_wireup_same_device_t *device2 = elem2;
+
+    return ucs_topo_sys_device_cmp(device1->sys_dev, device2->sys_dev);
+}
+
+/*
+ * The score of ucp_wireup_get_p2p_redirect_ratio() leaves out the same-device
+ * lanes of network devices with redirected peer-to-peer traffic, because they
+ * move the data twice over the root port link when the memory on one side is
+ * under that root port. Host memory is not, and then a same-device lane does
+ * not go through the network, so add these lanes as well: the protocols select
+ * them or the lanes between different devices according to the memory of a
+ * request. A device is added when an RMA_BW lane starts from it and another one
+ * ends at it, in any transport, so both peers add the same devices. They add
+ * them in the order of the bus IDs, so they also stop at the same device if the
+ * lanes run out.
+ */
+static void ucp_wireup_add_rma_bw_same_device_lanes(
+        const ucp_wireup_select_params_t *select_params,
+        const ucp_wireup_select_bw_info_t *bw_info, ucp_lane_index_t am_lane,
+        unsigned allow_extra_path, ucp_wireup_select_context_t *select_ctx)
+{
+    ucp_worker_h worker                     = select_params->ep->worker;
+    ucp_context_h context                   = worker->context;
+    ucp_lane_index_t num_lanes              = select_ctx->num_lanes;
+    ucp_wireup_select_bw_info_t dev_bw_info = *bw_info;
+    uint64_t start_dev_map                  = 0;
+    uint64_t loop_dev_map                   = 0;
+    uint64_t end_dev_map                    = 0;
+    unsigned num_devices                    = 0;
+    ucp_wireup_same_device_t devices[UCP_MAX_LANES];
+    const ucp_wireup_lane_desc_t *lane_desc;
+    ucp_rsc_index_t rsc_index, dev_index;
+    ucp_wireup_same_device_t *device;
+    ucp_tl_bitmap_t tl_bitmap;
+
+    ucs_carray_for_each(lane_desc, select_ctx->lane_descs, num_lanes) {
+        if ((lane_desc->lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW)) &&
+            ucp_wireup_is_p2p_redirected(context, lane_desc->rsc_index)) {
+            start_dev_map |=
+                    UCS_BIT(context->tl_rscs[lane_desc->rsc_index].dev_index);
+        }
+    }
+
+    if (start_dev_map == 0) {
+        return;
+    }
+
+    /* The local device of the remote end of each lane */
+    ucs_carray_for_each(lane_desc, select_ctx->lane_descs, num_lanes) {
+        if (!(lane_desc->lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW))) {
+            continue;
+        }
+
+        rsc_index = ucp_wireup_find_same_device_rsc(
+                worker,
+                &select_params->address->address_list[lane_desc->addr_index]);
+        if (rsc_index == UCP_NULL_RESOURCE) {
+            continue;
+        }
+
+        dev_index = context->tl_rscs[rsc_index].dev_index;
+        if (!(start_dev_map & UCS_BIT(dev_index))) {
+            continue;
+        }
+
+        if (context->tl_rscs[lane_desc->rsc_index].dev_index == dev_index) {
+            /* Already loops back, e.g. when there is no other device */
+            loop_dev_map |= UCS_BIT(dev_index);
+        } else if (!(end_dev_map & UCS_BIT(dev_index))) {
+            end_dev_map             |= UCS_BIT(dev_index);
+            device                   = &devices[num_devices++];
+            device->sys_dev          = context->tl_rscs[rsc_index]
+                                               .tl_rsc.sys_device;
+            device->dev_index        = dev_index;
+            device->remote_dev_index = select_params->address->address_list
+                                               [lane_desc->addr_index]
+                                               .dev_index;
+        }
+    }
+
+    ucs_qsort_r(devices, num_devices, sizeof(*devices),
+                ucp_wireup_same_device_cmp, NULL);
+
+    ucp_wireup_memaccess_bitmap(context, UCS_BIT(UCS_MEMORY_TYPE_HOST),
+                                &tl_bitmap);
+    ucs_carray_for_each(device, devices, num_devices) {
+        if (loop_dev_map & UCS_BIT(device->dev_index)) {
+            continue;
+        }
+
+        dev_bw_info.local_dev_bitmap  = UCS_BIT(device->dev_index);
+        dev_bw_info.remote_dev_bitmap = UCS_BIT(device->remote_dev_index);
+        ucp_wireup_add_bw_lanes_pairwise(select_params, &dev_bw_info,
+                                         tl_bitmap, am_lane, select_ctx,
+                                         allow_extra_path);
+    }
+}
+
+/*
+ * Whether to select the RMA_BW lanes aware of redirected peer-to-peer traffic:
+ * with protocols v2, which select the lanes for the memory of each request
+ * from all the RMA_BW lanes, with peers which select lanes the same way, and
+ * not in the CM phase, whose remote address entries do not have the addresses
+ * of their own devices.
+ */
+static int ucp_wireup_is_p2p_redirect_aware(
+        const ucp_wireup_select_params_t *select_params, unsigned ep_init_flags)
+{
+    return select_params->ep->worker->context->config.ext.proto_enable &&
+           (select_params->address->dst_version >=
+            UCP_MIN_DST_VERSION_WIREUP_P2P_REDIRECT) &&
+           !(ep_init_flags & UCP_EP_INIT_CM_PHASE);
+}
+
 static ucs_status_t
 ucp_wireup_add_rma_bw_lanes(const ucp_wireup_select_params_t *select_params,
                             ucp_wireup_select_context_t *select_ctx)
@@ -2281,7 +2544,7 @@ ucp_wireup_add_rma_bw_lanes(const ucp_wireup_select_params_t *select_params,
     };
     ucp_wireup_select_bw_info_t rkey_ptr_info;
     ucs_memory_type_t mem_type;
-    int found_lane;
+    int found_lane, p2p_redirect;
     ucp_tl_bitmap_t tl_bitmap, mem_type_tl_bitmap;
     uint8_t i;
     ucp_wireup_select_flags_t iface_rma_flags, peer_rma_flags;
@@ -2339,6 +2602,12 @@ ucp_wireup_add_rma_bw_lanes(const ucp_wireup_select_params_t *select_params,
     bw_info.criteria.title            = "high-bw remote memory access";
     bw_info.criteria.lane_type        = UCP_LANE_TYPE_RMA_BW;
     bw_info.criteria.local_cmpt_flags = 0;
+
+    p2p_redirect = ucp_wireup_is_p2p_redirect_aware(select_params,
+                                                    ep_init_flags);
+    if (p2p_redirect) {
+        bw_info.criteria.calc_score = ucp_wireup_rma_bw_p2p_redirect_score_func;
+    }
 
     if (context->config.ext.proto_enable &&
         (select_params->address->dst_version > UCP_VERSION_LEGACY)) {
@@ -2433,6 +2702,12 @@ ucp_wireup_add_rma_bw_lanes(const ucp_wireup_select_params_t *select_params,
             (context->config.ext.rndv_mode != UCP_RNDV_MODE_AUTO)) {
             break;
         }
+    }
+
+    if (found_lane && p2p_redirect) {
+        ucp_wireup_add_rma_bw_same_device_lanes(select_params, &bw_info,
+                                                am_lane, allow_extra_path,
+                                                select_ctx);
     }
 
     return UCS_OK;
@@ -2850,12 +3125,10 @@ static ucs_status_t ucp_wireup_select_set_locality_flags(
         unsigned *addr_indices, ucp_ep_config_key_t *key)
 {
     ucp_worker_h worker = select_params->ep->worker;
-    ucp_worker_iface_t *wiface;
     ucp_rsc_index_t rsc_index;
     ucp_address_entry_t *ae;
     ucp_lane_index_t lane;
     unsigned addr_index;
-    uct_iface_is_reachable_params_t params;
 
     if (select_params->address->uuid == worker->uuid) {
         key->flags |= UCP_EP_CONFIG_KEY_FLAG_SELF;
@@ -2889,29 +3162,70 @@ static ucs_status_t ucp_wireup_select_set_locality_flags(
         addr_index = addr_indices[lane];
         ae         = &select_params->address->address_list[addr_index];
 
-        wiface = ucp_worker_iface(worker, rsc_index);
-        if (wiface->attr.device_addr_len == 0) {
-            continue;
-        }
-
-        params.field_mask         = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
-                                    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
-                                    UCT_IFACE_IS_REACHABLE_FIELD_SCOPE |
-                                    UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
-                                    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH;
-        params.device_addr        = ae->dev_addr;
-        params.iface_addr         = ae->iface_addr;
-        params.device_addr_length = ae->dev_addr_len;
-        params.iface_addr_length  = ae->iface_addr_len;
-        params.scope              = UCT_IFACE_REACHABILITY_SCOPE_DEVICE;
-
-        if (uct_iface_is_reachable_v2(wiface->iface, &params)) {
+        if (ucp_wireup_is_same_device(ucp_worker_iface(worker, rsc_index),
+                                      ae)) {
             key->flags |= UCP_EP_CONFIG_KEY_FLAG_INTRA_NODE;
             return UCS_OK;
         }
     }
 
     return UCS_OK;
+}
+
+/*
+ * On a same-host endpoint with lanes selected aware of redirected peer-to-peer
+ * traffic, find the local system devices of the remote network devices of the
+ * lanes, so the protocols can tell their PCIe topology. Without redirected
+ * devices, the protocols need none of them.
+ */
+static void ucp_wireup_set_dst_local_sys_devs(
+        const ucp_wireup_select_params_t *select_params,
+        const ucp_wireup_select_context_t *select_ctx,
+        const unsigned *addr_indices, ucp_ep_config_key_t *key)
+{
+    ucp_worker_h worker   = select_params->ep->worker;
+    ucp_context_h context = worker->context;
+    int has_redirect      = 0;
+    ucs_sys_device_t dst_local_sys_devs[UCP_MAX_LANES];
+    const ucp_address_entry_t *ae;
+    ucp_rsc_index_t rsc_index;
+    ucp_lane_index_t lane;
+
+    if (!(key->flags & (UCP_EP_CONFIG_KEY_FLAG_INTRA_NODE |
+                        UCP_EP_CONFIG_KEY_FLAG_SELF)) ||
+        !ucp_wireup_is_p2p_redirect_aware(
+                select_params,
+                ucp_wireup_ep_init_flags(select_params, select_ctx))) {
+        return;
+    }
+
+    for (lane = 0; lane < key->num_lanes; ++lane) {
+        dst_local_sys_devs[lane] = UCS_SYS_DEVICE_ID_UNKNOWN;
+        rsc_index                = key->lanes[lane].rsc_index;
+        if ((rsc_index == UCP_NULL_RESOURCE) || (key->cm_lane == lane) ||
+            (context->tl_rscs[rsc_index].tl_rsc.dev_type !=
+             UCT_DEVICE_TYPE_NET)) {
+            continue;
+        }
+
+        has_redirect |= ucp_wireup_is_p2p_redirected(context, rsc_index);
+        ae            = &select_params->address->address_list[
+                                addr_indices[lane]];
+        rsc_index     = ucp_wireup_find_same_device_rsc(worker, ae);
+        if (rsc_index != UCP_NULL_RESOURCE) {
+            dst_local_sys_devs[lane] =
+                    context->tl_rscs[rsc_index].tl_rsc.sys_device;
+            has_redirect |= ucp_wireup_is_p2p_redirected(context, rsc_index);
+        }
+    }
+
+    if (!has_redirect) {
+        return;
+    }
+
+    for (lane = 0; lane < key->num_lanes; ++lane) {
+        key->lanes[lane].dst_local_sys_dev = dst_local_sys_devs[lane];
+    }
 }
 
 static UCS_F_NOINLINE ucs_status_t
@@ -2928,6 +3242,7 @@ ucp_wireup_construct_lanes(const ucp_wireup_select_params_t *select_params,
     ucp_lane_index_t i;
     ucp_wireup_lane_desc_t *lane_desc;
     ucp_worker_iface_t *wiface;
+    ucs_status_t status;
 
     key->num_lanes   = select_ctx->num_lanes;
     first_am_bw_lane = context->config.ext.proto_enable ? 0 : 1;
@@ -3088,8 +3403,15 @@ ucp_wireup_construct_lanes(const ucp_wireup_select_params_t *select_params,
         key->am_bw_lanes[0] = key->am_lane;
     }
 
-    return ucp_wireup_select_set_locality_flags(select_params, addr_indices,
-                                                key);
+    status = ucp_wireup_select_set_locality_flags(select_params, addr_indices,
+                                                  key);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    ucp_wireup_set_dst_local_sys_devs(select_params, select_ctx, addr_indices,
+                                      key);
+    return UCS_OK;
 }
 
 static void ucp_wireup_filter_token_tls(ucp_worker_h worker,
