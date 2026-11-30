@@ -419,8 +419,9 @@ static void uct_ud_ep_timer(ucs_wtimer_t *self)
         goto timer_backoff;
     }
 
+    /* Send timestamps may be newer than the timer wheel's sweep time. */
     last_send = ucs_max(ep->tx.send_time, ep->tx.resend_time);
-    now       = ucs_twheel_get_time(&iface->tx.timer);
+    now       = ucs_get_time();
     diff      = now - last_send;
     if (diff > iface->tx.tick) {
         if (diff > 3 * iface->tx.tick) {

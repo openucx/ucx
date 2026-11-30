@@ -987,6 +987,32 @@ UCS_TEST_P(test_ud, stale_private_ep_reuse, "UD_LINGER_TIMEOUT=1s",
     EXPECT_NE(old_id, ep(m_e2)->dest_ep_id);
 }
 
+UCS_TEST_P(test_ud, private_ep_timer_after_send) {
+    m_e1->connect_to_iface(0, *m_e2);
+    flush();
+
+    ucs::scoped_async_lock lock(m_e2->async());
+
+    auto *const ud_iface   = iface(m_e2);
+    auto *const private_ep = find_private_ep(m_e2, ep(m_e1)->ep_id);
+
+    ASSERT_NE(nullptr, private_ep);
+    ASSERT_TRUE(private_ep->flags & UCT_UD_EP_FLAG_ON_CEP);
+    ASSERT_UCS_OK(uct_ep_check(&private_ep->super.super, 0, nullptr));
+    ASSERT_FALSE(ucs_queue_is_empty(&private_ep->tx.window));
+    ASSERT_EQ(0u, private_ep->tx.resend_count);
+    ASSERT_FALSE(uct_ud_ep_ctl_op_check(
+            private_ep, UCT_UD_EP_OP_ACK_REQ | UCT_UD_EP_OP_RESEND));
+    ASSERT_LT(ucs_twheel_get_time(&ud_iface->tx.timer),
+              private_ep->tx.send_time);
+
+    /* Dispatch after a send which is newer than the cached sweep time. */
+    ucs_wtimer_remove(&ud_iface->tx.timer, &private_ep->timer);
+    private_ep->timer.cb(&private_ep->timer);
+
+    EXPECT_TRUE(private_ep->flags & UCT_UD_EP_FLAG_ON_CEP);
+}
+
 /* Private endpoint must be kept as long as its peer is alive. */
 UCS_TEST_P(test_ud, private_ep_keepalive, "UD_TIMEOUT=3s") {
     ucs_time_t deadline = ucs_get_time() + ucs_time_from_sec(5);
