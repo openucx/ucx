@@ -11,6 +11,7 @@
 #include "proto_common.h"
 
 #include <ucp/core/ucp_gpu_nic_assignment.h>
+#include <ucp/core/ucp_worker.h>
 #include <ucp/dt/datatype_iter.h>
 
 
@@ -105,6 +106,7 @@ typedef struct {
 typedef struct {
     ucp_md_map_t                reg_md_map;   /* Memory domains to register on */
     size_t                      min_frag;     /* Largest minimal fragment size */
+    size_t                      min_get_frag; /* Largest GET 'min_zcopy' */
     size_t                      max_frag_sum; /* 'max_frag' sum of all lanes */
     ucp_lane_map_t              lane_map;     /* Map of used lanes */
     ucp_lane_index_t            num_lanes;    /* Number of lanes to use */
@@ -121,7 +123,7 @@ typedef struct {
     ucp_proto_common_init_params_t super;
 
     /* Maximal number of lanes to select */
-    ucp_lane_index_t               max_lanes;
+    ucp_max_rails_t                max_rails;
 
     /* Minimal chunk size. It defines the minimal size of the fragment to split into
      * several parts. The goal is to not split below this limit */
@@ -214,7 +216,7 @@ size_t ucp_proto_multi_priv_size(const ucp_proto_multi_priv_t *mpriv);
 /* Scale the lane fragment by measured path bandwidth; NULL skips the lane */
 const ucp_proto_multi_lane_priv_t *ucp_proto_rma_adjust_lane(
         ucp_request_t *req, const ucp_proto_multi_priv_t *mpriv,
-        const ucp_proto_multi_lane_priv_t *lpriv,
+        const ucp_proto_multi_lane_priv_t *lpriv, ucp_ep_path_bw_op_t op,
         ucp_proto_multi_lane_priv_t *adjusted);
 
 

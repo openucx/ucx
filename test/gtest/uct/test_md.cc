@@ -75,15 +75,17 @@ void* test_md::alloc_thread(void *arg)
 }
 
 ucs_status_t test_md::reg_mem(unsigned flags, void *address, size_t length,
-                              uct_mem_h *memh_p)
+                              uct_mem_h *memh_p, ucs_memory_type_t mem_type)
 {
     /* Register memory respecting MD reg_alignment */
     ucs_align_ptr_range(&address, &length, md_attr().reg_alignment);
 
     uct_md_mem_reg_params_t reg_params;
 
-    reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS;
+    reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS |
+                            UCT_MD_MEM_REG_FIELD_MEM_TYPE;
     reg_params.flags      = flags;
+    reg_params.mem_type   = mem_type;
 
     return uct_md_mem_reg_v2(md(), address, length, &reg_params, memh_p);
 }
@@ -398,7 +400,8 @@ UCS_TEST_SKIP_COND_P(test_md, rkey_ptr, !check_caps(UCT_MD_FLAG_RKEY_PTR)) {
             // allocate memory using system allocator and register it
             alloc_memory(&ptr, size, nullptr, mem_type);
             rva = static_cast<unsigned *>(ptr);
-            ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh));
+            ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh,
+                                  mem_type));
         }
 
         // pack
@@ -479,6 +482,8 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     ucs_status_t status;
     void *address;
     unsigned mem_type;
+    double timeout;
+    ucs_time_t deadline;
     uct_allocated_memory_t mem;
     uct_mem_alloc_params_t alloc_params;
     uct_md_mkey_pack_params_t pack_params;
@@ -502,6 +507,9 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     max_size               = ucs_align_down_pow2(max_size, sizeof(size_t));
 
     ucs_for_each_bit(mem_type, md_attr().alloc_mem_types) {
+        /* Other processes on the host may hold all device memory for a while */
+        timeout  = (mem_type == UCS_MEMORY_TYPE_RDMA) ? 30.0 : 0.0;
+        deadline = ucs_get_time() + ucs_time_from_sec(timeout);
         for (unsigned i = 0; i < iterations; ++i) {
             size = orig_size = ucs::rand() % max_size;
             if (size == 0) {
@@ -513,11 +521,18 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
             alloc_params.mem_type = (ucs_memory_type_t)mem_type;
 
             ucs_log_push_handler(ignore_alloc_failure_log_handler);
-            status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+            for (;;) {
+                status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+                if ((status != UCS_ERR_NO_MEMORY) ||
+                    (ucs_get_time() >= deadline)) {
+                    break;
+                }
+
+                usleep(ucs::rand_range(10000));
+            }
             ucs_log_pop_handler();
 
             if (status == UCS_ERR_NO_MEMORY) {
-                usleep(ucs::rand_range(10000));
                 num_alloc_failures++;
                 continue;
             }
@@ -711,7 +726,8 @@ UCS_TEST_SKIP_COND_P(test_md, reg,
 
             alloc_memory(&address, size, &fill_buffer[0], mem_type);
 
-            status = reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh);
+            status = reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh,
+                             mem_type);
 
             ASSERT_UCS_OK(status);
             ASSERT_TRUE(memh != UCT_MEM_HANDLE_NULL);
@@ -749,7 +765,8 @@ UCS_TEST_SKIP_COND_P(test_md, reg_perf,
             unsigned n = 0;
             while (n < count) {
                 uct_mem_h memh;
-                status = reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh);
+                status = reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh,
+                                 mem_type);
                 ASSERT_UCS_OK(status);
                 ASSERT_TRUE(memh != UCT_MEM_HANDLE_NULL);
 
@@ -1172,9 +1189,9 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     if (pid == 0) {
         char buf[REG_SIZE];
         memset(buf, 42, REG_SIZE);
-        /* child touch the page */
-        EXPECT_EQ(0, memcmp(page, buf, REG_SIZE));
-        exit(0);
+       /* Touch the page in the child and exit without running leak checks,
+        * which report false leaks for parent threads missing in the child */
+        _exit((memcmp(page, buf, REG_SIZE) == 0) ? 0 : 1);
     }
 
     EXPECT_NE(-1, pid);
@@ -1192,15 +1209,13 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     ASSERT_EQ(pid, waitpid(pid, &child_status, 0));
     EXPECT_TRUE(WIFEXITED(child_status)) << ucs::exit_status_info(child_status);
 
-#ifndef __SANITIZE_ADDRESS__
     if (!RUNNING_ON_VALGRIND) {
-        /* Under valgrind or ASAN, leaks are possible due to early exit,
+        /* Under valgrind, leaks are possible due to early exit,
          * so don't expect an exit status of 0
          */
         EXPECT_EQ(0, WEXITSTATUS(child_status)) <<
                 ucs::exit_status_info(child_status);
     }
-#endif
 
     free(page);
 }

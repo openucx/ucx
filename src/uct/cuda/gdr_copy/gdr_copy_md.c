@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2017-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -70,13 +71,15 @@ uct_gdr_copy_use_pcie_params_get(ucs_ternary_auto_value_t use_pcie,
 static int uct_gdr_copy_using_dmabuf(gdr_t gdr_ctx)
 {
 #if HAVE_DECL_GDR_GET_ATTRIBUTE && HAVE_DECL_GDR_ATTR_USING_DMA_BUF_MMAP
-    ucs_typeof(gdr_get_attribute) *get_attribute;
+    typedef int (*uct_gdr_get_attribute_func_t)(gdr_t, gdr_attr_t, int*);
+    uct_gdr_get_attribute_func_t get_attribute;
     int using_dmabuf;
     int ret;
 
-    /* Resolve the optional query in the runtime which created this context. */
-    get_attribute = (ucs_typeof(gdr_get_attribute)*)ucs_sys_get_lib_sym(
-            (const void*)gdr_open, "gdr_get_attribute");
+    /* Resolve the optional query in the runtime which created this context.
+     * The runtime stays loaded as a dependency of this module. */
+    get_attribute = (uct_gdr_get_attribute_func_t)
+            ucs_sys_lib_dlsym(gdr_open, "gdr_get_attribute");
     if (get_attribute == NULL) {
         return 0;
     }

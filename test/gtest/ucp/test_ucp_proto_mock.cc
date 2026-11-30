@@ -2253,6 +2253,54 @@ protected:
                                       std::string::npos;
                            });
     }
+
+    /* Return the protocols selected to receive rendezvous data into a CUDA
+     * buffer, for a remote key like the one of a CUDA buffer whose cuda_ipc
+     * rkey could not be unpacked. If peer_unreachable is true, the unpack
+     * failed because the devices cannot access each other at all, otherwise
+     * because of the remote buffer only (e.g. it has no IPC handle). */
+    proto_select_data_vec_t rndv_recv_select_data_unreachable(
+            bool peer_unreachable)
+    {
+        ucp_worker_h worker = sender().worker();
+        ucp_worker_cfg_index_t rkey_cfg_index, unreachable_cfg_index;
+        ucp_rkey_config_key_t rkey_config_key;
+        proto_select_data_vec_t data_vec;
+        ucp_rkey_config_t *rkey_config;
+        ucp_md_index_t md_index;
+
+        md_index = cuda_ipc_md_index();
+        if (md_index == UCP_NULL_RESOURCE) {
+            ADD_FAILURE() << "no cuda_ipc lane";
+            return data_vec;
+        }
+
+        rkey_cfg_index = send_recv_rma(UCS_MBYTE, UCP_OP_ID_PUT,
+                                       UCS_MEMORY_TYPE_CUDA);
+        if (rkey_cfg_index == UCP_WORKER_CFG_INDEX_NULL) {
+            ADD_FAILURE() << "no remote key configuration";
+            return data_vec;
+        }
+
+        rkey_config = ucp_worker_rkey_config(worker, rkey_cfg_index);
+        EXPECT_TRUE(rkey_config->key.md_map & UCS_BIT(md_index));
+        data_vec = rndv_recv_select_data(rkey_cfg_index);
+        EXPECT_TRUE(uses_cuda_ipc(data_vec))
+                << ::testing::PrintToString(data_vec);
+
+        /* Same remote key, but cuda_ipc rkey unpack failed */
+        rkey_config_key                     = rkey_config->key;
+        rkey_config_key.md_map             &= ~UCS_BIT(md_index);
+        rkey_config_key.unreachable_md_map |= UCS_BIT(md_index);
+        if (peer_unreachable) {
+            rkey_config_key.flags |= UCP_RKEY_CONFIG_FLAG_PEER_UNREACHABLE;
+        }
+
+        EXPECT_UCS_OK(ucp_worker_rkey_config_get(worker, &rkey_config_key,
+                                                 rkey_config->lanes_distance,
+                                                 &unreachable_cfg_index));
+        return rndv_recv_select_data(unreachable_cfg_index);
+    }
 };
 
 UCS_TEST_P(test_ucp_proto_mock_cuda_ipc, put, "ZCOPY_THRESH=1")
@@ -2270,41 +2318,28 @@ UCS_TEST_P(test_ucp_proto_mock_cuda_ipc, get, "ZCOPY_THRESH=1")
 }
 
 /*
- * When cuda_ipc rkey unpack fails, the nested remote protocol estimation must
- * not assume the peer can use cuda_ipc to access the local buffer either,
- * including the staging buffers of rndv/rtr/mtype.
+ * When cuda_ipc rkey unpack fails because the devices cannot access each other
+ * (e.g. no P2P support), the nested remote protocol estimation must not assume
+ * the peer can use cuda_ipc to access the local buffer either, including the
+ * staging buffers of rndv/rtr/mtype.
  */
 UCS_TEST_P(test_ucp_proto_mock_cuda_ipc, rndv_recv_unreachable,
            "ZCOPY_THRESH=1")
 {
-    ucp_worker_h worker = sender().worker();
-    ucp_worker_cfg_index_t rkey_cfg_index, unreachable_cfg_index;
-    ucp_rkey_config_key_t rkey_config_key;
-    proto_select_data_vec_t data_vec;
-    ucp_rkey_config_t *rkey_config;
-    ucp_md_index_t md_index;
-
-    md_index = cuda_ipc_md_index();
-    ASSERT_NE(UCP_NULL_RESOURCE, md_index) << "no cuda_ipc lane";
-
-    rkey_cfg_index = send_recv_rma(UCS_MBYTE, UCP_OP_ID_PUT,
-                                   UCS_MEMORY_TYPE_CUDA);
-    ASSERT_NE(UCP_WORKER_CFG_INDEX_NULL, rkey_cfg_index);
-
-    rkey_config = ucp_worker_rkey_config(worker, rkey_cfg_index);
-    ASSERT_TRUE(rkey_config->key.md_map & UCS_BIT(md_index));
-    data_vec = rndv_recv_select_data(rkey_cfg_index);
-    EXPECT_TRUE(uses_cuda_ipc(data_vec)) << ::testing::PrintToString(data_vec);
-
-    /* Same remote key, but cuda_ipc rkey unpack failed */
-    rkey_config_key                     = rkey_config->key;
-    rkey_config_key.md_map             &= ~UCS_BIT(md_index);
-    rkey_config_key.unreachable_md_map |= UCS_BIT(md_index);
-    ASSERT_UCS_OK(ucp_worker_rkey_config_get(worker, &rkey_config_key,
-                                             rkey_config->lanes_distance,
-                                             &unreachable_cfg_index));
-    data_vec = rndv_recv_select_data(unreachable_cfg_index);
+    auto data_vec = rndv_recv_select_data_unreachable(true);
     EXPECT_FALSE(uses_cuda_ipc(data_vec)) << ::testing::PrintToString(data_vec);
+}
+
+/*
+ * When cuda_ipc rkey unpack fails only because of the remote buffer (e.g. it
+ * has no IPC handle), the peer may still access local buffers with cuda_ipc,
+ * e.g. the staging buffers of rndv/rtr/mtype, which have their own handle.
+ */
+UCS_TEST_P(test_ucp_proto_mock_cuda_ipc, rndv_recv_unsupported_handle,
+           "ZCOPY_THRESH=1")
+{
+    auto data_vec = rndv_recv_select_data_unreachable(false);
+    EXPECT_TRUE(uses_cuda_ipc(data_vec)) << ::testing::PrintToString(data_vec);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_mock_cuda_ipc,
@@ -3221,6 +3256,18 @@ protected:
         return attr;
     }
 
+    void expect_protocol_lanes(ucp_operation_id_t op_id,
+                               ucs_memory_type_t mem_type,
+                               ucp_dt_class_t dt_class,
+                               ucs_sys_device_t sys_dev, uint8_t sg_count,
+                               const char *protocol_name, unsigned expected)
+    {
+        const ucp_proto_query_attr_t attr = query_protocol_candidate(
+                op_id, mem_type, dt_class, sys_dev, sg_count, protocol_name);
+
+        EXPECT_EQ(expected, ucs_popcount(attr.lane_map)) << protocol_name;
+    }
+
     bool
     has_protocol_candidate(ucp_operation_id_t op_id, ucs_memory_type_t mem_type,
                            ucp_dt_class_t dt_class, ucs_sys_device_t sys_dev,
@@ -3747,6 +3794,73 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_cuda,
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_cuda, rcx_gpu,
                               "rc_x,cuda,rocm")
 
+class test_ucp_proto_mock_rcx_gpu_nic_auto_rails :
+    public test_ucp_proto_mock_rcx_gpu_nic {
+public:
+    test_ucp_proto_mock_rcx_gpu_nic_auto_rails()
+    {
+        modify_config("MAX_RMA_RAILS", "1,assigned:auto");
+        modify_config("MAX_RNDV_RAILS", "2,assigned:auto");
+        modify_config("RNDV_THRESH", "1");
+    }
+
+protected:
+    void expect_rma_lanes(ucs_memory_type_t mem_type, ucs_sys_device_t sys_dev,
+                          unsigned expected)
+    {
+        for (const auto &proto : gpu_nic_rma_protocols) {
+            expect_protocol_lanes(proto.op_id, mem_type, proto.dt_class,
+                                  sys_dev, proto.sg_count, proto.name,
+                                  expected);
+        }
+    }
+
+    void expect_rndv_lanes(ucs_memory_type_t mem_type, ucs_sys_device_t sys_dev,
+                           unsigned expected)
+    {
+        expect_protocol_lanes(UCP_OP_ID_RNDV_RECV, mem_type,
+                              UCP_DATATYPE_CONTIG, sys_dev, 1, "rndv/get/zcopy",
+                              expected);
+        expect_protocol_lanes(UCP_OP_ID_RNDV_SEND, mem_type,
+                              UCP_DATATYPE_CONTIG, sys_dev, 1, "rndv/put/zcopy",
+                              expected);
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_auto_rails,
+           assigned_nics_use_assigned_limit)
+{
+    install_assignment(mapped_gpu(), endpoint_nics());
+
+    /* All assigned NICs, more than both default limits */
+    expect_rma_lanes(UCS_MEMORY_TYPE_CUDA, mapped_gpu(), 3);
+    expect_rndv_lanes(UCS_MEMORY_TYPE_CUDA, mapped_gpu(), 3);
+
+    expect_rma_lanes(UCS_MEMORY_TYPE_CUDA, unmapped_gpu(), 1);
+    expect_rndv_lanes(UCS_MEMORY_TYPE_CUDA, unmapped_gpu(), 2);
+
+    expect_rma_lanes(UCS_MEMORY_TYPE_HOST, UCS_SYS_DEVICE_ID_UNKNOWN, 1);
+    expect_rndv_lanes(UCS_MEMORY_TYPE_HOST, UCS_SYS_DEVICE_ID_UNKNOWN, 2);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_auto_rails,
+           assigned_limit_caps_assigned_nics, "MAX_RMA_RAILS=3,assigned:1")
+{
+    install_assignment(mapped_gpu(), {nic(0), nic(1)});
+
+    expect_rma_lanes(UCS_MEMORY_TYPE_CUDA, mapped_gpu(), 1);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_auto_rails,
+           no_assignment_uses_default_limit)
+{
+    expect_rma_lanes(UCS_MEMORY_TYPE_CUDA, mapped_gpu(), 1);
+    expect_rndv_lanes(UCS_MEMORY_TYPE_CUDA, mapped_gpu(), 2);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_auto_rails, rcx,
+                              "rc_x")
+
 static const struct {
     ucp_operation_id_t op_id;
     const char         *name;
@@ -3830,6 +3944,28 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_am_bw,
                                             1, proto.name))
                 << proto.name;
     }
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_am_bw,
+           rndv_am_auto_uses_assigned_nics, "RNDV_THRESH=1",
+           "MAX_RNDV_RAILS=2,assigned:auto")
+{
+    install_assignment(mapped_gpu(), endpoint_nics());
+
+    /* Host memory keeps the rendezvous fallback of 2 */
+    expect_protocol_lanes(UCP_OP_ID_RNDV_SEND, UCS_MEMORY_TYPE_HOST,
+                          UCP_DATATYPE_CONTIG, UCS_SYS_DEVICE_ID_UNKNOWN, 1,
+                          "rndv/am/zcopy", 2);
+
+    /* The assigned GPU uses all its AM_BW lanes */
+    expect_protocol_lanes(UCP_OP_ID_RNDV_SEND, UCS_MEMORY_TYPE_CUDA,
+                          UCP_DATATYPE_CONTIG, mapped_gpu(), 1, "rndv/am/zcopy",
+                          endpoint_nics().size());
+
+    /* A GPU without assigned NICs keeps the rendezvous fallback of 2 */
+    expect_protocol_lanes(UCP_OP_ID_RNDV_SEND, UCS_MEMORY_TYPE_CUDA,
+                          UCP_DATATYPE_CONTIG, unmapped_gpu(), 1,
+                          "rndv/am/zcopy", 2);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_am_bw, rcx_gpu,
@@ -4204,6 +4340,7 @@ public:
         modify_config("ZCOPY_THRESH", "0");
         modify_config("MIN_RMA_CHUNK_SIZE", "1k");
         const size_t max_zcopy = this->max_zcopy();
+        const double get_ratio = this->get_path_ratio();
         for (unsigned i = 0; i < 2; ++i) {
             const unsigned num_paths = this->num_paths(i);
             add_mock_iface("mock_" + std::to_string(i) + ":1",
@@ -4212,13 +4349,19 @@ public:
                         attr.latency           = {500e-9, 0};
                         attr.dev_num_paths     = num_paths;
                         attr.cap.put.max_zcopy = max_zcopy;
+                        attr.cap.get.max_zcopy = max_zcopy;
                     },
-                    [num_paths](uct_perf_attr_t &perf_attr) {
-                        /* The paths share the device, as on RoCE LAG */
+                    [num_paths, get_ratio](uct_perf_attr_t &perf_attr) {
+                        /* The paths share the device, as on RoCE LAG, and
+                         * the read path can limit get */
+                        bool get = (perf_attr.field_mask &
+                                    UCT_PERF_ATTR_FIELD_OPERATION) &&
+                                   uct_ep_op_is_get(perf_attr.operation);
                         if (perf_attr.field_mask &
                             UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH) {
                             perf_attr.path_bandwidth = {
-                                0, 32.0 * UCS_GBYTE / num_paths};
+                                0, (get ? get_ratio : 1.0) * 32.0 *
+                                           UCS_GBYTE / num_paths};
                         }
                     });
         }
@@ -4244,6 +4387,12 @@ protected:
         return UCS_MBYTE;
     }
 
+    /* Share of the path estimate which get has */
+    virtual double get_path_ratio() const
+    {
+        return 1.0;
+    }
+
     void install_hooks(ucp_ep_h ep)
     {
         for (ucp_lane_index_t lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
@@ -4262,6 +4411,7 @@ protected:
             }
 
             m_hooks.setup(&tl_ep->iface->ops.ep_put_zcopy, count_put_zcopy);
+            m_hooks.setup(&tl_ep->iface->ops.ep_get_zcopy, count_get_zcopy);
         }
     }
 
@@ -4361,13 +4511,25 @@ protected:
         m_fragments[0] = m_fragments[1] = 0;
     }
 
+    void check_rma(ucp_operation_id_t op_id, ucp_ep_h ep, double first,
+                   double second, size_t size, double tolerance)
+    {
+        reset_counters();
+        send_recv_rma(size, op_id, UCS_MEMORY_TYPE_HOST, ep);
+        EXPECT_EQ(size, m_bytes[0] + m_bytes[1]);
+        EXPECT_NEAR(size * first / (first + second), m_bytes[0], tolerance);
+    }
+
     void check_put(ucp_ep_h ep, double first, double second,
                    size_t size = 40 * UCS_KBYTE, double tolerance = 2)
     {
-        reset_counters();
-        send_recv_rma(size, UCP_OP_ID_PUT, UCS_MEMORY_TYPE_HOST, ep);
-        EXPECT_EQ(size, m_bytes[0] + m_bytes[1]);
-        EXPECT_NEAR(size * first / (first + second), m_bytes[0], tolerance);
+        check_rma(UCP_OP_ID_PUT, ep, first, second, size, tolerance);
+    }
+
+    void check_get(ucp_ep_h ep, double first, double second,
+                   size_t size = 40 * UCS_KBYTE, double tolerance = 2)
+    {
+        check_rma(UCP_OP_ID_GET, ep, first, second, size, tolerance);
     }
 
     void put_sgl(ucp_ep_h ep, size_t num_elems, size_t elem_size)
@@ -4446,9 +4608,25 @@ private:
                                         size_t count, uint64_t remote_addr,
                                         uct_rkey_t rkey, uct_completion_t *comp)
     {
-        auto status = m_self->m_hooks.orig_func(&ep->iface->ops.ep_put_zcopy,
-                                               ep, iov, count, remote_addr,
-                                               rkey, comp);
+        return count_zcopy(ep, iov, count,
+                           m_self->m_hooks.orig_func(
+                                   &ep->iface->ops.ep_put_zcopy, ep, iov,
+                                   count, remote_addr, rkey, comp));
+    }
+
+    static ucs_status_t count_get_zcopy(uct_ep_h ep, const uct_iov_t *iov,
+                                        size_t count, uint64_t remote_addr,
+                                        uct_rkey_t rkey, uct_completion_t *comp)
+    {
+        return count_zcopy(ep, iov, count,
+                           m_self->m_hooks.orig_func(
+                                   &ep->iface->ops.ep_get_zcopy, ep, iov,
+                                   count, remote_addr, rkey, comp));
+    }
+
+    static ucs_status_t count_zcopy(uct_ep_h ep, const uct_iov_t *iov,
+                                    size_t count, ucs_status_t status)
+    {
         size_t length = 0;
 
         if (!UCS_STATUS_IS_ERR(status)) {
@@ -4694,8 +4872,66 @@ UCS_TEST_P(test_ucp_proto_mock_path_bw, put_sgl)
     EXPECT_EQ(0u, m_bytes[0]);
 }
 
+UCS_TEST_P(test_ucp_proto_mock_path_bw, get_split_and_recovery)
+{
+    auto ep = sender().ep();
+
+    check_get(ep, 1, 1);
+
+    /* Get is split by the samples of put, as put */
+    set_samples(ep, 8.0 * UCS_GBYTE, 32.0 * UCS_GBYTE);
+    EXPECT_TRUE(ep->flags & UCP_EP_FLAG_PATH_DEGRADED);
+    check_put(ep, 1, 4);
+    check_get(ep, 1, 4);
+    check_get(ep, 1, 4, 10 * UCS_MBYTE + 100 * UCS_KBYTE, UCS_MBYTE / 4);
+
+    set_samples(ep, 32.0 * UCS_GBYTE, 32.0 * UCS_GBYTE);
+    EXPECT_FALSE(ep->flags & UCP_EP_FLAG_PATH_DEGRADED);
+    check_get(ep, 1, 1);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_path_bw, get_zero_sample_skips_lane)
+{
+    auto ep = sender().ep();
+
+    set_samples(ep, 0, 32.0 * UCS_GBYTE);
+    check_get(ep, 0, 1, 40 * UCS_KBYTE, 0);
+    check_get(ep, 0, 1, 10 * UCS_MBYTE, 0);
+    EXPECT_EQ(0u, m_fragments[0]);
+}
+
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw, rcx, "rc_x")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw, mm_cma, "posix,cma")
+
+
+/* Get has half of the path estimate, as on ports which limit reads */
+class test_ucp_proto_mock_path_bw_read_limited :
+        public test_ucp_proto_mock_path_bw {
+protected:
+    double get_path_ratio() const override
+    {
+        return 0.5;
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_path_bw_read_limited, get_split)
+{
+    auto ep = sender().ep();
+
+    /* Get compares the samples with its own lower path estimate */
+    set_samples(ep, 24.0 * UCS_GBYTE, 32.0 * UCS_GBYTE);
+    check_put(ep, 3, 4);
+    check_get(ep, 1, 1);
+
+    set_samples(ep, 8.0 * UCS_GBYTE, 32.0 * UCS_GBYTE);
+    check_put(ep, 1, 4);
+    check_get(ep, 1, 2);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw_read_limited, rcx,
+                              "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw_read_limited, mm_cma,
+                              "posix,cma")
 
 
 /* Send and progress of a single-thread worker do not hold the async lock */
@@ -5121,8 +5357,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_speed_change, rma_get,
     }, UCP_OP_ID_GET);
 }
 
-UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_speed_change, rc_mlx5,
-                              "rc_mlx5")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_speed_change, rcx, "rc_x")
 
 #ifdef ENABLE_STATS
 
