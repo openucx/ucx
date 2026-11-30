@@ -152,11 +152,17 @@ protected:
             const bool roce_lag = uct_ib_iface_is_roce(iface) &&
                                   (uct_ib_iface_roce_lag_level(iface) > 1);
 
-            if (roce_lag ? multiplane_xdr : xdr_port) {
+            const bool xdr_lag              = roce_lag && multiplane_xdr;
+            const bool xdr_port_without_lag = xdr_port && !roce_lag;
+
+            if (xdr_lag || xdr_port_without_lag) {
                 const double xdr_read_path_limit = 35e9;
-                const double path_ratio = roce_lag ? ucs_min(xdr_read_ratio,
-                                                             1.0 / num_paths) :
-                                                     xdr_read_ratio;
+                double path_ratio                = xdr_read_ratio;
+
+                if (xdr_lag) {
+                    path_ratio = ucs_min(path_ratio, 1.0 / num_paths);
+                }
+
                 const double expected_get_path_bw =
                         ucs_min(iface_attr.bandwidth.shared * path_ratio,
                                 xdr_read_path_limit);
