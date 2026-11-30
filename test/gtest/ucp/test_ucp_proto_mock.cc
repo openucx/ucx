@@ -2504,7 +2504,7 @@ void test_ucp_proto_mock_rcx_twins_tag::check_rndv_get_rail_order(
     ucp_ep_h recv_ep;
 
     sender().ucph()->config.node_local_id =
-            receiver().ucph()->config.node_local_id ^ 1;
+            (receiver().ucph()->config.node_local_id == 1) ? 0 : 1;
     ASSERT_TRUE(send_ep->flags & UCP_EP_FLAG_REMOTE_ID);
     ASSERT_UCS_OK(ucp_worker_get_ep_by_id(worker, ucp_ep_remote_id(send_ep),
                                           &recv_ep));
@@ -2551,24 +2551,21 @@ void test_ucp_proto_mock_rcx_twins_tag::check_rndv_get_rail_order(
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_rank_0,
            "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
-           "MIN_RNDV_CHUNK_SIZE=16k", "RNDV_GET_RAIL_BALANCE=y",
-           "NODE_LOCAL_ID=0")
+           "MIN_RNDV_CHUNK_SIZE=16k", "NODE_LOCAL_ID=0")
 {
     check_rndv_get_rail_order("mock_0:1", "mock_2:1");
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_rank_1,
            "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
-           "MIN_RNDV_CHUNK_SIZE=16k", "RNDV_GET_RAIL_BALANCE=y",
-           "NODE_LOCAL_ID=1")
+           "MIN_RNDV_CHUNK_SIZE=16k", "NODE_LOCAL_ID=1")
 {
     check_rndv_get_rail_order("mock_2:1", "mock_0:1");
 }
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_disabled,
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_auto,
            "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
-           "MIN_RNDV_CHUNK_SIZE=16k", "RNDV_GET_RAIL_BALANCE=n",
-           "NODE_LOCAL_ID=1")
+           "MIN_RNDV_CHUNK_SIZE=16k", "NODE_LOCAL_ID=auto")
 {
     check_rndv_get_rail_order("mock_0:1", "mock_2:1");
 }
@@ -2840,8 +2837,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_twins_get, use_single_net_device_rank_2,
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_get, rndv_rail_balance_keeps_rma_get,
-           "IB_NUM_PATHS?=2", "SINGLE_NET_DEVICE=n", "RNDV_GET_RAIL_BALANCE=y",
-           "NODE_LOCAL_ID=1")
+           "IB_NUM_PATHS?=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
 {
     check_config({{0, 624, "copy-out", "rc_mlx5/mock_0:1/path0"},
                   {625, INF, "zero-copy", "rc_mlx5/mock_0:1/path0"}});

@@ -295,10 +295,6 @@ static ucp_lane_index_t ucp_proto_multi_pick_device_lane(
     ucp_lane_index_t lane;
     ucs_sys_device_t sys_dev, selected_dev;
 
-    if (lane_map == 0) {
-        return UCP_NULL_LANE;
-    }
-
     memset(first_lanes, UCP_NULL_LANE, sizeof(first_lanes));
     ucs_for_each_bit(lane, lane_map) {
         sys_dev = ucp_proto_common_get_sys_dev(params, lane);
@@ -306,6 +302,10 @@ static ucp_lane_index_t ucp_proto_multi_pick_device_lane(
             first_lanes[sys_dev] = lane;
             sys_devs[num_devs++] = sys_dev;
         }
+    }
+
+    if (num_devs == 0) {
+        return UCP_NULL_LANE;
     }
 
     /* PCI order is consistent across ranks regardless of discovery order. */

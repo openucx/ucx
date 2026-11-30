@@ -184,8 +184,6 @@ typedef struct ucp_context_config {
     /** Minimum allowed chunk size when splitting rndv message over multiple
      *  lanes */
     size_t                                 min_rndv_chunk_size;
-    /** Balance the first rendezvous GET rail across local processes */
-    int                                    rndv_get_rail_balance;
     /** Minimum allowed chunk size when splitting rma message over multiple
      *  lanes */
     size_t                                 min_rma_chunk_size;
