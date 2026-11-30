@@ -122,62 +122,51 @@ protected:
         return perf_attr;
     }
 
-    void check_get_put_bandwidth(bool expect_equal_bandwidth)
+    void check_get_put_bandwidth(bool expect_full_bw)
     {
         uct_ib_iface_t *iface    = ucs_derived_of(m_e1->iface(),
                                                   uct_ib_iface_t);
         uct_perf_attr_t get_perf = init_perf_attr(UCT_EP_OP_GET_ZCOPY);
         uct_perf_attr_t put_perf = init_perf_attr(UCT_EP_OP_PUT_ZCOPY);
 
-        if (!(m_e1->iface_attr().cap.flags & UCT_IFACE_FLAG_GET_ZCOPY) ||
-            !(m_e1->iface_attr().cap.flags & UCT_IFACE_FLAG_PUT_ZCOPY)) {
-            UCS_TEST_SKIP_R("requires PUT and GET zcopy");
-        }
+        check_caps_skip(UCT_IFACE_FLAG_GET_ZCOPY | UCT_IFACE_FLAG_PUT_ZCOPY);
 
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &get_perf));
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &put_perf));
 
-        if (uct_ib_iface_is_multiplane_xdr_bw(iface)) {
-            const double max_get_path_bandwidth = 35e9;
-            double get_path_ratio               = 0.4;
-            uct_iface_attr_t iface_attr;
+        const auto &iface_attr    = m_e1->iface_attr();
+        const auto num_paths      = iface_attr.dev_num_paths;
+        const bool xdr_port       = uct_ib_iface_port_is_xdr(iface);
+        const bool multiplane_xdr = uct_ib_iface_is_multiplane_xdr_bw(iface);
+        const double put_bw       = put_perf.bandwidth.shared;
+        double expected_get_bw    = put_bw;
 
-            ASSERT_UCS_OK(uct_iface_query(m_e1->iface(), &iface_attr));
+        if (xdr_port || multiplane_xdr) {
+            const double xdr_read_ratio = 0.4;
 
-            if (expect_equal_bandwidth) {
-                EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
-                                 get_perf.bandwidth.shared);
-            } else {
-                const double max_get_bandwidth = put_perf.bandwidth.shared *
-                                                 iface_attr.dev_num_paths *
-                                                 get_path_ratio;
-
-                EXPECT_DOUBLE_EQ(ucs_min(put_perf.bandwidth.shared,
-                                         max_get_bandwidth),
-                                 get_perf.bandwidth.shared);
+            if (!expect_full_bw) {
+                expected_get_bw = ucs_min(
+                        put_bw, put_bw * num_paths * xdr_read_ratio);
             }
 
-            if (uct_ib_iface_is_roce(iface)) {
-                uct_ib_device_t *dev     = uct_ib_iface_device(iface);
-                const unsigned lag_level = (dev->lag_level != 0) ?
-                        dev->lag_level : uct_ib_device_get_roce_lag_level(
-                                dev, iface->config.port_num,
-                                iface->gid_info.gid_index);
+            const bool roce_lag = uct_ib_iface_is_roce(iface) &&
+                                  (uct_ib_iface_roce_lag_level(iface) > 1);
 
-                if (lag_level > 1) {
-                    get_path_ratio = ucs_min(get_path_ratio,
-                                             1.0 / iface_attr.dev_num_paths);
-                }
+            if (roce_lag ? multiplane_xdr : xdr_port) {
+                const double xdr_read_path_limit = 35e9;
+                const double path_ratio = roce_lag ?
+                        ucs_min(xdr_read_ratio, 1.0 / num_paths) :
+                        xdr_read_ratio;
+                const double expected_get_path_bw = ucs_min(
+                        iface_attr.bandwidth.shared * path_ratio,
+                        xdr_read_path_limit);
+
+                EXPECT_DOUBLE_EQ(expected_get_path_bw,
+                                 get_perf.path_bandwidth.shared);
             }
-
-            EXPECT_DOUBLE_EQ(
-                    ucs_min(iface_attr.bandwidth.shared * get_path_ratio,
-                            max_get_path_bandwidth),
-                    get_perf.path_bandwidth.shared);
-        } else {
-            EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
-                             get_perf.bandwidth.shared);
         }
+
+        EXPECT_DOUBLE_EQ(expected_get_bw, get_perf.bandwidth.shared);
     }
 };
 
