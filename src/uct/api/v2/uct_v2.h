@@ -1085,7 +1085,10 @@ typedef enum uct_md_attr_field {
     UCT_MD_ATTR_FIELD_GVA_MEM_TYPES             = UCS_BIT(17),
 
     /** Memory flags required for registration by this MD. */
-    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18)
+    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18),
+
+    /** Indicate memory types supported for stream-ordered short copies. */
+    UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES  = UCS_BIT(19)
 } uct_md_attr_field_t;
 
 
@@ -1164,6 +1167,12 @@ typedef struct {
     uint64_t          dmabuf_mem_types;
 
     /**
+     * Registration memory types for stream-ordered short copies without
+     * requiring @ref UCS_MEM_FLAG_GDR_CAPABLE.
+     */
+    uint64_t          stream_ordered_mem_types;
+
+    /**
      * Memory registration cost estimation (time,seconds) as a linear function
      * of the buffer size.
      */
@@ -1236,19 +1245,7 @@ typedef enum {
      * Memory domain supports interfaces that perform inter-process memory type
      * copy operations.
      */
-    UCT_MD_FLAG_IPC_MEMTYPE_COPY        = UCS_BIT(13),
-
-    /**
-     * Memory domain supports registration of CUDA stream-ordered allocations
-     * for memory type short copy operations even if the allocation lacks
-     * UCS_MEM_FLAG_GDR_CAPABLE. For these copies, callers may ignore
-     * UCS_MEM_FLAG_GDR_CAPABLE in @ref uct_md_attr_v2_t::required_mem_flags;
-     * all other required memory flags still apply.
-     *
-     * Supported GET/PUT short operations are advertised by the corresponding
-     * interface capability flags.
-     */
-    UCT_MD_FLAG_CUDA_ASYNC_MEMTYPE_COPY = UCS_BIT(14)
+    UCT_MD_FLAG_IPC_MEMTYPE_COPY        = UCS_BIT(13)
 } uct_md_flags_v2_t;
 
 

@@ -851,7 +851,9 @@ ucp_ep_h ucp_worker_cuda_async_ep_for_short(ucp_worker_h worker,
     for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
         lane    = key->rma_lanes[i];
         md_attr = ucp_ep_md_attr(ep, lane);
-        if (!(md_attr->flags & UCT_MD_FLAG_CUDA_ASYNC_MEMTYPE_COPY) ||
+        /* The async route registers both CUDA types as CUDA. */
+        if (!(md_attr->stream_ordered_mem_types &
+              UCS_BIT(UCS_MEMORY_TYPE_CUDA)) ||
             !(ucp_ep_get_iface_attr(ep, lane)->cap.flags & iface_flag)) {
             continue;
         }

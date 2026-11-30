@@ -439,6 +439,8 @@ uct_md_attr_v2_copy(uct_md_attr_v2_t *dst, const uct_md_attr_v2_t *src)
                               UCT_MD_ATTR_FIELD_GVA_MEM_TYPES);
     UCT_MD_ATTR_V2_FIELD_COPY(dst, src, dmabuf_mem_types,
                               UCT_MD_ATTR_FIELD_DMABUF_MEM_TYPES);
+    UCT_MD_ATTR_V2_FIELD_COPY(dst, src, stream_ordered_mem_types,
+                              UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES);
     UCT_MD_ATTR_V2_FIELD_COPY(dst, src, reg_cost, UCT_MD_ATTR_FIELD_REG_COST);
     UCT_MD_ATTR_V2_FIELD_COPY(dst, src, rkey_packed_size,
                               UCT_MD_ATTR_FIELD_RKEY_PACKED_SIZE);
@@ -518,6 +520,7 @@ void uct_md_base_md_query(uct_md_attr_v2_t *md_attr)
     md_attr->access_mem_types          = 0;
     md_attr->dmabuf_mem_types          = 0;
     md_attr->gva_mem_types             = 0;
+    md_attr->stream_ordered_mem_types  = 0;
     md_attr->max_alloc                 = 0;
     md_attr->max_reg                   = ULONG_MAX;
     md_attr->reg_cost                  = UCS_LINEAR_FUNC_ZERO;
