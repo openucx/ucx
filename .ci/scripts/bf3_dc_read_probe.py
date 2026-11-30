@@ -152,6 +152,23 @@ def listening(port):
     return False
 
 
+def owns_listener(proc, port):
+    sockets = set()
+    with suppress(FileNotFoundError):
+        for fd in Path("/proc/%d/fd" % proc.pid).iterdir():
+            with suppress(FileNotFoundError):
+                target = os.readlink(fd)
+                if target.startswith("socket:["):
+                    sockets.add(target[8:-1])
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in (read_text(Path(table)) or "").splitlines()[1:]:
+            fields = line.split()
+            if (fields[1].endswith(":%04X" % port) and fields[3] == "0A" and
+                    fields[9] in sockets):
+                return True
+    return False
+
+
 def start(name, command, env, prefix):
     path = WORKDIR / ("%s-%s.log" % (prefix, name))
     with open(path, "w") as output:
@@ -214,12 +231,15 @@ def run_pairs(label, pairs, timeout, env=None):
             continue
         server = state["peers"][0]["proc"]
         ready = time.monotonic() + 30
+        owns_port = owns_listener(server, port)
         while (server.poll() is None and time.monotonic() < ready and
-               not listening(port)):
+               not owns_port):
             time.sleep(0.1)
-        if not listening(port):
+            owns_port = owns_listener(server, port)
+        if not owns_port:
             state.update(status="SETUP", end=time.monotonic(),
-                         detail="server did not listen, rc %s" % server.poll())
+                         detail="server did not own listener, rc %s" %
+                         server.poll())
             continue
         state["peers"].append(start("client", client, env,
                                     "%s-%d" % (label, port)))
@@ -417,6 +437,18 @@ def raw_dc_isolation():
     ))
 
 
+def raw_dc_window():
+    # Vary bytes per WR and queue depth around 2 GiB of posted READs.
+    raw_dc_sweep((
+        ("WINDOW-1G-minus-1K-2credits", GIB - 1024, 5, 1024, 2, 2, 1, 18),
+        ("WINDOW-512M-minus-1K-4credits", 512 * MIB - 1024, 5,
+         1024, 4, 4, 1, 18),
+        ("WINDOW-768M-3credits", 768 * MIB, 5, 1024, 3, 3, 1, 18),
+        ("WINDOW-512M-3credits", 512 * MIB, 5, 1024, 3, 3, 1, 18),
+        ("WINDOW-1G-2credits", GIB, 5, 1024, 2, 2, 1, 18),
+    ))
+
+
 def raw_dc_qp_trace(library):
     gid = setup_loopback()
     preload = str(Path(library).resolve(strict=True))
@@ -427,8 +459,10 @@ def raw_dc_qp_trace(library):
         client = ["env", "LD_PRELOAD=" + preload, *command, "127.0.0.1"]
         result = run_pairs(label, [(TCP_PORT, command, client)], timeout)[0]
         output = result["outputs"].get("client", "")
-        started = "QPC rts devx" in output or "QPC rts verbs" in output
-        sampled = "QPC sample devx" in output or "QPC sample verbs" in output
+        started = bool(re.search(r"^QPC rts (?:devx|verbs) .*next_send_psn=",
+                                 output, re.MULTILINE))
+        sampled = bool(re.search(r"^QPC sample (?:devx|verbs) .*next_send_psn=",
+                                 output, re.MULTILINE))
         reproduced = re.search(r"Failed status 12:.*syndrom 0x81", output)
         log("QPC SUMMARY", label, result["status"], "rts", started,
             "samples", sampled, "retry-exceeded", bool(reproduced))
@@ -663,6 +697,8 @@ def main():
         raw_ack_timeout()
     elif len(sys.argv) == 2 and sys.argv[1] == "dc-isolation":
         raw_dc_isolation()
+    elif len(sys.argv) == 2 and sys.argv[1] == "dc-window":
+        raw_dc_window()
     elif len(sys.argv) == 3 and sys.argv[1] == "dc-qp-trace":
         raw_dc_qp_trace(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
@@ -670,7 +706,8 @@ def main():
     else:
         raise SystemExit(
             ("usage: %s raw | ack-timeout | dc-isolation | "
-             "dc-qp-trace <library> | screen <ucx-dir>") % sys.argv[0])
+             "dc-window | dc-qp-trace <library> | screen <ucx-dir>") %
+            sys.argv[0])
 
 
 if __name__ == "__main__":

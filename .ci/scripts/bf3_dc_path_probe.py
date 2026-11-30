@@ -11,8 +11,6 @@ import re
 import socket
 import subprocess
 import time
-from contextlib import suppress
-from pathlib import Path
 
 import bf3_dc_read_probe as probe
 
@@ -102,27 +100,10 @@ def receive(stream, action, case=None):
     return message
 
 
-def owns_listener(proc):
-    fd_dir = Path("/proc/%d/fd" % proc.pid)
-    sockets = set()
-    with suppress(FileNotFoundError):
-        for fd in fd_dir.iterdir():
-            with suppress(FileNotFoundError):
-                target = os.readlink(fd)
-                if target.startswith("socket:["):
-                    sockets.add(target[8:-1])
-    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
-        fields = line.split()
-        if (fields[1].endswith(":%04X" % probe.TCP_PORT) and
-                fields[3] == "0A" and fields[9] in sockets):
-            return True
-    return False
-
-
 def wait_listener(proc):
     deadline = time.monotonic() + 30
     while proc.poll() is None and time.monotonic() < deadline:
-        if owns_listener(proc):
+        if probe.owns_listener(proc, probe.TCP_PORT):
             return
         time.sleep(0.1)
     raise SetupError("owned perftest server did not listen")
