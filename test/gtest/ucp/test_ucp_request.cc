@@ -8,10 +8,16 @@
 #include "ucp_test.h"
 #include <common/mem_buffer.h>
 extern "C" {
+#include <ucp/core/ucp_ep.inl>
 #include <ucp/core/ucp_request.inl>
 #include <ucp/core/ucp_worker.h>
+#include <ucp/proto/proto_am.h>
 #include <ucp/proto/proto_common.h>
+#include <ucp/rma/rma_rndv.h>
 #include <ucp/rndv/proto_rndv.h>
+#include <ucp/rndv/rndv.h>
+#include <ucp/wireup/wireup_ep.h>
+#include <uct/base/uct_component.h>
 }
 
 
@@ -778,3 +784,244 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_proto_reset_atp, ib, "ib")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_proto_reset_atp, srd, "srd")
 
 #endif
+
+/* A rendezvous error ack does not select a protocol. When it is queued on the
+ * AM lane, an endpoint error must release it without using a protocol
+ * configuration. */
+class test_ucp_rndv_err_ack : public ucp_test {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant(variants, UCP_FEATURE_RMA);
+    }
+
+    void init() override
+    {
+        ucp_test::init();
+        sender().connect(&receiver(), get_ep_params());
+        receiver().connect(&sender(), get_ep_params());
+        flush_workers();
+
+        if (ucp_wireup_ep_test(ucp_ep_get_am_uct_ep(receiver().ep()))) {
+            UCS_TEST_SKIP_R("wireup is not completed");
+        }
+    }
+
+    void cleanup() override
+    {
+        restore_hooks();
+        m_ack_reqs.clear();
+        m_rkey_unpack_count = 0;
+        ucp_test::cleanup();
+    }
+
+protected:
+    static const size_t m_size = UCS_KBYTE;
+
+    /* Pack a control header followed by the remote key of a sender buffer */
+    void pack_ctrl_msg(size_t hdr_size, const mapped_buffer &rbuf,
+                       std::vector<uint8_t> &msg)
+    {
+        const ucp_ep_config_t *ep_config = ucp_ep_config(receiver().ep());
+        ucp_md_map_t md_map;
+        size_t rkey_buffer_size;
+        void *rkey_buffer;
+
+        ASSERT_UCS_OK(ucp_rkey_pack(sender().ucph(), rbuf.memh(), &rkey_buffer,
+                                    &rkey_buffer_size));
+        msg.resize(hdr_size + rkey_buffer_size);
+        memcpy(&msg[hdr_size], rkey_buffer, rkey_buffer_size);
+        ucp_rkey_buffer_release(rkey_buffer);
+
+        memcpy(&md_map, &msg[hdr_size], sizeof(md_map));
+        if (!(md_map & ep_config->key.reachable_md_map &
+              ~ep_config->rndv.proto_rndv_rkey_skip_mds)) {
+            UCS_TEST_SKIP_R("no remote key to unpack");
+        }
+    }
+
+    /* Receive a control message whose remote key fails to unpack, and
+     * release the error ack it queues */
+    void release_err_ack(uint8_t ack_id, const std::function<void()> &recv_ctrl)
+    {
+        ucp_request_t *req;
+
+        UCS_ASYNC_BLOCK(&receiver().worker()->async);
+        {
+            scoped_log_handler slh(wrap_errors_logger);
+            hook(receiver().ep(), ack_id);
+            recv_ctrl();
+            restore_hooks();
+        }
+        UCS_ASYNC_UNBLOCK(&receiver().worker()->async);
+
+        EXPECT_GT(m_rkey_unpack_count, 0u);
+        ASSERT_EQ(1u, m_ack_reqs.size());
+        req = m_ack_reqs.front();
+        m_ack_reqs.clear();
+        ASSERT_FALSE(req->flags & UCP_REQUEST_FLAG_PROTO_SEND);
+
+        UCS_ASYNC_BLOCK(&receiver().worker()->async);
+        ucp_ep_err_pending_purge(&req->send.uct,
+                                 UCS_STATUS_PTR(UCS_ERR_CANCELED));
+        UCS_ASYNC_UNBLOCK(&receiver().worker()->async);
+    }
+
+private:
+    void hook(ucp_ep_h ep, uint8_t ack_id)
+    {
+        ucp_context_h context = ep->worker->context;
+        uct_component_h cmpt;
+
+        m_ack_id    = ack_id;
+        m_iface     = ucp_ep_get_am_uct_ep(ep)->iface;
+        m_iface_ops = m_iface->ops;
+
+        m_iface->ops.ep_am_short    = am_short;
+        m_iface->ops.ep_am_bcopy    = am_bcopy;
+        m_iface->ops.ep_pending_add = pending_add;
+
+        for (ucp_rsc_index_t i = 0; i < context->num_cmpts; ++i) {
+            cmpt                = context->tl_cmpts[i].cmpt;
+            m_rkey_unpack[cmpt] = cmpt->rkey_unpack;
+            cmpt->rkey_unpack   = rkey_unpack;
+        }
+    }
+
+    void restore_hooks()
+    {
+        if (m_iface != NULL) {
+            m_iface->ops = m_iface_ops;
+            m_iface      = NULL;
+        }
+
+        for (auto &it : m_rkey_unpack) {
+            it.first->rkey_unpack = it.second;
+        }
+        m_rkey_unpack.clear();
+    }
+
+    static ucs_status_t am_short(uct_ep_h ep, uint8_t id, uint64_t header,
+                                 const void *payload, unsigned length)
+    {
+        if (id == m_ack_id) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_iface_ops.ep_am_short(ep, id, header, payload, length);
+    }
+
+    static ssize_t am_bcopy(uct_ep_h ep, uint8_t id,
+                            uct_pack_callback_t pack_cb, void *arg,
+                            unsigned flags)
+    {
+        if (id == m_ack_id) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_iface_ops.ep_am_bcopy(ep, id, pack_cb, arg, flags);
+    }
+
+    static ucs_status_t
+    pending_add(uct_ep_h ep, uct_pending_req_t *uct_req, unsigned flags)
+    {
+        ucp_request_t *req = ucs_container_of(uct_req, ucp_request_t, send.uct);
+
+        if ((uct_req->func == ucp_proto_progress_am_single) &&
+            (req->send.proto.am_id == m_ack_id)) {
+            m_ack_reqs.push_back(req);
+            return UCS_OK;
+        }
+
+        return m_iface_ops.ep_pending_add(ep, uct_req, flags);
+    }
+
+    static ucs_status_t rkey_unpack(uct_component_t*, const void*,
+                                    const uct_rkey_unpack_params_t*,
+                                    uct_rkey_t*, void**)
+    {
+        ++m_rkey_unpack_count;
+        return UCS_ERR_IO_ERROR;
+    }
+
+    static uint8_t m_ack_id;
+    static uct_iface_h m_iface;
+    static uct_iface_ops_t m_iface_ops;
+    static std::map<uct_component_h, uct_component_rkey_unpack_func_t>
+            m_rkey_unpack;
+    static std::vector<ucp_request_t*> m_ack_reqs;
+    static unsigned m_rkey_unpack_count;
+};
+
+uint8_t test_ucp_rndv_err_ack::m_ack_id;
+uct_iface_h test_ucp_rndv_err_ack::m_iface = NULL;
+uct_iface_ops_t test_ucp_rndv_err_ack::m_iface_ops;
+std::map<uct_component_h, uct_component_rkey_unpack_func_t>
+        test_ucp_rndv_err_ack::m_rkey_unpack;
+std::vector<ucp_request_t*> test_ucp_rndv_err_ack::m_ack_reqs;
+unsigned test_ucp_rndv_err_ack::m_rkey_unpack_count = 0;
+
+UCS_TEST_SKIP_COND_P(test_ucp_rndv_err_ack, rtr_req_atp, !is_proto_enabled())
+{
+    mapped_buffer rbuf(m_size, sender());
+    std::vector<uint8_t> sbuf(m_size);
+    ucp_rndv_rtr_req_hdr_t *rtr_req;
+    std::vector<uint8_t> msg;
+
+    /* The sender asks the receiver to send its buffer */
+    pack_ctrl_msg(sizeof(*rtr_req), rbuf, msg);
+    rtr_req                = (ucp_rndv_rtr_req_hdr_t*)msg.data();
+    rtr_req->super.sreq_id = UCS_PTR_MAP_KEY_INVALID;
+    rtr_req->super.rreq_id = 1;
+    rtr_req->super.address = (uintptr_t)rbuf.ptr();
+    rtr_req->super.size    = m_size;
+    rtr_req->super.offset  = 0;
+    rtr_req->req.ep_id     = ucp_ep_local_id(receiver().ep());
+    rtr_req->req.req_id    = UCS_PTR_MAP_KEY_INVALID;
+    rtr_req->address       = (uintptr_t)sbuf.data();
+    rtr_req->sys_dev       = UCS_SYS_DEVICE_ID_UNKNOWN;
+    rtr_req->mem_type      = UCS_MEMORY_TYPE_HOST;
+
+    release_err_ack(UCP_AM_ID_RNDV_ATP, [&]() {
+        ucp_proto_rndv_handle_rtr(receiver().worker(), msg.data(), msg.size(),
+                                  0);
+    });
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rndv_err_ack, rma_rts_ats, !is_proto_enabled())
+{
+    mapped_buffer rbuf(m_size, sender());
+    std::vector<uint8_t> lbuf(m_size);
+    ucp_rma_rndv_rts_hdr_t *rts;
+    std::vector<uint8_t> msg;
+
+    /* The sender puts its buffer to the receiver */
+    pack_ctrl_msg(sizeof(*rts), rbuf, msg);
+    rts                    = (ucp_rma_rndv_rts_hdr_t*)msg.data();
+    rts->super.sreq.ep_id  = ucp_ep_local_id(receiver().ep());
+    rts->super.sreq.req_id = 1;
+    rts->super.address     = (uintptr_t)rbuf.ptr();
+    rts->super.size        = m_size;
+    rts->super.opcode      = UCP_RNDV_RTS_RMA;
+    rts->address           = (uintptr_t)lbuf.data();
+    rts->sys_dev           = UCS_SYS_DEVICE_ID_UNKNOWN;
+    rts->mem_type          = UCS_MEMORY_TYPE_HOST;
+
+    if (sender().ep()->flags & UCP_EP_FLAG_ON_MATCH_CTX) {
+        UCS_TEST_SKIP_R("sender endpoint has no flush state");
+    }
+
+    /* The receiver sends a remote completion before the error ATS */
+    UCS_ASYNC_BLOCK(&sender().worker()->async);
+    ucp_worker_flush_ops_count_add(sender().worker(), +1);
+    ++ucp_ep_flush_state(sender().ep())->send_sn;
+    UCS_ASYNC_UNBLOCK(&sender().worker()->async);
+
+    release_err_ack(UCP_AM_ID_RNDV_ATS, [&]() {
+        ucp_rma_rndv_process_rts(receiver().worker(), rts, msg.size());
+    });
+    flush_workers();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rndv_err_ack, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rndv_err_ack, udx, "ud_x")
