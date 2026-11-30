@@ -22,6 +22,10 @@
           keep-system-variables: true
           properties-content: |
             jjb_proj={jjb_proj}-dispatcher-oss
+      # At most three PR runs at a time; the rest wait in the queue
+      - throttle:
+          option: project
+          max-total: 3
     triggers:
       - generic-webhook-trigger:
           token: "{jjb_proj}-dispatcher"
