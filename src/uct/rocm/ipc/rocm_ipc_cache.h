@@ -14,13 +14,15 @@
 
 
 typedef struct uct_rocm_ipc_cache {
-    ucs_pgtable_t         pgtable;    /**< Page table to hold the regions */
-    char                  *name;      /**< Name */
+    ucs_pgtable_t         pgtable;     /**< Page table to hold the regions */
+    ucs_list_link_t       detach_list; /**< Freed by owner, still mapped */
+    char                  *name;       /**< Name */
 } uct_rocm_ipc_cache_t;
 
 typedef struct {
     ucs_pgt_region_t        super;        /**< Base class - page table region */
     ucs_list_link_t         list;         /**< List element */
+    ucs_list_link_t         detach_link;  /**< Element of cache detach_list */
     uct_rocm_ipc_key_t      key;          /**< Remote memory key */
     void                    *mapped_addr; /**< Local mapped address */
     uct_rocm_ipc_cache_t    *cache;       /**< Cache that owns the region */
@@ -30,6 +32,7 @@ typedef struct {
     uint32_t                deactivate;   /**< 1 after unmap is claimed */
     uint32_t                handler_done; /**< Async handler entered once */
     int                     handler_armed; /**< Async handler owns signal */
+    int                     owner_freed;  /**< Owner released the memory */
     unsigned                pin_count;    /**< Consumers holding mapped_addr */
     int                     in_pgtable;   /**< Region is linked in @a cache */
 } uct_rocm_ipc_cache_region_t;

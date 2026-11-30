@@ -330,25 +330,68 @@ uct_rocm_ipc_cache_region_unref(uct_rocm_ipc_cache_region_t *region)
     }
 }
 
-/* Caller holds the remote-cache write lock. The claim winner detaches an
- * unpinned mapping immediately so the exporter's hipFree can finish. It
- * destroys the IPC signal only when no handler has taken ownership of it. */
+static void uct_rocm_ipc_cache_detach(void *mapped_addr)
+{
+    if (hsa_amd_ipc_memory_detach(mapped_addr) != HSA_STATUS_SUCCESS) {
+        ucs_warn("failed to unmap addr:%p", mapped_addr);
+    }
+}
+
+/* Caller holds the remote-cache write lock. A pinned mapping is released by
+ * the last unpin.
+ * The KFD dma-buf import shares the exporter's GEM handle, so a detach deletes
+ * that handle number again. If the owner freed the memory, the number may
+ * already belong to its next allocation, whose first IPC export then fails.
+ * Such mappings are detached only when the next key from the same owner is
+ * mapped, because by then the owner has exported every key it sent. */
+static void
+uct_rocm_ipc_cache_region_release_mapping_locked(
+        uct_rocm_ipc_cache_region_t *region)
+{
+    if ((region->pin_count > 0) || (region->mapped_addr == NULL)) {
+        return;
+    }
+
+    if (region->owner_freed) {
+        ucs_atomic_add32(&region->refcount, 1);
+        ucs_list_add_tail(&region->cache->detach_list, &region->detach_link);
+        ucs_trace("%s: rocm ipc cache defer detach addr:%p mapped:%p",
+                  region->cache->name, (void*)region->key.address,
+                  region->mapped_addr);
+        return;
+    }
+
+    uct_rocm_ipc_cache_detach(region->mapped_addr);
+    region->mapped_addr = NULL;
+}
+
+/* Caller holds the remote-cache write lock. */
+static void
+uct_rocm_ipc_cache_detach_pending_locked(uct_rocm_ipc_cache_t *cache)
+{
+    uct_rocm_ipc_cache_region_t *region, *tmp;
+
+    ucs_list_for_each_safe(region, tmp, &cache->detach_list, detach_link) {
+        ucs_list_del(&region->detach_link);
+        ucs_trace("%s: rocm ipc cache detach addr:%p mapped:%p", cache->name,
+                  (void*)region->key.address, region->mapped_addr);
+        uct_rocm_ipc_cache_detach(region->mapped_addr);
+        region->mapped_addr = NULL;
+        uct_rocm_ipc_cache_region_unref(region);
+    }
+}
+
+/* Caller holds the remote-cache write lock. On a successful claim the caller
+ * must release the mapping. The claim winner destroys the IPC signal only when
+ * no handler has taken ownership of it. */
 static int
 uct_rocm_ipc_cache_region_drop_locked(uct_rocm_ipc_cache_region_t *region,
                                       ucs_list_link_t *deferred)
 {
-    void *mapped_addr;
     ucs_status_t status;
 
     if (ucs_atomic_cswap32(&region->deactivate, 0, 1) != 0) {
         return 0;
-    }
-
-    /* A pinned mapping is detached by the last unpin. */
-    mapped_addr = NULL;
-    if (region->pin_count == 0) {
-        mapped_addr         = region->mapped_addr;
-        region->mapped_addr = NULL;
     }
 
     /* A registered handler owns the signal and destroys it when it runs. */
@@ -367,13 +410,8 @@ uct_rocm_ipc_cache_region_drop_locked(uct_rocm_ipc_cache_region_t *region,
         region->in_pgtable = 0;
     }
 
-    if ((mapped_addr != NULL) &&
-        (hsa_amd_ipc_memory_detach(mapped_addr) != HSA_STATUS_SUCCESS)) {
-        ucs_warn("failed to unmap addr:%p", mapped_addr);
-    }
-
     ucs_trace("rocm ipc cache drop addr:%p mapped:%p",
-              (void*)region->key.address, mapped_addr);
+              (void*)region->key.address, region->mapped_addr);
     ucs_list_add_tail(deferred, &region->list);
     return 1;
 }
@@ -391,7 +429,9 @@ uct_rocm_ipc_cache_region_stale_drop_locked(uct_rocm_ipc_cache_region_t *region,
         hsa_signal_store_screlease(region->signal, 0);
     }
 
-    uct_rocm_ipc_cache_region_drop_locked(region, deferred);
+    if (uct_rocm_ipc_cache_region_drop_locked(region, deferred)) {
+        uct_rocm_ipc_cache_region_release_mapping_locked(region);
+    }
 }
 
 static void
@@ -441,6 +481,10 @@ static bool uct_rocm_ipc_cache_signal_cb(hsa_signal_value_t value, void *arg)
     } else {
         ucs_rw_spinlock_write_lock(&uct_rocm_ipc_remote_cache.lock);
         claimed = uct_rocm_ipc_cache_region_drop_locked(region, &deferred);
+        if (claimed) {
+            region->owner_freed = 1;
+            uct_rocm_ipc_cache_region_release_mapping_locked(region);
+        }
         if (region->signal.handle != 0) {
             signal                = region->signal;
             region->signal.handle = 0;
@@ -626,6 +670,7 @@ uct_rocm_ipc_cache_map_region(uct_rocm_ipc_cache_t *cache,
     region->deactivate            = 0;
     region->handler_done          = 0;
     region->handler_armed         = 0;
+    region->owner_freed           = 0;
     region->pin_count             = 0;
     region->in_pgtable            = 0;
 
@@ -695,6 +740,7 @@ ucs_status_t uct_rocm_ipc_create_cache(uct_rocm_ipc_cache_t **cache,
         goto err_cleanup_pgtable;
     }
 
+    ucs_list_head_init(&cache_desc->detach_list);
     *cache = cache_desc;
     return UCS_OK;
 
@@ -790,7 +836,10 @@ uct_rocm_ipc_cache_region_watch(uct_rocm_ipc_cache_region_t *region)
 
     value = hsa_signal_load_scacquire(region->signal);
     if (value <= 0) {
-        uct_rocm_ipc_cache_region_drop_locked(region, &deferred);
+        if (uct_rocm_ipc_cache_region_drop_locked(region, &deferred)) {
+            region->owner_freed = 1;
+            uct_rocm_ipc_cache_region_release_mapping_locked(region);
+        }
         status = UCS_ERR_INVALID_ADDR;
     } else {
         status = UCS_OK;
@@ -803,7 +852,9 @@ drop_mapping:
     ucs_rw_spinlock_write_lock(&uct_rocm_ipc_remote_cache.lock);
     signal                = region->signal;
     region->signal.handle = 0;
-    uct_rocm_ipc_cache_region_drop_locked(region, &deferred);
+    if (uct_rocm_ipc_cache_region_drop_locked(region, &deferred)) {
+        uct_rocm_ipc_cache_region_release_mapping_locked(region);
+    }
     ucs_rw_spinlock_write_unlock(&uct_rocm_ipc_remote_cache.lock);
     uct_rocm_ipc_cache_region_signal_destroy(region, signal);
     uct_rocm_ipc_cache_region_finalize(&deferred);
@@ -832,6 +883,7 @@ uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
     ucs_rw_spinlock_write_lock(&uct_rocm_ipc_remote_cache.lock);
     status = uct_rocm_ipc_remote_cache_get(hash_key, &cache);
     if (status == UCS_OK) {
+        uct_rocm_ipc_cache_detach_pending_locked(cache);
         status = uct_rocm_ipc_cache_map_region(cache, key, &region,
                                                &watch_region, &deferred);
     }
@@ -873,11 +925,7 @@ void uct_rocm_ipc_cache_unpin(uct_rocm_ipc_cache_region_t *region)
     ucs_assert(region->pin_count > 0);
     if ((--region->pin_count == 0) &&
         (ucs_atomic_cswap32(&region->deactivate, 0, 0) != 0)) {
-        if (hsa_amd_ipc_memory_detach(region->mapped_addr) !=
-            HSA_STATUS_SUCCESS) {
-            ucs_warn("failed to unmap addr:%p", region->mapped_addr);
-        }
-        region->mapped_addr = NULL;
+        uct_rocm_ipc_cache_region_release_mapping_locked(region);
     }
     ucs_rw_spinlock_write_unlock(&uct_rocm_ipc_remote_cache.lock);
 
@@ -887,6 +935,9 @@ void uct_rocm_ipc_cache_unpin(uct_rocm_ipc_cache_region_t *region)
 void uct_rocm_ipc_destroy_cache(uct_rocm_ipc_cache_t *cache)
 {
     uct_rocm_ipc_cache_purge(cache);
+    ucs_rw_spinlock_write_lock(&uct_rocm_ipc_remote_cache.lock);
+    uct_rocm_ipc_cache_detach_pending_locked(cache);
+    ucs_rw_spinlock_write_unlock(&uct_rocm_ipc_remote_cache.lock);
     ucs_pgtable_cleanup(&cache->pgtable);
     ucs_free(cache->name);
     ucs_free(cache);
