@@ -612,12 +612,12 @@ check_no_gga() {
 }
 
 #
-# Newest version nodes of the oldest host rdma-core the IB modules must load
-# on (rdma-core 50, Ubuntu 24.04 inbox);
-# newer functions are resolved with UCS_SYS_LIB_OPTIONAL_FUNC()
+# Fail if an IB module needs a version node newer than rdma-core 50 (Ubuntu
+# 24.04 inbox); newer functions must use UCS_SYS_LIB_OPTIONAL_FUNC()
 #
 check_ib_symbol_versions() {
 	local max_mlx5=MLX5_1.24 max_ibverbs=IBVERBS_1.14
+	local max_rdmacm=RDMACM_1.3 max_efa=EFA_1.3
 	local lib versions node max failed=no num_libs=0
 
 	for lib in $(find ${ucx_build_dir}/src/uct/ib -path '*/.libs/libuct_*.so')
@@ -631,12 +631,18 @@ check_ib_symbol_versions() {
 		fi
 
 		for node in $(echo "$versions" | \
-		              grep -oE 'Name: (MLX5|IBVERBS)_[0-9][0-9.]*' | \
+		              grep -oE 'Name: (MLX5|IBVERBS|RDMACM|EFA)_[0-9][0-9.]*' | \
 		              cut -d' ' -f2 | sort -u)
 		do
 			case $node in
 			MLX5_*)
 				max=$max_mlx5
+				;;
+			RDMACM_*)
+				max=$max_rdmacm
+				;;
+			EFA_*)
+				max=$max_efa
 				;;
 			*)
 				max=$max_ibverbs
