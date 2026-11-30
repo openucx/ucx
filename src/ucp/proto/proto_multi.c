@@ -285,23 +285,25 @@ static int ucp_proto_multi_sys_dev_cmp(const void *pa, const void *pb,
     return ucs_topo_sys_device_cmp(sys_dev1, sys_dev2);
 }
 
-static ucp_lane_index_t ucp_proto_multi_collect_sys_devs(
+static ucp_lane_index_t ucp_proto_multi_pick_device_lane(
         const ucp_proto_init_params_t *params, ucp_lane_map_t lane_map,
-        ucs_sys_device_t *sys_devs)
+        unsigned long selection_id)
 {
     ucp_lane_index_t num_devs = 0;
-    ucp_lane_index_t lane, index;
-    ucs_sys_device_t sys_dev;
+    ucs_sys_device_t sys_devs[UCP_PROTO_MAX_LANES];
+    ucp_lane_index_t first_lanes[UCS_SYS_DEVICE_ID_UNKNOWN + 1];
+    ucp_lane_index_t lane;
+    ucs_sys_device_t sys_dev, selected_dev;
 
+    if (lane_map == 0) {
+        return UCP_NULL_LANE;
+    }
+
+    memset(first_lanes, UCP_NULL_LANE, sizeof(first_lanes));
     ucs_for_each_bit(lane, lane_map) {
         sys_dev = ucp_proto_common_get_sys_dev(params, lane);
-        for (index = 0; index < num_devs; ++index) {
-            if (sys_dev == sys_devs[index]) {
-                break;
-            }
-        }
-
-        if (index == num_devs) {
+        if (first_lanes[sys_dev] == UCP_NULL_LANE) {
+            first_lanes[sys_dev] = lane;
             sys_devs[num_devs++] = sys_dev;
         }
     }
@@ -309,7 +311,10 @@ static ucp_lane_index_t ucp_proto_multi_collect_sys_devs(
     /* PCI order is consistent across ranks regardless of discovery order. */
     ucs_qsort_r(sys_devs, num_devs, sizeof(sys_devs[0]),
                 ucp_proto_multi_sys_dev_cmp, NULL);
-    return num_devs;
+    selected_dev = sys_devs[selection_id % num_devs];
+    ucs_trace("device lane: selection id %lu picked sys_dev %d from %u devices",
+              selection_id, selected_dev, num_devs);
+    return first_lanes[selected_dev];
 }
 
 static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
@@ -514,11 +519,9 @@ static ucp_lane_index_t ucp_proto_multi_balance_first_lane(
     ucp_lane_index_t first_lane       = ucs_ffs64(lane_map);
     ucs_sys_dev_distance_t first_dist =
             ucp_proto_multi_lane_distance(&tl_perfs[first_lane]);
-    ucp_lane_map_t candidate_map      = 0;
-    ucs_sys_device_t sys_devs[UCP_PROTO_MAX_LANES];
+    ucp_lane_map_t candidate_map      = UCS_BIT(first_lane);
     ucs_sys_dev_distance_t lane_dist;
-    ucs_sys_device_t selected_dev;
-    ucp_lane_index_t lane, num_devs;
+    ucp_lane_index_t lane;
 
     if (!ucp_proto_common_is_net_dev(params, first_lane) ||
         (ucp_proto_common_get_sys_dev(params, first_lane) ==
@@ -526,7 +529,7 @@ static ucp_lane_index_t ucp_proto_multi_balance_first_lane(
         return first_lane;
     }
 
-    ucs_for_each_bit(lane, lane_map) {
+    ucs_for_each_bit(lane, lane_map & ~UCS_BIT(first_lane)) {
         if (!ucp_proto_common_is_net_dev(params, lane) ||
             (ucp_proto_common_get_sys_dev(params, lane) ==
              UCS_SYS_DEVICE_ID_UNKNOWN)) {
@@ -539,21 +542,9 @@ static ucp_lane_index_t ucp_proto_multi_balance_first_lane(
         }
     }
 
-    num_devs = ucp_proto_multi_collect_sys_devs(params, candidate_map,
-                                                sys_devs);
-    if (num_devs < 2) {
-        return first_lane;
-    }
-
-    selected_dev = sys_devs[params->worker->context->config.node_local_id %
-                            num_devs];
-    ucs_for_each_bit(lane, candidate_map) {
-        if (ucp_proto_common_get_sys_dev(params, lane) == selected_dev) {
-            return lane;
-        }
-    }
-
-    return first_lane;
+    return ucp_proto_multi_pick_device_lane(
+            params, candidate_map,
+            params->worker->context->config.node_local_id);
 }
 
 /*
@@ -585,8 +576,7 @@ static ucp_lane_index_t ucp_proto_multi_filter_single_net_device(
     ucs_sys_dev_distance_t min_distance     = ucs_topo_max_distance;
     char UCS_V_UNUSED node_local_id_str[24] = "";
     ucs_sys_dev_distance_t lane_dist;
-    ucs_sys_device_t sys_devs[UCP_PROTO_MAX_LANES];
-    ucp_lane_index_t i, lane, seed, num_filtered_lanes, num_min_dist_devs;
+    ucp_lane_index_t i, lane, num_filtered_lanes;
     ucp_lane_map_t lane_map;
     ucs_sys_device_t selected_sys_dev;
     const uct_tl_resource_desc_t *tl_rsc;
@@ -603,7 +593,7 @@ static ucp_lane_index_t ucp_proto_multi_filter_single_net_device(
               ucp_proto_id_field(params->proto_id, name), node_local_id_str,
               owner_sys_dev_ord, num_lanes, fixed_first_lane);
 
-    /* Pass 1: collect net lanes at the min distance (min latency, max BW). */
+    /* Collect network lanes at the minimum distance. */
     lane_map = 0;
     for (i = 0; i < num_lanes; ++i) {
         lane = lanes[i];
@@ -621,27 +611,18 @@ static ucp_lane_index_t ucp_proto_multi_filter_single_net_device(
         }
     }
 
-    num_min_dist_devs = ucp_proto_multi_collect_sys_devs(params, lane_map,
-                                                        sys_devs);
-    if (num_min_dist_devs == 0) {
+    selection_id = ucp_proto_multi_single_net_dev_id(context,
+                                                     owner_sys_dev_ord);
+    lane         = ucp_proto_multi_pick_device_lane(params, lane_map,
+                                                    selection_id);
+    if (lane == UCP_NULL_LANE) {
         return num_lanes;
     }
 
-    /* Select a single device based on the resolved selection id.
-     * This calculation assumes that there is symmetry in the topology, 
-     * and also that local ids are consecutive between ranks that see 
-     * the same devices with the same minimum distance. */
-    selection_id     = ucp_proto_multi_single_net_dev_id(context,
-                                                         owner_sys_dev_ord);
-    seed             = selection_id % num_min_dist_devs;
-    selected_sys_dev = sys_devs[seed];
+    selected_sys_dev = ucp_proto_common_get_sys_dev(params, lane);
 
-    ucs_trace("single net dev: pick selection_id %lu %% num_min_dist_devs %u "
-              "-> seed %u sys_dev %d",
-              selection_id, num_min_dist_devs, seed, selected_sys_dev);
-
-    /* Pass 3: drop net lanes not on sys_devs[seed].
-     *         Non-net lanes and a required fixed first lane are kept. */
+    /* Keep the selected device's lanes, non-network lanes and the
+     * required first lane. */
     for (i = !!fixed_first_lane, num_filtered_lanes = i; i < num_lanes; ++i) {
         lane   = lanes[i];
         tl_rsc = ucp_proto_common_get_tl_rsc(params, lane);
