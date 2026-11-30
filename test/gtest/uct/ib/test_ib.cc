@@ -145,8 +145,8 @@ protected:
             const double xdr_read_ratio = 0.4;
 
             if (!expect_full_bw) {
-                expected_get_bw = ucs_min(
-                        put_bw, put_bw * num_paths * xdr_read_ratio);
+                expected_get_bw = ucs_min(put_bw,
+                                          put_bw * num_paths * xdr_read_ratio);
             }
 
             const bool roce_lag = uct_ib_iface_is_roce(iface) &&
@@ -154,12 +154,12 @@ protected:
 
             if (roce_lag ? multiplane_xdr : xdr_port) {
                 const double xdr_read_path_limit = 35e9;
-                const double path_ratio = roce_lag ?
-                        ucs_min(xdr_read_ratio, 1.0 / num_paths) :
-                        xdr_read_ratio;
-                const double expected_get_path_bw = ucs_min(
-                        iface_attr.bandwidth.shared * path_ratio,
-                        xdr_read_path_limit);
+                const double path_ratio = roce_lag ? ucs_min(xdr_read_ratio,
+                                                             1.0 / num_paths) :
+                                                     xdr_read_ratio;
+                const double expected_get_path_bw =
+                        ucs_min(iface_attr.bandwidth.shared * path_ratio,
+                                xdr_read_path_limit);
 
                 EXPECT_DOUBLE_EQ(expected_get_path_bw,
                                  get_perf.path_bandwidth.shared);
