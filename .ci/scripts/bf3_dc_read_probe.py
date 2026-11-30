@@ -417,6 +417,29 @@ def raw_dc_isolation():
     ))
 
 
+def raw_dc_qp_trace(library):
+    gid = setup_loopback()
+    preload = str(Path(library).resolve(strict=True))
+    for label, size, timeout in (("QPC-8M", 8 * MIB, 90),
+                                 ("QPC-1G", GIB, 660)):
+        command = read_bw_command(gid, "DC", size, 5,
+                                  ("-m", "1024", "-t", "2", "-o", "2"))
+        client = ["env", "LD_PRELOAD=" + preload, *command, "127.0.0.1"]
+        result = run_pairs(label, [(TCP_PORT, command, client)], timeout)[0]
+        output = result["outputs"].get("client", "")
+        started = "QPC rts devx" in output or "QPC rts verbs" in output
+        sampled = "QPC sample devx" in output or "QPC sample verbs" in output
+        reproduced = re.search(r"Failed status 12:.*syndrom 0x81", output)
+        log("QPC SUMMARY", label, result["status"], "rts", started,
+            "samples", sampled, "retry-exceeded", bool(reproduced))
+        if not started or (label == "QPC-8M" and result["status"] != "PASS"):
+            raise SystemExit("SETUP: tracing or the 8 MiB control failed")
+        if label == "QPC-1G" and (not sampled or
+                                  (result["status"] != "PASS" and
+                                   not reproduced)):
+            raise SystemExit("SETUP: no valid large DC READ trace")
+
+
 def raw():
     WORKDIR.mkdir(parents=True, exist_ok=True)
     for command in ("uname -a", "hostname", "nproc",
@@ -640,12 +663,14 @@ def main():
         raw_ack_timeout()
     elif len(sys.argv) == 2 and sys.argv[1] == "dc-isolation":
         raw_dc_isolation()
+    elif len(sys.argv) == 3 and sys.argv[1] == "dc-qp-trace":
+        raw_dc_qp_trace(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
         screen(sys.argv[2])
     else:
         raise SystemExit(
-            "usage: %s raw | ack-timeout | dc-isolation | screen <ucx-dir>" %
-            sys.argv[0])
+            ("usage: %s raw | ack-timeout | dc-isolation | "
+             "dc-qp-trace <library> | screen <ucx-dir>") % sys.argv[0])
 
 
 if __name__ == "__main__":
