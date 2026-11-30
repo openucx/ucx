@@ -33,14 +33,15 @@
     _macro(nvmlDeviceGetGpuFabricInfo, nvmlDevice_t, nvmlGpuFabricInfo_t*)
 #endif
 
-#define UCT_CUDA_NVML_FPTR(_func) UCS_SYS_LIB_FUNC_PTR(uct_cuda_fptr_, _func)
+#define UCT_CUDA_NVML_FPTR(_func) UCS_PP_TOKENPASTE(uct_cuda_fptr_, _func)
 
 #define UCT_CUDA_NVML_FPTR_DECL(_func, ...) \
-    static UCS_SYS_LIB_FUNC_PTR_DEFINE(uct_cuda_fptr_, _func)
+    static nvmlReturn_t (*UCT_CUDA_NVML_FPTR(_func))(__VA_ARGS__)
 
 #define UCT_CUDA_NVML_FPTR_LOAD(_func, _fail_action) \
     do { \
-        UCS_SYS_LIB_FUNC_LOAD(uct_cuda_fptr_, _func, lib_handle); \
+        UCT_CUDA_NVML_FPTR(_func) = ucs_sys_dlsym(lib_handle, \
+                                                  UCS_PP_MAKE_STRING(_func)); \
         if (UCT_CUDA_NVML_FPTR(_func) == NULL) { \
             _fail_action; \
         } \

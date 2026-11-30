@@ -16,6 +16,7 @@
 #include <ucs/arch/bitops.h>
 #include <ucs/debug/log.h>
 #include <ucs/sys/compiler.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/module.h>
 #include <ucs/sys/sys.h>
 #include <ucs/vfs/base/vfs_cb.h>
@@ -1366,11 +1367,21 @@ extern uct_tl_t UCT_TL_NAME(ud_mlx5);
 extern uct_ib_md_ops_entry_t UCT_IB_MD_OPS_NAME(devx);
 extern uct_ib_md_ops_entry_t UCT_IB_MD_OPS_NAME(dv);
 
-UCT_IB_MLX5_OPTIONAL_FUNCS(UCT_IB_OPTIONAL_FUNC_DEFINE)
+#if UCT_IB_MLX5_HAVE_DIRECT_NIC
+ucs_typeof(mlx5dv_get_data_direct_sysfs_path)
+        *uct_ib_mlx5dv_get_data_direct_sysfs_path = NULL;
+ucs_typeof(mlx5dv_reg_dmabuf_mr) *uct_ib_mlx5dv_reg_dmabuf_mr = NULL;
+#endif
 
 void UCS_F_CTOR uct_mlx5_init(void)
 {
-    UCT_IB_MLX5_OPTIONAL_FUNCS(UCT_IB_OPTIONAL_FUNC_LOAD, mlx5dv_query_device)
+#if UCT_IB_MLX5_HAVE_DIRECT_NIC
+    uct_ib_mlx5dv_get_data_direct_sysfs_path =
+            UCS_SYS_LIB_OPTIONAL_FUNC("libmlx5.so.1",
+                                      mlx5dv_get_data_direct_sysfs_path);
+    uct_ib_mlx5dv_reg_dmabuf_mr =
+            UCS_SYS_LIB_OPTIONAL_FUNC("libmlx5.so.1", mlx5dv_reg_dmabuf_mr);
+#endif
 
 #if defined (HAVE_MLX5_DV)
     ucs_list_add_head(&uct_ib_ops, &UCT_IB_MD_OPS_NAME(dv).list);

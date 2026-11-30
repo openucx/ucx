@@ -1581,13 +1581,12 @@ uct_ib_iface_query_port_speed_gbps(uct_ib_iface_t *iface)
     uint64_t port_speed;
     int ret;
 
-    if (UCT_IB_OPTIONAL_FUNC(ibv_query_port_speed) == NULL) {
+    if (uct_ib_ibv_query_port_speed == NULL) {
         return 0.0;
     }
 
-    ret = UCT_IB_OPTIONAL_FUNC(ibv_query_port_speed)(dev->ibv_context,
-                                                     iface->config.port_num,
-                                                     &port_speed);
+    ret = uct_ib_ibv_query_port_speed(dev->ibv_context, iface->config.port_num,
+                                      &port_speed);
     if (ret != 0) {
         log_level = ((errno == EOPNOTSUPP) ||
                      (errno == EPROTONOSUPPORT) ||

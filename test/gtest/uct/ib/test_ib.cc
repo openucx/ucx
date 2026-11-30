@@ -1680,15 +1680,22 @@ class test_uct_ib_optional_func : public ucs::test {
 UCS_TEST_F(test_uct_ib_optional_func, resolved) {
     unsigned num_funcs = 0;
 
-    /* Set exactly when the linked rdma-core library defines the function */
-#define TEST_UCT_IB_OPTIONAL_FUNC(_func) \
-    EXPECT_EQ(dlsym(RTLD_DEFAULT, #_func), \
-              reinterpret_cast<void*>(UCT_IB_OPTIONAL_FUNC(_func))) << #_func; \
-    ++num_funcs;
+    /* Set exactly when the loaded rdma-core library defines the function */
+#define TEST_UCT_IB_OPTIONAL_FUNC(_ptr, _func) \
+    do { \
+        EXPECT_EQ(dlsym(RTLD_DEFAULT, #_func), reinterpret_cast<void*>(_ptr)) \
+                << #_func; \
+        ++num_funcs; \
+    } while (0);
 
-    UCT_IB_VERBS_OPTIONAL_FUNCS(TEST_UCT_IB_OPTIONAL_FUNC)
-#ifdef HAVE_MLX5_DV
-    UCT_IB_MLX5_OPTIONAL_FUNCS(TEST_UCT_IB_OPTIONAL_FUNC)
+#if HAVE_DECL_IBV_QUERY_PORT_SPEED
+    TEST_UCT_IB_OPTIONAL_FUNC(uct_ib_ibv_query_port_speed, ibv_query_port_speed)
+#endif
+#if defined(HAVE_MLX5_DV) && UCT_IB_MLX5_HAVE_DIRECT_NIC
+    TEST_UCT_IB_OPTIONAL_FUNC(uct_ib_mlx5dv_get_data_direct_sysfs_path,
+                              mlx5dv_get_data_direct_sysfs_path)
+    TEST_UCT_IB_OPTIONAL_FUNC(uct_ib_mlx5dv_reg_dmabuf_mr,
+                              mlx5dv_reg_dmabuf_mr)
 #endif
 #undef TEST_UCT_IB_OPTIONAL_FUNC
 

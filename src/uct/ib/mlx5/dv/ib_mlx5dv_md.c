@@ -56,20 +56,19 @@ uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
         goto out;
     }
 
-    if ((UCT_IB_OPTIONAL_FUNC(mlx5dv_get_data_direct_sysfs_path) == NULL) ||
-        (UCT_IB_OPTIONAL_FUNC(mlx5dv_reg_dmabuf_mr) == NULL)) {
+    if ((uct_ib_mlx5dv_get_data_direct_sysfs_path == NULL) ||
+        (uct_ib_mlx5dv_reg_dmabuf_mr == NULL)) {
         ucs_debug("%s: mlx5dv_get_data_direct_sysfs_path() %s, "
                   "mlx5dv_reg_dmabuf_mr() %s",
                   uct_ib_device_name(dev),
-                  (UCT_IB_OPTIONAL_FUNC(mlx5dv_get_data_direct_sysfs_path) !=
-                   NULL) ? "found" : "missing",
-                  (UCT_IB_OPTIONAL_FUNC(mlx5dv_reg_dmabuf_mr) != NULL) ?
-                          "found" : "missing");
+                  (uct_ib_mlx5dv_get_data_direct_sysfs_path != NULL) ?
+                          "found" : "missing",
+                  (uct_ib_mlx5dv_reg_dmabuf_mr != NULL) ? "found" : "missing");
         goto out_not_supported;
     }
 
-    ret = UCT_IB_OPTIONAL_FUNC(mlx5dv_get_data_direct_sysfs_path)(
-            ctx, sys_path, sizeof(sys_path));
+    ret = uct_ib_mlx5dv_get_data_direct_sysfs_path(ctx, sys_path,
+                                                   sizeof(sys_path));
     if (ret != 0) {
         ucs_debug("%s: mlx5dv_get_data_direct_sysfs_path() failed: ret=%d",
                   uct_ib_device_name(dev), ret);
@@ -802,10 +801,11 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
     struct ibv_mr *mr;
     ucs_time_t UCS_V_UNUSED start_time;
 
-    /* Known only when both optional Direct NIC functions were found */
     if (md->direct_nic_sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
         return NULL;
     }
+
+    ucs_assert(uct_ib_mlx5dv_reg_dmabuf_mr != NULL);
 
     dmabuf_fd = UCS_PARAM_VALUE(UCT_MD_MEM_REG_FIELD, params, dmabuf_fd,
                                 DMABUF_FD, UCT_DMABUF_FD_INVALID);
@@ -819,7 +819,7 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
     start_time    = ucs_get_time();
 
     mr = UCS_PROFILE_NAMED_CALL_ALWAYS(
-            "mlx5dv_reg_dmabuf_mr", UCT_IB_OPTIONAL_FUNC(mlx5dv_reg_dmabuf_mr),
+            "mlx5dv_reg_dmabuf_mr", uct_ib_mlx5dv_reg_dmabuf_mr,
             md->super.pd, 0, length + dmabuf_offset,
             (uintptr_t)address - dmabuf_offset, dmabuf_fd, access_flags,
             MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);

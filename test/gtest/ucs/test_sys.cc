@@ -10,6 +10,7 @@ extern "C" {
 #include <ucs/sys/lib.h>
 #include <ucs/sys/module.h>
 #include <ucs/sys/module_int.h>
+#include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/sock.h>
 #include <ucs/type/spinlock.h>
@@ -218,34 +219,6 @@ UCS_TEST_F(test_sys, memory) {
     EXPECT_GT(phys_size, 1ul * 1024 * 1024);
 }
 
-UCS_TEST_F(test_sys, get_lib_sym) {
-    /* Function addresses taken here may point to the executable's PLT */
-    const uintptr_t base_addr = ucs_sys_get_lib_base_addr();
-    const void *lib_addr      = reinterpret_cast<const void*>(base_addr);
-    const int stack_var       = 0;
-    Dl_info sym_info;
-
-    void *sym = ucs_sys_get_lib_sym(lib_addr, "ucs_sys_get_lib_path");
-    ASSERT_NE(nullptr, sym);
-    ASSERT_NE(0, dladdr(sym, &sym_info));
-    EXPECT_EQ(base_addr, reinterpret_cast<uintptr_t>(sym_info.dli_fbase));
-    EXPECT_EQ(nullptr, ucs_sys_get_lib_sym(lib_addr, "ucs_no_such_symbol"));
-    /* Defined only in a dependency of libucs */
-    EXPECT_EQ(nullptr, ucs_sys_get_lib_sym(lib_addr, "dlopen"));
-    EXPECT_EQ(nullptr,
-              ucs_sys_get_lib_sym(&stack_var, "ucs_sys_get_lib_path"));
-}
-
-UCS_TEST_F(test_sys, dlsym) {
-    void *dl = dlopen(ucs_sys_get_lib_path(), RTLD_LAZY | RTLD_NOLOAD);
-
-    ASSERT_NE(nullptr, dl);
-    EXPECT_EQ(dlsym(dl, "ucs_sys_get_lib_path"),
-              ucs_sys_dlsym(dl, "ucs_sys_get_lib_path"));
-    EXPECT_EQ(nullptr, ucs_sys_dlsym(dl, "ucs_no_such_symbol"));
-    dlclose(dl);
-}
-
 extern "C" {
 int test_module_loaded = 0;
 }
@@ -326,6 +299,22 @@ UCS_TEST_F(test_sys, lib_dlsym_not_in_library) {
     int on_stack = 0;
 
     EXPECT_EQ(nullptr, ucs_sys_lib_dlsym(&on_stack, "ucs_sys_get_lib_path"));
+}
+
+UCS_TEST_F(test_sys, soname_dlsym) {
+    const char *symbol = "ucs_sys_get_lib_path";
+    const char *soname;
+
+    skip_if_libucs_static();
+
+    /* The dynamic loader opens libucs by its soname */
+    soname = ucs_basename(ucs_sys_get_lib_path());
+    EXPECT_EQ(ucs_sys_lib_dlsym(libucs_base(), symbol),
+              ucs_sys_soname_dlsym(soname, symbol)) << soname;
+    EXPECT_NE(nullptr, ucs_sys_soname_dlsym(soname, symbol)) << soname;
+    EXPECT_EQ(nullptr,
+              ucs_sys_soname_dlsym(soname, "ucs_sys_soname_dlsym_missing"));
+    EXPECT_EQ(nullptr, ucs_sys_soname_dlsym("libucs_not_loaded.so.0", symbol));
 }
 
 UCS_TEST_F(test_sys, dirname) {
