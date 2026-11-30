@@ -1,0 +1,93 @@
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
+# See file LICENSE for terms.
+---
+job: ucx-bf3-recv-align-default
+failFast: false
+timeout_minutes: 95
+
+kubernetes:
+  cloud: il-ipp-blossom-prod-nbu-swx-ucx
+  namespace: nbu-swx-ucx
+  activeDeadlineSeconds: 6900
+  limits: "{memory: 10Gi, cpu: 6000m}"
+  requests: "{memory: 10Gi, cpu: 2000m}"
+  tolerations: "[{key: 'hardware.node.kubernetes.io', operator: 'Equal', value: 'BF3', effect: 'NoSchedule'}]"
+  caps_add: "[ IPC_LOCK, NET_RAW ]"
+  privileged: true
+  hostNetwork: true
+
+empty_volumes:
+  - {mountPath: /dev/shm, memory: true}
+
+volumes:
+  - {mountPath: /dev/infiniband, hostPath: /dev/infiniband}
+
+runs_on_dockers:
+  - name: bf3-01
+    url: &plain_image harbor.mellanox.com/hpcx/aarch64/ubuntu24.04/builder:doca-2.9.0
+    arch: aarch64
+    nodeSelector: kubernetes.io/hostname=yok-t-ipp-blossom-prod-bf3-01
+  - name: bf3-02
+    url: *plain_image
+    arch: aarch64
+    nodeSelector: kubernetes.io/hostname=yok-t-ipp-blossom-prod-bf3-02
+
+matrix:
+  axes:
+    arch: [aarch64]
+
+taskName: '${name}/${arch}'
+
+steps:
+  - name: Trace the stock GET variant with default DC READ credits
+    parallel: false
+    timeout: 90
+    run: |
+      set -euo pipefail
+      ulimit -c 0
+      source_commit=e9980c9b381e2f7f7f52901b16037bc0cc9d6c3e
+      if ! git cat-file -e "${source_commit}^{commit}"; then
+          git fetch --no-tags https://github.com/openucx/ucx.git "${source_commit}"
+      fi
+      git worktree add --detach "${WORKSPACE}/recv-align-source" "${source_commit}"
+      cd "${WORKSPACE}/recv-align-source"
+      printf 'Host %s, stock UCX %s\n' "$(hostname)" "$(git rev-parse HEAD)"
+      ./autogen.sh
+      mkdir build
+      cd build
+      ../contrib/configure-devel --without-java --without-valgrind
+      make -s -j6
+
+      unset GTEST_SHARD_INDEX GTEST_TOTAL_SHARDS UCX_DC_MLX5_MAX_RD_ATOMIC
+      export UCX_HANDLE_ERRORS=bt
+      export UCX_IB_ROCE_SUBNET_PREFIX_LEN=inf
+      export UCX_TCP_BRIDGE_ENABLE=y
+      export UCX_PROTO_REQUEST_RESET=y
+      ./src/tools/info/ucx_info -c | grep '^UCX_DC_MLX5_MAX_RD_ATOMIC='
+      cpu_set=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
+      test_name=dcx/test_ucp_tag_match_rndv_align.recv_align/0
+      for attempt in 1 2; do
+          status=0
+          UCX_LOG_LEVEL=data timeout -k 10s 430s taskset -c "${cpu_set}" \
+              ./test/gtest/gtest -s 0 -t 420 --gtest_color=no \
+              --gtest_filter="${test_name}" > "recv-align-$attempt.log" 2>&1 || status=$?
+          log_file="recv-align-$attempt.log"
+          grep -F "[ RUN      ] ${test_name}" "$log_file"
+          if grep -E '^\[ +(SKIP|SKIPPED) +\]' "$log_file"; then
+              exit 1
+          fi
+          if ! grep -Eq 'RDMA_READ .*len [0-9]{8,}' "$log_file"; then
+              tail -50 "$log_file"
+              exit 1
+          fi
+          grep -E 'RDMA_READ .*len [0-9]{8,}|retry (count )?exceeded|abort testing|timed out|\[       OK \]' \
+              "$log_file" | tail -80 || true
+          printf 'STOCK GET attempt=%d exit=%d\n' "$attempt" "$status"
+          if [[ "$status" == 0 ]]; then
+              grep -F "[       OK ] ${test_name}" "$log_file"
+          elif [[ "$status" != 124 ]] &&
+              ! grep -Ei 'retry (count )?exceeded|timed out - abort testing' "$log_file"; then
+              tail -50 "$log_file"
+              exit 1
+          fi
+      done
