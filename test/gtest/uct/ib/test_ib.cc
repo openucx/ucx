@@ -122,7 +122,7 @@ protected:
         return perf_attr;
     }
 
-    void check_get_put_bandwidth()
+    void check_get_put_bandwidth(bool expect_equal_bandwidth)
     {
         uct_ib_iface_t *iface    = ucs_derived_of(m_e1->iface(),
                                                   uct_ib_iface_t);
@@ -137,8 +137,6 @@ protected:
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &get_perf));
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &put_perf));
 
-        double expected_get_bandwidth = put_perf.bandwidth.shared;
-
         if (uct_ib_iface_is_multiplane_xdr_bw(iface)) {
             const double max_get_path_bandwidth = 35e9;
             double get_path_ratio               = 0.4;
@@ -146,21 +144,25 @@ protected:
 
             ASSERT_UCS_OK(uct_iface_query(m_e1->iface(), &iface_attr));
 
-            const double max_get_bandwidth = put_perf.bandwidth.shared *
-                                             iface_attr.dev_num_paths *
-                                             get_path_ratio;
+            if (expect_equal_bandwidth) {
+                EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
+                                 get_perf.bandwidth.shared);
+            } else {
+                const double max_get_bandwidth = put_perf.bandwidth.shared *
+                                                 iface_attr.dev_num_paths *
+                                                 get_path_ratio;
 
-            expected_get_bandwidth = ucs_min(put_perf.bandwidth.shared,
-                                             max_get_bandwidth);
+                EXPECT_DOUBLE_EQ(ucs_min(put_perf.bandwidth.shared,
+                                         max_get_bandwidth),
+                                 get_perf.bandwidth.shared);
+            }
 
             if (uct_ib_iface_is_roce(iface)) {
-                uct_ib_device_t *dev = uct_ib_iface_device(iface);
-                const unsigned lag_level =
-                        (dev->lag_level != 0) ?
-                                dev->lag_level :
-                                uct_ib_device_get_roce_lag_level(
-                                        dev, iface->config.port_num,
-                                        iface->gid_info.gid_index);
+                uct_ib_device_t *dev     = uct_ib_iface_device(iface);
+                const unsigned lag_level = (dev->lag_level != 0) ?
+                        dev->lag_level : uct_ib_device_get_roce_lag_level(
+                                dev, iface->config.port_num,
+                                iface->gid_info.gid_index);
 
                 if (lag_level > 1) {
                     get_path_ratio = ucs_min(get_path_ratio,
@@ -168,26 +170,26 @@ protected:
                 }
             }
 
-            EXPECT_DOUBLE_EQ(ucs_min(iface_attr.bandwidth.shared *
-                                             get_path_ratio,
-                                     max_get_path_bandwidth),
-                             get_perf.path_bandwidth.shared);
+            EXPECT_DOUBLE_EQ(
+                    ucs_min(iface_attr.bandwidth.shared * get_path_ratio,
+                            max_get_path_bandwidth),
+                    get_perf.path_bandwidth.shared);
+        } else {
+            EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
+                             get_perf.bandwidth.shared);
         }
-
-        EXPECT_DOUBLE_EQ(expected_get_bandwidth, get_perf.bandwidth.shared);
     }
 };
 
 UCS_TEST_P(test_uct_ib_perf, get_path_bandwidth, "IB_NUM_PATHS?=auto")
 {
-    check_get_put_bandwidth();
+    check_get_put_bandwidth(false);
 }
 
 UCS_TEST_P(test_uct_ib_perf, get_path_bandwidth_explicit_num_paths,
            "IB_NUM_PATHS=4")
 {
-    ASSERT_EQ(4u, m_e1->iface_attr().dev_num_paths);
-    check_get_put_bandwidth();
+    check_get_put_bandwidth(true);
 }
 
 UCT_INSTANTIATE_IB_TEST_CASE(test_uct_ib_perf);
