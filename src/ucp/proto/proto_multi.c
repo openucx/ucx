@@ -22,6 +22,8 @@
 #include <ucs/debug/log.h>
 #include <ucs/sys/topo/base/topo.h>
 
+extern ucp_proto_t ucp_rndv_get_zcopy_proto;
+
 
 /* Maximal bandwidth-to-fragment-size ratio, which is used to adjust fragment
  * sizes so they are proportional to bandwidth ratio and also do not exceed
@@ -501,6 +503,12 @@ ucp_proto_multi_single_net_dev_id(const ucp_context_t *context,
                    owner_sys_dev_ord;
 }
 
+static ucp_lane_index_t
+ucp_proto_multi_local_id_index(unsigned long local_id, ucp_lane_index_t count)
+{
+    return (count == 0) ? 0 : local_id % count;
+}
+
 static ucp_lane_index_t ucp_proto_multi_filter_single_net_device(
         ucp_lane_index_t num_lanes, const ucp_proto_init_params_t *params,
         const ucp_proto_common_tl_perf_t *tl_perfs, int fixed_first_lane,
@@ -576,7 +584,8 @@ static ucp_lane_index_t ucp_proto_multi_filter_single_net_device(
      * the same devices with the same minimum distance. */
     selection_id     = ucp_proto_multi_single_net_dev_id(context,
                                                          owner_sys_dev_ord);
-    seed             = selection_id % num_min_dist_devs;
+    seed             = ucp_proto_multi_local_id_index(selection_id,
+                                                       num_min_dist_devs);
     selected_sys_dev = sys_devs[seed];
 
     ucs_trace("single net dev: pick selection_id %lu %% num_min_dist_devs %u "
@@ -929,14 +938,13 @@ static ucs_status_t
 ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
                           const ucp_proto_lane_selection_t *selection,
                           const ucp_proto_common_tl_perf_t *lanes_perf,
-                          double max_frag_ratio, double min_bandwidth,
+                          ucp_lane_index_t start_index, double max_frag_ratio,
+                          double min_bandwidth,
                           ucp_proto_common_tl_perf_t *perf,
                           ucp_proto_multi_priv_t *mpriv,
                           ucp_md_map_t *reg_md_map_p)
 {
-    const ucp_proto_init_params_t *init_params = &params->super.super;
-    const ucp_context_t *context               = init_params->worker->context;
-    ucp_lane_map_t remaining_lanes             = selection->lane_map;
+    ucp_lane_map_t remaining_lanes = selection->lane_map;
     const ucp_proto_common_tl_perf_t *lane_perf;
     ucp_proto_multi_lane_priv_t *lpriv;
     const uct_iface_attr_v2_t *attr_v2;
@@ -965,21 +973,9 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
     weight_sum          = 0;
     min_end_offset      = 0;
 
-    lane = ucs_ffs64_safe(remaining_lanes);
-    if ((selection->num_lanes > 1) &&
-        (context->config.node_local_id < UCS_ULUNITS_AUTO) &&
-        !context->config.ext.proto_use_single_net_device &&
-        (ucp_proto_select_op_id(init_params->select_param) ==
-         UCP_OP_ID_RNDV_RECV) &&
-        (params->super.send_op == UCT_EP_OP_GET_ZCOPY) &&
-        (params->super.memtype_op == UCT_EP_OP_LAST) &&
-        (init_params->select_param->mem_type == UCS_MEMORY_TYPE_HOST) &&
-        (init_params->rkey_config_key != NULL) &&
-        (init_params->rkey_config_key->mem_type == UCS_MEMORY_TYPE_HOST)) {
-        lane = ucs_bitmap_bits_fns(&remaining_lanes, 1, 0,
-                                   context->config.node_local_id %
-                                   selection->num_lanes);
-    }
+    lane = (start_index == 0) ?
+                   ucs_ffs64_safe(remaining_lanes) :
+                   ucs_bitmap_bits_fns(&remaining_lanes, 1, 0, start_index);
 
     /* Build cumulative chunk offsets in the order used during progress. */
     for (; remaining_lanes != 0; lane = ucs_ffs64_safe(remaining_lanes)) {
@@ -1136,6 +1132,8 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                   ucp_proto_multi_priv_t *mpriv)
 {
     const ucp_proto_init_params_t *init_params = &params->super.super;
+    ucp_context_h context                      = init_params->worker->context;
+    unsigned long start_id                     = 0;
     ucs_sys_device_t owner_sys_dev = ucp_proto_multi_get_owner_sys_dev(params);
     ucp_lane_map_t queried_lane_map = 0;
     ucp_proto_common_tl_perf_t lanes_perf[UCP_PROTO_MAX_LANES];
@@ -1188,13 +1186,20 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
               ucp_proto_id_field(init_params->proto_id, name), owner_sys_dev,
               ucs_topo_sys_device_get_name(owner_sys_dev), owner_sys_dev_ord);
 
-    if (init_params->worker->context->config.ext.proto_use_single_net_device) {
+    if (context->config.ext.proto_use_single_net_device) {
         /* ucp_init() rejects UCX_SINGLE_NET_DEVICE with an active gpu-nic assignment */
-        ucs_assert(init_params->worker->context->gpu_nic_assignment == NULL);
+        ucs_assert(context->gpu_nic_assignment == NULL);
 
         num_lanes = ucp_proto_multi_filter_single_net_device(
                 num_lanes, init_params, lanes_perf, fixed_first_lane,
                 owner_sys_dev_ord, lanes);
+    } else if ((context->config.node_local_id < UCS_ULUNITS_AUTO) &&
+               (ucp_protocols[init_params->proto_id] ==
+                &ucp_rndv_get_zcopy_proto) &&
+               (init_params->select_param->mem_type == UCS_MEMORY_TYPE_HOST) &&
+               (init_params->rkey_config_key != NULL) &&
+               (init_params->rkey_config_key->mem_type == UCS_MEMORY_TYPE_HOST)) {
+        start_id = context->config.node_local_id;
     }
 
     /* Select the lanes to use, and calculate their aggregate performance */
@@ -1205,6 +1210,8 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                    &max_frag_ratio, &min_bandwidth);
 
     status = ucp_proto_multi_init_priv(params, &selection, lanes_perf,
+                                       ucp_proto_multi_local_id_index(
+                                               start_id, selection.num_lanes),
                                        max_frag_ratio, min_bandwidth, &perf,
                                        mpriv, &reg_md_map);
     if (status != UCS_OK) {
