@@ -1413,71 +1413,122 @@ UCS_TEST_P(test_ucp_ep_based_fence, test_ep_based_fence_before_atomic) {
         OP_ATOMIC, &test_ucp_ep_based_fence::do_rma_op_with_fence_before);
 }
 
-static ucp_ep_h test_fence_ep;
-static ucp_lane_index_t test_fence_atomic_lane;
-static uct_ep_t test_fence_replacement_lane;
-static uct_ep_h test_fence_posted_lane;
+class scoped_atomic_lane_replacement {
+public:
+    scoped_atomic_lane_replacement(ucp_ep_h ep, ucp_lane_index_t lane) :
+        m_ep(ep), m_lane(lane), m_saved_ep(ucp_ep_get_lane(ep, lane)),
+        m_iface{}, m_original_ep{&m_iface}, m_replacement_ep{&m_iface},
+        m_posted_ep(nullptr)
+    {
+        m_iface.ops.ep_flush         = flush;
+        m_iface.ops.ep_atomic64_post = atomic64_post;
+        ucp_ep_set_lane(m_ep, m_lane, &m_original_ep);
+    }
 
-/* Emulate wireup replacing the atomic lane while the strong fence flushes */
-static ucs_status_t
-test_fence_flush_replace_atomic_lane(uct_ep_h, unsigned, uct_completion_t *)
-{
-    ucp_ep_set_lane(test_fence_ep, test_fence_atomic_lane,
-                    &test_fence_replacement_lane);
-    return UCS_OK;
-}
+    ~scoped_atomic_lane_replacement()
+    {
+        ucp_ep_set_lane(m_ep, m_lane, m_saved_ep);
+    }
 
-static ucs_status_t
-test_fence_atomic64_post(uct_ep_h ep, unsigned, uint64_t, uint64_t, uct_rkey_t)
-{
-    test_fence_posted_lane = ep;
-    return UCS_OK;
-}
+    scoped_atomic_lane_replacement(const scoped_atomic_lane_replacement &) =
+            delete;
+    scoped_atomic_lane_replacement &
+    operator=(const scoped_atomic_lane_replacement &) = delete;
+
+    bool posted_on_replacement() const
+    {
+        return m_posted_ep == &m_replacement_ep;
+    }
+
+private:
+    static ucs_status_t flush(uct_ep_h ep, unsigned, uct_completion_t*)
+    {
+        auto self = ucs_container_of(ep->iface, scoped_atomic_lane_replacement,
+                                     m_iface);
+
+        /* Emulate wireup replacing the atomic lane during the fence. */
+        if (ep == &self->m_original_ep) {
+            ucp_ep_set_lane(self->m_ep, self->m_lane, &self->m_replacement_ep);
+        }
+
+        return UCS_OK;
+    }
+
+    static ucs_status_t atomic64_post(uct_ep_h ep, unsigned, uint64_t, uint64_t,
+                                      uct_rkey_t)
+    {
+        auto self = ucs_container_of(ep->iface, scoped_atomic_lane_replacement,
+                                     m_iface);
+
+        self->m_posted_ep = ep;
+        return UCS_OK;
+    }
+
+    const ucp_ep_h m_ep;
+    const ucp_lane_index_t m_lane;
+    const uct_ep_h m_saved_ep;
+    uct_iface_t m_iface;
+    uct_ep_t m_original_ep;
+    uct_ep_t m_replacement_ep;
+    uct_ep_h m_posted_ep;
+};
 
 UCS_TEST_P(test_ucp_ep_based_fence, test_ep_based_fence_atomic_replaced_lane) {
-    uint64_t value = 1;
-    const mapped_buffer remote_buffer(sizeof(value), receiver());
-    ucs::handle<ucp_rkey_h> rkey;
-    ucp_lane_index_t lane;
-    ucs::mock mock;
+    constexpr char offload_prefix[] = "amo64/post";
+    const auto ep                   = sender().ep();
 
-    /* Complete the wireup, so the lanes hold the transport endpoints */
-    flush_workers();
-    test_fence_ep = sender().ep();
-    if (ucp_ep_num_lanes(test_fence_ep) < 2) {
+    if (ucp_ep_num_lanes(ep) < 2) {
         UCS_TEST_SKIP_R("requires two endpoint lanes");
     }
 
+    const uint64_t value = 1;
+    ucp_request_param_t param{};
+    mapped_buffer remote_buffer(sizeof(value), receiver());
+    ucs::handle<ucp_rkey_h> rkey;
+
+    param.op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE |
+                         UCP_OP_ATTR_FLAG_NO_IMM_CMPL;
+    param.datatype     = ucp_dt_make_contig(sizeof(value));
+    remote_buffer.memset(0);
     remote_buffer.rkey(sender(), rkey);
 
-    /* Post an atomic to find its lane and whether it uses transport atomics */
-    test_fence_posted_lane = nullptr;
-    for (lane = 0; lane < ucp_ep_num_lanes(test_fence_ep); ++lane) {
-        const auto iface = ucp_ep_get_lane(test_fence_ep, lane)->iface;
-        mock.setup(&iface->ops.ep_atomic64_post, test_fence_atomic64_post);
-    }
+    const auto post_atomic = [&] {
+        const auto address = reinterpret_cast<uintptr_t>(remote_buffer.ptr());
 
-    do_rma_op(OP_ATOMIC, &value, sizeof(value), remote_buffer.ptr(), rkey);
-    if (test_fence_posted_lane == nullptr) {
-        /* Complete the software atomic before the buffer is released */
-        flush_workers();
+        return ucp_atomic_op_nbx(ep, UCP_ATOMIC_OP_ADD, &value, 1,
+                                 address, rkey, &param);
+    };
+
+    /* Retain the warmup request to identify the protocol and lane it used. */
+    const auto request = post_atomic();
+    ASSERT_TRUE(UCS_PTR_IS_PTR(request));
+    const std::unique_ptr<void, decltype(&ucp_request_release)> warmup(
+            request, ucp_request_release);
+    ASSERT_UCS_OK(request_progress(warmup.get(), entities()));
+    flush_workers();
+
+    const auto *req = static_cast<const ucp_request_t *>(request) - 1;
+
+    if (strncmp(req->send.proto_config->proto->name, offload_prefix,
+                sizeof(offload_prefix) - 1) != 0) {
         UCS_TEST_SKIP_R("atomic protocol does not use transport atomics");
     }
 
-    const uct_ep_h original_lane = test_fence_posted_lane;
+    const auto lane = req->send.lane;
+    ucs::mock flush_mock;
+    ASSERT_LT(lane, ucp_ep_num_lanes(ep));
 
-    test_fence_atomic_lane = ucs_ffs64(test_fence_ep->ext->unflushed_lanes);
+    /* The real transports are already flushed. Mock their remote flushes. */
+    mock_ep_flush(ep, flush_mock, +[](uct_ep_h, unsigned, uct_completion_t*) {
+        return UCS_OK;
+    });
+    scoped_atomic_lane_replacement replacement(ep, lane);
 
-    /* Force a strong fence, whose flush replaces the atomic lane */
-    test_fence_ep->ext->unflushed_lanes = ucp_ep_get_live_lanes(test_fence_ep);
-    test_fence_replacement_lane.iface   = original_lane->iface;
-    mock_ep_flush(test_fence_ep, mock, test_fence_flush_replace_atomic_lane);
-
+    /* Mark multiple lanes unflushed so the next atomic runs a strong fence. */
+    ep->ext->unflushed_lanes = ucp_ep_get_live_lanes(ep);
     do_fence();
-    do_rma_op(OP_ATOMIC, &value, sizeof(value), remote_buffer.ptr(), rkey);
-    ucp_ep_set_lane(test_fence_ep, test_fence_atomic_lane, original_lane);
-
-    EXPECT_EQ(&test_fence_replacement_lane, test_fence_posted_lane);
+    ASSERT_UCS_OK(request_wait(post_atomic()));
+    EXPECT_TRUE(replacement.posted_on_replacement());
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_ep_based_fence, all, "all")
