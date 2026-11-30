@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <uct/ib/mlx5/dv/ib_mlx5_ifc.h>
 
@@ -23,6 +24,47 @@ static pthread_t trace_thread;
 static bool trace_running;
 static bool trace_stop;
 static bool trace_devx;
+static unsigned read_number;
+static unsigned short_read_number;
+static void (*set_sge)(struct ibv_qp_ex *, uint32_t, uint64_t, uint32_t);
+
+static void trace_set_read_sge(struct ibv_qp_ex *qp, uint32_t lkey,
+                               uint64_t addr, uint32_t length)
+{
+    struct timespec now;
+
+    ++read_number;
+    if (read_number == short_read_number) {
+        length = 1024;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    fprintf(stderr, "QPC READ t=%.3f number=%u bytes=%u\n",
+            now.tv_sec + now.tv_nsec / 1e9, read_number, length);
+    set_sge(qp, lkey, addr, length);
+}
+
+struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
+{
+    struct ibv_qp_ex *(*qp_to_ex)(struct ibv_qp *);
+    struct ibv_qp_ex *qp_ex;
+    const char *short_read;
+
+    qp_to_ex = dlsym(RTLD_NEXT, "ibv_qp_to_qp_ex");
+    if (qp_to_ex == NULL) {
+        errno = ENOSYS;
+        return NULL;
+    }
+
+    qp_ex      = qp_to_ex(qp);
+    short_read = getenv("BF3_DC_SHORT_READ");
+    if ((short_read != NULL) && (qp == trace_qp) && (qp_ex != NULL) &&
+        (qp_ex->wr_set_sge != NULL) && (set_sge == NULL)) {
+        short_read_number = strtoul(short_read, NULL, 10);
+        set_sge           = qp_ex->wr_set_sge;
+        qp_ex->wr_set_sge = trace_set_read_sge;
+    }
+    return qp_ex;
+}
 
 static void trace_sample(struct ibv_qp *qp, const char *phase)
 {
