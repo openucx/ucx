@@ -87,6 +87,30 @@ def port_counters():
     return snapshot
 
 
+def nic_path_counters():
+    snapshot = {}
+    netdevs = set()
+    for directory in (PORT_PATH.parents[1] / "device/net",
+                      Path("/sys/class/net/ovsbr1/brif")):
+        with suppress(FileNotFoundError):
+            netdevs.update(path.name for path in directory.iterdir())
+    if not shutil.which("ethtool"):
+        return snapshot
+
+    for netdev in sorted(netdevs):
+        with suppress(subprocess.TimeoutExpired):
+            result = subprocess.run(["ethtool", "-S", netdev], timeout=10,
+                                    text=True, capture_output=True)
+            for name, value in re.findall(r"^\s*(\w+):\s*(\d+)\s*$",
+                                          result.stdout, re.MULTILINE):
+                if re.match(r"(?:vport_loopback_|[rt]x_vport_rdma_|"
+                            r"[rt]x_prio\d+_|[rt]x_\w+_phy$|"
+                            r"rx_steer_missed_packets$|dev_internal_queue_oob$)",
+                            name):
+                    snapshot[netdev + "/" + name] = int(value)
+    return snapshot
+
+
 def counter_delta(before, after):
     return {name: after[name] - before.get(name, 0) for name in sorted(after)
             if after[name] != before.get(name, 0)}
@@ -320,17 +344,19 @@ def rate_timeout(nbytes, rate, instances=1):
     return max(180, 3 * expected + 60)
 
 
-def read_bw_command(gid, conn, size, iters, extra=(), ack_timeout=18, qps=1):
+def read_bw_command(gid, conn, size, iters, extra=(), ack_timeout=18, qps=1,
+                    traffic_class=106):
     return ["taskset", "-c", CPU_PAIRS[0], "stdbuf", "-oL", "ib_read_bw",
             "-d", DEV, "-i", str(IB_PORT), "-x", str(gid), "-c", conn,
             "-q", str(qps), "-s", str(size), "-n", str(iters), "-Q", "1",
-            "-u", str(ack_timeout), "--tclass", "106",
+            "-u", str(ack_timeout), "--tclass", str(traffic_class),
             "-p", str(TCP_PORT)] + list(extra)
 
 
 def read_bw(label, gid, conn, size, iters, timeout, extra=(), ack_timeout=18,
-            qps=1):
-    command = read_bw_command(gid, conn, size, iters, extra, ack_timeout, qps)
+            qps=1, traffic_class=106):
+    command = read_bw_command(gid, conn, size, iters, extra, ack_timeout, qps,
+                              traffic_class)
     result = run_pairs(label, [(TCP_PORT, command, command + ["127.0.0.1"])],
                        timeout)[0]
     result["rate"] = None
@@ -472,6 +498,31 @@ def raw_dc_qp_trace(library):
                                   (result["status"] != "PASS" and
                                    not reproduced)):
             raise SystemExit("SETUP: no valid large DC READ trace")
+
+
+def raw_dc_traffic_class():
+    gid = setup_loopback()
+    log("TRAFFIC CLASS OVERRIDE",
+        read_text(PORT_PATH.parents[1] / "tc/1/traffic_class"))
+    expected = {"Connection type : DC Using SRQ : ON", "GID index : 3",
+                "Mtu : 1024[B]", "TX depth : 2", "Outstand reads : 2"}
+    for attempt, traffic_class in enumerate((106, 104, 106), start=1):
+        label = "TC-%d-%d" % (attempt, traffic_class)
+        before = nic_path_counters()
+        result = read_bw(label, gid, "DC", GIB, 5, 660,
+                         ("-m", "1024", "-t", "2", "-o", "2"),
+                         traffic_class=traffic_class)
+        after = nic_path_counters()
+        log("NIC PATH", label, "observed",
+            sorted({key.split("/")[0] for key in before}),
+            counter_delta(before, {key: after[key] for key in before
+                                   if key in after}))
+        client = result["outputs"].get("client", "")
+        passed = result["status"] == "PASS" and result["rate"] is not None
+        reproduced = (result["status"] == "ERROR" and
+                      re.search(r"Failed status 12:.*syndrom 0x81", client))
+        if not expected.issubset(result["banner"]) or not (passed or reproduced):
+            raise SystemExit("SETUP: no valid DC READ result for %s" % label)
 
 
 def raw():
@@ -701,13 +752,15 @@ def main():
         raw_dc_window()
     elif len(sys.argv) == 3 and sys.argv[1] == "dc-qp-trace":
         raw_dc_qp_trace(sys.argv[2])
+    elif len(sys.argv) == 2 and sys.argv[1] == "dc-traffic-class":
+        raw_dc_traffic_class()
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
         screen(sys.argv[2])
     else:
         raise SystemExit(
             ("usage: %s raw | ack-timeout | dc-isolation | "
-             "dc-window | dc-qp-trace <library> | screen <ucx-dir>") %
-            sys.argv[0])
+             "dc-window | dc-qp-trace <library> | dc-traffic-class | "
+             "screen <ucx-dir>") % sys.argv[0])
 
 
 if __name__ == "__main__":
