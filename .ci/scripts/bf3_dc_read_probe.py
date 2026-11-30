@@ -505,10 +505,11 @@ def trace_dc_posts(library, iters, cases):
     preload = str(Path(library).resolve(strict=True))
     command = read_bw_command(gid, "DC", GIB, iters,
                               ("-m", "1024", "-t", "2", "-o", "2"))
-    for label, short_read, delay in cases:
+    for label, short_read, delayed_read, delay in cases:
         client = ["env", "LD_PRELOAD=" + preload,
                   "BF3_DC_SHORT_READ=%d" % short_read,
-                  "BF3_DC_FIFTH_READ_DELAY=%d" % delay, *command, "127.0.0.1"]
+                  "BF3_DC_DELAYED_READ=%d" % delayed_read,
+                  "BF3_DC_POST_DELAY=%d" % delay, *command, "127.0.0.1"]
         result = run_pairs(label, [(TCP_PORT, command, client)], 660)[0]
         output = result["outputs"].get("client", "")
         posts = re.findall(r"^QPC READ t=([\d.]+) number=(\d+) bytes=(\d+)$",
@@ -527,23 +528,29 @@ def trace_dc_posts(library, iters, cases):
         if reads != expected or not traced or not (passed or reproduced):
             raise SystemExit("SETUP: no valid DC READ trace for %s" % label)
         if delay:
-            third, fourth, fifth = (float(post[0]) for post in posts[2:5])
-            observed_delay = (fifth - fourth) - (fourth - third)
+            earlier, previous, current = (
+                float(post[0]) for post in posts[delayed_read - 3:delayed_read])
+            observed_delay = (current - previous) - (previous - earlier)
             log("TAIL POST DELAY", label, "%.3fs" % observed_delay)
             if abs(observed_delay - delay) > 1:
-                raise SystemExit("SETUP: incorrect fifth READ delay")
+                raise SystemExit("SETUP: incorrect READ delay")
 
 
 def raw_dc_tail_timing(library):
-    trace_dc_posts(library, 6, (("TAIL-ALL-LARGE", 0, 0),
-                                ("TAIL-SHORT-FIRST", 1, 0),
-                                ("TAIL-SHORT-LAST", 6, 0)))
+    trace_dc_posts(library, 6, (("TAIL-ALL-LARGE", 0, 0, 0),
+                                ("TAIL-SHORT-FIRST", 1, 0, 0),
+                                ("TAIL-SHORT-LAST", 6, 0, 0)))
 
 
 def raw_dc_tail_delay(library):
-    trace_dc_posts(library, 5, (("TAIL-DELAY-0", 0, 0),
-                                ("TAIL-DELAY-8", 0, 8),
-                                ("TAIL-DELAY-16", 0, 16)))
+    trace_dc_posts(library, 5, (("TAIL-DELAY-0", 0, 0, 0),
+                                ("TAIL-DELAY-8", 0, 5, 8),
+                                ("TAIL-DELAY-16", 0, 5, 16)))
+
+
+def raw_dc_tail_recovery(library):
+    trace_dc_posts(library, 6, (("TAIL-RECOVERY-8", 6, 6, 8),
+                                ("TAIL-RECOVERY-16", 6, 6, 16)))
 
 
 def raw_dc_traffic_class():
@@ -802,6 +809,8 @@ def main():
         raw_dc_tail_timing(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "dc-tail-delay":
         raw_dc_tail_delay(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "dc-tail-recovery":
+        raw_dc_tail_recovery(sys.argv[2])
     elif len(sys.argv) == 2 and sys.argv[1] == "dc-traffic-class":
         raw_dc_traffic_class()
     elif len(sys.argv) == 3 and sys.argv[1] == "screen":
@@ -810,7 +819,8 @@ def main():
         raise SystemExit(
             ("usage: %s raw | ack-timeout | dc-isolation | "
              "dc-window | dc-qp-trace <library> | dc-tail-timing <library> | "
-             "dc-tail-delay <library> | dc-traffic-class | "
+             "dc-tail-delay <library> | dc-tail-recovery <library> | "
+             "dc-traffic-class | "
              "screen <ucx-dir>") % sys.argv[0])
 
 

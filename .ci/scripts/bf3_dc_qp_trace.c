@@ -26,8 +26,22 @@ static bool trace_stop;
 static bool trace_devx;
 static unsigned read_number;
 static unsigned short_read_number;
-static unsigned fifth_read_delay;
+static unsigned delayed_read_number;
+static unsigned post_delay;
+static void (*start_wr)(struct ibv_qp_ex *);
 static void (*set_sge)(struct ibv_qp_ex *, uint32_t, uint64_t, uint32_t);
+
+static void trace_start_read(struct ibv_qp_ex *qp)
+{
+    if ((read_number + 1 == delayed_read_number) && (post_delay != 0)) {
+        struct timespec remaining = {.tv_sec = post_delay};
+
+        while ((nanosleep(&remaining, &remaining) == -1) &&
+               (errno == EINTR)) {
+        }
+    }
+    start_wr(qp);
+}
 
 static void trace_set_read_sge(struct ibv_qp_ex *qp, uint32_t lkey,
                                uint64_t addr, uint32_t length)
@@ -35,13 +49,6 @@ static void trace_set_read_sge(struct ibv_qp_ex *qp, uint32_t lkey,
     struct timespec now;
 
     ++read_number;
-    if ((read_number == 5) && (fifth_read_delay != 0)) {
-        struct timespec remaining = {.tv_sec = fifth_read_delay};
-
-        while ((nanosleep(&remaining, &remaining) == -1) &&
-               (errno == EINTR)) {
-        }
-    }
     if (read_number == short_read_number) {
         length = 1024;
     }
@@ -55,7 +62,7 @@ struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
 {
     struct ibv_qp_ex *(*qp_to_ex)(struct ibv_qp *);
     struct ibv_qp_ex *qp_ex;
-    const char *short_read, *delay;
+    const char *short_read, *delayed_read, *delay;
 
     qp_to_ex = dlsym(RTLD_NEXT, "ibv_qp_to_qp_ex");
     if (qp_to_ex == NULL) {
@@ -63,15 +70,21 @@ struct ibv_qp_ex *ibv_qp_to_qp_ex(struct ibv_qp *qp)
         return NULL;
     }
 
-    qp_ex      = qp_to_ex(qp);
-    short_read = getenv("BF3_DC_SHORT_READ");
-    delay      = getenv("BF3_DC_FIFTH_READ_DELAY");
+    qp_ex        = qp_to_ex(qp);
+    short_read   = getenv("BF3_DC_SHORT_READ");
+    delayed_read = getenv("BF3_DC_DELAYED_READ");
+    delay        = getenv("BF3_DC_POST_DELAY");
     if ((short_read != NULL) && (qp == trace_qp) && (qp_ex != NULL) &&
-        (qp_ex->wr_set_sge != NULL) && (set_sge == NULL)) {
-        short_read_number = strtoul(short_read, NULL, 10);
-        fifth_read_delay  = (delay == NULL) ? 0 : strtoul(delay, NULL, 10);
-        set_sge           = qp_ex->wr_set_sge;
-        qp_ex->wr_set_sge = trace_set_read_sge;
+        (qp_ex->wr_set_sge != NULL) && (qp_ex->wr_start != NULL) &&
+        (set_sge == NULL)) {
+        short_read_number   = strtoul(short_read, NULL, 10);
+        delayed_read_number = (delayed_read == NULL) ?
+                              0 : strtoul(delayed_read, NULL, 10);
+        post_delay          = (delay == NULL) ? 0 : strtoul(delay, NULL, 10);
+        set_sge             = qp_ex->wr_set_sge;
+        start_wr            = qp_ex->wr_start;
+        qp_ex->wr_set_sge   = trace_set_read_sge;
+        qp_ex->wr_start     = trace_start_read;
     }
     return qp_ex;
 }
