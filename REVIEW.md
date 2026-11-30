@@ -98,29 +98,50 @@ copyright header. A copyright line can use `(c)` or `(C)`. A copyright issue
 in a changed file is an issue of the PR, also when the diff does not show the
 copyright line.
 
-- **Current year** — 2026. Do not report a later year
-- **Changed files** — the NVIDIA copyright line must include the current
-  year. Extend the end year, for example `YYYY` or `YYYY-<old>` becomes
-  `YYYY-<current>`
-- **New files** — must start with an NVIDIA copyright header in the format of
-  the sibling files, with only the current year, not a range
-- **Missing NVIDIA line** — if a changed file has only copyright lines of
-  other organizations, ask to add an NVIDIA line with the current year
-- **No copyright line** — if an existing source, test, script, binding, or
-  build file has no copyright line, ask with `minor:` whether to add an NVIDIA
-  header. Add a suggestion with the header
-- **Copyright-only changes** — ask to revert a file whose only change is its
-  copyright line
-- **Other organizations** — skip these checks in a file where the PR adds or
-  updates a copyright line of another organization
+A file can have copyright lines of more than one organization. Find the
+contributor's organization in this order:
 
-Report each fix as one comment on its copyright line. If the file has no
-copyright line, comment on line 1, and keep that line in the suggestion. Add a
-`suggestion` block with the complete fixed lines, including the comment prefix
-such as ` * ` or `# `. Give the line number of the copyright line itself, also
-when the diff does not show it. Use `search_code` on the file to get the
-number. Never attach the comment to another changed line, because the
-suggestion replaces that line.
+1. The organization of the copyright lines that the PR adds, or whose end
+   year the PR extends
+2. Otherwise, the organization with a copyright line in the majority of the
+   changed files with copyright lines, if possible to determine with high
+   certainty
+3. Otherwise, the organization is unknown. Do not run the other copyright
+   checks. If a changed file has copyright lines but none with the current
+   year, report one PR-level finding. State that the organization could not
+   be inferred, and that the copyright years must follow the copyright
+   guidelines
+
+- **Current year** — 2026. Do not report a later year
+- **Changed files** — if the file has a copyright line of the contributor's
+  organization, that line must include the current year. Extend the end year,
+  for example `YYYY` or `YYYY-<old>` becomes `YYYY-<current>`
+- **New files** — must start with a header in the format of the sibling
+  files. It has a copyright line of the contributor's organization with only
+  the current year, and the license line
+- **Added lines** — a line that the PR adds to a file with copyright lines
+  must be below them and end with the current year. Do not check its first
+  year, because an earlier change can set it
+- **No contributor line** — the file has copyright lines, but none of the
+  contributor's organization. If the change adds or rewrites logic, ask with
+  `minor:` whether to add a line for "your organization" below them. A typo
+  fix, a rename, or a one-line fix does not need one
+- **No copyright line** — if an existing file has none, ask with `minor:`
+  whether to add a header from its creation year to the current year
+- **Lines of other organizations** — do not ask to change them. Report a PR
+  that removes one, or that changes any part of it other than the end year
+- **Copyright-only changes** — ask to revert a file whose only change extends
+  the end year of a copyright line
+
+Report each finding as one comment:
+
+- **Line** — the copyright line, also when the diff does not show it. Use
+  line 1 if the file has no copyright line, or if the finding is about a
+  removed line. For "No contributor line", use the last copyright line. Never
+  use another changed line, because a suggestion replaces that line
+- **Suggestion** — only for a fix to an existing copyright line, or for the
+  header of a new file. Give the complete fixed lines with the comment
+  prefix, such as ` * ` or `# `. In a suggestion on line 1, keep that line
 
 ---
 
