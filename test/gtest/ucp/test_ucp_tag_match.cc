@@ -10,6 +10,7 @@
 #include <common/test_helpers.h>
 extern "C" {
 #include <ucs/sys/ptr_arith.h>
+#include <ucs/sys/topo/base/topo.h>
 #include <ucp/core/ucp_request.h>
 #include <ucp/core/ucp_types.h>
 #include <ucp/rndv/proto_rndv.h>
@@ -987,6 +988,34 @@ public:
         modify_config("RNDV_THRESH", "0");
         modify_config("RNDV_ALIGN_THRESH", "0");
         modify_config("RNDV_SCHEME", rndv_schemes[rndv_scheme()]);
+
+        if (has_transport("dc_x") &&
+            (rndv_scheme() == RNDV_SCHEME_GET_ZCOPY)) {
+            constexpr ucs_sys_pci_id_t bluefield3_pci_id = {0x15b3, 0xa2dc};
+            ucs::handle<ucp_context_h> context;
+
+            // Inspect the enabled devices before creating the test workers.
+            modify_config("TLS", "dc_x");
+            modify_config("PROTO_ENABLE", "n");
+            UCS_TEST_CREATE_HANDLE_IF_SUPPORTED(ucp_context_h, context,
+                                                ucp_cleanup, ucp_init,
+                                                &get_variant_ctx_params(),
+                                                m_ucp_config);
+            for (ucp_rsc_index_t i = 0; i < context->num_tls; ++i) {
+                const auto &resource = context->tl_rscs[i].tl_rsc;
+                const auto pci_id    = ucs_topo_sys_device_get_pci_id(
+                        resource.sys_device);
+                if (!strcmp(resource.tl_name, "dc_mlx5") &&
+                    ucs_topo_pci_id_equal(&pci_id, &bluefield3_pci_id)) {
+                    // Avoid overlapping large READs on BlueField-3 loopback.
+                    ASSERT_UCS_OK(ucp_config_modify(m_ucp_config,
+                                                    "DC_MLX5_MAX_RD_ATOMIC",
+                                                    "1"));
+                    break;
+                }
+            }
+        }
+
         test_ucp_tag_match::init();
     }
 
