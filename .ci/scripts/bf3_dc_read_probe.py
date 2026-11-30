@@ -300,13 +300,17 @@ def rate_timeout(nbytes, rate, instances=1):
     return max(180, 3 * expected + 60)
 
 
+def read_bw_command(gid, conn, size, iters, extra=(), ack_timeout=18, qps=1):
+    return ["taskset", "-c", CPU_PAIRS[0], "stdbuf", "-oL", "ib_read_bw",
+            "-d", DEV, "-i", str(IB_PORT), "-x", str(gid), "-c", conn,
+            "-q", str(qps), "-s", str(size), "-n", str(iters), "-Q", "1",
+            "-u", str(ack_timeout), "--tclass", "106",
+            "-p", str(TCP_PORT)] + list(extra)
+
+
 def read_bw(label, gid, conn, size, iters, timeout, extra=(), ack_timeout=18,
             qps=1):
-    command = ["taskset", "-c", CPU_PAIRS[0], "stdbuf", "-oL", "ib_read_bw",
-               "-d", DEV, "-i", str(IB_PORT), "-x", str(gid), "-c", conn,
-               "-q", str(qps), "-s", str(size), "-n", str(iters), "-Q", "1",
-               "-u", str(ack_timeout), "--tclass", "106",
-               "-p", str(TCP_PORT)] + list(extra)
+    command = read_bw_command(gid, conn, size, iters, extra, ack_timeout, qps)
     result = run_pairs(label, [(TCP_PORT, command, command + ["127.0.0.1"])],
                        timeout)[0]
     result["rate"] = None
