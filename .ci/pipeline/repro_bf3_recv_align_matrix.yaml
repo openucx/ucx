@@ -90,7 +90,10 @@ steps:
       cpu_set=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
       test_name=dcx/test_ucp_tag_match_rndv_align.recv_align
       taskset -c "${cpu_set}" ./test/gtest/gtest -s 0 -t 900 \
-          --gtest_filter="${test_name}/*" 2>&1 | tee recv-align.log
+          --gtest_color=no --gtest_filter="${test_name}/*" 2>&1 | tee recv-align.log
+      if grep -E '^\[ +(SKIP|SKIPPED) +\]' recv-align.log; then
+          exit 1
+      fi
       grep -F "[       OK ] ${test_name}/0" recv-align.log
       grep -F "[       OK ] ${test_name}/1" recv-align.log
       grep -F '[  PASSED  ] 2 tests.' recv-align.log
