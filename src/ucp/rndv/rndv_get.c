@@ -51,14 +51,6 @@ ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
         .super.reg_mem_info  = *reg_mem_info,
         .max_rails           = context->config.ext.max_rndv_rails,
         .min_chunk           = context->config.ext.min_rndv_chunk_size,
-        .balance_first_lane  =
-                !context->config.ext.proto_use_single_net_device &&
-                (context->config.node_local_id < UCS_ULUNITS_AUTO) &&
-                (memtype_op == UCT_EP_OP_LAST) &&
-                (init_params->select_param->mem_type == UCS_MEMORY_TYPE_HOST) &&
-                (init_params->rkey_config_key != NULL) &&
-                (init_params->rkey_config_key->mem_type ==
-                 UCS_MEMORY_TYPE_HOST),
         .initial_reg_md_map  = initial_reg_md_map,
         .first.tl_cap_flags  = UCT_IFACE_FLAG_GET_ZCOPY,
         .first.lane_type     = UCP_LANE_TYPE_RMA_BW,

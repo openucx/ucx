@@ -537,7 +537,9 @@ static ucp_lane_index_t ucp_proto_multi_balance_first_lane(
         }
 
         lane_dist = ucp_proto_multi_lane_distance(&tl_perfs[lane]);
-        if (ucs_topo_distance_cmp(&lane_dist, &first_dist) == 0) {
+        if ((ucs_topo_distance_cmp(&lane_dist, &first_dist) == 0) &&
+            (ucs_fp_compare(tl_perfs[lane].latency,
+                            tl_perfs[first_lane].latency) == 0)) {
             candidate_map |= UCS_BIT(lane);
         }
     }
@@ -972,7 +974,9 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
                           ucp_proto_multi_priv_t *mpriv,
                           ucp_md_map_t *reg_md_map_p)
 {
-    ucp_lane_index_t first_lane = UCP_NULL_LANE;
+    const ucp_proto_init_params_t *init_params = &params->super.super;
+    const ucp_context_t *context               = init_params->worker->context;
+    ucp_lane_index_t first_lane                = UCP_NULL_LANE;
     const ucp_proto_common_tl_perf_t *lane_perf;
     ucp_proto_multi_lane_priv_t *lpriv;
     const uct_iface_attr_v2_t *attr_v2;
@@ -1002,8 +1006,17 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
     weight_sum          = 0;
     min_end_offset      = 0;
 
-    if (params->balance_first_lane && (selection->num_lanes > 1)) {
-        first_lane = ucp_proto_multi_balance_first_lane(&params->super.super,
+    if ((selection->num_lanes > 1) &&
+        (context->config.node_local_id < UCS_ULUNITS_AUTO) &&
+        !context->config.ext.proto_use_single_net_device &&
+        (ucp_proto_select_op_id(init_params->select_param) ==
+         UCP_OP_ID_RNDV_RECV) &&
+        (params->super.send_op == UCT_EP_OP_GET_ZCOPY) &&
+        (params->super.memtype_op == UCT_EP_OP_LAST) &&
+        (init_params->select_param->mem_type == UCS_MEMORY_TYPE_HOST) &&
+        (init_params->rkey_config_key != NULL) &&
+        (init_params->rkey_config_key->mem_type == UCS_MEMORY_TYPE_HOST)) {
+        first_lane = ucp_proto_multi_balance_first_lane(init_params,
                                                         selection->lane_map,
                                                         lanes_perf);
     }
