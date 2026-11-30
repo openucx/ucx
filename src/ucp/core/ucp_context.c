@@ -756,10 +756,10 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
-   "Host rendezvous GET uses the receiver's ID to choose the starting lane\n"
-   "among the selected GET lanes.\n"
+   "Multi-lane protocols use the ID to choose the starting lane among the\n"
+   "selected lanes when the first lane is flexible.\n"
    " 'auto' : use the application's ID when available. Otherwise, keep the\n"
-   "          default rendezvous rail order. Single-device selection uses\n"
+   "          default lane order. Single-device selection uses\n"
    "          the requesting device's class ordinal (e.g. local GPU index)\n"
    "          or 0 when unavailable.\n"
    " <N>    : override ucp_params_t.node_local_id with the given ID.",

@@ -22,9 +22,6 @@
 #include <ucs/debug/log.h>
 #include <ucs/sys/topo/base/topo.h>
 
-extern ucp_proto_t ucp_rndv_get_zcopy_proto;
-
-
 /* Maximal bandwidth-to-fragment-size ratio, which is used to adjust fragment
  * sizes so they are proportional to bandwidth ratio and also do not exceed
  * maximal supported size */
@@ -1133,7 +1130,6 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
 {
     const ucp_proto_init_params_t *init_params = &params->super.super;
     ucp_context_h context                      = init_params->worker->context;
-    unsigned long start_id                     = 0;
     ucs_sys_device_t owner_sys_dev = ucp_proto_multi_get_owner_sys_dev(params);
     ucp_lane_map_t queried_lane_map = 0;
     ucp_proto_common_tl_perf_t lanes_perf[UCP_PROTO_MAX_LANES];
@@ -1141,7 +1137,7 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     ucp_lane_index_t lanes[UCP_PROTO_MAX_LANES];
     ucp_proto_lane_selection_t selection;
     double max_bandwidth, max_frag_ratio, min_bandwidth;
-    ucp_lane_index_t num_lanes, max_lanes;
+    ucp_lane_index_t num_lanes, max_lanes, start_index;
     ucp_md_map_t reg_md_map;
     ucs_status_t status;
     int fixed_first_lane;
@@ -1193,13 +1189,6 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
         num_lanes = ucp_proto_multi_filter_single_net_device(
                 num_lanes, init_params, lanes_perf, fixed_first_lane,
                 owner_sys_dev_ord, lanes);
-    } else if ((context->config.node_local_id < UCS_ULUNITS_AUTO) &&
-               (ucp_protocols[init_params->proto_id] ==
-                &ucp_rndv_get_zcopy_proto) &&
-               (init_params->select_param->mem_type == UCS_MEMORY_TYPE_HOST) &&
-               (init_params->rkey_config_key != NULL) &&
-               (init_params->rkey_config_key->mem_type == UCS_MEMORY_TYPE_HOST)) {
-        start_id = context->config.node_local_id;
     }
 
     /* Select the lanes to use, and calculate their aggregate performance */
@@ -1209,11 +1198,16 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     ucp_proto_multi_aggregate_perf(params, &selection, lanes_perf, &perf,
                                    &max_frag_ratio, &min_bandwidth);
 
-    status = ucp_proto_multi_init_priv(params, &selection, lanes_perf,
-                                       ucp_proto_multi_local_id_index(
-                                               start_id, selection.num_lanes),
-                                       max_frag_ratio, min_bandwidth, &perf,
-                                       mpriv, &reg_md_map);
+    start_index = 0;
+    if (!fixed_first_lane &&
+        (context->config.node_local_id < UCS_ULUNITS_AUTO)) {
+        start_index = ucp_proto_multi_local_id_index(
+                context->config.node_local_id, selection.num_lanes);
+    }
+
+    status = ucp_proto_multi_init_priv(
+            params, &selection, lanes_perf, start_index, max_frag_ratio,
+            min_bandwidth, &perf, mpriv, &reg_md_map);
     if (status != UCS_OK) {
         goto out_cleanup_lanes;
     }
