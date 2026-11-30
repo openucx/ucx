@@ -6,6 +6,7 @@
 
 extern "C" {
 #include <uct/api/uct.h>
+#include <uct/sm/mm/base/mm_iface.h>
 #include <uct/sm/mm/base/mm_md.h>
 #include <ucs/time/time.h>
 }
@@ -283,6 +284,39 @@ UCS_TEST_SKIP_COND_P(test_uct_mm, reg,
 
     status = uct_md_mem_dereg(m_e1->md(), memh);
     ASSERT_UCS_OK(status);
+}
+
+UCS_TEST_SKIP_COND_P(test_uct_mm, recv_desc_mpool_without_memh,
+                     GetParam()->tl_name != "posix", "ALLOC=md,mmap,heap")
+{
+    auto *const iface               = ucs_derived_of(m_e1->iface(),
+                                                    uct_mm_iface_t);
+    auto *const memory_domain       = md(m_e1);
+    auto &pool                      = iface->recv_desc_mp;
+    const auto *const initial_chunk = pool.data->chunks;
+    uct_md_attr_t md_attr;
+
+    ucs_mpool_grow(&pool, 1);
+    ASSERT_NE(initial_chunk, pool.data->chunks);
+    ASSERT_GT(pool.data->quota, 0u);
+
+    const auto *const last_chunk = pool.data->chunks;
+
+    /* Simulate shared memory running low after the interface has opened. */
+    ASSERT_UCS_OK(ucs_config_parser_set_value(
+            memory_domain->config,
+            memory_domain->super.component->md_config.table, nullptr,
+            "SHM_MIN_SIZE", "inf"));
+    ASSERT_UCS_OK(uct_md_query(m_e1->md(), &md_attr));
+    ASSERT_FALSE(md_attr.cap.flags & UCT_MD_FLAG_ALLOC);
+
+    const scoped_log_handler log_handler(hide_errors_logger);
+    m_errors.clear();
+    ucs_mpool_grow(&pool, 1);
+    EXPECT_EQ(last_chunk, pool.data->chunks);
+    ASSERT_EQ(1u, m_errors.size());
+    EXPECT_NE(std::string::npos,
+              m_errors[0].find("mm_recv_desc) chunk: Unsupported operation"));
 }
 
 UCT_INSTANTIATE_MM_TEST_CASE(test_uct_mm)

@@ -479,6 +479,12 @@ UCS_PROFILE_FUNC_ALWAYS(ucs_status_t, uct_iface_mp_chunk_alloc,
         return status;
     }
 
+    if ((mem.method != UCT_ALLOC_METHOD_MD) &&
+        (mem.memh == UCT_MEM_HANDLE_NULL)) {
+        uct_mem_free(&mem);
+        return UCS_ERR_UNSUPPORTED;
+    }
+
     ucs_assert(mem.memh != UCT_MEM_HANDLE_NULL);
     ucs_assert(mem.md == iface->md);
 
