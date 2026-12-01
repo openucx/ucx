@@ -243,7 +243,9 @@ run_client_server_app() {
 		set -eE
 	elif [ ${client_rc} -ne 0 ]
 	then
-		kill -9 ${server_pid} || true
+		# SIGTERM, unlike SIGKILL, is forwarded by a 'timeout' wrapper
+		kill ${server_pid} || true
+		wait ${server_pid} || true
 		return ${client_rc}
 	fi
 
