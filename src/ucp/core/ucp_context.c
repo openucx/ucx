@@ -117,6 +117,12 @@ static const char *ucp_failover_modes[] = {
     [UCP_FAILOVER_MODE_LAST]  = NULL
 };
 
+static const char *ucp_lanes_backup_modes[] = {
+    [UCP_LANES_BACKUP_OFF]   = "off",
+    [UCP_LANES_BACKUP_EAGER] = "eager",
+    [UCP_LANES_BACKUP_LAST]  = NULL
+};
+
 static const char *ucp_gpu_nic_assignment_modes[] = {
     [UCP_GPU_NIC_ASSIGNMENT_MODE_AUTO]        = "auto",
     [UCP_GPU_NIC_ASSIGNMENT_MODE_OFF]         = "off",
@@ -753,6 +759,15 @@ static ucs_config_field_t ucp_context_config_table[] = {
    " - <N>  : register on up to N closest HCAs.",
    ucs_offsetof(ucp_context_config_t, max_hca_per_gpu),
    UCS_CONFIG_TYPE_ULUNITS},
+
+  {"LANES_BACKUP", "off",
+   "Backup NIC selection for CPU-initiated GPU RMA on failover endpoints\n"
+   "with an active GPU-NIC assignment.\n"
+   " - off   : restrict GPU RMA to the assigned NICs (default).\n"
+   " - eager : allow backup NICs already connected by wireup, in order of\n"
+   "           GPU proximity. Requires UCX_MAX_HCA_PER_GPU=inf.",
+   ucs_offsetof(ucp_context_config_t, lanes_backup),
+   UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_modes)},
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
@@ -1703,6 +1718,13 @@ static void ucp_free_resources(ucp_context_t *context)
 
 static ucs_status_t ucp_check_resource_config(const ucp_config_t *config)
 {
+    if ((config->ctx.lanes_backup == UCP_LANES_BACKUP_EAGER) &&
+        (ucp_reg_devices_mode(config->ctx.max_hca_per_gpu) !=
+         UCP_REG_DEVICES_ALL)) {
+        ucs_error("UCX_LANES_BACKUP=eager requires UCX_MAX_HCA_PER_GPU=inf");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
     if (ucs_config_are_all_allow_lists_empty(config->devices,
                                              UCT_DEVICE_TYPE_LAST)) {
         ucs_error(

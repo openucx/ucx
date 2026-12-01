@@ -61,6 +61,13 @@ typedef enum {
 } ucp_reg_devices_mode_t;
 
 
+typedef enum {
+    UCP_LANES_BACKUP_OFF,
+    UCP_LANES_BACKUP_EAGER,
+    UCP_LANES_BACKUP_LAST
+} ucp_lanes_backup_mode_t;
+
+
 static UCS_F_ALWAYS_INLINE ucp_reg_devices_mode_t
 ucp_reg_devices_mode(unsigned long max_hca_per_gpu)
 {
@@ -216,6 +223,8 @@ typedef struct ucp_context_config {
     unsigned                               recovery_retries;
     /** Failover method for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
     ucp_failover_mode_t                    failover_mode;
+    /** Backup NIC policy for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
+    ucp_lanes_backup_mode_t                lanes_backup;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;
     /** Number of usage tracker rounds performed for each progress operation */
