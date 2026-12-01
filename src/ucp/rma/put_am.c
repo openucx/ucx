@@ -102,7 +102,7 @@ ucp_proto_put_sgl_am_bcopy_send_func(ucp_request_t *req,
 
     if (ucp_datatype_iter_next_sgl_frags(dt_iter,
                                          req->send.rma.sgl.remote_addrs, 1,
-                                         max_payload, next_iter, &buffer,
+                                         max_payload, 0, next_iter, &buffer,
                                          &length, &remote_addr,
                                          &elem_index) == 0) {
         return UCS_OK;
@@ -191,7 +191,7 @@ ucp_proto_put_am_bcopy_probe(const ucp_proto_init_params_t *init_params)
                                UCP_PROTO_COMMON_INIT_FLAG_RESUME,
         .super.exclude_map   = 0,
         .super.reg_mem_info  = ucp_mem_info_unknown,
-        .max_lanes           = 1,
+        .max_rails           = ucp_max_rails_make(1),
         .min_chunk           = 0,
         .initial_reg_md_map  = 0,
         .first.tl_cap_flags  = UCT_IFACE_FLAG_AM_BCOPY,
