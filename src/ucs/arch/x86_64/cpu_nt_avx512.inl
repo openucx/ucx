@@ -6,8 +6,7 @@
 /* AVX-512 NT buffer-transfer implementation.  Defines the inline helpers and
  * masked-edge kernels used when AVX512BW is enabled: NT_DEST streams forward
  * destination stores and issues an sfence, while NT_SOURCE uses descending
- * regular stores without a fence.  The bridge macros at the end bind these
- * kernels to the generic dispatcher hooks in cpu.c. */
+ * regular stores without a fence. */
 
 /* Tail edge length for the last (partial) 64B line of [dst, dst+len):
  * ((dst+len) & 63) mapped 0 -> 64 (full line), else the remainder in [1,64]. */
@@ -263,6 +262,3 @@ ucs_x86_nt_src_avx512_buffer_transfer(void *dst, const void *src, size_t len)
         ucs_x86_avx512_nt_masked_head_64(dp, sp, offset);
     }
 }
-
-#define ucs_x86_nt_dst_buffer_transfer ucs_x86_nt_dst_avx512_buffer_transfer
-#define ucs_x86_nt_src_buffer_transfer ucs_x86_nt_src_avx512_buffer_transfer

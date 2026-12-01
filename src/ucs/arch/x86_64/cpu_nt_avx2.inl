@@ -6,8 +6,7 @@
 /* AVX2 NT buffer-transfer implementation.  Defines the inline helpers and
  * forward kernels used when AVX is enabled without AVX512BW: NT_DEST streams
  * destination stores and issues an sfence, while NT_SOURCE uses regular stores
- * without a fence.  The bridge macros at the end bind these kernels to the
- * generic dispatcher hooks in cpu.c. */
+ * without a fence. */
 
 /* Copy a sub-cache-line remainder with overlapping stores.
  * len in [1,63]; dst is 64B-aligned; src may be unaligned. */
@@ -312,6 +311,3 @@ ucs_x86_nt_src_avx2_buffer_transfer(void *dst, const void *src, size_t len)
                                   len - offset);
     }
 }
-
-#define ucs_x86_nt_dst_buffer_transfer ucs_x86_nt_dst_avx2_buffer_transfer
-#define ucs_x86_nt_src_buffer_transfer ucs_x86_nt_src_avx2_buffer_transfer

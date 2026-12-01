@@ -798,13 +798,14 @@ ucs_status_t ucs_arch_get_cache_size(size_t *cache_sizes)
 }
 
 #ifdef __AVX__
-#if defined(HAVE_NT_AVX512BW)
-#ifndef __AVX512BW__
-#error "HAVE_NT_AVX512BW is set but -mavx512bw is not in effect"
-#endif
+#ifdef HAVE_NT_AVX512BW
 #include "cpu_nt_avx512.inl"
+#define ucs_x86_nt_dst_buffer_transfer ucs_x86_nt_dst_avx512_buffer_transfer
+#define ucs_x86_nt_src_buffer_transfer ucs_x86_nt_src_avx512_buffer_transfer
 #else
 #include "cpu_nt_avx2.inl"
+#define ucs_x86_nt_dst_buffer_transfer ucs_x86_nt_dst_avx2_buffer_transfer
+#define ucs_x86_nt_src_buffer_transfer ucs_x86_nt_src_avx2_buffer_transfer
 #endif
 
 void ucs_x86_nt_buffer_transfer(void *dst, const void *src, size_t len,
