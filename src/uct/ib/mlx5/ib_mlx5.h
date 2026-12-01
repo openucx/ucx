@@ -407,6 +407,17 @@ typedef enum {
 } uct_ib_mlx5_dp_ordering_t;
 
 
+/* UMR fence requirement, as reported by cmd_hca_cap.umr_fence */
+typedef enum {
+    /* A strong fence is required */
+    UCT_IB_MLX5_UMR_FENCE_STRONG = 0x0,
+    /* An initiator small fence is required */
+    UCT_IB_MLX5_UMR_FENCE_SMALL  = 0x1,
+    /* No fence is required */
+    UCT_IB_MLX5_UMR_FENCE_NONE   = 0x2,
+} uct_ib_mlx5_umr_fence_t;
+
+
 /**
  * MLX5 IB memory domain.
  */
@@ -452,6 +463,7 @@ typedef struct uct_ib_mlx5_md {
     /* The maximum number of outstanding RDMA Read/Atomic operations per DC QP. */
     uint8_t                  max_rd_atomic_dc;
     uint8_t                  log_max_dci_stream_channels;
+    uint8_t                  umr_fence;
     uint32_t                 smkey_index;
     struct {
         /* Max dp ordering level per transport in DevX,

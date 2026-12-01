@@ -2412,6 +2412,8 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
     md->log_max_dci_stream_channels = ucs_min(md->log_max_dci_stream_channels,
                                               UCT_IB_MLX5_MD_MAX_DCI_CHANNELS);
 
+    md->umr_fence = UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, umr_fence);
+
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, log_max_msg) !=
         UCT_IB_MLX5_LOG_MAX_MSG_SIZE) {
         status = UCS_ERR_UNSUPPORTED;
