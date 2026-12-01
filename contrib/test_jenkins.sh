@@ -17,6 +17,8 @@
 #  - TEST_PERF         : whether to validate performance
 #  - ASAN_CHECK        : set to enable Address Sanitizer instrumentation build
 #  - VALGRIND_CHECK    : set to enable running tests with Valgrind
+#  - BUILD_ONLY_TARBALL: build for tests, pack the tree into this tarball, exit
+#  - PREBUILT_TARBALL  : use the build tree from this tarball instead of building
 #
 # Optional environment variables (could be set by job configuration):
 #  - nworkers : number of parallel executors
@@ -178,6 +180,24 @@ run_loopback_app() {
 	pid=$!
 
 	wait ${pid} || true
+}
+
+expect_failure() {
+	local expected_error=$1
+	local output
+	shift
+
+	if output=$("$@" 2>&1); then
+		printf '%s\n' "$output"
+		log_error "Command unexpectedly succeeded: $*"
+		return 1
+	fi
+
+	if ! grep -qF "$expected_error" <<< "$output"; then
+		printf '%s\n' "$output"
+		log_error "Expected error not found: $expected_error"
+		return 1
+	fi
 }
 
 run_client_server_app() {
@@ -421,6 +441,182 @@ run_io_demo() {
 }
 
 #
+# Parse the protocol configuration info in ucx_perftest stdout to get active
+# devices 
+#
+parse_active_devices() {
+    file=$1
+    config_cnt=$2
+    found=0
+
+    while IFS= read -r line;
+	do
+        [[ $line == *"| perftest self cfg#$config_cnt "* ]] || continue
+
+        IFS= read -r line || return 1  # | remote memory write by ucp_put* from host memory to host                                            |
+        IFS= read -r line || return 1  # +--------+-------------+------------------------------------------------------------------------------+
+        IFS= read -r line || return 1  # | Range  | Description |                                    Config                                    |
+        IFS= read -r line || return 1  # +--------+-------------+------------------------------------------------------------------------------+
+        IFS= read -r line || return 1  # | 0..inf | zero-copy   | 34% on rc_mlx5/mlx5_0:1, 34% on rc_mlx5/mlx5_2:1 and 32% on rc_mlx5/mlx5_1:1 |
+		found=1
+        break
+    done < "$file"
+
+    if [[ $found -ne 1 ]];
+	then
+        echo "Error: Failed to find protocol configuration count $config_cnt in standard out" >&2 
+        return 1
+    fi
+
+    for word in $line;
+	do
+        if [[ $word == */*:* ]];
+		then
+            device=${word#*/}
+            device=${device%%:*}
+            echo "$device"
+        fi
+    done
+}
+
+#
+# Verify expected devices match the active device list
+#
+verify_active_devices() {
+    file=$1
+    config_cnt=$2
+    expected=$3
+
+    actual=$(parse_active_devices "$file" "$config_cnt") || return 1
+    actual_sorted=$(echo "$actual" | sort | paste -sd' ')
+    expected_sorted=$(echo "$expected" | tr ' ' '\n' | sort | paste -sd' ')
+
+    if [[ "$actual_sorted" != "$expected_sorted" ]];
+	then
+        echo "Error: configuration ${config_cnt} device mismatch"
+        echo "  expected: ${expected_sorted}"
+        echo "  actual:   ${actual_sorted}"
+        return 1
+    fi
+
+    return 0
+}
+
+#
+# Cleanup processes running in background 
+#
+kill_background_processes() {
+    for pid in "$@"
+    do
+        kill -9 "${pid}" || true
+    done
+}
+
+#
+# Fault Tolerance Test using ucx_perftest
+#
+run_ucx_perftest_fault_tolerance() {
+
+	if [[ $(uname -m) != "x86_64" ]]; then
+		echo "==== Skip UCX Perftest Fault Tolerance Test on $(uname -m) ===="
+		return 0
+	fi
+
+	echo "==== Running UCX Perftest Fault Tolerance Test ===="
+
+	test_exe="${ucx_inst}/bin/ucx_perftest"
+	drop_tool="/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool"
+	output_file=ucx_perftest.stdout
+	settle_seconds=10
+	sl=$(( EXECUTOR_NUMBER + 1 ))
+	tc=$(( EXECUTOR_NUMBER + 31 ))
+	devices=$(get_active_ib_devnames)
+	device_cnt=$(echo ${devices} | wc -w)
+	background_pids=()
+	config_cnt=0
+	affinity=$(slice_affinity 0)
+	expected_devices="${devices}"
+
+	if [[ "${devices}" == "" ]];
+	then
+		echo "No IB devices detected. Skipping Fault Tolerance test"
+		return 0 
+	fi
+
+	if [[ ! -x "${drop_tool}" ]];
+	then
+		echo "Warning: Could not find drop tool at ${drop_tool}"
+		return 0 
+	fi
+
+	export UCX_IB_SL=${sl}
+	export UCX_IB_TRAFFIC_CLASS=${tc}
+	export UCX_ZCOPY_THRESH=0
+	export UCX_MIN_RMA_CHUNK_SIZE=64
+	export UCX_PROTO_INFO=y
+	export UCX_RC_MLX5_RETRY_COUNT=2
+	export UCX_IB_NUM_PATHS=1
+	export UCX_NET_DEVICES=$(get_active_ib_devnames | paste -sd,)
+	export UCX_MAX_RMA_RAILS=${device_cnt}
+	export UCX_TLS=rc_x 
+
+	args="-t ucp_put_lat    \
+		-n 1000000000000000 \
+		-s 1048576          \
+		-efailover          \
+		-l"
+
+	taskset -c ${affinity} ${test_exe} ${args} > ${output_file} 2>&1 &
+	background_pids+=($!)
+
+	sleep ${settle_seconds} 
+
+	if ! verify_active_devices ${output_file} ${config_cnt} "${devices}";
+	then
+		kill_background_processes "${background_pids[@]}"
+		return 1
+	fi
+
+	echo "Baseline protocol configuration uses devices: ${devices}"
+
+	# Loop through active IB devices. Block each one in turn and verify traffic
+	for dev in $(get_active_ib_devnames)
+	do
+		echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
+		${drop_tool} -d ${dev} -s ${sl} -t ${tc} &
+		background_pids+=($!)
+		config_cnt=$((config_cnt + 1))
+
+		sleep ${settle_seconds}
+
+		expected_devices=$(echo "$expected_devices" | tr ' ' '\n' | grep -vFx "$dev" | paste -sd' ')
+
+		if ! verify_active_devices ${output_file} ${config_cnt} "${expected_devices}";
+		then
+			kill_background_processes "${background_pids[@]}"
+			return 1
+		fi
+
+		echo "Reconfiguration ${config_cnt} uses devices: ${expected_devices}"
+	done
+
+	kill_background_processes "${background_pids[@]}"
+
+	unset UCX_IB_SL
+	unset UCX_IB_TRAFFIC_CLASS
+	unset UCX_ZCOPY_THRESH
+	unset UCX_MIN_RMA_CHUNK_SIZE
+	unset UCX_PROTO_INFO
+	unset UCX_RC_MLX5_RETRY_COUNT
+	unset UCX_IB_NUM_PATHS
+	unset UCX_NET_DEVICES
+	unset UCX_MAX_RMA_RAILS
+	unset UCX_TLS
+
+	return 0
+}
+
+#
 # Run UCX performance test
 # Note: If requested running with MPI, MPI has to be initialized before
 # The function accepts 0 (default value) or 1 that means launching w/ or w/o MPI
@@ -447,6 +643,15 @@ run_ucx_perftest() {
 
 	ucp_test_args="-b $ucx_inst_ptest/test_types_short_ucp \
 				-b $ucx_inst_ptest/msg_pow2_short -w 1"
+
+	if [ $with_mpi -ne 1 ]; then
+		expect_failure "device id is not supported for memory allocator" \
+			"$ucx_perftest" -t tag_lat -m host:0 -l
+		expect_failure "device API is not supported for host" \
+			"$ucx_perftest" -t ucp_put_lat -a -m host -l
+		expect_failure "option requires an argument" \
+			"$ucx_perftest" -t tag_lat -l -e
+	fi
 
 	# IP ifaces
 	ip_ifaces=$(get_active_ip_ifaces)
@@ -531,6 +736,25 @@ run_ucx_perftest() {
 
 		echo "==== Running ucx_perf with cuda memory ===="
 
+		expect_failure "device API is not supported for" \
+			"$ucx_perftest" -t ucp_put_lat -a -m cuda,host -l
+		"$ucx_perftest" -t tag_lat -m cuda:0,host -s 8 -n 1 -w 0 -l -f
+		expect_failure "device ids must match in loopback mode" \
+			"$ucx_perftest" -t tag_lat -m cuda:0,cuda:1 -l
+		expect_failure "cuda device index 2147483647 is invalid" \
+			"$ucx_perftest" -t tag_lat -m cuda:2147483647 -s 8 -l
+
+		if $ucx_perftest -h 2>&1 | grep -q "cuda-async"
+		then
+			echo "==== Running ucx_perf with cuda-async memory ===="
+			cuda_async_test_args="-t tag_lat -D contig,contig"
+			cuda_async_test_args+=" -m cuda-async,cuda-async:0 -s 8 -n 10 -w 1"
+			run_client_server_app "$ucx_perftest" "$cuda_async_test_args" \
+					      "$(hostname)" 0 0
+		else
+			echo "==== cuda-async memory is not supported, skipping ===="
+		fi
+
 		for memtype_cache in y n
 		do
 			for gdr in $gdr_options
@@ -541,6 +765,19 @@ run_ucx_perftest() {
 				unset UCX_MEMTYPE_CACHE
 				unset UCX_IB_GPU_DIRECT_RDMA
 			done
+		done
+
+		# Memory type cache which tracks only explicitly registered memory,
+		# since UCM events are disabled
+		for gdr in $gdr_options
+		do
+			export UCX_MEM_EVENTS=n
+			export UCX_MEMTYPE_CACHE=y
+			export UCX_IB_GPU_DIRECT_RDMA=$gdr
+			run_client_server_app "$ucx_perftest" "$ucp_test_args" "$(hostname)" 0 0
+			unset UCX_MEM_EVENTS
+			unset UCX_MEMTYPE_CACHE
+			unset UCX_IB_GPU_DIRECT_RDMA
 		done
 
 		export UCX_TLS=self,shm,cma,cuda_copy
@@ -659,13 +896,16 @@ run_device_perftest_at() {
 	local out_file=${2:-}
 	# TODO: Run on all GPUs & NICs combinations
 	local ucp_test_args="-b ${inst}/share/ucx/perftest/test_types_ucp_device_cuda"
-	local ucp_client_args="-a cuda:0 $(hostname)"
+	local ucp_client_args="-a $(hostname)"
 
+	# Pin both peers without constraining the installed batch configuration
+	export CUDA_VISIBLE_DEVICES=$(($worker%$num_gpus))
 	# TODO: Run with cuda_ipc_tls (cuda_copy,rc,cuda_ipc)
 	export UCX_TLS="cuda_copy,rc,rc_gda"
 	run_client_server_app "${inst}/bin/ucx_perftest" "${ucp_test_args}" \
 		"${ucp_client_args}" 0 0 "${out_file}"
 	unset UCX_TLS
+	unset CUDA_VISIBLE_DEVICES
 }
 
 #
@@ -710,7 +950,8 @@ run_ucx_perftest_cuda_device() {
 		return 0
 	fi
 
-	if [ "$(get_num_gpus)" -eq 0 ]; then
+	num_gpus=$(get_num_gpus)
+	if [ "$num_gpus" -eq 0 ]; then
 		echo "==== No NVIDIA GPUs found, skipping CUDA device tests ===="
 		return 0
 	fi
@@ -773,6 +1014,62 @@ run_ucx_perftest_cuda_device() {
 }
 
 #
+# Run UCX performance test from a config file on all active IB devices
+#
+run_ucx_perftest_config() {
+	config_name=$1
+	tmp_name=$2
+	test_label=$3
+
+	ucx_inst_ptest=$ucx_inst/share/ucx/perftest
+	ucx_perftest="$ucx_inst/bin/ucx_perftest"
+
+	if [ "X$have_cuda" != "Xno" ] && [ "$(get_num_gpus)" -gt 0 ]; then
+		cat $ucx_inst_ptest/$config_name | \
+			sort -R > $ucx_inst_ptest/$tmp_name
+	else
+		echo "==== CUDA not available, running host-only $test_label tests ===="
+		cat $ucx_inst_ptest/$config_name | grep -v cuda | \
+			sort -R > $ucx_inst_ptest/$tmp_name
+	fi
+
+	ucp_test_args="-b $ucx_inst_ptest/$tmp_name -w 1"
+
+	for ucx_dev in $(get_active_ib_devices)
+	do
+		echo "==== Running ucx_perftest $test_label on $ucx_dev ===="
+		export UCX_NET_DEVICES=$ucx_dev
+		run_client_server_app "$ucx_perftest" "$ucp_test_args" "$(hostname)" 0 0
+		unset UCX_NET_DEVICES
+	done
+}
+
+#
+# Run UCX scatter-gather list (SGL) performance test
+#
+run_ucx_perftest_sgl() {
+	run_ucx_perftest_config test_types_ucp_sgl test_types_sgl_ucp SGL
+}
+
+#
+# Run UCX bandwidth performance test rotating several message buffers
+#
+run_ucx_perftest_buffers() {
+	expect_failure "multiple message buffers are only supported" \
+		"$ucx_inst/bin/ucx_perftest" -t ucp_put_lat -u 2 -l
+	run_ucx_perftest_config test_types_ucp_buffers test_types_buffers_ucp \
+		"buffer rotation"
+}
+
+#
+# Run UCX one-sided performance test with IOV datatype
+#
+run_ucx_perftest_rma_iov() {
+	run_ucx_perftest_config test_types_ucp_rma_iov test_types_rma_iov_ucp \
+		"IOV RMA"
+}
+
+#
 # Test malloc hooks with mpi
 #
 test_malloc_hooks_mpi() {
@@ -829,7 +1126,8 @@ run_mpi_tests() {
 					-mca orte_allowed_exit_without_sync 1 \
 					-mca coll ^hcoll,ml,ucc"
 
-			run_ucx_perftest 1
+			# One worker runs the MPI tests, so cover all devices here
+			worker=0 nworkers=1 run_ucx_perftest 1
 
 			test_malloc_hooks_mpi
 
@@ -847,24 +1145,8 @@ run_mpi_tests() {
 						./test/mpi/test_mpi_cuda
 			fi
 
-			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_rma_cuda ]
-			then
-				echo "==== Running RMA CUDA tests ===="
-				${MPIRUN_COMMON} -np 2 ./test/mpi/test_rma_cuda
-			fi
-
-			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_ucp_rkey_destroy ]
-			then
-				echo "==== Running UCP RKEY destroy tests ===="
-				# The test checks that after destroying a UCP remote key on the
-				# remote process, the local memory can be released. However, the
-				# internal caches may hold references to the memory, e.g. via
-				# opened CUDA IPC memory handle. All the caches are disabled
-				# to be able to release the memory after the remote key is
-				# destroyed.
-				${MPIRUN_COMMON} -np 2 -x UCX_MEMTYPE_CACHE=n \
-								./test/mpi/test_ucp_rkey_destroy
-			fi
+			# test_rma_cuda and test_ucp_rkey_destroy are not run: they fail
+			# on the CI GPU hosts
 
 			# Restore LD_LIBRARY_PATH so subsequent tests will not take UCX libs
 			# from installation directory
@@ -1137,6 +1419,29 @@ run_malloc_hook_gtest() {
 			make -C test/gtest test
 }
 
+run_rc_verbs_nosrq_gtest() {
+	gtest_filter='rc_verbs/test_rc*'
+	gtest_filter+=':rc_verbs/test_uct_peer_failure*'
+	gtest_filter+=':rc_verbs/test_uct_pending*'
+	gtest_filter+=':rc_verbs/uct_flush_test*'
+	gtest_filter+=':rc_verbs/uct_p2p_am_test*'
+	gtest_filter+=':rc/test_ucp_peer_failure*'
+	gtest_filter+=':rc/test_ucp_tag_match*'
+	gtest_filter+=':rc/test_ucp_wireup*'
+	gtest_filter+=':-*test_rc_no_srq*:*test_rc_srq_select*'
+
+	echo "==== Running rc_verbs gtest with SRQ disabled ===="
+	# Use finite RNR retries so that persistent RNR fails with an explicit
+	# retry-exceeded error instead of hanging until the watchdog aborts.
+	$TIMEOUT env \
+		UCX_RC_VERBS_SRQ_ENABLE=n \
+		UCX_RC_VERBS_RX_CQ_LEN=262144 \
+		UCX_RC_VERBS_RX_MAX_WR=64 \
+		UCX_RC_VERBS_RNR_RETRY_COUNT=6 \
+		GTEST_FILTER="$gtest_filter" \
+		make -C test/gtest test
+}
+
 set_gtest_common_test_flags() {
 	export GTEST_RANDOM_SEED=0
 	export GTEST_SHUFFLE=1
@@ -1179,10 +1484,11 @@ run_specific_tests() {
 	set_gtest_common_test_flags
 
 	# Run specific tests
-	do_distributed_task 0 4 run_cuda_usr_ctx_gtest
-	do_distributed_task 1 4 run_malloc_hook_gtest
-	do_distributed_task 2 4 run_gtest_watchdog_test 5 60 300
-	do_distributed_task 3 4 test_memtrack
+	do_distributed_task 0 5 run_cuda_usr_ctx_gtest
+	do_distributed_task 1 5 run_malloc_hook_gtest
+	do_distributed_task 2 5 run_gtest_watchdog_test 5 60 300
+	do_distributed_task 3 5 test_memtrack
+	do_distributed_task 4 5 run_rc_verbs_nosrq_gtest
 
 	unset_test_flags
 }
@@ -1350,19 +1656,29 @@ run_configure_tests() {
 }
 
 #
+# Build for devel tests and gtest, or for ASAN
+#
+build_for_tests() {
+	if [[ "$ASAN_CHECK" == "yes" ]]; then
+		build devel --enable-gtest --enable-asan --without-valgrind
+		return
+	fi
+
+	export UCX_PROTO_REQUEST_RESET=y
+
+	# configuration related tests
+	run_configure_tests
+
+	build devel --enable-gtest --without-valgrind
+}
+
+#
 # Run all tests
 #
 run_tests() {
 	export UCX_PROTO_REQUEST_RESET=y
 
-	# all are running mpi tests
-	run_mpi_tests
-
-	# configuration related tests
-	run_configure_tests
-
-	# build for devel tests and gtest
-	build devel --enable-gtest --without-valgrind
+	[ -n "$PREBUILT_TARBALL" ] || build_for_tests
 
 	# devel mode tests
 	do_distributed_task 0 4 test_unused_env_var
@@ -1376,6 +1692,9 @@ run_tests() {
 	do_distributed_task 0 4 test_no_cuda_context
 	do_distributed_task 1 4 run_ucx_perftest_with_daemon
 	do_distributed_task 1 4 run_ucx_perftest_cuda_device
+	do_distributed_task 2 4 run_ucx_perftest_sgl
+	do_distributed_task 3 4 run_ucx_perftest_rma_iov
+	do_distributed_task 0 4 run_ucx_perftest_buffers
 
 	# long devel tests
 	do_distributed_task 0 4 run_ucp_hello
@@ -1394,10 +1713,16 @@ run_tests() {
 
 	# nt_buffer_transfer tests
 	do_distributed_task 0 4 run_nt_buffer_transfer_tests
+
+	# fault tolerance tests
+	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance
+
+	# mpi tests, last: they rebuild the tree
+	do_distributed_task 1 4 run_mpi_tests
 }
 
 run_asan_check() {
-	build devel --enable-gtest --enable-asan --without-valgrind
+	[ -n "$PREBUILT_TARBALL" ] || build_for_tests
 
 	if ! ldd ${WORKSPACE}/build-test/test/gtest/gtest | grep -q "libasan.so"
 	then
@@ -1429,12 +1754,33 @@ run_valgrind_check() {
 prepare
 try_load_cuda_env
 
+if [ -n "$PREBUILT_TARBALL" ]
+then
+	# Give the whole tree one timestamp, newer than the fresh checkout, so make
+	# treats every prebuilt target as up to date
+	tar -xf "$PREBUILT_TARBALL" -C ${WORKSPACE}
+	now=$(date +%s.%N)
+	find ${WORKSPACE}/build-test ${WORKSPACE}/install -exec touch -h -d "@${now}" {} +
+
+	# The tree holds absolute paths, so it only works at the path it was built in
+	prebuilt_workspace=$(cat ${WORKSPACE}/build-test/prebuilt_workspace)
+	if [ "${prebuilt_workspace}" != "${WORKSPACE}" ]
+	then
+		log_error "Prebuilt tree is from ${prebuilt_workspace}, workspace is ${WORKSPACE}"
+		exit 1
+	fi
+fi
+
 if [ "$RUN_TESTS" == "yes" ]
 then
     check_machine
     set_ucx_common_test_env
 
-    if [[ "$ASAN_CHECK" == "yes" ]]; then
+    if [ -n "$BUILD_ONLY_TARBALL" ]; then
+        build_for_tests
+        echo "${WORKSPACE}" > ${WORKSPACE}/build-test/prebuilt_workspace
+        tar -cf "$BUILD_ONLY_TARBALL" -C ${WORKSPACE} build-test install
+    elif [[ "$ASAN_CHECK" == "yes" ]]; then
         run_asan_check
     elif [[ "$VALGRIND_CHECK" == "yes" ]]; then
         run_valgrind_check

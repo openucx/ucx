@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -16,6 +17,146 @@
 #include <uct/api/v2/uct_v2.h>
 
 
+void ucp_proto_rndv_mtype_fc_leave(ucp_request_t *req)
+{
+    ucs_assert(req->send.rndv.fc_state != UCP_REQUEST_RNDV_MTYPE_FC_NONE);
+    req->send.rndv.fc_state = UCP_REQUEST_RNDV_MTYPE_FC_NONE;
+}
+
+unsigned ucp_proto_rndv_mtype_fc_reschedule_cb(void *arg)
+{
+    ucp_request_t *req = arg;
+
+    ucs_assert(req->send.rndv.fc_state == UCP_REQUEST_RNDV_MTYPE_FC_RESCHED);
+    /* Keep the request in RESCHED state, so that if it is aborted before
+     * ucp_proto_rndv_mtype_request_init() retries the allocation, the wakeup
+     * is passed to the next waiter rather than dropped. */
+    ucp_request_send(req);
+    return 1;
+}
+
+int ucp_proto_rndv_mtype_fc_reschedule_filter(
+        const ucs_callbackq_elem_t *elem, void *arg)
+{
+    if (elem->cb != ucp_proto_rndv_mtype_fc_reschedule_cb) {
+        return 0;
+    }
+
+    ucs_error("ep %p still has mtype FC reschedule callback for req %p", arg,
+              elem->arg);
+    return 1;
+}
+
+static int
+ucp_proto_rndv_mtype_fc_resched_collect(const ucs_callbackq_elem_t *elem,
+                                        void *arg)
+{
+    ucs_queue_head_t *reqs = arg;
+    ucp_request_t *req;
+
+    if (elem->cb != ucp_proto_rndv_mtype_fc_reschedule_cb) {
+        return 0;
+    }
+
+    req = elem->arg;
+    ucs_assert(req->send.rndv.fc_state == UCP_REQUEST_RNDV_MTYPE_FC_RESCHED);
+    ucs_queue_push(reqs, &req->send.rndv.fc.queue_elem);
+    return 1;
+}
+
+/* Move all throttled requests of the endpoint into @a reqs. Queued requests
+ * are removed from the worker pending queues and leave the flow-control state.
+ * Woken-up requests have their reschedule callback removed, but stay in the
+ * flow-control state, so that aborting or resetting them passes their wakeup
+ * to the next waiter. Returns nonzero if any request was found. */
+static int
+ucp_proto_rndv_mtype_fc_ep_dequeue(ucp_ep_h ep, ucs_queue_head_t *reqs)
+{
+    ucp_worker_h worker = ep->worker;
+    ucs_queue_head_t *pending_q;
+    ucs_queue_iter_t iter;
+    ucp_request_t *req;
+    unsigned q_index;
+
+    for (q_index = 0; q_index < UCP_WORKER_RNDV_FC_OP_LAST; ++q_index) {
+        pending_q = &worker->rndv_mtype_fc.pending_q[q_index];
+        ucs_queue_for_each_safe(req, iter, pending_q,
+                                send.rndv.fc.queue_elem) {
+            if (req->send.ep != ep) {
+                continue;
+            }
+
+            ucs_queue_del_iter(pending_q, iter);
+            ucp_proto_rndv_mtype_fc_leave(req);
+            ucs_queue_push(reqs, &req->send.rndv.fc.queue_elem);
+        }
+    }
+
+    ucs_callbackq_remove_oneshot(&worker->uct->progress_q, ep,
+                                 ucp_proto_rndv_mtype_fc_resched_collect,
+                                 reqs);
+    return !ucs_queue_is_empty(reqs);
+}
+
+void ucp_proto_rndv_mtype_fc_ep_purge(ucp_ep_h ep, ucs_status_t status)
+{
+    ucs_queue_head_t reqs;
+    ucp_request_t *req;
+
+    /* Aborting a woken-up request may wake up another request of this ep,
+     * which is then aborted on a later iteration */
+    ucs_queue_head_init(&reqs);
+    while (ucp_proto_rndv_mtype_fc_ep_dequeue(ep, &reqs)) {
+        ucs_queue_for_each_extract(req, &reqs, send.rndv.fc.queue_elem, 1) {
+            ucp_proto_request_abort(req, status);
+        }
+    }
+}
+
+/* Reset the request, since the replay does not always restart it, and add it
+ * to the replay queue */
+static void
+ucp_proto_rndv_mtype_fc_extract_one(ucp_request_t *req,
+                                    ucs_queue_head_t *replay_queue)
+{
+    ucs_status_t status;
+
+    ucs_assert(!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED));
+    ucp_trace_req(req, "mtype_fc: extract for replay");
+
+    status = req->send.proto_config->proto->reset(req);
+    ucs_assertv_always(status == UCS_OK, "req %p, failed to reset: %s", req,
+                       ucs_status_string(status));
+    ucs_queue_push(replay_queue, (ucs_queue_elem_t*)&req->send.uct.priv);
+}
+
+void ucp_proto_rndv_mtype_fc_ep_extract(ucp_ep_h ep,
+                                        ucs_queue_head_t *replay_queue)
+{
+    ucs_queue_head_t reqs;
+    ucp_request_t *req;
+
+    /* Resetting a woken-up request may wake up another request of this ep,
+     * which is then extracted on a later iteration */
+    ucs_queue_head_init(&reqs);
+    while (ucp_proto_rndv_mtype_fc_ep_dequeue(ep, &reqs)) {
+        ucs_queue_for_each_extract(req, &reqs, send.rndv.fc.queue_elem, 1) {
+            ucp_proto_rndv_mtype_fc_extract_one(req, replay_queue);
+        }
+    }
+}
+
+static int
+ucp_proto_rndv_ctrl_skip_inter_node_md(
+        const ucp_proto_common_init_params_t *params,
+        const uct_md_attr_v2_t *md_attr)
+{
+    return (md_attr->flags & UCT_MD_FLAG_IPC_MEMTYPE_COPY) &&
+           ucp_ep_config_is_inter_node(params->super.ep_config_key) &&
+           !(params->reg_mem_info.flags &
+             UCS_MEM_FLAG_MEMTYPE_COPY_INTER_NODE);
+}
+
 static void
 ucp_proto_rndv_ctrl_get_md_map(const ucp_proto_rndv_ctrl_init_params_t *params,
                                ucp_md_map_t *md_map,
@@ -24,8 +165,8 @@ ucp_proto_rndv_ctrl_get_md_map(const ucp_proto_rndv_ctrl_init_params_t *params,
 {
     ucp_context_h context                    = params->super.super.worker->context;
     const ucp_ep_config_key_t *ep_config_key = params->super.super.ep_config_key;
-    ucp_rsc_index_t mem_sys_dev              = params->super.reg_mem_info.sys_dev;
-    ucp_rsc_index_t ep_sys_dev;
+    ucs_sys_device_t mem_sys_dev             = params->super.reg_mem_info.sys_dev;
+    ucs_sys_device_t ep_sys_dev;
     const uct_iface_attr_t *iface_attr;
     const uct_md_attr_v2_t *md_attr;
     const uct_component_attr_t *cmpt_attr;
@@ -84,6 +225,15 @@ ucp_proto_rndv_ctrl_get_md_map(const ucp_proto_rndv_ctrl_init_params_t *params,
                           "mem_flags 0x%x",
                           lane, context->tl_mds[md_index].rsc.md_name,
                           md_attr->required_mem_flags,
+                          params->super.reg_mem_info.flags);
+            continue;
+        }
+
+        /* Inter-node memory-type copy requires an exportable memory handle. */
+        if (ucp_proto_rndv_ctrl_skip_inter_node_md(&params->super, md_attr)) {
+            ucs_trace_req("lane[%d]: md %s cannot copy memory inter-node, "
+                          "mem_flags 0x%x",
+                          lane, context->tl_mds[md_index].rsc.md_name,
                           params->super.reg_mem_info.flags);
             continue;
         }
@@ -168,8 +318,16 @@ ucp_proto_rndv_rkey_mem_flags_estimate(const ucp_proto_init_params_t *params)
         }
 
         /*
-         * Derive UCS_MEM_FLAG_REGISTRABLE from matching local MDs which
-         * require it and whose remote MDs are present in the rkey.
+         * Derive the memory flags required by matching local MDs whose remote
+         * MDs are present in the rkey.
+         *
+         * UCS_MEM_FLAG_MEMTYPE_COPY_INTER_NODE is intentionally not inferred
+         * here: it is not an MD required_mem_flags bit,
+         * and is checked only when packing keys in
+         * ucp_proto_rndv_ctrl_get_md_map(). Runtime packing uses the real
+         * local buffer flags; omitting it from this estimate can only make
+         * nested ctrl modeling (e.g. peer rndv/rtr) slightly pessimistic
+         * for fabric-exportable remotes, not incorrect.
          */
         md_index   = context->tl_rscs[lane_cfg->rsc_index].md_index;
         mem_flags |= context->tl_mds[md_index].attr.required_mem_flags;
@@ -192,6 +350,9 @@ static ucs_status_t ucp_proto_rndv_ctrl_select_remote_proto(
     const ucp_ep_config_t *ep_config    = &ucs_array_elem(&worker->ep_config,
                                                           ep_cfg_index);
     ucs_sys_dev_distance_t lanes_distance[UCP_MAX_LANES];
+    ucp_md_map_t remote_md_map, unreachable_md_map;
+    const ucp_rkey_config_key_t *peer_key;
+    ucp_proto_init_params_t remote_init_params;
     ucp_rkey_config_key_t rkey_config_key;
     ucp_worker_cfg_index_t rkey_cfg_index;
     ucp_rkey_config_t *rkey_config;
@@ -200,16 +361,39 @@ static ucs_status_t ucp_proto_rndv_ctrl_select_remote_proto(
 
     /* Construct remote key for remote protocol lookup according to the local
      * buffer properties (since remote side is expected to access the local
-     * buffer)
+     * buffer). If we failed to unpack MDs from the peer's remote key because
+     * the peer device is not reachable, the peer is expected to fail unpacking
+     * them from our remote key as well, so mark them as unreachable. If only
+     * the peer's buffer was not accessible (e.g. it has no IPC handle), local
+     * buffers which keep their full MD map (UCP_PROTO_COMMON_KEEP_MD_MAP, e.g.
+     * the rndv fragments) may still be accessible by the peer.
      */
-    rkey_config_key.md_map       = ucp_proto_rndv_md_map_to_remote(params,
-                                                                   md_map);
-    rkey_config_key.ep_cfg_index = ep_cfg_index;
-    rkey_config_key.sys_dev      = params->super.reg_mem_info.sys_dev;
-    rkey_config_key.mem_type     = params->super.reg_mem_info.type;
-    rkey_config_key.flags        = 0;
+    remote_md_map = ucp_proto_rndv_md_map_to_remote(params, md_map);
+    peer_key      = params->super.super.rkey_config_key;
+    if ((peer_key != NULL) &&
+        (peer_key->flags & UCP_RKEY_CONFIG_FLAG_PEER_UNREACHABLE)) {
+        unreachable_md_map = remote_md_map & peer_key->unreachable_md_map;
+    } else {
+        unreachable_md_map = 0;
+    }
 
-    rkey_config_key.unreachable_md_map = 0;
+    rkey_config_key.md_map             = remote_md_map & ~unreachable_md_map;
+    rkey_config_key.ep_cfg_index       = ep_cfg_index;
+    rkey_config_key.sys_dev            = params->super.reg_mem_info.sys_dev;
+    rkey_config_key.mem_type           = params->super.reg_mem_info.type;
+    rkey_config_key.flags              = (unreachable_md_map != 0) ?
+                                         UCP_RKEY_CONFIG_FLAG_PEER_UNREACHABLE :
+                                         0;
+    rkey_config_key.unreachable_md_map = unreachable_md_map;
+
+    remote_init_params                 = params->super.super;
+    remote_init_params.select_param    = remote_select_param;
+    remote_init_params.rkey_config_key = &rkey_config_key;
+    if (ucp_proto_rndv_shm_pipeline_force(&remote_init_params) ||
+        ucp_proto_rndv_shm_pipeline_force_rkey_ptr_mtype(
+                &remote_init_params)) {
+        rkey_config_key.flags |= UCP_RKEY_CONFIG_FLAG_PROTO_ESTIMATION;
+    }
 
     for (lane = 0; lane < ep_config->key.num_lanes; ++lane) {
         ucp_proto_common_get_lane_distance(&params->super.super, lane,
@@ -226,7 +410,7 @@ static ucs_status_t ucp_proto_rndv_ctrl_select_remote_proto(
     ucs_trace("rndv select remote protocols rkey_config->md_map=0x%" PRIx64,
               rkey_config_key.md_map);
 
-    rkey_config   = &ucs_array_elem(&worker->rkey_config, rkey_cfg_index);
+    rkey_config   = ucp_worker_rkey_config(worker, rkey_cfg_index);
     *remote_proto = ucp_proto_select_lookup_slow(worker,
                                                  &rkey_config->proto_select, 1,
                                                  ep_cfg_index, rkey_cfg_index,
@@ -314,31 +498,43 @@ static ucp_proto_select_param_t ucp_proto_rndv_remote_select_param_init(
 {
     const ucp_proto_init_params_t *init_params   = &params->super.super;
     const ucp_proto_select_param_t *select_param = init_params->select_param;
+    const ucp_rkey_config_key_t *rkey_config_key = init_params->rkey_config_key;
+    ucp_context_h context                        = init_params->worker->context;
+    ucp_memory_info_t mem_info                   =
+            ucp_proto_common_select_param_mem_info(select_param);
+    ucp_dt_class_t dt_class                      = select_param->dt_class;
+    uint8_t sg_count                             = select_param->sg_count;
     ucp_proto_select_param_t remote_select_param;
-    ucp_memory_info_t mem_info;
     uint32_t op_attr_mask;
+
+    if (rkey_config_key != NULL) {
+        /* A remote key always describes a contiguous buffer */
+        dt_class = UCP_DATATYPE_CONTIG;
+        sg_count = 1;
+
+        /* Keep the local memory info if the local context cannot model the
+         * remote memory type, e.g. GPU memory of another vendor */
+        if (UCS_BIT_GET(context->supported_mem_type_mask,
+                        rkey_config_key->mem_type)) {
+            mem_info.type  = rkey_config_key->mem_type;
+            mem_info.flags = ucp_proto_rndv_rkey_mem_flags_estimate(init_params);
+            /* The local system device is a namespace-safe proxy only when the
+             * memory types match */
+            if (mem_info.type != select_param->mem_type) {
+                mem_info.sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN;
+            }
+        }
+    }
 
     op_attr_mask = ucp_proto_select_op_attr_unpack(select_param->op_attr) &
                    UCP_OP_ATTR_FLAG_MULTI_SEND;
-    /* Construct select parameter for the remote protocol */
-    if (init_params->rkey_config_key == NULL) {
-        /* Remote buffer is unknown, assume same params as local */
-        mem_info.type    = select_param->mem_type;
-        mem_info.sys_dev = select_param->sys_dev;
-        mem_info.flags   = select_param->op.mem_flags;
-        ucp_proto_select_param_init(&remote_select_param, params->remote_op_id,
-                                    op_attr_mask, 0, select_param->dt_class,
-                                    &mem_info, select_param->sg_count);
-    } else {
-        /* If we know the remote buffer parameters, these are actually the local
-         * parameters for the remote protocol
-         */
-        mem_info.sys_dev = init_params->rkey_config_key->sys_dev;
-        mem_info.type    = init_params->rkey_config_key->mem_type;
-        mem_info.flags   = ucp_proto_rndv_rkey_mem_flags_estimate(init_params);
-        ucp_proto_select_param_init(&remote_select_param, params->remote_op_id,
-                                    op_attr_mask, 0, UCP_DATATYPE_CONTIG,
-                                    &mem_info, 1);
+    ucp_proto_select_param_init(&remote_select_param, params->remote_op_id,
+                                op_attr_mask, params->remote_op_flags, dt_class,
+                                &mem_info, sg_count);
+
+    if (ucp_proto_rndv_shm_pipeline_force(init_params) &&
+        ucp_proto_rndv_init_params_is_ppln_frag(init_params)) {
+        remote_select_param.op_id_flags |= UCP_PROTO_SELECT_OP_FLAG_PPLN_FRAG;
     }
 
     return remote_select_param;
@@ -363,6 +559,7 @@ ucp_proto_rndv_ctrl_init_priv(const ucp_proto_rndv_ctrl_init_params_t *params,
     }
 
     rpriv->lane             = lane;
+    rpriv->remote_op_flags  = params->remote_op_flags;
     rpriv->packed_rkey_size = ucp_rkey_packed_size(
             init_params->worker->context, rpriv->md_map,
             params->super.reg_mem_info.sys_dev, rpriv->sys_dev_map, 0);
@@ -391,12 +588,14 @@ static void ucp_proto_rndv_ctrl_variant_probe(
         const ucp_proto_select_param_t *remote_select_param,
         ucp_proto_init_elem_t *remote_proto, const void *remote_priv)
 {
-    const char *variant_name = ucp_proto_id_field(remote_proto->proto_id, name);
-    size_t num_elems         = 0;
+    const ucp_context_h context = params->super.super.worker->context;
+    const char *variant_name    = ucp_proto_id_field(remote_proto->proto_id, name);
+    size_t num_elems            = 0;
     const ucp_proto_perf_t *perf_elems[3];
     ucp_proto_perf_t *ctrl_perf, *remote_perf;
     UCS_STRING_BUFFER_ONSTACK(perf_name_buf, 256);
     size_t cfg_thresh, cfg_priority;
+    int force_shm_pipeline;
     ucs_linear_func_t overhead;
     ucp_proto_perf_t *perf;
     ucs_status_t status;
@@ -454,15 +653,21 @@ static void ucp_proto_rndv_ctrl_variant_probe(
                                       &rpriv->remote_proto_config);
 
     /* Set priority and threshold for this variant */
-    cfg_thresh   = params->super.cfg_thresh;
-    cfg_priority = params->super.cfg_priority;
-    if (remote_proto->cfg_thresh != UCS_MEMUNITS_AUTO) {
-        /* If RNDV_SCHEME is set, all protocols except forced one report INF */
+    force_shm_pipeline = ucp_proto_rndv_shm_pipeline_force(&params->super.super);
+    if ((context->config.ext.rndv_mode != UCP_RNDV_MODE_AUTO) &&
+        !(params->flags & UCP_PROTO_RNDV_CTRL_FLAG_FORCE_SHM_PIPELINE_CHILD) &&
+        (remote_proto->cfg_thresh != UCS_MEMUNITS_AUTO)) {
+        /* If RNDV_SCHEME is set, all protocols except forced one report INF. */
         ucs_assertv(remote_proto->cfg_thresh == UCS_MEMUNITS_INF,
                     "variant_name=%s remote_proto->cfg_thresh=%zu",
                     variant_name, remote_proto->cfg_thresh);
-        cfg_thresh = remote_proto->cfg_thresh;
     }
+
+    cfg_priority = ucp_proto_rndv_ctrl_variant_cfg_priority(
+            params, remote_proto->cfg_thresh, remote_proto->cfg_priority,
+            force_shm_pipeline);
+    cfg_thresh = ucp_proto_rndv_ctrl_variant_cfg_thresh(
+            params, remote_proto->cfg_thresh, force_shm_pipeline);
 
     if (fabs(params->perf_bias) > UCP_PROTO_PERF_EPSILON) {
         ucp_proto_perf_apply_func(perf,
@@ -577,7 +782,8 @@ ucp_proto_rndv_find_ctrl_lane(const ucp_proto_init_params_t *params)
     return lane;
 }
 
-void ucp_proto_rndv_rts_probe(const ucp_proto_init_params_t *init_params)
+void ucp_proto_rndv_rts_probe(const ucp_proto_init_params_t *init_params,
+                              uint8_t remote_op_flags)
 {
     ucp_context_h context                    = init_params->worker->context;
     ucp_proto_rndv_ctrl_init_params_t params = {
@@ -600,6 +806,8 @@ void ucp_proto_rndv_rts_probe(const ucp_proto_init_params_t *init_params)
         .super.reg_mem_info  = ucp_proto_common_select_param_mem_info(
                                                      init_params->select_param),
         .remote_op_id        = UCP_OP_ID_RNDV_RECV,
+        .remote_op_flags     = remote_op_flags,
+        .flags               = 0,
         .lane                = ucp_proto_rndv_find_ctrl_lane(init_params),
         .perf_bias           = context->config.ext.rndv_perf_diff / 100.0,
         .ctrl_msg_name       = UCP_PROTO_RNDV_RTS_NAME,
@@ -607,6 +815,7 @@ void ucp_proto_rndv_rts_probe(const ucp_proto_init_params_t *init_params)
     };
     ucp_proto_rndv_ctrl_priv_t rpriv;
 
+    params.flags = ucp_proto_rndv_ctrl_init_flags(&params);
     ucp_proto_rndv_ctrl_probe(&params, &rpriv, sizeof(rpriv));
 }
 
@@ -630,16 +839,18 @@ void ucp_proto_rndv_rts_query(const ucp_proto_query_params_t *params,
 
 void ucp_proto_rndv_rts_abort(ucp_request_t *req, ucs_status_t status)
 {
+    int invalidating;
+
     ucp_am_release_user_header(req);
     ucp_request_rndv_flush_complete(req);
 
-    if (ucp_request_memh_invalidate(req, status)) {
-        ucp_proto_rndv_rts_reset(req);
-        return;
+    /* Fragments of this request may have already completed (e.g. aborted
+     * during EP purge), so ucp_proto_rndv_rts_reset() cannot be used here */
+    invalidating = ucp_request_memh_invalidate(req, status);
+    ucp_proto_request_zcopy_id_reset(req);
+    if (!invalidating) {
+        ucp_request_complete_send(req, status);
     }
-
-    ucp_proto_rndv_rts_reset(req);
-    ucp_request_complete_send(req, status);
 }
 
 ucs_status_t ucp_proto_rndv_rts_reset(ucp_request_t *req)
@@ -649,6 +860,50 @@ ucs_status_t ucp_proto_rndv_rts_reset(ucp_request_t *req)
     }
 
     return ucp_proto_request_zcopy_id_reset(req);
+}
+
+unsigned ucp_proto_rndv_frag_max_elems(ucp_context_h context,
+                                       ucs_memory_type_t frag_mem_type)
+{
+    const size_t max_mem = context->config.ext.rndv_frag_worker_max_mem;
+    size_t frag_size;
+    size_t max_frags;
+
+    if ((max_mem == UCS_MEMUNITS_INF) || (max_mem == UCS_MEMUNITS_AUTO)) {
+        return UINT_MAX;
+    }
+
+    frag_size = context->config.ext.rndv_frag_size[frag_mem_type];
+    ucs_assert_always(frag_size > 0);
+
+    /* One fragment is kept for PUT/GET and at least one is shared */
+    max_frags = max_mem / frag_size;
+    if (max_frags < 2) {
+        ucs_warn("RNDV_FRAG_WORKER_MAX_MEM %zu is smaller than two %s "
+                 "fragments (%zu each), using two fragments",
+                 max_mem, ucs_memory_type_names[frag_mem_type], frag_size);
+        return 2;
+    }
+
+    return ucs_min(max_frags, UINT_MAX);
+}
+
+unsigned ucp_proto_rndv_frag_shared_elems(ucp_context_h context,
+                                          unsigned max_elems)
+{
+    const double ratio = context->config.ext.rndv_frag_rtr_ratio;
+    unsigned shared;
+
+    if (max_elems == UINT_MAX) {
+        return max_elems;
+    }
+
+    /* Keep at least one fragment for PUT/GET and share at least one, see
+     * ucp_proto_rndv_frag_max_elems() */
+    ucs_assert(ratio < 1.0);
+    ucs_assert(max_elems >= 2);
+    shared = ucs_min((unsigned)(max_elems * ratio), max_elems - 1);
+    return ucs_max(shared, 1);
 }
 
 ucs_status_t
@@ -767,11 +1022,12 @@ void ucp_proto_rndv_bulk_query(const ucp_proto_query_params_t *params,
 }
 
 UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_reply,
-                 (worker, req, op_id, op_attr_mask, length, rkey_buffer,
-                  rkey_length, sg_count),
+                 (worker, req, op_id, op_attr_mask, op_flags, length,
+                  rkey_buffer, rkey_length, sg_count),
                  ucp_worker_h worker, ucp_request_t *req,
-                 ucp_operation_id_t op_id, uint32_t op_attr_mask, size_t length,
-                 const void *rkey_buffer, size_t rkey_length, uint8_t sg_count)
+                 ucp_operation_id_t op_id, uint32_t op_attr_mask,
+                 uint8_t op_flags, size_t length, const void *rkey_buffer,
+                 size_t rkey_length, uint8_t sg_count)
 {
     ucp_ep_h ep                = req->send.ep;
     ucp_ep_config_t *ep_config = ucp_ep_config(ep);
@@ -799,7 +1055,7 @@ UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_reply,
          */
         status = ucp_ep_rkey_unpack_internal(
                 ep, rkey_buffer, rkey_length, ep_config->key.reachable_md_map,
-                ep_config->rndv.proto_rndv_rkey_skip_mds, sys_dev, &rkey);
+                ep_config->rndv.proto_rndv_rkey_skip_mds, sys_dev, 0, &rkey);
         if (status != UCS_OK) {
             goto err;
         }
@@ -813,7 +1069,7 @@ UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_reply,
         rkey           = NULL;
     }
 
-    ucp_proto_select_param_init(&sel_param, op_id, op_attr_mask, 0,
+    ucp_proto_select_param_init(&sel_param, op_id, op_attr_mask, op_flags,
                                 req->send.state.dt_iter.dt_class,
                                 &req->send.state.dt_iter.mem_info, sg_count);
 
@@ -827,6 +1083,7 @@ UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_reply,
     /* Caching rkey_buffer pointer for later unpacking of shm keys in
      * rkey_ptr mtype ppln protocol. */
     req->send.rndv.rkey_buffer = rkey_buffer;
+    ucp_proto_rndv_req_fc_init(req);
 
     ucp_trace_req(req,
                   "%s rva 0x%" PRIx64 " length %zd rreq_id 0x%" PRIx64
@@ -865,6 +1122,7 @@ UCS_PROFILE_FUNC_VOID(ucp_proto_rndv_receive_start,
     ucp_operation_id_t op_id;
     ucs_status_t status;
     ucp_request_t *req;
+    uint8_t op_flags;
     uint8_t sg_count;
     ucp_ep_h ep;
 
@@ -905,9 +1163,11 @@ UCS_PROFILE_FUNC_VOID(ucp_proto_rndv_receive_start,
                                     &sg_count);
     }
 
-    status = ucp_proto_rndv_send_reply(worker, req, op_id,
-                                       recv_req->recv.op_attr, rts->size,
-                                       rkey_buffer, rkey_length, sg_count);
+    op_flags = ucp_proto_rndv_shm_pipeline_force_enabled(worker->context) ?
+               ucp_proto_rndv_rts_tag_op_flags(rts->opcode) : 0;
+    status   = ucp_proto_rndv_send_reply(
+            worker, req, op_id, recv_req->recv.op_attr, op_flags, rts->size,
+            rkey_buffer, rkey_length, sg_count);
     if (status != UCS_OK) {
         ucp_datatype_iter_cleanup(&req->send.state.dt_iter, 1, UCP_DT_MASK_ALL);
         ucs_mpool_put(req);
@@ -924,11 +1184,11 @@ UCS_PROFILE_FUNC_VOID(ucp_proto_rndv_receive_start,
 }
 
 UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_start,
-                 (worker, req, op_attr_mask, rtr, rkey_buffer, rkey_length,
-                  sg_count),
+                 (worker, req, op_attr_mask, op_flags, rtr, rkey_buffer,
+                  rkey_length, sg_count),
                  ucp_worker_h worker, ucp_request_t *req, uint32_t op_attr_mask,
-                 const ucp_rndv_rtr_hdr_t *rtr, const void *rkey_buffer,
-                 size_t rkey_length, uint8_t sg_count)
+                 uint8_t op_flags, const ucp_rndv_rtr_hdr_t *rtr,
+                 const void *rkey_buffer, size_t rkey_length, uint8_t sg_count)
 {
     ucs_status_t status;
 
@@ -938,9 +1198,9 @@ UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_start,
     req->send.rndv.offset         = rtr->offset;
 
     ucs_assert(rtr->size == req->send.state.dt_iter.length);
-    status = ucp_proto_rndv_send_reply(worker, req, UCP_OP_ID_RNDV_SEND,
-                                       op_attr_mask, rtr->size, rkey_buffer,
-                                       rkey_length, sg_count);
+    status = ucp_proto_rndv_send_reply(
+            worker, req, UCP_OP_ID_RNDV_SEND, op_attr_mask, op_flags, rtr->size,
+            rkey_buffer, rkey_length, sg_count);
     if (status != UCS_OK) {
         return status;
     }
@@ -998,15 +1258,11 @@ ucp_proto_rndv_rtr_req_sreq_init(ucp_ep_h ep, ucp_request_t *req,
                                  const ucp_rndv_rtr_req_hdr_t *rtr_req)
 {
     const ucp_rndv_rtr_hdr_t *rtr = &rtr_req->super;
-    ucp_memory_info_t mem_info    = {
-        .type    = rtr_req->mem_type,
-        .sys_dev = rtr_req->sys_dev
-    };
-    ucp_memory_info_t local_mem_info;
+    ucp_memory_info_t mem_info;
 
-    ucp_memory_detect(ep->worker->context, (void*)(uintptr_t)rtr_req->address,
-                      rtr->size, &local_mem_info);
-    mem_info.flags = local_mem_info.flags;
+    ucp_proto_rndv_memory_detect(ep->worker->context, rtr_req->address,
+                                 rtr->size, rtr_req->mem_type, rtr_req->sys_dev,
+                                 &mem_info);
 
     ucp_proto_request_send_init(req, ep,
                                 UCP_REQUEST_FLAG_RNDV_SEND_INTERNAL);
@@ -1014,7 +1270,7 @@ ucp_proto_rndv_rtr_req_sreq_init(ucp_ep_h ep, ucp_request_t *req,
                              ucp_proto_rndv_rtr_req_send_complete);
     req->send.buffer              = (void*)(uintptr_t)rtr_req->address;
     req->send.length              = rtr->size;
-    req->send.mem_type            = rtr_req->mem_type;
+    req->send.mem_type            = mem_info.type;
     req->send.rndv.remote_req_id  = rtr->rreq_id;
     req->send.rndv.rkey           = NULL;
     req->send.rndv.remote_address = rtr_req->address;
@@ -1049,7 +1305,7 @@ ucp_proto_rndv_handle_rtr_req(ucp_worker_h worker, void *data, size_t length)
 
     rkey_buffer = rtr_req + 1;
     ucp_proto_rndv_rtr_req_sreq_init(ep, req, rtr_req);
-    status = ucp_proto_rndv_send_start(worker, req, 0, &rtr_req->super,
+    status = ucp_proto_rndv_send_start(worker, req, 0, 0, &rtr_req->super,
                                        rkey_buffer,
                                        length - sizeof(*rtr_req), 1);
     if (status != UCS_OK) {
@@ -1071,6 +1327,8 @@ ucp_proto_rndv_handle_rtr(void *arg, void *data, size_t length, unsigned flags)
     const ucp_proto_select_param_t *select_param;
     ucp_request_t *req, *freq;
     uint32_t op_attr_mask;
+    uint8_t op_flags;
+    int is_offloaded;
     ucs_status_t status;
     uint8_t sg_count;
 
@@ -1088,7 +1346,8 @@ ucp_proto_rndv_handle_rtr(void *arg, void *data, size_t length, unsigned flags)
     ucp_trace_req(req, "recv RTR offset %zu length %zu/%zu req %p", rtr->offset,
                   rtr->size, req->send.state.dt_iter.length, req);
 
-    if (req->flags & UCP_REQUEST_FLAG_OFFLOADED) {
+    is_offloaded = req->flags & UCP_REQUEST_FLAG_OFFLOADED;
+    if (is_offloaded) {
         ucp_tag_offload_cancel_rndv(req);
         ucs_assert(!ucp_ep_use_indirect_id(req->send.ep));
     }
@@ -1098,6 +1357,14 @@ ucp_proto_rndv_handle_rtr(void *arg, void *data, size_t length, unsigned flags)
 
     select_param = &req->send.proto_config->select_param;
     op_attr_mask = ucp_proto_select_op_attr_unpack(select_param->op_attr);
+    if (is_offloaded) {
+        op_flags = ucp_proto_rndv_shm_pipeline_force_enabled(worker->context) ?
+                   UCP_PROTO_SELECT_OP_FLAG_TAG_RNDV : 0;
+    } else {
+        const ucp_proto_rndv_ctrl_priv_t *rpriv = req->send.proto_config->priv;
+
+        op_flags = rpriv->remote_op_flags;
+    }
 
     if (rtr->size == req->send.state.dt_iter.length) {
         /* RTR covers the whole send request - use the send request directly */
@@ -1108,9 +1375,9 @@ ucp_proto_rndv_handle_rtr(void *arg, void *data, size_t length, unsigned flags)
         req->flags &= ~UCP_REQUEST_FLAG_PROTO_INITIALIZED;
 
         sg_count = select_param->sg_count;
-        status   = ucp_proto_rndv_send_start(worker, req, op_attr_mask, rtr,
-                                             rtr + 1, length - sizeof(*rtr),
-                                             sg_count);
+        status   = ucp_proto_rndv_send_start(worker, req, op_attr_mask,
+                                             op_flags, rtr, rtr + 1,
+                                             length - sizeof(*rtr), sg_count);
         if (status != UCS_OK) {
             goto err_request_fail;
         }
@@ -1140,7 +1407,7 @@ ucp_proto_rndv_handle_rtr(void *arg, void *data, size_t length, unsigned flags)
         status = ucp_proto_rndv_send_start(worker, freq,
                                            op_attr_mask |
                                            UCP_OP_ATTR_FLAG_MULTI_SEND,
-                                           rtr, rtr + 1,
+                                           op_flags, rtr, rtr + 1,
                                            length - sizeof(*rtr), 1);
         if (status != UCS_OK) {
             goto err_put_freq;

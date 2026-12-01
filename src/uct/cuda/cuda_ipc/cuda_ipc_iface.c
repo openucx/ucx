@@ -25,18 +25,6 @@
 
 #include <pthread.h>
 
-typedef enum {
-    UCT_CUDA_IPC_DEVICE_ADDR_FLAG_MNNVL  = UCS_BIT(0),
-    UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FABRIC = UCS_BIT(1)
-} uct_cuda_ipc_device_addr_flags_t;
-
-
-typedef struct {
-    uint64_t     system_uuid;
-    uint8_t      flags; /* uct_cuda_ipc_device_addr_flags_t */
-} UCS_S_PACKED uct_cuda_ipc_device_addr_t;
-
-
 static ucs_config_field_t uct_cuda_ipc_iface_config_table[] = {
 
     {"", "", NULL,
@@ -72,6 +60,11 @@ static ucs_config_field_t uct_cuda_ipc_iface_config_table[] = {
      "Estimated CPU overhead for transferring GPU memory",
      ucs_offsetof(uct_cuda_ipc_iface_config_t, params.overhead), UCS_CONFIG_TYPE_TIME},
 
+    {"ENABLE_SAME_PROCESS", "n",
+     "Enable same process same device communication for cuda_ipc",
+     ucs_offsetof(uct_cuda_ipc_iface_config_t, params.enable_same_process),
+     UCS_CONFIG_TYPE_BOOL},
+
     {NULL}
 };
 
@@ -82,24 +75,27 @@ static void UCS_CLASS_DELETE_FUNC_NAME(uct_cuda_ipc_iface_t)(uct_iface_t*);
 ucs_status_t uct_cuda_ipc_iface_get_device_address(uct_iface_t *tl_iface,
                                                    uct_device_addr_t *addr)
 {
-    uct_cuda_ipc_device_addr_t *dev_addr = (uct_cuda_ipc_device_addr_t*)addr;
-    uct_cuda_ipc_iface_t *iface          = ucs_derived_of(tl_iface,
+    uct_cuda_ipc_mnnvl_device_addr_t *mnnvl_addr =
+            (uct_cuda_ipc_mnnvl_device_addr_t*)addr;
+    uct_cuda_ipc_device_addr_t *dev_addr = &mnnvl_addr->super;
+    const uct_cuda_ipc_iface_t *iface    = ucs_derived_of(tl_iface,
                                                           uct_cuda_ipc_iface_t);
-    uct_cuda_ipc_md_t *md                = ucs_derived_of(iface->super.super.md,
-                                                           uct_cuda_ipc_md_t);
+    const uct_cuda_ipc_md_t *md          = ucs_derived_of(iface->super.super.md,
+                                                          uct_cuda_ipc_md_t);
 
-    if (md->enable_mnnvl || md->fabric_supported) {
+    if (md->enable_mnnvl || uct_cuda_ipc_md_fabric_supported(md)) {
         dev_addr->flags = 0;
         if (md->enable_mnnvl) {
-            dev_addr->flags |= UCT_CUDA_IPC_DEVICE_ADDR_FLAG_MNNVL;
+            dev_addr->flags          |= UCT_CUDA_IPC_DEVICE_ADDR_FLAG_MNNVL;
+            mnnvl_addr->nvlink_domain = md->nvlink_domain;
         }
 
-        if (md->fabric_supported) {
+        if (uct_cuda_ipc_md_fabric_supported(md)) {
             dev_addr->flags |= UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FABRIC;
         }
     }
 
-    dev_addr->system_uuid = ucs_get_system_id();
+    dev_addr->system_uuid = md->system_uuid;
 
     return UCS_OK;
 }
@@ -107,7 +103,12 @@ ucs_status_t uct_cuda_ipc_iface_get_device_address(uct_iface_t *tl_iface,
 static ucs_status_t uct_cuda_ipc_iface_get_address(uct_iface_h tl_iface,
                                                    uct_iface_addr_t *iface_addr)
 {
-    uct_cuda_ipc_iface_address_pack(iface_addr);
+    const uct_cuda_ipc_iface_t *iface = ucs_derived_of(tl_iface,
+                                                       uct_cuda_ipc_iface_t);
+    const uct_cuda_ipc_md_t *md       = ucs_derived_of(iface->super.super.md,
+                                                       uct_cuda_ipc_md_t);
+
+    uct_cuda_ipc_iface_address_pack(iface_addr, md->imex_channel);
     return UCS_OK;
 }
 
@@ -136,6 +137,49 @@ uct_cuda_ipc_iface_mnnvl_supported(uct_cuda_ipc_md_t *md,
             UCT_CUDA_IPC_DEVICE_ADDR_FLAG_MNNVL);
 }
 
+/* Return the address if the peer sent at least min_len bytes of it, or NULL
+ * otherwise */
+static const void *
+uct_cuda_ipc_iface_addr_ext(const void *addr, size_t addr_len, size_t min_len)
+{
+    return (addr_len >= min_len) ? addr : NULL;
+}
+
+/* Whether fabric IPC handles exported by the peer can be imported: both peers
+ * must support them, and use the same IMEX channel. Older peers do not send the
+ * channel, so it is compared only if the peer sent it. */
+static int uct_cuda_ipc_iface_fabric_reachable(
+        const uct_cuda_ipc_md_t *md,
+        const uct_iface_is_reachable_params_t *params,
+        const uct_cuda_ipc_device_addr_t *dev_addr, size_t dev_addr_len,
+        size_t iface_addr_len, const char *reason)
+{
+    const int local_fabric_supported  = uct_cuda_ipc_md_fabric_supported(md);
+    const int remote_fabric_supported =
+            !!(uct_cuda_ipc_iface_dev_addr_flags(dev_addr, dev_addr_len) &
+               UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FABRIC);
+    const uct_cuda_ipc_iface_imex_address_t *imex_addr;
+
+    if (!local_fabric_supported || !remote_fabric_supported) {
+        uct_iface_fill_info_str_buf(
+                params, "%s and FABRIC support local=%d remote=%d", reason,
+                local_fabric_supported, remote_fabric_supported);
+        return 0;
+    }
+
+    imex_addr = uct_cuda_ipc_iface_addr_ext(params->iface_addr,
+                                            iface_addr_len,
+                                            sizeof(*imex_addr));
+    if ((imex_addr != NULL) && (imex_addr->imex_channel != md->imex_channel)) {
+        uct_iface_fill_info_str_buf(
+                params, "%s and different IMEX channel local %u vs %u", reason,
+                md->imex_channel, imex_addr->imex_channel);
+        return 0;
+    }
+
+    return 1;
+}
+
 static int
 uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
                                    const uct_iface_is_reachable_params_t *params)
@@ -144,9 +188,9 @@ uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
     uct_cuda_ipc_md_t *md       = ucs_derived_of(iface->super.super.md,
                                                  uct_cuda_ipc_md_t);
     const uct_cuda_ipc_device_addr_t *dev_addr;
+    const uct_cuda_ipc_mnnvl_device_addr_t *mnnvl_addr;
     uct_cuda_ipc_iface_address_t ipc_addr;
     size_t dev_addr_len, iface_addr_len;
-    int local_fabric_supported, remote_fabric_supported;
     int same_uuid;
 
     if (!uct_iface_is_reachable_params_addrs_valid(params)) {
@@ -157,42 +201,70 @@ uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
                                    device_addr_length, DEVICE_ADDR_LENGTH,
                                    sizeof(dev_addr->system_uuid));
     dev_addr     = (const uct_cuda_ipc_device_addr_t *)params->device_addr;
-    same_uuid    = (ucs_get_system_id() == dev_addr->system_uuid);
+    same_uuid    = (md->system_uuid == dev_addr->system_uuid);
 
     iface_addr_len = UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params,
                                      iface_addr_length, IFACE_ADDR_LENGTH,
                                      sizeof(pid_t));
     ipc_addr       = uct_cuda_ipc_iface_address_unpack(params->iface_addr,
                                                        iface_addr_len);
-    if (same_uuid &&
+    if (same_uuid && !iface->config.enable_same_process &&
         uct_cuda_ipc_is_rkey_local(ipc_addr.pid, ipc_addr.pid_ns)) {
         uct_iface_fill_info_str_buf(params, "same process");
         return 0;
     }
 
-    if (!same_uuid &&
-        !uct_cuda_ipc_iface_mnnvl_supported(md, dev_addr, dev_addr_len)) {
-        uct_iface_fill_info_str_buf(params, "different machine and no MNNVL");
-        return 0;
+    if (!same_uuid) {
+        if (!uct_cuda_ipc_iface_mnnvl_supported(md, dev_addr, dev_addr_len)) {
+            uct_iface_fill_info_str_buf(params,
+                                        "different machine and no MNNVL");
+            return 0;
+        }
+
+        /* Multi-node NVLINK connects only GPUs in the same NVLink domain. All
+         * GPUs of a host are assumed to be in the same domain (it is probed
+         * from GPU 0), so the domain is checked only against other hosts. */
+        mnnvl_addr = uct_cuda_ipc_iface_addr_ext(params->device_addr,
+                                                 dev_addr_len,
+                                                 sizeof(*mnnvl_addr));
+        if (mnnvl_addr == NULL) {
+            ucs_debug("peer does not advertise NVLink domain, using legacy "
+                      "MNNVL reachability");
+        } else {
+            if (mnnvl_addr->nvlink_domain != md->nvlink_domain) {
+                uct_iface_fill_info_str_buf(
+                        params,
+                        "different NVLink domain local 0x%" PRIx64
+                        " vs 0x%" PRIx64,
+                        md->nvlink_domain, mnnvl_addr->nvlink_domain);
+                return 0;
+            }
+
+            /* Memory is exported to other hosts as fabric handles, which can
+             * be imported only by a process with access to the same IMEX
+             * channel. Older peers do not send the NVLink domain nor
+             * FLAG_FABRIC, so require it only from peers that send the domain.
+             */
+            if (!uct_cuda_ipc_iface_fabric_reachable(md, params, dev_addr,
+                                                     dev_addr_len,
+                                                     iface_addr_len,
+                                                     "different machine")) {
+                return 0;
+            }
+        }
     }
 
     /* Legacy CUDA IPC handles cannot be exchanged across PID namespaces;
-     * both peers must support fabric IPC handles in that case. */
+     * both peers must support fabric IPC handles in that case, and use the
+     * same IMEX channel if the peer sent it. */
     /* Older peers do not send pid_ns, so preserve legacy same-node reachability
      * and apply the cross-namespace fabric check only to extended addresses. */
     if ((iface_addr_len >= sizeof(ipc_addr)) &&
-        (ipc_addr.pid_ns != ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID))) {
-        local_fabric_supported  = md->fabric_supported;
-        remote_fabric_supported = !!(
-                uct_cuda_ipc_iface_dev_addr_flags(dev_addr, dev_addr_len) &
-                UCT_CUDA_IPC_DEVICE_ADDR_FLAG_FABRIC);
-        if (!local_fabric_supported || !remote_fabric_supported) {
-            uct_iface_fill_info_str_buf(
-                    params,
-                    "different PID namespace and FABRIC support local=%d remote=%d",
-                    local_fabric_supported, remote_fabric_supported);
-            return 0;
-        }
+        (ipc_addr.pid_ns != ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID)) &&
+        !uct_cuda_ipc_iface_fabric_reachable(md, params, dev_addr,
+                                             dev_addr_len, iface_addr_len,
+                                             "different PID namespace")) {
+        return 0;
     }
 
     return uct_iface_scope_is_reachable(tl_iface, params);
@@ -201,7 +273,7 @@ uct_cuda_ipc_iface_is_reachable_v2(const uct_iface_h tl_iface,
 static double uct_cuda_ipc_iface_get_bw()
 {
     CUdevice cu_device;
-    int major_version;
+    int major_version, minor_version = 0;
     ucs_status_t status;
 
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuDeviceGet(&cu_device, 0));
@@ -217,6 +289,16 @@ static double uct_cuda_ipc_iface_get_bw()
         return 0;
     }
 
+    if (major_version == UCT_CUDA_BASE_GEN_B100) {
+        status = UCT_CUDADRV_FUNC_LOG_ERR(
+                cuDeviceGetAttribute(&minor_version,
+                                     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                     cu_device));
+        if (status != UCS_OK) {
+            return 0;
+        }
+    }
+
     /*
      * TODO: Detect nvswitch
      */
@@ -230,7 +312,13 @@ static double uct_cuda_ipc_iface_get_bw()
     case UCT_CUDA_BASE_GEN_H100:
         return 400000.0 * UCS_MBYTE;
     case UCT_CUDA_BASE_GEN_B100:
+        if (minor_version == 7) {
+            return 1800000.0 * UCS_MBYTE;
+        }
+
         return 800000.0 * UCS_MBYTE;
+    case UCT_CUDA_BASE_GEN_BRTX:
+        return 50000.0 * UCS_MBYTE;
     default:
         return 6911.0  * UCS_MBYTE;
     }
@@ -239,10 +327,10 @@ static double uct_cuda_ipc_iface_get_bw()
 static int uct_cuda_ipc_get_device_nvlinks(unsigned ordinal)
 {
     static int num_nvlinks = -1;
+    nvmlFieldValue_t value = {0};
     unsigned num_detected_nvlinks;
     unsigned link;
     nvmlDevice_t device;
-    nvmlFieldValue_t value;
     nvmlPciInfo_t pci;
     ucs_status_t status;
 
@@ -303,6 +391,17 @@ static size_t uct_cuda_ipc_iface_get_max_get_zcopy(uct_cuda_ipc_iface_t *iface)
     return ULONG_MAX;
 }
 
+static size_t uct_cuda_ipc_iface_device_addr_length(const uct_cuda_ipc_md_t *md)
+{
+    if (md->enable_mnnvl) {
+        return sizeof(uct_cuda_ipc_mnnvl_device_addr_t);
+    } else if (uct_cuda_ipc_md_fabric_supported(md)) {
+        return sizeof(uct_cuda_ipc_device_addr_t);
+    }
+
+    return sizeof(uint64_t);
+}
+
 static ucs_status_t uct_cuda_ipc_iface_query(uct_iface_h tl_iface,
                                              uct_iface_attr_t *iface_attr)
 {
@@ -313,10 +412,8 @@ static ucs_status_t uct_cuda_ipc_iface_query(uct_iface_h tl_iface,
     uct_base_iface_query(&iface->super.super, iface_attr);
 
     iface_attr->iface_addr_len          = uct_cuda_ipc_iface_address_length();
-    iface_attr->device_addr_len         = (md->enable_mnnvl ||
-                                           md->fabric_supported) ?
-                                          sizeof(uct_cuda_ipc_device_addr_t) :
-                                          sizeof(uint64_t);
+    iface_attr->device_addr_len         =
+            uct_cuda_ipc_iface_device_addr_length(md);
     iface_attr->ep_addr_len             = 0;
     iface_attr->max_conn_priv           = 0;
     iface_attr->cap.flags               = UCT_IFACE_FLAG_ERRHANDLE_PEER_FAILURE |
@@ -368,18 +465,14 @@ static void uct_cuda_ipc_complete_event(uct_iface_h tl_iface,
     uct_cuda_ipc_event_desc_t *cuda_ipc_event = ucs_derived_of(cuda_event,
                                                                uct_cuda_ipc_event_desc_t);
 
-#if CUDA_VERSION >= 13000
     if (cuda_ipc_event->sgl_mapping != NULL) {
         uct_cuda_ipc_sgl_mapping_destroy(
                 cuda_ipc_event->sgl_mapping, cuda_ipc_event->cuda_device,
                 uct_cuda_ipc_component.enable_remote_cache);
         return;
     }
-#endif
 
-    uct_cuda_ipc_unmap_memhandle(cuda_ipc_event->pid, cuda_ipc_event->pid_ns,
-                                 cuda_ipc_event->d_bptr,
-                                 cuda_ipc_event->mapped_addr,
+    uct_cuda_ipc_unmap_memhandle(&cuda_ipc_event->mapping,
                                  cuda_ipc_event->cuda_device,
                                  uct_cuda_ipc_component.enable_remote_cache);
 }
@@ -478,11 +571,16 @@ uct_cuda_ipc_iface_query_v2(uct_iface_h iface, uct_iface_attr_v2_t *iface_attr)
 
 #if CUDA_VERSION >= 13000
     if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_CAP_FLAGS) {
-        iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY;
+        iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY |
+                                 UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY;
     }
 
     if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT) {
         iface_attr->max_put_sgl_zcopy_count = SIZE_MAX;
+    }
+
+    if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT) {
+        iface_attr->max_get_sgl_zcopy_count = SIZE_MAX;
     }
 #endif
 
@@ -500,10 +598,13 @@ static uct_iface_internal_ops_t uct_cuda_ipc_iface_internal_ops = {
     .ep_is_connected        = uct_cuda_ipc_ep_is_connected,
     .ep_get_device_ep       = uct_cuda_ipc_ep_get_device_ep,
 #if CUDA_VERSION >= 13000
-    .ep_put_sgl_zcopy       = uct_cuda_ipc_ep_put_sgl_zcopy
+    .ep_put_sgl_zcopy       = uct_cuda_ipc_ep_put_sgl_zcopy,
+    .ep_get_sgl_zcopy       = uct_cuda_ipc_ep_get_sgl_zcopy,
 #else
-    .ep_put_sgl_zcopy       = (uct_ep_put_sgl_zcopy_func_t)ucs_empty_function_return_unsupported
+    .ep_put_sgl_zcopy       = (uct_ep_put_sgl_zcopy_func_t)ucs_empty_function_return_unsupported,
+    .ep_get_sgl_zcopy       = (uct_ep_get_sgl_zcopy_func_t)ucs_empty_function_return_unsupported,
 #endif
+    .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
 };
 
 static uct_cuda_ctx_rsc_t * uct_cuda_ipc_ctx_rsc_create(uct_iface_h tl_iface)

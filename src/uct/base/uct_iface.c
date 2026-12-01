@@ -39,7 +39,6 @@ const char *uct_ep_operation_names[] = {
     [UCT_EP_OP_RNDV_ZCOPY]   = "rndv_zcopy",
     [UCT_EP_OP_ATOMIC_POST]  = "atomic_post",
     [UCT_EP_OP_ATOMIC_FETCH] = "atomic_fetch",
-    [UCT_EP_OP_FLUSH]        = "flush",
     [UCT_EP_OP_LAST]         = NULL
 };
 
@@ -188,6 +187,34 @@ void uct_iface_set_async_event_params(const uct_iface_params_t *params,
                                        NULL);
     *event_arg = UCT_IFACE_PARAM_VALUE(params, async_event_arg, ASYNC_EVENT_ARG,
                                        NULL);
+}
+
+ucs_status_t uct_iface_set_ep_event_handler(
+        uct_iface_h tl_iface, const uct_iface_set_ep_event_params_t *params)
+{
+    uct_base_iface_t *iface = ucs_derived_of(tl_iface, uct_base_iface_t);
+
+    if ((params == NULL) ||
+        !(params->field_mask & UCT_IFACE_SET_EP_EVENT_PARAM_FIELD_CB)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    if (iface->internal_ops->iface_set_ep_event_handler == NULL) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
+    return iface->internal_ops->iface_set_ep_event_handler(tl_iface, params);
+}
+
+ucs_status_t uct_base_iface_set_ep_event_handler(
+        uct_iface_h tl_iface, const uct_iface_set_ep_event_params_t *params)
+{
+    uct_base_iface_t *iface = ucs_derived_of(tl_iface, uct_base_iface_t);
+
+    iface->ep_event_cb  = params->cb;
+    iface->ep_event_arg = UCS_PARAM_VALUE(UCT_IFACE_SET_EP_EVENT_PARAM_FIELD,
+                                          params, arg, ARG, NULL);
+    return UCS_OK;
 }
 
 
@@ -571,8 +598,7 @@ ucs_status_t uct_single_device_resource(uct_md_h md, const char *dev_name,
     return UCS_OK;
 }
 
-ucs_status_t
-uct_iface_base_query_v2(uct_iface_h iface, uct_iface_attr_v2_t *iface_attr)
+void uct_iface_query_v2_init(uct_iface_h iface, uct_iface_attr_v2_t *iface_attr)
 {
     if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_CAP_FLAGS) {
         iface_attr->cap.flags = 0;
@@ -582,15 +608,24 @@ uct_iface_base_query_v2(uct_iface_h iface, uct_iface_attr_v2_t *iface_attr)
         iface_attr->max_put_sgl_zcopy_count = 0;
     }
 
-    if (!(iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_TX_TOKEN) &&
-        (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_TX_TOKEN_LENGTH)) {
-        iface_attr->tx_token_length = 0;
+    if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT) {
+        iface_attr->max_get_sgl_zcopy_count = 0;
+    }
+}
+
+ucs_status_t
+uct_iface_base_query_v2(uct_iface_h iface, uct_iface_attr_v2_t *iface_attr)
+{
+    const uint64_t token_mask = UCT_IFACE_ATTR_FIELD_TX_TOKEN_LENGTH |
+                                UCT_IFACE_ATTR_FIELD_RX_TOKEN_LENGTH |
+                                UCT_IFACE_ATTR_FIELD_TX_TOKEN |
+                                UCT_IFACE_ATTR_FIELD_RX_TOKEN;
+
+    if (ucs_test_flags(iface_attr->field_mask, token_mask)) {
+        return UCS_ERR_UNSUPPORTED;
     }
 
-    if (!(iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_RX_TOKEN) &&
-        (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_RX_TOKEN_LENGTH)) {
-        iface_attr->rx_token_length = 0;
-    }
+    uct_iface_query_v2_init(iface, iface_attr);
 
     return UCS_OK;
 }
@@ -691,6 +726,7 @@ UCS_CLASS_INIT_FUNC(uct_base_iface_t, uct_iface_ops_t *ops,
     ucs_assert(internal_ops->iface_vfs_refresh != NULL);
     ucs_assert(internal_ops->ep_query != NULL);
     ucs_assert(internal_ops->ep_invalidate != NULL);
+    ucs_assert(internal_ops->ep_outstanding_purge != NULL);
 
     UCS_STATIC_ASSERT(ucs_offsetof(uct_base_iface_t, internal_ops) ==
                       sizeof(uct_iface_t));
@@ -707,6 +743,8 @@ UCS_CLASS_INIT_FUNC(uct_base_iface_t, uct_iface_ops_t *ops,
     self->err_handler_arg   = UCT_IFACE_PARAM_VALUE(params, err_handler_arg,
                                                     ERR_HANDLER_ARG, NULL);
     self->progress_flags    = 0;
+    self->ep_event_cb       = NULL;
+    self->ep_event_arg      = NULL;
 
     uct_worker_progress_init(&self->prog);
 
@@ -832,6 +870,15 @@ ucs_status_t uct_ep_invalidate(uct_ep_h ep,
     const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
 
     return iface->internal_ops->ep_invalidate(ep, params);
+}
+
+ucs_status_t
+uct_ep_outstanding_purge(uct_ep_h ep,
+                         const uct_ep_outstanding_purge_params_t *params)
+{
+    const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+    return iface->internal_ops->ep_outstanding_purge(ep, params);
 }
 
 void uct_ep_set_iface(uct_ep_h ep, uct_iface_t *iface)
@@ -1125,6 +1172,20 @@ uct_ep_put_sgl_zcopy(uct_ep_h ep, void * const *buffers,
                                                  strides, count, comp);
 }
 
+ucs_status_t
+uct_ep_get_sgl_zcopy(uct_ep_h ep, void * const *buffers,
+                     const size_t *lengths, uct_mem_h const *memhs,
+                     const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
+                     const size_t *counts, const size_t *strides,
+                     size_t count, uct_completion_t *comp)
+{
+    const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+    return iface->internal_ops->ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
+                                                 remote_addrs, rkeys, counts,
+                                                 strides, count, comp);
+}
+
 typedef struct uct_stub_iface {
     uct_iface_t              super;
     uct_iface_internal_ops_t *internal_ops;
@@ -1157,6 +1218,7 @@ static uct_iface_internal_ops_t uct_stub_internal_ops = {
     .ep_is_connected       = (uct_ep_is_connected_func_t)ucs_empty_function_return_zero,
     .ep_get_device_ep      = (uct_ep_get_device_ep_func_t)uct_stub_ep_return_status,
     .ep_put_sgl_zcopy      = (uct_ep_put_sgl_zcopy_func_t)uct_stub_ep_return_status,
+    .ep_get_sgl_zcopy      = (uct_ep_get_sgl_zcopy_func_t)uct_stub_ep_return_status,
     .ep_outstanding_purge  = (uct_ep_outstanding_purge_func_t)uct_stub_ep_return_status,
 };
 

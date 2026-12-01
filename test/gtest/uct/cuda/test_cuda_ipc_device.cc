@@ -4,14 +4,25 @@
  * See file LICENSE for terms.
  */
 
+#ifdef HAVE_CONFIG_H
+#  include "config.h"
+#endif
+
 #include <uct/uct_test.h>
 #include <uct/api/device/uct_device_types.h>
 #include <uct/api/v2/uct_v2.h>
+#include "cuda_vmm_mem_buffer.h"
 #include "test_kernels_uct.h"
 #include <cuda.h>
 #include <common/cuda.h>
+#include <algorithm>
 #include <memory>
+#include <unistd.h>
 #include <vector>
+
+extern "C" {
+#include <uct/cuda/cuda_ipc/cuda_ipc_md.h>
+}
 
 class test_cuda_ipc_rma : public uct_test {
 protected:
@@ -191,8 +202,11 @@ UCS_TEST_P(test_cuda_ipc_rma, get_mem_elem_pack)
     mapped_buffer recvbuf(length, SEED2, *m_receiver, 0, UCS_MEMORY_TYPE_CUDA);
 
     uct_device_mem_elem_t mem_elem_host;
+    void *release_handle;
     EXPECT_UCS_OK(uct_md_mem_elem_pack(m_sender->md(), sendbuf.memh(),
-                                       recvbuf.rkey(), &mem_elem_host));
+                                       recvbuf.rkey(), &mem_elem_host,
+                                       &release_handle));
+    uct_md_mem_elem_release(m_sender->md(), release_handle);
 }
 
 UCS_TEST_P(test_cuda_ipc_rma, get_device_ep)
@@ -223,8 +237,10 @@ UCS_TEST_P(test_cuda_ipc_rma_device, put_device)
     mapped_buffer recvbuf(length, SEED2, *m_receiver, 0, UCS_MEMORY_TYPE_CUDA);
 
     uct_device_mem_elem_t src_elem_host;
+    void *release_handle;
     ASSERT_UCS_OK(uct_md_mem_elem_pack(m_sender->md(), sendbuf.memh(),
-                                       recvbuf.rkey(), &src_elem_host));
+                                       recvbuf.rkey(), &src_elem_host,
+                                       &release_handle));
 
 
     uct_device_mem_elem_t *src_elem;
@@ -249,6 +265,7 @@ UCS_TEST_P(test_cuda_ipc_rma_device, put_device)
     recvbuf.pattern_check(SEED1);
     cuMemFree((CUdeviceptr)src_elem);
     cuMemFree((CUdeviceptr)mem_elem);
+    uct_md_mem_elem_release(m_sender->md(), release_handle);
 }
 
 UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
@@ -273,9 +290,10 @@ UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
     ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
 
     uct_device_mem_elem_t mem_elem_host;
+    void *release_handle;
     ASSERT_EQ(CUDA_SUCCESS, cuMemAlloc((CUdeviceptr*)&mem_elem, mem_elem_size));
     ASSERT_UCS_OK(uct_md_mem_elem_pack(m_sender->md(), nullptr, signal.rkey(),
-                                       &mem_elem_host));
+                                       &mem_elem_host, &release_handle));
     ASSERT_EQ(CUDA_SUCCESS, cuMemcpyHtoD((CUdeviceptr)mem_elem, &mem_elem_host,
                                          mem_elem_size));
 
@@ -287,11 +305,12 @@ UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
                                   UCS_MEMORY_TYPE_CUDA),
               1);
     cuMemFree((CUdeviceptr)mem_elem);
+    uct_md_mem_elem_release(m_sender->md(), release_handle);
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_cuda_ipc_rma_device, cuda_ipc)
 
-class test_cuda_ipc_put_sgl : public test_cuda_ipc_rma {
+class test_cuda_ipc_sgl : public test_cuda_ipc_rma {
 protected:
     struct sgl_arrays {
         std::vector<std::unique_ptr<mapped_buffer>> sendbufs;
@@ -308,20 +327,32 @@ protected:
         unsigned         done;
     };
 
-    bool is_sgl_supported() {
+    enum sgl_op_t {
+        SGL_OP_PUT,
+        SGL_OP_GET
+    };
+
+    bool is_sgl_supported(sgl_op_t op) {
         uct_iface_attr_v2_t attr = {};
         attr.field_mask = UCT_IFACE_ATTR_FIELD_CAP_FLAGS |
-                          UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT;
+                          UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT |
+                          UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT;
 
         if (uct_iface_query_v2(m_sender->iface(), &attr) != UCS_OK) {
             return false;
         }
 
-        return (attr.cap.flags & UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY) &&
-               (attr.max_put_sgl_zcopy_count > 0);
+        if (op == SGL_OP_PUT) {
+            return (attr.cap.flags & UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY) &&
+                   (attr.max_put_sgl_zcopy_count > 0);
+        }
+
+        return (attr.cap.flags & UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY) &&
+               (attr.max_get_sgl_zcopy_count > 0);
     }
 
-    void init_sgl(sgl_arrays &sgl, const std::vector<size_t> &sizes) {
+    void init_sgl(sgl_arrays &sgl, const std::vector<size_t> &sizes,
+                  sgl_op_t op = SGL_OP_PUT) {
         size_t count = sizes.size();
 
         sgl.buffers.resize(count);
@@ -331,10 +362,13 @@ protected:
         sgl.rkeys.resize(count);
 
         for (size_t i = 0; i < count; ++i) {
-            sgl.sendbufs.emplace_back(new mapped_buffer(sizes[i], SEED1 + i,
+            uint64_t local_seed  = (op == SGL_OP_PUT) ? (SEED1 + i) : SEED2;
+            uint64_t remote_seed = (op == SGL_OP_PUT) ? SEED2 : (SEED1 + i);
+
+            sgl.sendbufs.emplace_back(new mapped_buffer(sizes[i], local_seed,
                                                         *m_sender, 0,
                                                         UCS_MEMORY_TYPE_CUDA));
-            sgl.recvbufs.emplace_back(new mapped_buffer(sizes[i], SEED2,
+            sgl.recvbufs.emplace_back(new mapped_buffer(sizes[i], remote_seed,
                                                         *m_receiver, 0,
                                                         UCS_MEMORY_TYPE_CUDA));
             sgl.buffers[i]      = sgl.sendbufs[i]->ptr();
@@ -344,99 +378,327 @@ protected:
         }
     }
 
-    ucs_status_t put_sgl(const sgl_arrays &sgl,
-                         uct_completion_t *comp = NULL) {
-        return uct_ep_put_sgl_zcopy(m_sender->ep(0), sgl.buffers.data(),
+    ucs_status_t sgl_op(sgl_op_t op, const sgl_arrays &sgl,
+                        uct_completion_t *comp = NULL) {
+        if (op == SGL_OP_PUT) {
+            return uct_ep_put_sgl_zcopy(m_sender->ep(0), sgl.buffers.data(),
+                                        sgl.lengths.data(), sgl.memhs.data(),
+                                        sgl.remote_addrs.data(),
+                                        sgl.rkeys.data(), NULL, NULL,
+                                        sgl.lengths.size(), comp);
+        }
+
+        return uct_ep_get_sgl_zcopy(m_sender->ep(0), sgl.buffers.data(),
                                     sgl.lengths.data(), sgl.memhs.data(),
-                                    sgl.remote_addrs.data(),
-                                    sgl.rkeys.data(), NULL, NULL,
-                                    sgl.lengths.size(), comp);
+                                    sgl.remote_addrs.data(), sgl.rkeys.data(),
+                                    NULL, NULL, sgl.lengths.size(), comp);
     }
 
-    void check_sgl(const sgl_arrays &sgl) {
+    void check_sgl(sgl_op_t op, const sgl_arrays &sgl) {
         for (size_t i = 0; i < sgl.recvbufs.size(); ++i) {
-            sgl.recvbufs[i]->pattern_check(SEED1 + i);
+            if (op == SGL_OP_PUT) {
+                sgl.recvbufs[i]->pattern_check(SEED1 + i);
+            } else {
+                sgl.sendbufs[i]->pattern_check(SEED1 + i);
+            }
         }
+    }
+
+    void test_sgl_various_counts(sgl_op_t op) {
+        static constexpr size_t length = 2 * UCS_KBYTE;
+        static const size_t counts[]   = {1, 2, 4, 10, 1024};
+
+        for (size_t count : counts) {
+            sgl_arrays sgl;
+            init_sgl(sgl, std::vector<size_t>(count, length), op);
+            ASSERT_UCS_OK_OR_INPROGRESS(sgl_op(op, sgl));
+            m_sender->flush();
+            check_sgl(op, sgl);
+
+            if (HasFailure()) {
+                break;
+            }
+        }
+    }
+
+    void test_sgl_various_lengths(sgl_op_t op) {
+        sgl_arrays sgl;
+        init_sgl(sgl, {64, 256, UCS_KBYTE, 4 * UCS_KBYTE, 16 * UCS_KBYTE}, op);
+        ASSERT_UCS_OK_OR_INPROGRESS(sgl_op(op, sgl));
+        m_sender->flush();
+        check_sgl(op, sgl);
+    }
+
+    void test_sgl_with_callback(sgl_op_t op) {
+        sgl_arrays sgl;
+        init_sgl(sgl, std::vector<size_t>(10, UCS_KBYTE), op);
+
+        sgl_completion comp = {};
+        comp.uct.func       = completion_cb;
+        comp.uct.count      = 1;
+        comp.uct.status     = UCS_OK;
+
+        ucs_status_t status = sgl_op(op, sgl, &comp.uct);
+        ASSERT_UCS_OK_OR_INPROGRESS(status);
+
+        if (status == UCS_INPROGRESS) {
+            wait_for_flag(&comp.done);
+            EXPECT_EQ(1u, comp.done);
+            EXPECT_UCS_OK(comp.uct.status);
+        }
+
+        m_sender->flush();
+        check_sgl(op, sgl);
     }
 
     static void completion_cb(uct_completion_t *self) {
         ucs_container_of(self, sgl_completion, uct)->done = 1;
     }
+
+#if HAVE_CUDA_FABRIC
+    struct remote_rkey {
+        explicit remote_rkey(uct_component_h component) : component(component)
+        {
+        }
+
+        ~remote_rkey()
+        {
+            if (unpacked) {
+                EXPECT_UCS_OK(uct_rkey_release(component, &bundle));
+            }
+        }
+
+        uct_component_h   component;
+        uct_rkey_bundle_t bundle   = {};
+        bool              unpacked = false;
+    };
+
+    /* Pack a multi-chunk key of the receiver and unpack it as another process
+     * would, so that mapping it goes through the remote cache rather than the
+     * same-process shortcut */
+    void unpack_remote_rkey(uct_mem_h memh, void *address, size_t length,
+                            remote_rkey &rkey)
+    {
+        std::vector<uint8_t> buffer(m_receiver->md_attr().rkey_packed_size);
+        uct_md_mkey_pack_params_t pack_params  = {};
+        uct_rkey_unpack_params_t unpack_params = {};
+        uct_cuda_ipc_rkey_t *packed;
+        ucs_status_t status;
+
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(m_receiver->md(), memh, address,
+                                          length, &pack_params,
+                                          buffer.data()));
+        packed = reinterpret_cast<uct_cuda_ipc_rkey_t*>(buffer.data());
+        ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI,
+                  packed->ph.handle_type);
+        packed->pid = getpid() + 100000;
+
+        unpack_params.field_mask = UCT_RKEY_UNPACK_FIELD_FLAGS;
+        unpack_params.flags      = UCT_RKEY_UNPACK_FLAG_FREE_UNUSED_MAPPING;
+        status = uct_rkey_unpack_v2(rkey.component, buffer.data(),
+                                    &unpack_params, &rkey.bundle);
+        if (status == UCS_ERR_UNREACHABLE) {
+            UCS_TEST_SKIP_R("multi-chunk key is unreachable");
+        }
+
+        ASSERT_UCS_OK(status);
+        rkey.unpacked = true;
+    }
+
+    static std::vector<uint8_t> read_device(const void *ptr, size_t length)
+    {
+        std::vector<uint8_t> data(length);
+
+        EXPECT_EQ(CUDA_SUCCESS,
+                  cuMemcpyDtoH(data.data(), (CUdeviceptr)ptr, length));
+        return data;
+    }
+
+    /* One batch with elements inside a chunk, across chunk boundaries, and
+     * through a key of a sub-range of the same registration */
+    void test_sgl_multi_chunk(sgl_op_t op)
+    {
+        static constexpr unsigned num_chunks = 4;
+        struct element {
+            size_t offset;
+            size_t length;
+            bool   sub_range;
+        };
+
+        mem_buffer::set_device_context();
+
+        cuda_fabric_mem_buffer alloc(1, UCS_MEMORY_TYPE_CUDA, num_chunks);
+        const size_t chunk = alloc.chunk_size();
+        const std::vector<element> elements = {
+            {chunk / 4, 4 * UCS_KBYTE, false},
+            {chunk - (2 * UCS_KBYTE), 4 * UCS_KBYTE, false},
+            {(2 * chunk) - 100, chunk + 200, false},
+            {(3 * chunk) + 512, UCS_KBYTE, true}
+        };
+        ucs::handle<uct_mem_h, uct_md_h> memh;
+        std::vector<uint8_t> remote(alloc.size());
+        remote_rkey rkey(GetParam()->component);
+        remote_rkey sub_rkey(GetParam()->component);
+        std::vector<uint8_t> expected;
+        uct_mem_h uct_memh;
+        sgl_arrays sgl;
+
+        for (size_t i = 0; i < remote.size(); ++i) {
+            remote[i] = (uint8_t)((i / chunk) * 64 + (i % 61));
+        }
+        ASSERT_EQ(CUDA_SUCCESS, cuMemcpyHtoD((CUdeviceptr)alloc.ptr(),
+                                             remote.data(), remote.size()));
+
+        ASSERT_UCS_OK(uct_md_mem_reg(m_receiver->md(), alloc.ptr(),
+                                     alloc.size(), UCT_MD_MEM_ACCESS_ALL,
+                                     &uct_memh));
+        memh.reset(uct_memh, [](uct_mem_h handle, uct_md_h md) {
+            EXPECT_UCS_OK(uct_md_mem_dereg(md, handle));
+        }, m_receiver->md());
+
+        ASSERT_NO_FATAL_FAILURE(
+                unpack_remote_rkey(memh, alloc.ptr(), alloc.size(), rkey));
+        ASSERT_NO_FATAL_FAILURE(unpack_remote_rkey(
+                memh, UCS_PTR_BYTE_OFFSET(alloc.ptr(), 2 * chunk), 2 * chunk,
+                sub_rkey));
+
+        for (size_t i = 0; i < elements.size(); ++i) {
+            sgl.sendbufs.emplace_back(new mapped_buffer(elements[i].length,
+                                                        SEED1 + i, *m_sender,
+                                                        0,
+                                                        UCS_MEMORY_TYPE_CUDA));
+            sgl.buffers.push_back(sgl.sendbufs[i]->ptr());
+            sgl.lengths.push_back(elements[i].length);
+            sgl.memhs.push_back(sgl.sendbufs[i]->memh());
+            sgl.remote_addrs.push_back(
+                    (uint64_t)alloc.ptr() + elements[i].offset);
+            sgl.rkeys.push_back(elements[i].sub_range ? sub_rkey.bundle.rkey :
+                                                        rkey.bundle.rkey);
+        }
+
+        expected = remote;
+        if (op == SGL_OP_PUT) {
+            for (size_t i = 0; i < elements.size(); ++i) {
+                auto data = read_device(sgl.buffers[i], elements[i].length);
+                std::copy(data.begin(), data.end(),
+                          expected.begin() + elements[i].offset);
+            }
+        }
+
+        ASSERT_UCS_OK_OR_INPROGRESS(sgl_op(op, sgl));
+        m_sender->flush();
+
+        if (op == SGL_OP_PUT) {
+            EXPECT_EQ(expected, read_device(alloc.ptr(), alloc.size()));
+        } else {
+            for (size_t i = 0; i < elements.size(); ++i) {
+                auto begin = remote.begin() + elements[i].offset;
+                EXPECT_EQ(std::vector<uint8_t>(begin,
+                                               begin + elements[i].length),
+                          read_device(sgl.buffers[i], elements[i].length))
+                        << "element " << i;
+            }
+        }
+    }
+#endif
 };
 
-UCS_TEST_P(test_cuda_ipc_put_sgl, iface_caps_v2)
+UCS_TEST_P(test_cuda_ipc_sgl, iface_caps_v2)
 {
     uct_iface_attr_v2_t attr = {};
     attr.field_mask = UCT_IFACE_ATTR_FIELD_CAP_FLAGS |
-                      UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT;
+                      UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT |
+                      UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT;
 
     ASSERT_UCS_OK(uct_iface_query_v2(m_sender->iface(), &attr));
 
-    bool flag_set  = attr.cap.flags & UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY;
-    bool count_set = attr.max_put_sgl_zcopy_count > 0;
-    EXPECT_EQ(flag_set, count_set);
+    bool put_flag_set  = attr.cap.flags & UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY;
+    bool put_count_set = attr.max_put_sgl_zcopy_count > 0;
+    EXPECT_EQ(put_flag_set, put_count_set);
+
+    bool get_flag_set  = attr.cap.flags & UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY;
+    bool get_count_set = attr.max_get_sgl_zcopy_count > 0;
+    EXPECT_EQ(get_flag_set, get_count_set);
 }
 
-UCS_TEST_P(test_cuda_ipc_put_sgl, various_counts)
+UCS_TEST_P(test_cuda_ipc_sgl, put_various_counts)
 {
-    if (!is_sgl_supported()) {
+    if (!is_sgl_supported(SGL_OP_PUT)) {
         UCS_TEST_SKIP_R("put sgl zcopy is not supported");
     }
 
-    static constexpr size_t length = 2 * UCS_KBYTE;
-    static const size_t counts[]   = {1, 2, 4, 10, 1024};
-
-    for (size_t count : counts) {
-        sgl_arrays sgl;
-        init_sgl(sgl, std::vector<size_t>(count, length));
-        ASSERT_UCS_OK_OR_INPROGRESS(put_sgl(sgl));
-        m_sender->flush();
-        check_sgl(sgl);
-
-        if (HasFailure()) {
-            break;
-        }
-    }
+    test_sgl_various_counts(SGL_OP_PUT);
 }
 
-UCS_TEST_P(test_cuda_ipc_put_sgl, various_lengths)
+UCS_TEST_P(test_cuda_ipc_sgl, put_various_lengths)
 {
-    if (!is_sgl_supported()) {
+    if (!is_sgl_supported(SGL_OP_PUT)) {
         UCS_TEST_SKIP_R("put sgl zcopy is not supported");
     }
 
-    sgl_arrays sgl;
-    init_sgl(sgl, {64, 256, UCS_KBYTE, 4 * UCS_KBYTE, 16 * UCS_KBYTE});
-    ASSERT_UCS_OK_OR_INPROGRESS(put_sgl(sgl));
-    m_sender->flush();
-    check_sgl(sgl);
+    test_sgl_various_lengths(SGL_OP_PUT);
 }
 
-UCS_TEST_P(test_cuda_ipc_put_sgl, with_callback)
+UCS_TEST_P(test_cuda_ipc_sgl, put_with_callback)
 {
-    if (!is_sgl_supported()) {
+    if (!is_sgl_supported(SGL_OP_PUT)) {
         UCS_TEST_SKIP_R("put sgl zcopy is not supported");
     }
 
-    sgl_arrays sgl;
-    init_sgl(sgl, std::vector<size_t>(10, UCS_KBYTE));
-
-    sgl_completion comp = {};
-    comp.uct.func       = completion_cb;
-    comp.uct.count      = 1;
-    comp.uct.status     = UCS_OK;
-
-    ucs_status_t status = put_sgl(sgl, &comp.uct);
-    ASSERT_UCS_OK_OR_INPROGRESS(status);
-
-    if (status == UCS_INPROGRESS) {
-        wait_for_flag(&comp.done);
-        EXPECT_EQ(1u, comp.done);
-        EXPECT_UCS_OK(comp.uct.status);
-    }
-
-    m_sender->flush();
-    check_sgl(sgl);
+    test_sgl_with_callback(SGL_OP_PUT);
 }
 
-_UCT_INSTANTIATE_TEST_CASE(test_cuda_ipc_put_sgl, cuda_ipc)
+UCS_TEST_P(test_cuda_ipc_sgl, get_various_counts)
+{
+    if (!is_sgl_supported(SGL_OP_GET)) {
+        UCS_TEST_SKIP_R("get sgl zcopy is not supported");
+    }
+
+    test_sgl_various_counts(SGL_OP_GET);
+}
+
+UCS_TEST_P(test_cuda_ipc_sgl, get_various_lengths)
+{
+    if (!is_sgl_supported(SGL_OP_GET)) {
+        UCS_TEST_SKIP_R("get sgl zcopy is not supported");
+    }
+
+    test_sgl_various_lengths(SGL_OP_GET);
+}
+
+UCS_TEST_P(test_cuda_ipc_sgl, get_with_callback)
+{
+    if (!is_sgl_supported(SGL_OP_GET)) {
+        UCS_TEST_SKIP_R("get sgl zcopy is not supported");
+    }
+
+    test_sgl_with_callback(SGL_OP_GET);
+}
+
+UCS_TEST_P(test_cuda_ipc_sgl, put_multi_chunk)
+{
+#if HAVE_CUDA_FABRIC
+    if (!is_sgl_supported(SGL_OP_PUT)) {
+        UCS_TEST_SKIP_R("put sgl zcopy is not supported");
+    }
+
+    test_sgl_multi_chunk(SGL_OP_PUT);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
+#endif
+}
+
+UCS_TEST_P(test_cuda_ipc_sgl, get_multi_chunk)
+{
+#if HAVE_CUDA_FABRIC
+    if (!is_sgl_supported(SGL_OP_GET)) {
+        UCS_TEST_SKIP_R("get sgl zcopy is not supported");
+    }
+
+    test_sgl_multi_chunk(SGL_OP_GET);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
+#endif
+}
+
+_UCT_INSTANTIATE_TEST_CASE(test_cuda_ipc_sgl, cuda_ipc)

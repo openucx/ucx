@@ -18,6 +18,7 @@
 #include <ucp/core/ucp_context.h>
 #include <ucp/proto/proto_common.inl>
 #include <ucp/wireup/address.h>
+#include <ucp/wireup/wireup.h>
 #include <ucp/wireup/wireup_cm.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <ucp/wireup/wireup_lane_info.h>
@@ -88,18 +89,19 @@ static ucs_stats_class_t ucp_worker_stats_class = {
     .num_counters   = UCP_WORKER_STAT_LAST,
     .class_id       = UCS_STATS_CLASS_ID_INVALID,
     .counter_names  = {
-        [UCP_WORKER_STAT_TAG_RX_EAGER_MSG]         = "tag_rx_eager_msg",
-        [UCP_WORKER_STAT_TAG_RX_EAGER_SYNC_MSG]    = "tag_rx_sync_msg",
-        [UCP_WORKER_STAT_TAG_RX_EAGER_CHUNK_EXP]   = "tag_rx_eager_chunk_exp",
-        [UCP_WORKER_STAT_TAG_RX_EAGER_CHUNK_UNEXP] = "tag_rx_eager_chunk_unexp",
-        [UCP_WORKER_STAT_RNDV_RX_EXP]              = "rndv_rx_exp",
-        [UCP_WORKER_STAT_RNDV_RX_UNEXP]            = "rndv_rx_unexp",
-        [UCP_WORKER_STAT_RNDV_PUT_ZCOPY]           = "rndv_put_zcopy",
-        [UCP_WORKER_STAT_RNDV_PUT_MTYPE_ZCOPY]     = "rndv_put_mtype_zcopy",
-        [UCP_WORKER_STAT_RNDV_GET_ZCOPY]           = "rndv_get_zcopy",
-        [UCP_WORKER_STAT_RNDV_RTR]                 = "rndv_rtr",
-        [UCP_WORKER_STAT_RNDV_RTR_MTYPE]           = "rndv_rtr_mtype",
-        [UCP_WORKER_STAT_RNDV_RKEY_PTR]            = "rndv_rkey_ptr"
+        [UCP_WORKER_STAT_TAG_RX_EAGER_MSG]          = "tag_rx_eager_msg",
+        [UCP_WORKER_STAT_TAG_RX_EAGER_SYNC_MSG]     = "tag_rx_sync_msg",
+        [UCP_WORKER_STAT_TAG_RX_EAGER_CHUNK_EXP]    = "tag_rx_eager_chunk_exp",
+        [UCP_WORKER_STAT_TAG_RX_EAGER_CHUNK_UNEXP]  = "tag_rx_eager_chunk_unexp",
+        [UCP_WORKER_STAT_RNDV_RX_EXP]               = "rndv_rx_exp",
+        [UCP_WORKER_STAT_RNDV_RX_UNEXP]             = "rndv_rx_unexp",
+        [UCP_WORKER_STAT_RNDV_PUT_ZCOPY]            = "rndv_put_zcopy",
+        [UCP_WORKER_STAT_RNDV_PUT_MTYPE_ZCOPY]      = "rndv_put_mtype_zcopy",
+        [UCP_WORKER_STAT_RNDV_GET_ZCOPY]            = "rndv_get_zcopy",
+        [UCP_WORKER_STAT_RNDV_RTR]                  = "rndv_rtr",
+        [UCP_WORKER_STAT_RNDV_RTR_MTYPE]            = "rndv_rtr_mtype",
+        [UCP_WORKER_STAT_RNDV_RKEY_PTR]             = "rndv_rkey_ptr",
+        [UCP_WORKER_STAT_RNDV_MTYPE_FC_THROTTLED]   = "rndv_mtype_fc_throttled"
     }
 };
 #endif
@@ -399,12 +401,18 @@ int ucp_worker_iface_get_event_fd(const ucp_worker_iface_t *wiface)
     return wiface->event_fd;
 }
 
-static UCS_F_ALWAYS_INLINE
-void ucp_worker_iface_event_fd_ctl(ucp_worker_iface_t *wiface,
-                                   ucp_worker_event_fd_op_t op)
+static void ucp_worker_iface_event_fd_ctl(ucp_worker_iface_t *wiface,
+                                          ucp_worker_event_fd_op_t op)
 {
+    static const char *const op_str[] = {
+        [UCP_WORKER_EPFD_OP_ADD] = "add",
+        [UCP_WORKER_EPFD_OP_DEL] = "delete",
+    };
     ucs_status_t status;
 
+    ucs_debug("worker %p: %s fd %d epfd %d on " UCP_WIFACE_FMT, wiface->worker,
+              op_str[op], ucp_worker_iface_get_event_fd(wiface),
+              wiface->worker->event_fd, UCP_WIFACE_ARG(wiface));
     status = ucp_worker_wakeup_ctl_fd(wiface->worker, op,
                                       ucp_worker_iface_get_event_fd(wiface));
     ucs_assert_always(status == UCS_OK);
@@ -466,12 +474,41 @@ ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
         return UCS_OK;
     }
 
+    if (ucp_ep_failover_in_wireup(ucp_ep, lane)) {
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ucp_ep, lane));
+        /* Aux error after the peer address keeps the discard path below.
+         * Any other failure during the initial handshake fails the ep. */
+        if (!ucp_wireup_aux_ep_is_owner(wireup_ep, uct_ep)) {
+            ucp_ep_set_failed(ucp_ep, lane, status);
+            return UCS_OK;
+        }
+    }
+
+    /* The lane slot may already be the replacement. This error belongs
+     * to the transport endpoint that is still held. */
+    if (ucp_ep_tf_is_held(ucp_ep, lane, uct_ep)) {
+        ucp_wireup_tf_reply_lanes_failed(ucp_ep, UCS_BIT(lane));
+        return UCS_INPROGRESS;
+    }
+
     wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ucp_ep, lane));
-    if ((wireup_ep == NULL) ||
-        !ucp_wireup_aux_ep_is_owner(wireup_ep, uct_ep) ||
+    if ((wireup_ep == NULL) || !ucp_wireup_aux_ep_is_owner(wireup_ep, uct_ep) ||
         !ucp_ep_is_local_connected(ucp_ep)) {
         /* Failure on NON-AUX EP or failure on AUX EP before it sent its address
-         * means failure on the UCP EP */
+         * means failure on the UCP EP. A token-capable lane is taken off the
+         * endpoint here; the transport keeps it only when this returns
+         * UCS_INPROGRESS. */
+        if (wireup_ep == NULL) {
+            if (ucp_ep_tf_hold(ucp_ep, lane, uct_ep) == UCS_OK) {
+                /* Purge after return, once the outstanding range is
+                 * recorded. The hold is the error this request was waiting
+                 * for. A deferred reply rebuilds the lane only after it. */
+                ucp_ep_tf_schedule_token_purge(ucp_ep, lane);
+                ucp_wireup_tf_reply_lanes_failed(ucp_ep, UCS_BIT(lane));
+                return UCS_INPROGRESS;
+            }
+        }
+
         ucp_ep_set_lanes_failed(ucp_ep, UCS_BIT(lane), status);
         return UCS_OK;
     }
@@ -544,8 +581,8 @@ ucp_worker_iface_error_handler(void *arg, uct_ep_h uct_ep, ucs_status_t status)
 
     UCS_ASYNC_BLOCK(&worker->async);
 
-    ucs_debug("worker %p: error handler called for UCT EP %p: %s",
-              worker, uct_ep, ucs_status_string(status));
+    ucs_debug("worker %p: error handler called for UCT EP %p: %s", worker,
+              uct_ep, ucs_status_string(status));
 
     if (ucp_worker_is_uct_ep_discarding(worker, uct_ep)) {
         ucs_debug("UCT EP %p is being discarded on UCP Worker %p",
@@ -575,13 +612,45 @@ out:
     return status;
 }
 
-void ucp_worker_iface_activate(ucp_worker_iface_t *wiface, unsigned uct_flags)
+static void ucp_worker_iface_activate_arm_mark_busy(ucp_worker_iface_t *wiface)
+{
+    if (wiface->flags & UCP_WORKER_IFACE_FLAG_ACTIVATE_ARM_BUSY) {
+        return;
+    }
+
+    wiface->flags |= UCP_WORKER_IFACE_FLAG_ACTIVATE_ARM_BUSY;
+    ++wiface->worker->arm_block_count;
+    ucs_debug("worker %p: marked " UCP_WIFACE_FMT
+              " as busy, arm block count %d",
+              wiface->worker, UCP_WIFACE_ARG(wiface),
+              wiface->worker->arm_block_count);
+}
+
+static void
+ucp_worker_iface_activate_arm_unmark_busy(ucp_worker_iface_t *wiface)
+{
+    if (!(wiface->flags & UCP_WORKER_IFACE_FLAG_ACTIVATE_ARM_BUSY)) {
+        return;
+    }
+
+    wiface->flags &= ~UCP_WORKER_IFACE_FLAG_ACTIVATE_ARM_BUSY;
+    ucs_assert(wiface->worker->arm_block_count > 0);
+    --wiface->worker->arm_block_count;
+    ucs_debug("worker %p: marked " UCP_WIFACE_FMT
+              " as not-busy, arm block count %d",
+              wiface->worker, UCP_WIFACE_ARG(wiface),
+              wiface->worker->arm_block_count);
+}
+
+void ucp_worker_iface_activate(ucp_worker_iface_t *wiface, unsigned uct_flags,
+                               const char *reason)
 {
     ucp_worker_h worker = wiface->worker;
 
-    ucs_trace("activate " UCP_WIFACE_FMT " a_count=%u a_ifaces=%u",
-              UCP_WIFACE_ARG(wiface), wiface->activate_count,
-              worker->num_active_ifaces);
+    ucs_debug("worker %p: activate " UCP_WIFACE_FMT
+              " %s a_count=%u a_ifaces=%u uct_flags=0x%x",
+              worker, UCP_WIFACE_ARG(wiface), reason, wiface->activate_count,
+              worker->num_active_ifaces, uct_flags);
 
     if (wiface->activate_count++ > 0) {
         return; /* was already activated */
@@ -592,6 +661,8 @@ void ucp_worker_iface_activate(ucp_worker_iface_t *wiface, unsigned uct_flags)
 
     /* Set default active message handlers */
     ucp_worker_set_am_handlers(wiface, 0);
+
+    ucp_worker_iface_activate_arm_unmark_busy(wiface);
 
     if (ucp_worker_iface_has_event_notify(wiface)) {
         if (ucp_worker_iface_use_event_fd(wiface)) {
@@ -639,7 +710,7 @@ static ucs_status_t ucp_worker_iface_check_events_do(ucp_worker_iface_t *wiface,
     *progress_count = uct_iface_progress(wiface->iface);
     if (prev_recv_count != wiface->proxy_recv_count) {
         /* Received relevant active messages, activate the interface */
-        ucp_worker_iface_activate(wiface, 0);
+        ucp_worker_iface_activate(wiface, 0, "active message");
         return UCS_OK;
     } else if (*progress_count == 0) {
         /* Arm the interface to wait for next event */
@@ -651,7 +722,9 @@ static ucs_status_t ucp_worker_iface_check_events_do(ucp_worker_iface_t *wiface,
         status = uct_iface_event_arm(wiface->iface,
                                      UCT_EVENT_RECV | UCT_EVENT_SEND_COMP);
         if (status == UCS_OK) {
-            ucs_trace("armed iface %p", wiface->iface);
+            ucs_trace("check_events: armed " UCP_WIFACE_FMT,
+                      UCP_WIFACE_ARG(wiface));
+            ucp_worker_iface_activate_arm_unmark_busy(wiface);
 
             if (ucp_worker_iface_use_event_fd(wiface)) {
                 /* re-enable events, which were disabled by
@@ -666,10 +739,14 @@ static ucs_status_t ucp_worker_iface_check_events_do(ucp_worker_iface_t *wiface,
 
             return UCS_OK;
         } else if (status != UCS_ERR_BUSY) {
-            ucs_fatal("failed to arm iface %p: %s", wiface->iface,
-                      ucs_status_string(status));
+            ucs_fatal("check_events: failed to arm " UCP_WIFACE_FMT ": %s",
+                      UCP_WIFACE_ARG(wiface), ucs_status_string(status));
         } else {
-            ucs_trace("arm iface %p returned BUSY", wiface->iface);
+            ucs_debug("check_events: arm " UCP_WIFACE_FMT " returned BUSY",
+                      UCP_WIFACE_ARG(wiface));
+            /* Prevent ucp_worker_arm() from returning OK until the interface is
+               either activated or armed, so we will not block-wait forever. */
+            ucp_worker_iface_activate_arm_mark_busy(wiface);
             return UCS_ERR_BUSY;
         }
     } else {
@@ -733,7 +810,7 @@ static void ucp_worker_iface_deactivate(ucp_worker_iface_t *wiface, int force)
 {
     ucp_worker_h worker = wiface->worker;
 
-    ucs_trace("deactivate " UCP_WIFACE_FMT " force=%d a_count=%u a_ifaces=%u",
+    ucs_debug("deactivate " UCP_WIFACE_FMT " force=%d a_count=%u a_ifaces=%u",
               UCP_WIFACE_ARG(wiface), force, wiface->activate_count,
               worker->num_active_ifaces);
 
@@ -775,7 +852,7 @@ void ucp_worker_iface_progress_ep(ucp_worker_iface_t *wiface)
     /* This function may be called from progress thread (such as when processing
      * wireup messages), so ask UCT to be thread-safe.
      */
-    ucp_worker_iface_activate(wiface, UCT_PROGRESS_THREAD_SAFE);
+    ucp_worker_iface_activate(wiface, UCT_PROGRESS_THREAD_SAFE, "progress ep");
 
     UCS_ASYNC_UNBLOCK(&wiface->worker->async);
 }
@@ -875,14 +952,235 @@ static void ucp_worker_iface_async_cb_event(void *arg, unsigned flags)
 
     ucs_trace_func("async_cb for iface=%p flags=%u", wiface->iface, flags);
 
+    if (flags & UCT_EVENT_PROGRESS) {
+        ucp_worker_signal_internal(wiface->worker);
+        flags &= ~UCT_EVENT_PROGRESS;
+        if (flags == 0) {
+            return;
+        }
+    }
+
     if (flags & UCT_EVENT_SPEED_CHANGE) {
+        UCS_ASYNC_BLOCK(&wiface->worker->async);
         ucp_worker_iface_handle_port_speed_event(wiface);
+        UCS_ASYNC_UNBLOCK(&wiface->worker->async);
         return;
     }
 
     ucs_assert(wiface->attr.cap.event_flags & UCT_IFACE_FLAG_EVENT_ASYNC_CB);
 
     ucp_worker_iface_event_common(wiface);
+}
+
+static unsigned ucp_worker_iface_path_bw_progress(void *arg);
+
+static int ucp_worker_iface_path_bw_filter(const ucs_callbackq_elem_t *elem,
+                                           void *arg)
+{
+    return (elem->cb == ucp_worker_iface_path_bw_progress) &&
+           (elem->arg == arg);
+}
+
+void ucp_worker_ep_path_bw_cleanup(ucp_ep_h ep)
+{
+    ucp_worker_h worker = ep->worker;
+    khiter_t it;
+
+    it = kh_get(ucp_worker_ep_path_bw, &worker->ep_path_bw, ep);
+    if (it != kh_end(&worker->ep_path_bw)) {
+        ucs_free(kh_value(&worker->ep_path_bw, it));
+        kh_del(ucp_worker_ep_path_bw, &worker->ep_path_bw, it);
+    }
+}
+
+static ucp_ep_path_bw_t *ucp_worker_ep_path_bw_get(ucp_ep_h ep)
+{
+    ucp_worker_h worker = ep->worker;
+    ucp_ep_path_bw_t *state;
+    ucp_ep_path_bw_op_t op;
+    ucp_lane_index_t lane;
+    khiter_t it;
+    int ret;
+
+    it = kh_get(ucp_worker_ep_path_bw, &worker->ep_path_bw, ep);
+    if (it != kh_end(&worker->ep_path_bw)) {
+        state = kh_value(&worker->ep_path_bw, it);
+        if (ucp_worker_ep_path_bw_is_current(ep, state)) {
+            return state;
+        }
+
+        ucp_worker_ep_path_bw_cleanup(ep);
+    }
+
+    state = ucs_malloc(sizeof(*state) +
+                       ucp_ep_num_lanes(ep) * sizeof(*state->bandwidth),
+                       "ep_path_bw");
+    if (state == NULL) {
+        ucs_error("ep %p: failed to allocate path bandwidth state", ep);
+        return NULL;
+    }
+
+    state->cfg_index       = ep->cfg_index;
+    state->lane_generation = ep->ext->lane_generation;
+    for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+        for (op = 0; op < UCP_EP_PATH_BW_OP_LAST; ++op) {
+            state->bandwidth[lane][op] = UCP_EP_PATH_BW_INVALID;
+        }
+    }
+
+    it = kh_put(ucp_worker_ep_path_bw, &worker->ep_path_bw, ep, &ret);
+    if (ret == UCS_KH_PUT_FAILED) {
+        ucs_error("ep %p: failed to add path bandwidth state to hash", ep);
+        ucs_free(state);
+        return NULL;
+    }
+
+    kh_value(&worker->ep_path_bw, it) = state;
+    return state;
+}
+
+/* Keep a sample below the path estimate, other paths are not degraded */
+static void
+ucp_worker_ep_path_bw_set(ucp_ep_path_bw_t *state, ucp_lane_index_t lane,
+                          ucp_ep_path_bw_op_t op, double bandwidth,
+                          double path_bandwidth)
+{
+    if (bandwidth >= path_bandwidth) {
+        state->bandwidth[lane][op] = UCP_EP_PATH_BW_INVALID;
+    } else {
+        /* Below 1 B/s, the path is considered stalled */
+        state->bandwidth[lane][op] = (bandwidth < 1.0) ? 0 : bandwidth;
+    }
+}
+
+/* Mark the endpoint degraded while a lane is below the path estimate */
+static void
+ucp_worker_ep_path_bw_update_flag(ucp_ep_h ep, const ucp_ep_path_bw_t *state)
+{
+    ucp_ep_path_bw_op_t op;
+    ucp_lane_index_t lane;
+
+    for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+        for (op = 0; op < UCP_EP_PATH_BW_OP_LAST; ++op) {
+            if (state->bandwidth[lane][op] != UCP_EP_PATH_BW_INVALID) {
+                ucp_ep_update_flags(ep, UCP_EP_FLAG_PATH_DEGRADED, 0);
+                return;
+            }
+        }
+    }
+
+    ucp_ep_update_flags(ep, 0, UCP_EP_FLAG_PATH_DEGRADED);
+}
+
+/* Sample the lanes of the endpoint on the interface, and mark the endpoint
+ * degraded while a lane is below the path estimate */
+static void
+ucp_worker_ep_path_bw_update(ucp_ep_h ep, const ucp_worker_iface_t *wiface,
+                             double path_bandwidth)
+{
+    const ucp_ep_config_key_t *key = &ucp_ep_config(ep)->key;
+    ucp_ep_path_bw_t *state        = NULL;
+    uct_ep_attr_t attr;
+    ucp_lane_index_t i, lane;
+    double bandwidth;
+
+    for (i = 0; (i < UCP_MAX_LANES) && (key->rma_bw_lanes[i] != UCP_NULL_LANE);
+         ++i) {
+        lane = key->rma_bw_lanes[i];
+        /* Port speed changed: query the lane after endpoint reconfiguration */
+        if ((key->lanes[lane].rsc_index != wiface->rsc_index) ||
+            (key->lanes[lane].lane_types & UCS_BIT(UCP_LANE_TYPE_FAILED)) ||
+            (key->lanes[lane].port_speed != wiface->port_speed) ||
+            (ucp_ep_get_lane(ep, lane) == NULL)) {
+            continue;
+        }
+
+        if (state == NULL) {
+            state = ucp_worker_ep_path_bw_get(ep);
+            if (state == NULL) {
+                ucp_ep_update_flags(ep, 0, UCP_EP_FLAG_PATH_DEGRADED);
+                return;
+            }
+        }
+
+        memset(&attr, 0, sizeof(attr));
+        attr.field_mask = UCT_EP_ATTR_FIELD_BANDWIDTH;
+        if (uct_ep_query(ucp_ep_get_lane(ep, lane), &attr) != UCS_OK) {
+            /* Without a newer sample, the previous one is still the best */
+            continue;
+        }
+
+        bandwidth = ucp_proto_common_iface_bandwidth(ep->worker->context,
+                                                     &attr.bandwidth);
+        ucs_assertv(bandwidth >= 0, "ep %p lane[%u] bandwidth=%f", ep, lane,
+                    bandwidth);
+        ucs_debug("ep %p lane[%u] path bandwidth %.0f B/s", ep, lane,
+                  bandwidth);
+        ucp_worker_ep_path_bw_set(state, lane, UCP_EP_PATH_BW_OP_PUT,
+                                  bandwidth, path_bandwidth);
+        /* Get is balanced by the samples of put.
+         * TODO: measure the bandwidth of get, and balance get by it */
+        state->bandwidth[lane][UCP_EP_PATH_BW_OP_GET] =
+                state->bandwidth[lane][UCP_EP_PATH_BW_OP_PUT];
+    }
+
+    if (state == NULL) {
+        return;
+    }
+
+    ucp_worker_ep_path_bw_update_flag(ep, state);
+}
+
+static unsigned ucp_worker_iface_path_bw_progress(void *arg)
+{
+    ucp_worker_iface_t *wiface = arg;
+    ucp_worker_h worker        = wiface->worker;
+    uct_perf_attr_t perf_attr;
+    ucp_ep_ext_t *ep_ext;
+    double path_bandwidth;
+
+    UCS_ASYNC_BLOCK(&worker->async);
+    wiface->flags &= ~UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING;
+
+    /* The estimate which a path without samples reports */
+    perf_attr.field_mask = UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH;
+    if (uct_iface_estimate_perf(wiface->iface, &perf_attr) == UCS_OK) {
+        path_bandwidth = ucp_proto_common_iface_bandwidth(
+                worker->context, &perf_attr.path_bandwidth);
+        ucs_list_for_each(ep_ext, &worker->all_eps, ep_list) {
+            if (!(ep_ext->ep->flags &
+                  (UCP_EP_FLAG_FAILED | UCP_EP_FLAG_CLOSED))) {
+                ucp_worker_ep_path_bw_update(ep_ext->ep, wiface,
+                                             path_bandwidth);
+            }
+        }
+    }
+
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return 1;
+}
+
+static void ucp_worker_iface_ep_event_cb(void *arg, uct_ep_h uct_ep,
+                                         unsigned events)
+{
+    ucp_worker_iface_t *wiface = arg;
+    ucp_worker_h worker        = wiface->worker;
+
+    if (!(events & UCT_EP_EVENT_PATH_SPEED_CHANGE)) {
+        return;
+    }
+
+    ucs_assert(!ucs_async_is_from_async(&worker->async));
+    UCS_ASYNC_BLOCK(&worker->async);
+    /* Many endpoints of the interface can report a change of the same device,
+     * so update all of them once, instead of looking up each endpoint */
+    if (!(wiface->flags & UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING)) {
+        wiface->flags |= UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING;
+        ucs_callbackq_add_oneshot(&worker->uct->progress_q, wiface,
+                                  ucp_worker_iface_path_bw_progress, wiface);
+    }
+
+    UCS_ASYNC_UNBLOCK(&worker->async);
 }
 
 static void
@@ -893,7 +1191,7 @@ ucp_worker_iface_async_fd_event(int fd, ucs_event_set_types_t events, void *arg)
     ucs_status_t status;
 
     ucs_assertv(fd == event_fd, "fd=%d vs wiface::event_fd=%d", fd, event_fd);
-    ucs_trace_func("fd=%d iface=%p", event_fd, wiface->iface);
+    ucs_trace_func(UCP_WIFACE_FMT " fd=%d", UCP_WIFACE_ARG(wiface), event_fd);
 
     status = ucs_async_modify_handler(event_fd, 0);
     if (status != UCS_OK) {
@@ -1190,7 +1488,7 @@ static ucs_status_t ucp_worker_add_resource_ifaces(ucp_worker_h worker)
     worker->num_ifaces = num_ifaces;
     iface_id           = 0;
 
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(tl_id, &tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, &tl_bitmap) {
         status = ucp_worker_iface_open(worker, tl_id,
                                        &worker->ifaces[iface_id++]);
         if (status != UCS_OK) {
@@ -1213,7 +1511,7 @@ static ucs_status_t ucp_worker_add_resource_ifaces(ucp_worker_h worker)
     }
 
     UCS_STATIC_BITMAP_RESET_ALL(&worker->scalable_tl_bitmap);
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(tl_id, &context->tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, &context->tl_bitmap) {
         ucs_assert(ucp_worker_is_tl_p2p(worker, tl_id) ||
                    ucp_worker_is_tl_2iface(worker, tl_id) ||
                    ucp_worker_is_tl_2sockaddr(worker, tl_id));
@@ -1228,7 +1526,7 @@ static ucs_status_t ucp_worker_add_resource_ifaces(ucp_worker_h worker)
               UCS_STATIC_BITMAP_POPCOUNT(worker->scalable_tl_bitmap));
 
     iface_id = 0;
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(tl_id, &tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, &tl_bitmap) {
         status = ucp_worker_iface_init(worker, tl_id,
                                        worker->ifaces[iface_id++]);
         if (status != UCS_OK) {
@@ -1393,12 +1691,45 @@ ucs_status_t ucp_worker_iface_estimate_perf(const ucp_worker_iface_t *wiface,
     return UCS_OK;
 }
 
+/* Static v2 fields only. Token pointers are per-call derivation arguments and
+ * stay out of this cache. A transport that does not implement tokens returns
+ * UCS_ERR_UNSUPPORTED when a token field is requested; iface open still
+ * succeeds and both lengths stay 0. */
+static ucs_status_t
+ucp_worker_iface_query_attr_v2(ucp_worker_iface_t *wiface)
+{
+    uct_iface_attr_v2_t *attr_v2 = &wiface->attr_v2;
+    const uint64_t basic_mask    = UCT_IFACE_ATTR_FIELD_CAP_FLAGS |
+                                   UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT |
+                                   UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT;
+    const uint64_t token_mask    = UCT_IFACE_ATTR_FIELD_TX_TOKEN_LENGTH |
+                                   UCT_IFACE_ATTR_FIELD_RX_TOKEN_LENGTH;
+    ucs_status_t status;
+
+    memset(attr_v2, 0, sizeof(*attr_v2));
+    attr_v2->field_mask = basic_mask | token_mask;
+    status              = uct_iface_query_v2(wiface->iface, attr_v2);
+    if (status != UCS_ERR_UNSUPPORTED) {
+        return status;
+    }
+
+    memset(attr_v2, 0, sizeof(*attr_v2));
+    attr_v2->field_mask = basic_mask;
+    return uct_iface_query_v2(wiface->iface, attr_v2);
+}
+
 ucs_status_t ucp_worker_iface_open(ucp_worker_h worker, ucp_rsc_index_t tl_id,
                                    ucp_worker_iface_t **wiface_p)
 {
-    ucp_context_h context            = worker->context;
-    ucp_tl_resource_desc_t *resource = &context->tl_rscs[tl_id];
-    uct_md_h md                      = context->tl_mds[resource->md_index].md;
+    ucp_context_h context                           = worker->context;
+    ucp_tl_resource_desc_t *resource                = &context->tl_rscs[tl_id];
+    uct_md_h md                                     =
+            context->tl_mds[resource->md_index].md;
+    uct_iface_set_ep_event_params_t ep_event_params = {
+        .field_mask = UCT_IFACE_SET_EP_EVENT_PARAM_FIELD_CB |
+                      UCT_IFACE_SET_EP_EVENT_PARAM_FIELD_ARG,
+        .cb         = ucp_worker_iface_ep_event_cb
+    };
     uct_iface_params_t iface_params;
     uct_iface_config_t *iface_config;
     ucp_worker_iface_t *wiface;
@@ -1501,7 +1832,19 @@ ucs_status_t ucp_worker_iface_open(ucp_worker_h worker, ucp_rsc_index_t tl_id,
 
     VALGRIND_MAKE_MEM_UNDEFINED(&wiface->attr, sizeof(wiface->attr));
 
+    ep_event_params.arg = wiface;
+    status              = uct_iface_set_ep_event_handler(wiface->iface,
+                                                         &ep_event_params);
+    if ((status != UCS_OK) && (status != UCS_ERR_UNSUPPORTED)) {
+        goto err_close_iface;
+    }
+
     status = uct_iface_query(wiface->iface, &wiface->attr);
+    if (status != UCS_OK) {
+        goto err_close_iface;
+    }
+
+    status = ucp_worker_iface_query_attr_v2(wiface);
     if (status != UCS_OK) {
         goto err_close_iface;
     }
@@ -1595,7 +1938,7 @@ ucs_status_t ucp_worker_iface_init(ucp_worker_h worker, ucp_rsc_index_t tl_id,
                                UCP_WIREUP_UCT_EVENT_CAP_FLAGS)) {
             ucp_worker_iface_deactivate(wiface, 1);
         } else {
-            ucp_worker_iface_activate(wiface, 0);
+            ucp_worker_iface_activate(wiface, 0, "event handler");
         }
     }
 
@@ -1609,6 +1952,9 @@ err:
 
 void ucp_worker_iface_cleanup(ucp_worker_iface_t *wiface)
 {
+    ucs_callbackq_remove_oneshot(&wiface->worker->uct->progress_q, wiface,
+                                 ucp_worker_iface_path_bw_filter, wiface);
+    ucp_worker_iface_activate_arm_unmark_busy(wiface);
     uct_worker_progress_unregister_safe(wiface->worker->uct,
                                         &wiface->check_events_id);
     ucp_worker_iface_disarm(wiface);
@@ -1812,7 +2158,7 @@ static void ucp_worker_init_device_atomics(ucp_worker_h worker)
     ucs_debug("worker %p: using device atomics", worker);
 
     /* Enable atomics on all resources using same device as the "best" resource */
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
         rsc = &context->tl_rscs[rsc_index];
         if (UCS_STATIC_BITMAP_GET(supp_tls, rsc_index) &&
             (rsc->md_index == best_rsc->md_index) &&
@@ -2121,7 +2467,8 @@ static void ucp_worker_destroy_mpools(ucp_worker_h worker)
         if (!kh_exist(&worker->mpool_hash, iter)) {
             continue;
         }
-        ucs_mpool_cleanup(&kh_val(&worker->mpool_hash, iter), 1);
+        ucs_mpool_cleanup(kh_val(&worker->mpool_hash, iter), 1);
+        ucs_free(kh_val(&worker->mpool_hash, iter));
     }
 
     kh_destroy_inplace(ucp_worker_mpool_hash, &worker->mpool_hash);
@@ -2242,16 +2589,16 @@ out:
     return UCS_OK;
 }
 
-static void
-ucp_worker_dump_rkey_config_key(ucs_string_buffer_t *log_strb,
-                                ucp_rkey_config_key_t *key)
+static void ucp_worker_dump_rkey_config_key(ucs_string_buffer_t *log_strb,
+                                            const ucp_rkey_config_key_t *key)
 {
     ucs_string_buffer_appendf(
             log_strb,
-            "md_map %" PRIx64
-            " cfg_index %d sys_dev %d mem_type %s unrch_md_map %" PRIx64 "\n",
+            "md_map %" PRIx64 " cfg_index %d sys_dev %d mem_type %s "
+            "unrch_md_map %" PRIx64 " flags 0x%x\n",
             key->md_map, key->ep_cfg_index, key->sys_dev,
-            ucs_memory_type_names[key->mem_type], key->unreachable_md_map);
+            ucs_memory_type_names[key->mem_type], key->unreachable_md_map,
+            key->flags);
 }
 
 ucs_status_t
@@ -2263,6 +2610,8 @@ ucp_worker_add_rkey_config(ucp_worker_h worker,
     const ucp_ep_config_t *ep_config = &ucs_array_elem(&worker->ep_config,
                                                        key->ep_cfg_index);
     ucp_worker_cfg_index_t rkey_cfg_index;
+    ucp_rkey_config_t **rkey_config_p;
+    unsigned dump_idx;
     ucp_rkey_config_t *rkey_config;
     ucp_lane_index_t lane;
     ucs_status_t status;
@@ -2281,15 +2630,14 @@ ucp_worker_add_rkey_config(ucp_worker_h worker,
         /* Dump all rkey config keys */
         ucs_string_buffer_init(&log_strb);
 
-        ucs_array_for_each(rkey_config, &worker->rkey_config) {
-            ucs_string_buffer_appendf(
-                    &log_strb, "rkey [%ld]: ",
-                    rkey_config - ucs_array_begin(&worker->rkey_config));
-            ucp_worker_dump_rkey_config_key(&log_strb, &rkey_config->key);
+        ucs_array_for_each_index(rkey_config_p, dump_idx,
+                                 &worker->rkey_config) {
+            ucs_string_buffer_appendf(&log_strb, "rkey [%u]: ", dump_idx);
+            ucp_worker_dump_rkey_config_key(&log_strb, &(*rkey_config_p)->key);
         }
 
         ucs_string_buffer_appendf(&log_strb, "rkey key new: ");
-        ucp_worker_dump_rkey_config_key(&log_strb, &rkey_config->key);
+        ucp_worker_dump_rkey_config_key(&log_strb, key);
 
         ucs_debug("%s", ucs_string_buffer_cstr(&log_strb));
         ucs_string_buffer_cleanup(&log_strb);
@@ -2302,11 +2650,12 @@ ucp_worker_add_rkey_config(ucp_worker_h worker,
                (lanes_distance != NULL));
 
     /* Initialize rkey configuration */
-    rkey_cfg_index      = ucs_array_length(&worker->rkey_config);
-    rkey_config         = ucp_worker_config_array_append(
-                                  worker, &worker->rkey_config,
-                                  status = UCS_ERR_NO_MEMORY;
-                                  goto err;);
+    rkey_cfg_index = ucs_array_length(&worker->rkey_config);
+    rkey_config    = ucs_malloc(sizeof(*rkey_config), "rkey_config");
+    if (rkey_config == NULL) {
+        status = UCS_ERR_NO_MEMORY;
+        goto err;
+    }
 
     rkey_config->key = *key;
 
@@ -2321,6 +2670,11 @@ ucp_worker_add_rkey_config(ucp_worker_h worker,
                   ucs_topo_distance_str(&rkey_config->lanes_distance[lane], buf,
                                         sizeof(buf)));
     }
+
+    rkey_config_p = ucp_worker_config_array_append(worker, &worker->rkey_config,
+                                                   status = UCS_ERR_NO_MEMORY;
+                                                   goto err_free_rkey_config;);
+    *rkey_config_p = rkey_config;
 
     /* Save key-to-index lookup */
     khiter = kh_put(ucp_worker_rkey_config, &worker->rkey_config_hash, *key,
@@ -2358,8 +2712,61 @@ err_kh_del:
     kh_del(ucp_worker_rkey_config, &worker->rkey_config_hash, khiter);
 err_pop_rkey_config:
     ucs_array_pop_back(&worker->rkey_config);
+err_free_rkey_config:
+    ucs_free(rkey_config);
 err:
     return status;
+}
+
+ucs_status_t
+ucp_worker_rkey_resolve_ep_config(ucp_worker_h worker,
+                                  ucp_worker_cfg_index_t rkey_cfg_index,
+                                  ucp_worker_cfg_index_t ep_cfg_index,
+                                  ucp_worker_cfg_index_t *cfg_index_p)
+{
+    const ucp_rkey_config_t *rkey_config = ucp_worker_rkey_config(
+            worker, rkey_cfg_index);
+    ucp_rkey_config_key_t key            = rkey_config->key;
+    ucp_sys_dev_map_t sys_dev_map        = 0;
+    const ucp_ep_config_key_t *old_key, *new_key;
+    ucs_sys_dev_distance_t lanes_distance[UCP_MAX_LANES];
+    ucs_sys_dev_distance_t distance_by_dev[UCP_MAX_SYS_DEVICES];
+    ucs_sys_device_t sys_dev;
+    ucp_lane_index_t lane;
+    khiter_t khiter;
+
+    if (key.ep_cfg_index == ep_cfg_index) {
+        *cfg_index_p = rkey_cfg_index;
+        return UCS_OK;
+    }
+
+    old_key          = &ucp_worker_ep_config(worker, key.ep_cfg_index)->key;
+    key.ep_cfg_index = ep_cfg_index;
+    khiter = kh_get(ucp_worker_rkey_config, &worker->rkey_config_hash, key);
+    if (khiter != kh_end(&worker->rkey_config_hash)) {
+        *cfg_index_p = kh_val(&worker->rkey_config_hash, khiter);
+        return UCS_OK;
+    }
+
+    if (key.sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+        return ucp_worker_add_rkey_config(worker, &key, NULL, cfg_index_p);
+    }
+
+    /* Collect the distance of each remote device from the old lanes. A lane to
+     * UCS_SYS_DEVICE_ID_UNKNOWN has the default distance. */
+    for (lane = 0; lane < old_key->num_lanes; ++lane) {
+        sys_dev = old_key->lanes[lane].dst_sys_dev;
+        if (sys_dev < UCP_MAX_SYS_DEVICES) {
+            distance_by_dev[sys_dev] = rkey_config->lanes_distance[lane];
+            sys_dev_map             |= UCS_BIT(sys_dev);
+        }
+    }
+
+    new_key = &ucp_worker_ep_config(worker, ep_cfg_index)->key;
+    ucp_rkey_set_lanes_distance(new_key, sys_dev_map, distance_by_dev,
+                                lanes_distance);
+    return ucp_worker_add_rkey_config(worker, &key, lanes_distance,
+                                      cfg_index_p);
 }
 
 static void ucp_worker_keepalive_reset(ucp_worker_h worker)
@@ -2376,29 +2783,30 @@ static void ucp_worker_keepalive_reset(ucp_worker_h worker)
 static void ucp_worker_trace_configs(ucp_worker_h worker)
 {
     ucp_ep_config_t *ep_config;
-    ucp_rkey_config_t *rkey_config;
+    ucp_rkey_config_t **rkey_config_p;
 
     ucs_array_for_each(ep_config, &worker->ep_config) {
         ucp_proto_select_trace(worker, &ep_config->proto_select);
     }
 
-    ucs_array_for_each(rkey_config, &worker->rkey_config) {
-        ucp_proto_select_trace(worker, &rkey_config->proto_select);
+    ucs_array_for_each(rkey_config_p, &worker->rkey_config) {
+        ucp_proto_select_trace(worker, &(*rkey_config_p)->proto_select);
     }
 }
 
 static void ucp_worker_destroy_configs(ucp_worker_h worker)
 {
     ucp_ep_config_t *ep_config;
-    ucp_rkey_config_t *rkey_config;
+    ucp_rkey_config_t **rkey_config_p;
 
     ucs_array_for_each(ep_config, &worker->ep_config) {
         ucp_ep_config_cleanup(worker, ep_config);
     }
     ucs_array_cleanup_dynamic(&worker->ep_config);
 
-    ucs_array_for_each(rkey_config, &worker->rkey_config) {
-        ucp_proto_select_cleanup(&rkey_config->proto_select);
+    ucs_array_for_each(rkey_config_p, &worker->rkey_config) {
+        ucp_proto_select_cleanup(&(*rkey_config_p)->proto_select);
+        ucs_free(*rkey_config_p);
     }
     ucs_array_cleanup_dynamic(&worker->rkey_config);
 }
@@ -2607,6 +3015,7 @@ ucs_status_t ucp_worker_create(ucp_context_h context,
     unsigned name_length;
     ucp_worker_h worker;
     ucs_status_t status;
+    unsigned q_index;
 
     worker = ucs_calloc(1, sizeof(*worker), "ucp worker");
     if (worker == NULL) {
@@ -2618,6 +3027,7 @@ ucs_status_t ucp_worker_create(ucp_context_h context,
     worker->flush_ops_count      = 0;
     worker->fence_seq            = 0;
     worker->inprogress           = 0;
+    worker->arm_block_count      = 0;
     worker->num_active_ifaces    = 0;
     worker->num_ifaces           = 0;
     worker->am_message_id        = ucs_generate_uuid(0);
@@ -2632,10 +3042,16 @@ ucs_status_t ucp_worker_create(ucp_context_h context,
     kh_init_inplace(ucp_worker_rkey_config, &worker->rkey_config_hash);
     kh_init_inplace(ucp_worker_discard_uct_ep_hash, &worker->discard_uct_ep_hash);
     kh_init_inplace(ucp_worker_remote_flush, &worker->remote_flush_hash);
+    kh_init_inplace(ucp_worker_ep_path_bw, &worker->ep_path_bw);
     worker->counters.ep_creations         = 0;
     worker->counters.ep_creation_failures = 0;
     worker->counters.ep_closures          = 0;
     worker->counters.ep_failures          = 0;
+
+    /* Initialize RNDV mtype flow control pending queues */
+    for (q_index = 0; q_index < UCP_WORKER_RNDV_FC_OP_LAST; q_index++) {
+        ucs_queue_head_init(&worker->rndv_mtype_fc.pending_q[q_index]);
+    }
 
     /* Copy user flags, and mask-out unsupported flags for compatibility */
     worker->flags = UCP_PARAM_VALUE(WORKER, params, flags, FLAGS, 0) &
@@ -2847,6 +3263,7 @@ err_destroy_ep_map:
     UCS_PTR_MAP_DESTROY(ep, &worker->ep_map);
 err_free:
     ucs_strided_alloc_cleanup(&worker->ep_alloc);
+    kh_destroy_inplace(ucp_worker_ep_path_bw, &worker->ep_path_bw);
     kh_destroy_inplace(ucp_worker_discard_uct_ep_hash,
                        &worker->discard_uct_ep_hash);
     kh_destroy_inplace(ucp_worker_rkey_config, &worker->rkey_config_hash);
@@ -3030,17 +3447,10 @@ static void ucp_worker_destroy_eps(ucp_worker_h worker,
                                    const char *ep_type_name)
 {
     ucp_ep_ext_t *ep_ext, *tmp;
-    ucp_ep_h ep;
 
     ucs_debug("worker %p: destroy %s endpoints", worker, ep_type_name);
     ucs_list_for_each_safe(ep_ext, tmp, ep_list, ep_list) {
-        ep = ep_ext->ep;
-        /* Cleanup pending operations on the UCP EP before destroying it, since
-         * ucp_ep_destroy_internal() expects the pending queues of the UCT EPs
-         * will be empty before they are destroyed */
-        ucp_ep_purge_lanes(ep, ucp_ep_err_pending_purge,
-                           UCS_STATUS_PTR(UCS_ERR_CANCELED));
-        ucp_ep_disconnected(ep, 1);
+        ucp_ep_close_force(ep_ext->ep);
     }
 }
 
@@ -3101,6 +3511,7 @@ void ucp_worker_destroy(ucp_worker_h worker)
     UCS_PTR_MAP_DESTROY(request, &worker->request_map);
     UCS_PTR_MAP_DESTROY(ep, &worker->ep_map);
     ucs_strided_alloc_cleanup(&worker->ep_alloc);
+    kh_destroy_inplace(ucp_worker_ep_path_bw, &worker->ep_path_bw);
     kh_destroy_inplace(ucp_worker_discard_uct_ep_hash,
                        &worker->discard_uct_ep_hash);
     kh_destroy_inplace(ucp_worker_remote_flush, &worker->remote_flush_hash);
@@ -3109,10 +3520,10 @@ void ucp_worker_destroy(ucp_worker_h worker)
     ucs_free(worker);
 }
 
-static ucs_status_t ucp_worker_address_pack(ucp_worker_h worker,
-                                            uint32_t address_flags,
-                                            size_t *address_length_p,
-                                            void **address_p)
+static ucs_status_t
+ucp_worker_address_pack(ucp_worker_h worker, uint32_t address_flags,
+                        const char *address_device_name,
+                        size_t *address_length_p, void **address_p)
 {
     ucp_context_h context = worker->context;
     unsigned flags        = ucp_worker_default_address_pack_flags(worker);
@@ -3126,16 +3537,29 @@ static ucs_status_t ucp_worker_address_pack(ucp_worker_h worker,
      */
     ucs_assert(flags & UCP_ADDRESS_PACK_FLAG_WORKER_UUID);
 
+    if (address_device_name != NULL) {
+        ucp_context_dev_tl_bitmap(context, address_device_name, &tl_bitmap);
+    } else {
+        tl_bitmap = context->tl_bitmap;
+    }
+
     if (address_flags & UCP_WORKER_ADDRESS_FLAG_NET_ONLY) {
-        UCS_STATIC_BITMAP_RESET_ALL(&tl_bitmap);
-        UCS_STATIC_BITMAP_FOR_EACH_BIT(tl_id, &worker->context->tl_bitmap) {
+        UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, &tl_bitmap) {
             iface_attr = ucp_worker_iface_get_attr(worker, tl_id);
-            if (iface_attr->cap.flags & UCT_IFACE_FLAG_INTER_NODE) {
-                UCS_STATIC_BITMAP_SET(&tl_bitmap, tl_id);
+            if (!(iface_attr->cap.flags & UCT_IFACE_FLAG_INTER_NODE)) {
+                UCS_STATIC_BITMAP_RESET(&tl_bitmap, tl_id);
             }
         }
-    } else {
-        UCS_STATIC_BITMAP_SET_ALL(&tl_bitmap);
+    }
+
+    if ((address_device_name != NULL) && UCS_STATIC_BITMAP_IS_ZERO(tl_bitmap)) {
+        ucs_error("worker %p: no addressable resources for device %s with "
+                  "network-only flag %c",
+                  worker, address_device_name,
+                  ((address_flags & UCP_WORKER_ADDRESS_FLAG_NET_ONLY) != 0) ?
+                          'y' :
+                          'n');
+        return UCS_ERR_NO_DEVICE;
     }
 
     return ucp_address_pack(worker, NULL, &tl_bitmap, flags,
@@ -3147,6 +3571,7 @@ ucs_status_t ucp_worker_query(ucp_worker_h worker,
                               ucp_worker_attr_t *attr)
 {
     ucs_status_t status = UCS_OK;
+    const char *address_device_name;
     uint32_t address_flags;
 
     if (attr->field_mask & UCP_WORKER_ATTR_FIELD_THREAD_MODE) {
@@ -3156,9 +3581,12 @@ ucs_status_t ucp_worker_query(ucp_worker_h worker,
     if (attr->field_mask & UCP_WORKER_ATTR_FIELD_ADDRESS) {
         address_flags = UCP_ATTR_VALUE(WORKER, attr, address_flags,
                                        ADDRESS_FLAGS, 0);
-        status        = ucp_worker_address_pack(worker, address_flags,
-                                                &attr->address_length,
-                                                (void**)&attr->address);
+        address_device_name = UCP_ATTR_VALUE(WORKER, attr, address_device_name,
+                                             ADDRESS_DEVICE_NAME, NULL);
+        status              = ucp_worker_address_pack(worker, address_flags,
+                                                      address_device_name,
+                                                      &attr->address_length,
+                                                      (void**)&attr->address);
     }
 
     if (attr->field_mask & UCP_WORKER_ATTR_FIELD_MAX_AM_HEADER) {
@@ -3294,6 +3722,12 @@ ucs_status_t ucp_worker_arm(ucp_worker_h worker)
     UCP_CONTEXT_CHECK_FEATURE_FLAGS(worker->context, UCP_FEATURE_WAKEUP,
                                     return UCS_ERR_INVALID_PARAM);
 
+    if (worker->arm_block_count > 0) {
+        ucs_debug("worker %p: arm block count %d - returning busy", worker,
+                  worker->arm_block_count);
+        return UCS_ERR_BUSY;
+    }
+
     /* Read from event pipe. If some events are found, return BUSY, otherwise -
      * continue to arm the transport interfaces.
      */
@@ -3329,8 +3763,8 @@ ucs_status_t ucp_worker_arm(ucp_worker_h worker)
     ucs_list_for_each(wiface, &worker->arm_ifaces, arm_list) {
         ucs_assert(wiface->activate_count > 0);
         status = uct_iface_event_arm(wiface->iface, worker->uct_events);
-        ucs_trace_data("arm iface %p returned %s", wiface->iface,
-                       ucs_status_string(status));
+        ucs_trace_data("arm " UCP_WIFACE_FMT " returned %s",
+                       UCP_WIFACE_ARG(wiface), ucs_status_string(status));
         if (status != UCS_OK) {
             break;
         }
@@ -3396,7 +3830,9 @@ ucs_status_t ucp_worker_wait(ucp_worker_h worker)
      * because of using the same descriptor in multiple threads.
      */
     for (;;) {
+        ucs_trace_data("worker %p: poll waiting on %ld fds", worker, nfds);
         ret = poll(pfd, nfds, -1);
+        ucs_trace_data("worker %p: poll returned %d", worker, ret);
         if (ret >= 0) {
             ucs_assertv(ret == 1, "ret=%d", ret);
             status = UCS_OK;
@@ -3432,7 +3868,7 @@ ucs_status_t ucp_worker_get_address(ucp_worker_h worker,
 
     UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(worker);
 
-    status = ucp_worker_address_pack(worker, 0, address_length_p,
+    status = ucp_worker_address_pack(worker, 0, NULL, address_length_p,
                                      (void**)address_p);
 
     UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(worker);
@@ -3561,6 +3997,50 @@ ucp_worker_keepalive_complete(ucp_worker_h worker, ucs_time_t now)
     worker->keepalive.round_count++;
 }
 
+/* A p2p keepalive wireup_ep has no aux, so uct_ep_check skips until the
+ * lane is remotely connected. Probe the wireup-msg aux instead. */
+static void
+ucp_worker_keepalive_uct_ep(ucp_ep_h ep, ucp_lane_index_t *lane_p,
+                            uct_ep_h *uct_ep_p)
+{
+    ucp_lane_index_t lane      = ucp_ep_config(ep)->key.keepalive_lane;
+    uct_ep_h uct_ep            = ucp_ep_get_lane(ep, lane);
+    ucp_wireup_ep_t *wireup_ep;
+    ucp_lane_index_t wireup_lane;
+    uct_ep_h wireup_uct_ep;
+
+    if (uct_ep == NULL) {
+        goto out;
+    }
+
+    wireup_ep = ucp_wireup_ep(uct_ep);
+    if ((wireup_ep == NULL) ||
+        (wireup_ep->flags & UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED) ||
+        (wireup_ep->aux_ep != NULL)) {
+        goto out;
+    }
+
+    wireup_lane = ucp_ep_get_wireup_msg_lane(ep);
+    if ((wireup_lane == UCP_NULL_LANE) || (wireup_lane == lane)) {
+        goto out;
+    }
+
+    wireup_uct_ep = ucp_ep_get_lane(ep, wireup_lane);
+    if (wireup_uct_ep == NULL) {
+        goto out;
+    }
+
+    wireup_ep = ucp_wireup_ep(wireup_uct_ep);
+    if ((wireup_ep != NULL) && (wireup_ep->aux_ep != NULL)) {
+        lane   = wireup_lane;
+        uct_ep = wireup_uct_ep;
+    }
+
+out:
+    *lane_p   = lane;
+    *uct_ep_p = uct_ep;
+}
+
 static int ucp_worker_do_ep_keepalive(ucp_worker_h worker, ucs_time_t now)
 {
     ucp_lane_index_t lane;
@@ -3589,9 +4069,14 @@ static int ucp_worker_do_ep_keepalive(ucp_worker_h worker, ucs_time_t now)
         goto out_done;
     }
 
-    lane      = ucp_ep_config(ep)->key.keepalive_lane;
-    uct_ep    = ucp_ep_get_lane(ep, lane);
+    ucp_worker_keepalive_uct_ep(ep, &lane, &uct_ep);
     rsc_index = ucp_ep_get_rsc_index(ep, lane);
+
+    /* When wireup fails to connect the lanes of a new configuration, they
+     * stay unset until the scheduled endpoint failure runs */
+    if (uct_ep == NULL) {
+        goto out_done;
+    }
 
     ucs_assertv((rsc_index != UCP_NULL_RESOURCE) ||
                 (lane == ucp_ep_get_cm_lane(ep)),
@@ -3802,8 +4287,9 @@ ucp_worker_discard_tl_uct_ep(ucp_ep_h ucp_ep, uct_ep_h uct_ep,
     ucp_request_set_user_callback(req, send.cb, discarded_cb, discarded_cb_arg);
 
     if (worker->flags & UCP_WORKER_FLAG_DISCARD_DISABLED) {
+        /* The callback is called before returning */
         ucp_worker_discard_uct_ep_destroy_progress(req);
-        return UCS_OK;
+        return UCS_INPROGRESS;
     }
 
     ucp_worker_discard_uct_ep_progress(req);

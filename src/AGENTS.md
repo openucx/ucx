@@ -15,7 +15,9 @@ layer boundaries below.
   specific transport backend unless the existing code already does so.
 - `ucm`: memory allocation/event interception and memory hook logic. Be careful
   with initialization order, async-signal-safety assumptions, and interactions
-  with external allocators.
+  with external allocators. UCM modules (`libucm_cuda`, `libucm_rocm`, ...)
+  must not link or call into `libucs`; use UCS headers only for macros and
+  inline functions.
 - `tools`: user-facing utilities. Keep command-line behavior and output stable
   unless the task explicitly changes it.
 
@@ -45,6 +47,9 @@ layer boundaries below.
 ## Runtime Notes
 
 - Follow `docs/OptimizationStyle.md` for latency-sensitive source paths.
+- Treat inline lookup, progress, send, and receive code as steady-state fast
+  paths until caller tracing proves otherwise; keep one-time work in existing
+  miss or initialization paths.
 - Check existing progress, async, callback queue, and worker locking patterns
   before changing concurrency behavior.
 - For UCX object-style code, keep `super` as the first member, call the super

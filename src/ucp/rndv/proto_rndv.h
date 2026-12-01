@@ -9,6 +9,8 @@
 
 #include "rndv.h"
 
+#include <ucs/datastruct/queue_types.h>
+
 #include <ucp/proto/proto_multi.h>
 
 
@@ -24,6 +26,19 @@
 /* Mask of rendezvous operations */
 #define UCP_PROTO_RNDV_OP_ID_MASK \
     (UCS_BIT(UCP_OP_ID_RNDV_SEND) | UCS_BIT(UCP_OP_ID_RNDV_RECV))
+
+
+enum {
+    UCP_PROTO_RNDV_CTRL_FLAG_FORCE_SHM_PIPELINE_CHILD = UCS_BIT(0)
+};
+
+
+static UCS_F_ALWAYS_INLINE uint8_t
+ucp_proto_rndv_rts_tag_op_flags(ucp_rndv_rts_opcode_t opcode)
+{
+    return (opcode == UCP_RNDV_RTS_TAG_OK) ?
+           UCP_PROTO_SELECT_OP_FLAG_TAG_RNDV : 0;
+}
 
 
 /**
@@ -48,6 +63,9 @@ typedef struct {
 
     /* Lane for sending the "remote_op" message */
     ucp_lane_index_t        lane;
+
+    /* Operation flags used for selecting sender-side RNDV_SEND after RTR */
+    uint8_t                 remote_op_flags;
 
     /* Config of the remote protocol, which is expected to be selected by peer.
        Used for performance estimation and reporting purpose */
@@ -91,6 +109,12 @@ typedef struct {
 
     /* Which operation the remote peer is expected to perform */
     ucp_operation_id_t             remote_op_id;
+
+    /* Operation flags for the remote peer protocol selection */
+    uint8_t                        remote_op_flags;
+
+    /* Internal rendezvous control flags */
+    unsigned                       flags;
 
     /* Lane to send control message */
     ucp_lane_index_t               lane;
@@ -151,7 +175,8 @@ ucp_lane_index_t
 ucp_proto_rndv_find_ctrl_lane(const ucp_proto_init_params_t *params);
 
 
-void ucp_proto_rndv_rts_probe(const ucp_proto_init_params_t *init_params);
+void ucp_proto_rndv_rts_probe(const ucp_proto_init_params_t *init_params,
+                              uint8_t remote_op_flags);
 
 
 void ucp_proto_rndv_set_variant_config(
@@ -168,6 +193,36 @@ void ucp_proto_rndv_rts_query(const ucp_proto_query_params_t *params,
 void ucp_proto_rndv_rts_abort(ucp_request_t *req, ucs_status_t status);
 
 ucs_status_t ucp_proto_rndv_rts_reset(ucp_request_t *req);
+
+
+/* Convert UCX_RNDV_FRAG_WORKER_MAX_MEM to mpool max_elems (frag count), or
+ * UINT_MAX if unlimited. */
+unsigned ucp_proto_rndv_frag_max_elems(ucp_context_h context,
+                                       ucs_memory_type_t frag_mem_type);
+
+/* Number of fragments out of @a max_elems in the shared pool, which is
+ * UCX_RNDV_FRAG_RTR_RATIO of them; the rest go to the reserved pool. */
+unsigned ucp_proto_rndv_frag_shared_elems(ucp_context_h context,
+                                          unsigned max_elems);
+
+unsigned ucp_proto_rndv_mtype_fc_reschedule_cb(void *arg);
+
+int ucp_proto_rndv_mtype_fc_reschedule_filter(
+        const ucs_callbackq_elem_t *elem, void *arg);
+
+void ucp_proto_rndv_mtype_fc_leave(ucp_request_t *req);
+
+/* Abort every request of an endpoint that is waiting for a rndv mtype
+ * fragment */
+void ucp_proto_rndv_mtype_fc_ep_purge(ucp_ep_h ep, ucs_status_t status);
+
+/**
+ * Move every request of an endpoint that is waiting for a rndv mtype
+ * fragment to @a replay_queue, so it is replayed after the endpoint is
+ * reconfigured.
+ */
+void ucp_proto_rndv_mtype_fc_ep_extract(ucp_ep_h ep,
+                                        ucs_queue_head_t *replay_queue);
 
 
 ucs_status_t
@@ -206,6 +261,7 @@ ucp_proto_rndv_handle_rtr(void *arg, void *data, size_t length, unsigned flags);
 ucs_status_t ucp_proto_rndv_send_start(ucp_worker_h worker,
                                        ucp_request_t *req,
                                        uint32_t op_attr_mask,
+                                       uint8_t op_flags,
                                        const ucp_rndv_rtr_hdr_t *rtr,
                                        const void *rkey_buffer,
                                        size_t rkey_length,

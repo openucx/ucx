@@ -97,6 +97,9 @@ function add_timestamp() {
 }
 
 function az_init_modules() {
+    # Public vendor images (e.g. the Intel oneAPI ZE builder) do not ship the
+    # Environment Modules system. Nothing to initialize there.
+    [ -f /etc/profile.d/modules.sh ] || return 0
     . /etc/profile.d/modules.sh
     export MODULEPATH="/hpc/local/etc/modulefiles:$MODULEPATH"
     # Read module files (W/A if there're some network instabilities lead to autofs issues)
@@ -171,6 +174,23 @@ check_nv_peer_mem() {
     fi
 }
 
+# UCM modules (libucm_cuda, libucm_rocm, ...) must not call into libucs: they
+# are loaded with dlopen and do not link libucs, so when UCX itself is loaded
+# with RTLD_LOCAL the symbol is not found, and lazy binding hides this until
+# the call runs. Run from the build directory.
+check_ucm_no_ucs_symbols() {
+    ucm_modules=$(find src/ucm -path '*/.libs/libucm_*.so*' -type f)
+    if [ -z "${ucm_modules}" ]; then
+        azure_log_error "No UCM modules found in $(pwd)/src/ucm"
+        exit 1
+    fi
+
+    if nm -D --undefined-only ${ucm_modules} | grep -E '\bU ucs_'; then
+        azure_log_error "UCM modules have undefined libucs symbols"
+        exit 1
+    fi
+}
+
 #
 # try load cuda modules if nvidia driver is installed
 #
@@ -185,8 +205,11 @@ try_load_cuda_env() {
     # Check nvidia driver
     [ -f "/proc/driver/nvidia/version" ] || return 0
 
-    # Check peer mem driver
-    [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ] || return 0
+    # Check peer mem driver. Required on Azure only; other clusters (dlcluster,
+    # funk) may provide GPUDirect RDMA through dmabuf without nvidia_peermem.
+    if [ "x$RUNNING_IN_AZURE" = "xyes" ]; then
+        [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ] || return 0
+    fi
 
     # Check number of available GPUs
     nvidia-smi -a || true
@@ -203,10 +226,11 @@ try_load_cuda_env() {
         have_cuda=yes
     fi
 
-    # Check gdrcopy
-    if [ -w "/dev/gdrdrv" ]
+    # Check gdrcopy. Load it inside the if so a missing module does not
+    # fail this function under set -e.
+    if [ -w "/dev/gdrdrv" ] && az_module_load dev/gdrcopy2.5.1_cuda13.0.2
     then
-        az_module_load dev/gdrcopy2.5.1_cuda13.0.2 && have_gdrcopy=yes
+        have_gdrcopy=yes
     fi
 }
 
@@ -249,16 +273,31 @@ check_release_build() {
 
     elif [ "${build_reason}" == "PullRequest" ]
     then
-        # In case of pull request, HEAD^ is the branch commit we merge with
-        range="$(git rev-parse HEAD^)..${build_sourceversion}"
-        for sha1 in `git log $range --format="%h"`
+        base_revision=$(git rev-parse "${build_sourceversion}^1")
+        head_revision=$(git rev-parse "${build_sourceversion}^2")
+        for sha1 in $(git log --first-parent --no-merges \
+                         "${base_revision}..${head_revision}" --format="%h")
         do
-            title=`git log -1 --format="%s" $sha1`
+            title=$(git log -1 --format="%s" $sha1)
             [[ "$title" == "${title_mask}"* ]] && launch=True;
         done
     fi
 
-    echo "##vso[task.setvariable variable=Launch;isOutput=true]${launch}"
+    # Split ##vso so the set -x trace is not parsed by the agent
+    printf '##%s[task.setvariable variable=Launch;isOutput=true]%s\n' vso "${launch}"
+}
+
+# Fail if the release tag does not match the version in configure.ac
+check_release_version() {
+    tag=$1
+    tag_version=${tag#v}
+    tag_version=${tag_version%%-*}
+    version=$(sed -nE 's/^define\(\[ucx_ver_(major|minor|patch)\], *([0-9]+)\).*/\2/p' \
+              configure.ac | paste -sd. -)
+
+    if [ "${tag_version}" != "${version}" ]; then
+        error "Tag ${tag} does not match configure.ac version ${version}"
+    fi
 }
 
 check_main_pipeline_status() {

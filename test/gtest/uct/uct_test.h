@@ -4,6 +4,7 @@
 * Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 * Copyright (C) ARM Ltd. 2017.  ALL RIGHTS RESERVED
 * Copyright (C) Advanced Micro Devices, Inc. 2016 - 2017. ALL RIGHTS RESERVED.
+* Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
 
@@ -119,6 +120,8 @@ public:
 
     virtual bool has_transport(const std::string& tl_name) const;
 
+    ucs::handle<uct_md_h> open_md() const;
+
     enum atomic_mode {
         OP32,
         OP64,
@@ -141,8 +144,7 @@ protected:
 
         void mem_alloc(size_t length, unsigned mem_flags,
                        uct_allocated_memory_t *mem,
-                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
-                       unsigned num_retries = 0) const;
+                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST) const;
 
         void mem_free(const uct_allocated_memory_t *mem) const;
 
@@ -159,6 +161,7 @@ protected:
 
         bool is_caps_supported(uint64_t required_flags);
         bool check_caps(uint64_t required_flags, uint64_t invalid_flags = 0);
+        bool check_caps_v2(uint64_t required_flags);
         bool check_event_caps(uint64_t required_flags, uint64_t invalid_flags = 0);
         bool check_atomics(uint64_t required_ops, atomic_mode mode);
 
@@ -197,21 +200,28 @@ protected:
                               unsigned path_index = 0);
         void connect_to_ep(unsigned index, entity &other, unsigned other_index,
                            unsigned path_index = 0);
-        void connect_to_sockaddr(unsigned index,
-                                 const ucs::sock_addr_storage &remote_addr,
-                                 const ucs::sock_addr_storage *local_addr,
-                                 uct_cm_ep_resolve_callback_t resolve_cb,
-                                 uct_cm_ep_client_connect_callback_t connect_cb,
-                                 uct_ep_disconnect_cb_t disconnect_cb,
-                                 void *user_data);
+        ucs_status_t
+        try_connect_to_sockaddr(unsigned index,
+                                const ucs::sock_addr_storage &remote_addr,
+                                const ucs::sock_addr_storage *local_addr,
+                                uct_cm_ep_resolve_callback_t resolve_cb,
+                                uct_cm_ep_client_connect_callback_t connect_cb,
+                                uct_ep_disconnect_cb_t disconnect_cb,
+                                void *user_data);
 
         ucs_status_t listen(const ucs::sock_addr_storage &listen_addr,
                             const uct_listener_params_t &params);
+
+        void connect_p2p_ep(uct_ep_h from, uct_ep_h to);
+
         void disconnect(uct_ep_h ep);
 
         void flush() const;
 
         ucs_async_context_t &async() const;
+
+        /* Whether same-host traffic of the TCP iface is dropped by its VRF */
+        bool tcp_vrf_drops_loopback() const;
 
         size_t                   max_conn_priv;
 
@@ -225,9 +235,6 @@ protected:
         private:
             async_wrapper(const async_wrapper &);
         };
-
-
-        void connect_p2p_ep(uct_ep_h from, uct_ep_h to);
 
         const resource              m_resource;
         ucs::handle<uct_md_h>       m_md;
@@ -247,14 +254,12 @@ protected:
     public:
         mapped_buffer(size_t size, const entity &entity, size_t offset = 0,
                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
-                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL,
-                      unsigned num_retries = 0);
+                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL);
 
         mapped_buffer(size_t size, uint64_t seed, const entity &entity,
                       size_t offset = 0,
                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
-                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL,
-                      unsigned num_retries = 0);
+                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL);
 
         virtual ~mapped_buffer();
 
@@ -395,8 +400,11 @@ protected:
     virtual bool has_gpu() const;
 
     bool is_caps_supported(uint64_t required_flags);
-    bool check_caps(uint64_t required_flags, uint64_t invalid_flags = 0);
+    bool check_caps(uint64_t required_flags, uint64_t invalid_flags = 0,
+                    uint64_t required_v2_flags = 0);
+    bool check_caps_v2(uint64_t required_flags);
     void check_caps_skip(uint64_t required_flags, uint64_t invalid_flags = 0);
+    void check_skip_flush_remote();
     bool check_event_caps(uint64_t required_flags, uint64_t invalid_flags = 0);
     bool check_atomics(uint64_t required_ops, atomic_mode mode);
     const entity& ent(unsigned index) const;
@@ -508,6 +516,8 @@ protected:
 #define UCT_TEST_ROCM_MEM_TYPE_TLS \
     rocm_copy
 
+#define UCT_TEST_ZE_MEM_TYPE_TLS ze_copy
+
 #define UCT_TEST_NO_GPU_MEM_TYPE_TLS \
     UCT_TEST_NO_SELF_TLS, \
     self
@@ -582,6 +592,16 @@ protected:
  */
 #define UCT_INSTANTIATE_CUDA_TEST_CASE(_test_case) \
     UCS_PP_FOREACH(_UCT_INSTANTIATE_TEST_CASE, _test_case, UCT_TEST_CUDA_MEM_TYPE_TLS)
+
+
+/**
+ * Instantiate the parametrized test case for ZE copy transport.
+ *
+ * @param _test_case  Test case class, derived from uct_test.
+ */
+#define UCT_INSTANTIATE_ZE_TEST_CASE(_test_case) \
+    UCS_PP_FOREACH(_UCT_INSTANTIATE_TEST_CASE, _test_case, \
+                   UCT_TEST_ZE_MEM_TYPE_TLS)
 
 
 /**

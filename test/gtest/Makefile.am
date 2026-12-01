@@ -6,6 +6,7 @@
 # Copyright (C) Advanced Micro Devices, Inc. 2025. ALL RIGHTS RESERVED.
 # Copyright (C) ARM Ltd. 2020.  ALL RIGHTS RESERVED.
 # Copyright (C) NextSilicon Ltd. 2021.  ALL RIGHTS RESERVED.
+# Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -130,6 +131,7 @@ gtest_SOURCES = \
 	uct/test_uct_iface.cc \
 	uct/test_uct_perf.cc \
 	uct/v2/test_uct_query.cc \
+	uct/v2/test_uct_sgl.cc \
 	uct/test_zcopy_comp.cc \
 	uct/uct_p2p_test.cc \
 	uct/uct_test.cc \
@@ -143,10 +145,12 @@ gtest_SOURCES = \
 	\
 	ucp/test_ucp_am.cc \
 	ucp/test_ucp_ep.cc \
+	ucp/test_ucp_flush.cc \
 	ucp/test_ucp_stream.cc \
 	ucp/test_ucp_peer_failure.cc \
 	ucp/test_ucp_fault_tolerance.cc \
 	ucp/test_ucp_atomic.cc \
+	ucp/test_ucp_gpu_nic_assignment.cc \
 	ucp/test_ucp_dt.cc \
 	ucp/test_ucp_tls.cc \
 	ucp/test_ucp_memheap.cc \
@@ -178,6 +182,7 @@ gtest_SOURCES = \
 	ucp/test_ucp_sockaddr.cc \
 	ucp/ucp_test.cc \
 	ucp/ucp_datatype.cc \
+	ucp/rndv_frag_mpools.cc \
 	\
 	ucs/test_algorithm.cc \
 	ucs/test_arbiter.cc \
@@ -190,7 +195,9 @@ gtest_SOURCES = \
 	ucs/test_datatype.cc \
 	ucs/test_bitops.cc \
 	ucs/test_debug.cc \
+	ucs/test_interval_map.cc \
 	ucs/test_interval_tree.cc \
+	ucs/test_rbtree.cc \
     ucs/test_lru.cc \
 	ucs/test_memtrack.cc \
 	ucs/test_math.cc \
@@ -207,7 +214,9 @@ gtest_SOURCES = \
 	ucs/test_string.cc \
 	ucs/test_sys.cc \
 	ucs/test_topo.cc \
+	ucs/test_topo_groups.cc \
 	ucs/test_sock.cc \
+	ucs/test_netlink.cc \
 	ucs/test_time.cc \
 	ucs/test_twheel.cc \
 	ucs/test_usage_tracker.cc \
@@ -273,6 +282,7 @@ gtest_SOURCES += \
 	ucm/cuda_hooks.cc \
 	uct/cuda/test_cuda_ctx_cleanup.cc \
 	uct/cuda/test_switch_cuda_device.cc \
+	uct/cuda/test_cuda_ipc_iface.cc \
 	uct/cuda/test_cuda_ipc_md.cc \
 	uct/cuda/test_cuda_nvml.cc
 
@@ -295,6 +305,11 @@ endif
 
 gtest_CPPFLAGS += \
 	$(CUDA_CPPFLAGS)
+
+if HAVE_GDR_COPY
+gtest_CPPFLAGS += $(GDR_COPY_CPPFLAGS)
+endif
+
 gtest_LDFLAGS += \
 	$(CUDA_LDFLAGS)
 gtest_LDADD += \
@@ -304,24 +319,60 @@ endif
 
 if HAVE_HIP
 if HAVE_GNUXX11
+HIPCC_EXTRA_FLAGS = \
+	$(HIP_CPPFLAGS) \
+	-DHAVE_ROCM=1 \
+	-I$(top_builddir) \
+	-I$(top_srcdir)/test \
+	-I$(top_srcdir)/test/gtest
+include $(top_srcdir)/config/hip.am
+
 gtest_SOURCES += \
-	ucm/rocm_hooks.cc
+	ucm/rocm_hooks.cc \
+	uct/rocm/test_kernels_uct.hip \
+	uct/rocm/test_rocm_ipc_device.hip \
+	uct/rocm/test_rocm_signal.cc
+
 gtest_CPPFLAGS += \
-	$(HIP_CPPFLAGS)
+	$(HIP_CPPFLAGS) \
+	$(ROCM_CPPFLAGS)
 gtest_CXXFLAGS += \
 	$(HIP_CXXFLAGS)
 gtest_LDADD += \
 	$(HIP_LDFLAGS) \
 	$(HIP_LIBS) \
+	$(ROCM_LDFLAGS) \
+	$(ROCM_LIBS) \
 	$(top_builddir)/src/uct/rocm/libuct_rocm.la
-endif
+endif # HAVE_GNUXX11
+endif # HAVE_HIP
+
+if HAVE_ZE
+gtest_SOURCES += \
+	ucm/ze_hooks.cc \
+	uct/ze/test_ze.cc \
+	uct/ze/test_ze_base.cc \
+	uct/ze/test_ze_ipc_md.cc \
+	uct/ze/test_ze_ipc_cache.cc \
+	uct/ze/test_ze_ipc_rma.cc \
+	uct/ze/test_ze_copy_md.cc
+gtest_CPPFLAGS += \
+	$(ZE_CPPFLAGS)
+gtest_LDFLAGS += \
+	$(ZE_LDFLAGS)
+gtest_LDADD += \
+	$(ZE_LIBS) \
+	$(top_builddir)/src/uct/ze/libuct_ze.la
 endif
 
 noinst_HEADERS = \
 	common/mem_buffer.h \
+	common/memtype_map_guard.h \
 	common/test.h \
 	common/test_helpers.h \
 	common/test_perf.h \
+	\
+	ucs/rbtree_check.h \
 	\
 	uct/ib/test_rc.h \
 	uct/ib/ud_base.h \
@@ -334,8 +385,10 @@ noinst_HEADERS = \
 	uct/test_md.h \
 	uct/test_peer_failure.h \
 	\
+	ucp/test_ucp_gpu_nic_assignment.h \
 	ucp/test_ucp_memheap.h \
 	ucp/test_ucp_tag.h \
+	ucp/test_ucp_wireup.h \
 	ucp/ucp_test.h \
 	ucp/ucp_datatype.h
 

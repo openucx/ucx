@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -20,6 +21,14 @@
 #define UCT_CUDA_IPC_SUPPORTED 0
 #endif
 
+#if (defined(HAVE_ROCM) || \
+    (!defined(HAVE_CONFIG_H) && __has_include(<uct/rocm/ipc/rocm_ipc.h>)))
+#include <uct/rocm/ipc/rocm_ipc.h>
+#define UCT_ROCM_IPC_SUPPORTED 1
+#else
+#define UCT_ROCM_IPC_SUPPORTED 0
+#endif
+
 #if (defined(HAVE_GDA) || \
     (!defined(HAVE_CONFIG_H) && \
      __has_include(<uct/ib/mlx5/gdaki/gdaki.cuh>) && \
@@ -30,8 +39,10 @@
 #define UCT_RC_MLX5_GDA_SUPPORTED 0
 #endif
 
-#if __has_include(<uct/ib/mlx5/gdaki/d2p.cuh>) && \
-    __has_include(<infiniband/mlx5dv.h>)
+#if (defined(HAVE_GDA) || \
+    (!defined(HAVE_CONFIG_H) && \
+     __has_include(<uct/ib/mlx5/gdaki/d2p.cuh>) && \
+     __has_include(<infiniband/mlx5dv.h>)))
 #include <uct/ib/mlx5/gdaki/d2p.cuh>
 #define UCT_D2P_SUPPORTED 1
 #else
@@ -42,8 +53,14 @@ union uct_device_completion {
 #if UCT_RC_MLX5_GDA_SUPPORTED
     uct_rc_gda_completion_t   rc_gda;
 #endif
+#if UCT_D2P_SUPPORTED
+    uct_ib_d2p_completion_t   d2p;
+#endif
 #if UCT_CUDA_IPC_SUPPORTED
     uct_cuda_ipc_completion_t cuda_ipc;
+#endif
+#if UCT_ROCM_IPC_SUPPORTED
+    uct_rocm_ipc_completion_t rocm_ipc;
 #endif
 };
 
@@ -105,6 +122,12 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
                                         channel_id, flags, comp);
     }
 #endif
+#if UCT_ROCM_IPC_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_ROCM_IPC) {
+        return uct_rocm_ipc_ep_put<level>(device_ep, mem_elem, address,
+                                          remote_address, length, flags, comp);
+    }
+#endif
 
     return UCS_ERR_UNSUPPORTED;
 }
@@ -163,6 +186,12 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_atomic_add(
                                                flags, comp);
     }
 #endif
+#if UCT_ROCM_IPC_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_ROCM_IPC) {
+        return uct_rocm_ipc_ep_atomic_add<level>(device_ep, mem_elem, inc_value,
+                                                 remote_address, flags, comp);
+    }
+#endif
 
     return UCS_ERR_UNSUPPORTED;
 }
@@ -189,6 +218,11 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_get_ptr(
 #if UCT_CUDA_IPC_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_CUDA_IPC) {
         return uct_cuda_ipc_ep_get_ptr(device_ep, mem_elem, address, addr_p);
+    }
+#endif
+#if UCT_ROCM_IPC_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_ROCM_IPC) {
+        return uct_rocm_ipc_ep_get_ptr(device_ep, mem_elem, address, addr_p);
     }
 #endif
 
@@ -237,6 +271,53 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_check_completion(
 #if UCT_D2P_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_D2P) {
         return uct_ib_d2p_ep_check_completion<level>(device_ep, comp);
+    }
+#endif
+
+    return UCS_ERR_UNSUPPORTED;
+}
+
+
+/**
+ * @ingroup UCT_DEVICE
+ * @brief Flush all outstanding operations on channel @a channel_id of
+ * device endpoint @a device_ep.
+ *
+ * This device routine blocks until all operations previously posted on
+ * @a channel_id of @a device_ep have completed.
+ *
+ * @param [in]  device_ep       Device endpoint to be used for the operation.
+ * @param [in]  channel_id      Channel ID to flush.
+ * @param [in]  flags           Flags to modify the function behavior, see
+ *                              @ref uct_device_flags_t.
+ *
+ * @return UCS_OK             - All outstanding operations on the channel
+ *                              have completed.
+ * @return Error code as defined by @ref ucs_status_t
+ */
+template<ucs_device_level_t level>
+UCS_F_DEVICE ucs_status_t uct_device_ep_flush(uct_device_ep_h device_ep,
+                                              unsigned channel_id,
+                                              uint64_t flags)
+{
+#if UCT_RC_MLX5_GDA_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
+        return uct_rc_mlx5_gda_ep_flush<level>(device_ep, channel_id, flags);
+    }
+#endif
+#if UCT_CUDA_IPC_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_CUDA_IPC) {
+        return uct_cuda_ipc_ep_flush<level>(device_ep, flags);
+    }
+#endif
+#if UCT_D2P_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_D2P) {
+        return uct_ib_d2p_ep_flush<level>(device_ep, channel_id, flags);
+    }
+#endif
+#if UCT_ROCM_IPC_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_ROCM_IPC) {
+        return uct_rocm_ipc_ep_flush<level>(device_ep, flags);
     }
 #endif
 

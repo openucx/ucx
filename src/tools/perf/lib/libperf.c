@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 * Copyright (C) The University of Tennessee and The University
 *               of Tennessee Research Foundation. 2015-2016. ALL RIGHTS RESERVED.
@@ -12,6 +12,7 @@
 #  include "config.h"
 #endif
 
+#include <ucp/api/ucp_def.h>
 #include <ucs/arch/bitops.h>
 #include <ucs/datastruct/string_buffer.h>
 #include <ucs/datastruct/string_set.h>
@@ -83,10 +84,24 @@ typedef struct {
 } ucp_perf_flush_context_t;
 
 
-const ucx_perf_allocator_t* ucx_perf_mem_type_allocators[UCS_MEMORY_TYPE_LAST];
+const ucx_perf_allocator_t *ucx_perf_allocators[UCX_PERF_ALLOCATOR_MAX];
+unsigned ucx_perf_num_allocators;
 
 const ucx_perf_device_dispatcher_t*
 ucx_perf_mem_type_device_dispatchers[UCS_MEMORY_TYPE_LAST];
+
+const ucx_perf_allocator_t *ucx_perf_allocator_by_name(const char *name)
+{
+    unsigned i;
+
+    for (i = 0; i < ucx_perf_num_allocators; ++i) {
+        if (!strcmp(name, ucx_perf_allocators[i]->name)) {
+            return ucx_perf_allocators[i];
+        }
+    }
+
+    return NULL;
+}
 
 static const char *perf_iface_ops[] = {
     [ucs_ilog2(UCT_IFACE_FLAG_AM_SHORT)]         = "am short",
@@ -290,6 +305,21 @@ void ucx_perf_calc_result(ucx_perf_context_t *perf, ucx_perf_result_t *result)
 
 }
 
+static int ucx_perf_buffer_rotation_supported(const ucx_perf_params_t *params)
+{
+    return (params->api == UCX_PERF_API_UCP) &&
+           ((params->command == UCX_PERF_CMD_PUT) ||
+            (params->command == UCX_PERF_CMD_GET) ||
+            (params->command == UCX_PERF_CMD_TAG) ||
+            (params->command == UCX_PERF_CMD_TAG_SYNC) ||
+            (params->command == UCX_PERF_CMD_AM)) &&
+           (params->test_type == UCX_PERF_TEST_TYPE_STREAM_UNI) &&
+           !(params->flags & UCX_PERF_TEST_FLAG_DEVICE) &&
+           !params->ucp.is_daemon_mode && (params->iov_stride == 0) &&
+           (params->ucp.send_datatype == UCP_PERF_DATATYPE_CONTIG) &&
+           (params->ucp.recv_datatype == UCP_PERF_DATATYPE_CONTIG);
+}
+
 static ucs_status_t ucx_perf_test_check_params(ucx_perf_params_t *params)
 {
     size_t it;
@@ -336,6 +366,35 @@ static ucs_status_t ucx_perf_test_check_params(ucx_perf_params_t *params)
         ucs_error(
                 "Memory type 'rdma' is not supported as a sending memory type, "
                 "try -m host,rdma");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    if (params->api == UCX_PERF_API_UCP) {
+        if (params->ucp.recv_datatype == UCP_PERF_DATATYPE_SGL) {
+            ucs_error("SGL datatype is only supported on the sender side");
+            return UCS_ERR_INVALID_PARAM;
+        }
+
+        if (params->ucp.send_datatype == UCP_PERF_DATATYPE_SGL) {
+            if (params->command != UCX_PERF_CMD_PUT) {
+                ucs_error("SGL datatype is only supported for the put command");
+                return UCS_ERR_INVALID_PARAM;
+            }
+
+            if (params->ucp.recv_datatype != UCP_PERF_DATATYPE_CONTIG) {
+                ucs_error("SGL send datatype requires contiguous receive "
+                          "datatype");
+                return UCS_ERR_INVALID_PARAM;
+            }
+        }
+    }
+
+    if ((ucx_perf_get_buffer_count(params) > 1) &&
+        !ucx_perf_buffer_rotation_supported(params)) {
+        ucs_error("multiple message buffers are only supported by the "
+                  "ucp_put_bw, ucp_get, tag_bw, tag_sync_bw and ucp_am_bw "
+                  "tests with contiguous datatype, and not with device API, "
+                  "daemon mode or IOV stride");
         return UCS_ERR_INVALID_PARAM;
     }
 
@@ -473,7 +532,7 @@ static ucs_status_t uct_perf_test_check_capabilities(ucx_perf_params_t *params,
         max_iov  = attr.cap.am.max_iov;
         break;
     case UCX_PERF_CMD_PUT:
-        if (params->send_device.mem_type != UCS_MEMORY_TYPE_LAST) {
+        if (params->flags & UCX_PERF_TEST_FLAG_DEVICE) {
             min_size = 0;
             max_size = 0;
             max_iov  = 0;
@@ -649,10 +708,17 @@ static ucs_status_t uct_perf_test_check_capabilities(ucx_perf_params_t *params,
 
 static ucs_status_t uct_perf_test_setup_endpoints(ucx_perf_context_t *perf)
 {
-    uct_md_mkey_pack_params_t mkey_params = {
+    const size_t buffer_size                         = ADDR_BUF_SIZE;
+    uct_md_mkey_pack_params_t mkey_params            = {
         .field_mask = 0
     };
-    const size_t buffer_size = ADDR_BUF_SIZE;
+    uct_iface_is_reachable_params_t reachable_params = {
+        .field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
+                      UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
+                      UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH |
+                      UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
+                      UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH
+    };
     ucx_perf_ep_info_t info, *remote_info;
     unsigned group_size, i, group_index;
     uct_device_addr_t *dev_addr;
@@ -667,6 +733,10 @@ static ucs_status_t uct_perf_test_setup_endpoints(ucx_perf_context_t *perf)
     struct iovec vec[5];
     void *buffer;
     void *req;
+    char reachability_info[256];
+
+    reachable_params.info_string        = reachability_info;
+    reachable_params.info_string_length = sizeof(reachability_info);
 
     buffer = malloc(buffer_size);
     if (buffer == NULL) {
@@ -788,10 +858,19 @@ static ucs_status_t uct_perf_test_setup_endpoints(ucx_perf_context_t *perf)
         ep_addr     = UCS_PTR_BYTE_OFFSET(iface_addr, remote_info->uct.iface_addr_len);
         perf->uct.peers[i].remote_addr = remote_info->recv_buffer;
 
-        if (!uct_iface_is_reachable(perf->uct.iface, dev_addr,
-                                    remote_info->uct.iface_addr_len ?
-                                    iface_addr : NULL)) {
-            ucs_error("Destination is unreachable");
+        reachable_params.device_addr        = dev_addr;
+        reachable_params.device_addr_length = remote_info->uct.dev_addr_len;
+        reachable_params.iface_addr         = iface_addr;
+        reachable_params.iface_addr_length  = remote_info->uct.iface_addr_len;
+        reachable_params.field_mask        &=
+                ~UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR;
+        if (remote_info->uct.iface_addr_len != 0) {
+            reachable_params.field_mask |=
+                    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR;
+        }
+
+        if (!uct_iface_is_reachable_v2(perf->uct.iface, &reachable_params)) {
+            ucs_error("Destination is unreachable: %s", reachability_info);
             status = UCS_ERR_UNREACHABLE;
             goto err_destroy_eps;
         }
@@ -940,7 +1019,7 @@ static ucs_status_t ucp_perf_test_fill_params(ucx_perf_params_t *params,
         ucp_params->features |= UCP_FEATURE_AM;
     }
 
-    if (params->send_device.mem_type != UCS_MEMORY_TYPE_LAST) {
+    if (params->flags & UCX_PERF_TEST_FLAG_DEVICE) {
         ucp_params->features |= UCP_FEATURE_DEVICE;
     }
 
@@ -1194,7 +1273,7 @@ static ucs_status_t ucp_perf_test_receive_remote_data(ucx_perf_context_t *perf,
                                         UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
             ep_params.err_handler.cb  = ucp_perf_test_err_handler;
             ep_params.err_handler.arg = NULL;
-            ep_params.err_mode        = UCP_ERR_HANDLING_MODE_PEER;
+            ep_params.err_mode        = perf->params.ucp.err_mode;
         }
 
         status = UCX_PERF_VERBOSE(error, &perf->params, ucp_ep_create,
@@ -1688,13 +1767,20 @@ ucp_perf_test_destroy_workers(ucx_perf_context_t *perf, unsigned count)
 ucs_status_t
 ucx_perf_do_warmup(ucx_perf_context_t *perf, const ucx_perf_params_t *params)
 {
-    ucs_time_t deadline = ucs_get_time() +
-                          ucs_time_from_sec(params->warmup_time);
     ucx_perf_counter_t warmup_iter, total_warmup_iter;
     ucs_status_t status, stop_status;
+    ucs_time_t deadline;
 
-    /* Perform no more than 'params->warmup_iter' iterations but try to not
-       exceed 'params->warmup_time' */
+    /* Run rounds of doubling size until 'params->warmup_iter' iterations are
+       done or 'params->max_warmup_time' has passed (no time limit if it is 0).
+       Both limits are checked only between rounds, so the last round may
+       exceed them. */
+    if (params->max_warmup_time == 0.0) {
+        deadline = UCS_TIME_INFINITY;
+    } else {
+        deadline = ucs_get_time() + ucs_time_from_sec(params->max_warmup_time);
+    }
+
     warmup_iter       = 1;
     total_warmup_iter = 0;
     while (total_warmup_iter < params->warmup_iter) {
@@ -2039,7 +2125,8 @@ static ucs_status_t ucp_perf_setup(ucx_perf_context_t *perf)
     ucp_config_t *config;
     ucs_status_t status;
     unsigned i, thread_count;
-    size_t message_size;
+    size_t buffer_size;
+    size_t desc_offset;
 
     ucp_params.field_mask   = UCP_PARAM_FIELD_FEATURES |
                               UCP_PARAM_FIELD_REQUEST_SIZE |
@@ -2074,7 +2161,7 @@ static ucs_status_t ucp_perf_setup(ucx_perf_context_t *perf)
     }
 
     thread_count = perf->params.thread_count;
-    message_size = ucx_perf_get_message_size(&perf->params);
+    buffer_size  = ucx_perf_get_thread_buffer_size(&perf->params);
 
     status = ucp_perf_test_alloc_mem(perf);
     if (status != UCS_OK) {
@@ -2096,9 +2183,30 @@ static ucs_status_t ucp_perf_setup(ucx_perf_context_t *perf)
         perf->ucp.tctx[i].perf             = *perf;
         /* Doctor the src and dst buffers to make them thread specific */
         perf->ucp.tctx[i].perf.send_buffer =
-                        UCS_PTR_BYTE_OFFSET(perf->send_buffer, i * message_size);
+                        UCS_PTR_BYTE_OFFSET(perf->send_buffer, i * buffer_size);
         perf->ucp.tctx[i].perf.recv_buffer =
-                        UCS_PTR_BYTE_OFFSET(perf->recv_buffer, i * message_size);
+                        UCS_PTR_BYTE_OFFSET(perf->recv_buffer, i * buffer_size);
+
+        /* Each thread has its own part of the IOV/SGL descriptors arrays */
+        desc_offset = i * perf->params.msg_size_cnt;
+
+        if (perf->ucp.send_iov != NULL) {
+            perf->ucp.tctx[i].perf.ucp.send_iov =
+                    perf->ucp.send_iov + desc_offset;
+        }
+
+        if (perf->ucp.recv_iov != NULL) {
+            perf->ucp.tctx[i].perf.ucp.recv_iov =
+                    perf->ucp.recv_iov + desc_offset;
+        }
+
+        if (perf->params.ucp.send_datatype == UCP_PERF_DATATYPE_SGL) {
+            perf->ucp.tctx[i].perf.ucp.sgl.buffers      += desc_offset;
+            perf->ucp.tctx[i].perf.ucp.sgl.lengths      += desc_offset;
+            perf->ucp.tctx[i].perf.ucp.sgl.memhs        += desc_offset;
+            perf->ucp.tctx[i].perf.ucp.sgl.remote_addrs += desc_offset;
+            perf->ucp.tctx[i].perf.ucp.sgl.rkeys        += desc_offset;
+        }
 
         status = ucp_worker_create(perf->ucp.context, &worker_params,
                                    &perf->ucp.tctx[i].perf.ucp.worker);
@@ -2163,36 +2271,51 @@ ucx_perf_funcs_t ucx_perf_funcs[] = {
                           ucp_perf_test_dispatch, ucp_perf_thread_barrier}
 };
 
+static const ucx_perf_allocator_t *ucx_perf_params_allocator(
+        const ucx_perf_params_t *params, int is_send)
+{
+    const char *alloc_name;
+
+    alloc_name = ucx_perf_mem_alloc_name(params, is_send);
+    return ucx_perf_allocator_by_name(alloc_name);
+}
+
 ucs_status_t ucx_perf_allocators_init(ucx_perf_context_t *perf,
                                       const ucx_perf_params_t *params)
 {
-    ucs_debug("set send allocator by send mem type %s",
-              ucs_memory_type_names[params->send_mem_type]);
-    perf->send_allocator = ucx_perf_mem_type_allocators[params->send_mem_type];
+    ucs_memory_type_t send_mem_type;
+    ucs_memory_type_t recv_mem_type;
 
-    ucs_debug("set recv allocator by recv mem type %s",
-              ucs_memory_type_names[params->recv_mem_type]);
-    perf->recv_allocator = ucx_perf_mem_type_allocators[params->recv_mem_type];
+    perf->send_allocator = ucx_perf_params_allocator(params, 1);
+    perf->recv_allocator = ucx_perf_params_allocator(params, 0);
 
     if ((perf->send_allocator == NULL) || (perf->recv_allocator == NULL)) {
-        ucs_error("Unsupported memory types %s<->%s",
-                  ucs_memory_type_names[params->send_mem_type],
-                  ucs_memory_type_names[params->recv_mem_type]);
+        ucs_error("Unsupported memory allocators %s<->%s",
+                  ucx_perf_mem_alloc_name(params, 1),
+                  ucx_perf_mem_alloc_name(params, 0));
         return UCS_ERR_UNSUPPORTED;
     }
 
+    ucs_debug("set send allocator %s", perf->send_allocator->name);
+    ucs_debug("set recv allocator %s", perf->recv_allocator->name);
+
     if (perf->params.api == UCX_PERF_API_UCT) {
-        if (perf->send_allocator->mem_type != UCS_MEMORY_TYPE_HOST) {
+        send_mem_type = perf->send_allocator->resolve_mem_type(
+                perf->send_allocator);
+        recv_mem_type = perf->recv_allocator->resolve_mem_type(
+                perf->recv_allocator);
+
+        if (send_mem_type != UCS_MEMORY_TYPE_HOST) {
             ucs_diag("UCT tests also copy one-byte value from %s memory to "
                      "%s send memory, which may impact performance results",
                      ucs_memory_type_names[UCS_MEMORY_TYPE_HOST],
-                     ucs_memory_type_names[perf->send_allocator->mem_type]);
+                     ucs_memory_type_names[send_mem_type]);
         }
 
-        if (perf->recv_allocator->mem_type != UCS_MEMORY_TYPE_HOST) {
+        if (recv_mem_type != UCS_MEMORY_TYPE_HOST) {
             ucs_diag("UCT tests also copy one-byte value from %s recv memory "
                      "to %s memory, which may impact performance results",
-                     ucs_memory_type_names[perf->recv_allocator->mem_type],
+                     ucs_memory_type_names[recv_mem_type],
                      ucs_memory_type_names[UCS_MEMORY_TYPE_HOST]);
         }
     }
@@ -2289,6 +2412,46 @@ size_t ucx_perf_get_message_size(const ucx_perf_params_t *params)
     }
 
     return length;
+}
+
+size_t ucx_perf_get_thread_buffer_size(const ucx_perf_params_t *params)
+{
+    if (params->iov_stride) {
+        return params->msg_size_cnt * params->iov_stride;
+    }
+
+    return ucx_perf_get_message_size(params) *
+           ucx_perf_get_buffer_count(params);
+}
+
+size_t ucx_perf_get_buffer_count(const ucx_perf_params_t *params)
+{
+    size_t length;
+
+    if (params->ucp.buffer_count != UCP_PERF_BUFFER_COUNT_AUTO) {
+        return ucs_max(params->ucp.buffer_count, 1ul);
+    }
+
+    if (!ucx_perf_buffer_rotation_supported(params)) {
+        return 1;
+    }
+
+    /* With a single buffer, all the operations in flight read the same source.
+     * Reading it with multi-rail zero-copy while it is cached in the GPU L2
+     * could be slower than reading it from device memory (HBM). Rotating the
+     * buffers makes it possible to measure the bandwidth from HBM:
+     * - small messages (< 1 MB) are limited by the per-message overhead, keep
+     *   one buffer
+     * - mid-size messages fit in the L2, rotate over 256 MB (more than the L2)
+     *   so that the source is read from HBM
+     * - big messages (>= 256 MB) exceed the L2 by themselves, the count drops
+     *   to one buffer */
+    length = ucx_perf_get_message_size(params);
+    if (length < UCP_PERF_BUFFER_COUNT_AUTO_MIN_SIZE) {
+        return 1;
+    }
+
+    return ucs_div_round_up(UCP_PERF_BUFFER_COUNT_AUTO_SPAN_SIZE, length);
 }
 
 unsigned rte_peer_index(unsigned group_size, unsigned group_index)

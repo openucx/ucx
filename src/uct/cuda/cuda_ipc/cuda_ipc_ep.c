@@ -46,7 +46,6 @@ static UCS_CLASS_INIT_FUNC(uct_cuda_ipc_ep_t, const uct_ep_params_t *params)
 
 static UCS_CLASS_CLEANUP_FUNC(uct_cuda_ipc_ep_t)
 {
-    uct_cuda_ipc_destroy_cache_by_iface_address(&self->remote_iface_address);
     if (self->device_ep != NULL) {
         (void)UCT_CUDADRV_FUNC_LOG_WARN(cuMemFree((CUdeviceptr)self->device_ep));
     }
@@ -163,8 +162,10 @@ uct_cuda_ipc_post_cuda_async_copy(uct_ep_h tl_ep, uint64_t remote_addr,
     uct_cuda_ipc_unpacked_rkey_t *key = (uct_cuda_ipc_unpacked_rkey_t *)rkey;
     CUdevice cuda_device;
     int is_ctx_pushed;
-    void *mapped_rem_addr;
     const void *mapped_addr;
+    void *local_addr;
+    uct_cuda_ipc_cache_region_t *cache_region;
+    uct_cuda_ipc_mapping_t mapping;
     uct_cuda_ipc_event_desc_t *cuda_ipc_event;
     uct_cuda_queue_desc_t *q_desc;
     ucs_status_t status;
@@ -182,9 +183,9 @@ uct_cuda_ipc_post_cuda_async_copy(uct_ep_h tl_ep, uint64_t remote_addr,
         return status;
     }
 
-    status = uct_cuda_ipc_get_remote_address(&key->super, remote_addr,
-                                             cuda_device, &mapped_rem_addr,
-                                             &mapped_addr);
+    status = uct_cuda_ipc_map_remote_addr(&key->super, remote_addr, cuda_device,
+                                          &mapped_addr, &local_addr,
+                                          &cache_region);
     if (ucs_unlikely(status != UCS_OK)) {
         goto out;
     }
@@ -193,41 +194,43 @@ uct_cuda_ipc_post_cuda_async_copy(uct_ep_h tl_ep, uint64_t remote_addr,
                                                &q_desc, &stream,
                                                &cuda_ipc_event);
     if (ucs_unlikely(status != UCS_OK)) {
-        goto out;
+        goto out_unmap;
     }
 
-    dst = (CUdeviceptr)
-        ((direction == UCT_CUDA_IPC_PUT) ? mapped_rem_addr : iov[0].buffer);
-    src = (CUdeviceptr)
-        ((direction == UCT_CUDA_IPC_PUT) ? iov[0].buffer : mapped_rem_addr);
+    dst = (CUdeviceptr)((direction == UCT_CUDA_IPC_PUT) ? local_addr :
+                                                          iov[0].buffer);
+    src = (CUdeviceptr)((direction == UCT_CUDA_IPC_PUT) ? iov[0].buffer :
+                                                          local_addr);
 
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemcpyDtoDAsync(dst, src, iov[0].length,
                                                         *stream));
     if (UCS_OK != status) {
         ucs_mpool_put(cuda_ipc_event);
-        goto out;
+        goto out_unmap;
     }
 
     status = uct_cuda_ipc_event_record_and_enqueue(iface, q_desc,
                                                    cuda_ipc_event, *stream);
     if (ucs_unlikely(status != UCS_OK)) {
         ucs_mpool_put(cuda_ipc_event);
-        goto out;
+        goto out_unmap;
     }
 
     cuda_ipc_event->super.comp  = comp;
-    cuda_ipc_event->mapped_addr = mapped_addr;
-    cuda_ipc_event->d_bptr      = (uintptr_t)key->super.super.d_bptr;
-    cuda_ipc_event->pid         = key->super.super.pid;
-    cuda_ipc_event->pid_ns      = key->super.pid_ns;
     cuda_ipc_event->cuda_device = cuda_device;
-#if CUDA_VERSION >= 13000
     cuda_ipc_event->sgl_mapping = NULL;
-#endif
+    uct_cuda_ipc_mapping_init(&cuda_ipc_event->mapping, &key->super,
+                              mapped_addr, cache_region);
     ucs_trace("cuMemcpyDtoDAsync issued :%p dst:%p, src:%p  len:%ld",
              cuda_ipc_event, (void *) dst, (void *) src, iov[0].length);
     status = UCS_INPROGRESS;
+    goto out;
 
+out_unmap:
+    uct_cuda_ipc_mapping_init(&mapping, &key->super, mapped_addr,
+                              cache_region);
+    uct_cuda_ipc_unmap_memhandle(&mapping, cuda_device,
+                                 uct_cuda_ipc_component.enable_remote_cache);
 out:
     uct_cuda_ipc_check_and_pop_ctx(is_ctx_pushed);
     return status;
@@ -276,14 +279,15 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_zcopy,
 }
 
 #if CUDA_VERSION >= 13000
-UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
-                 (tl_ep, buffers, lengths, memhs, remote_addrs, rkeys, counts,
-                  strides, count, comp),
-                 uct_ep_h tl_ep, void * const *buffers,
-                 const size_t *lengths, uct_mem_h const *memhs UCS_V_UNUSED,
-                 const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
-                 const size_t *counts, const size_t *strides,
-                 size_t count, uct_completion_t *comp)
+static UCS_F_ALWAYS_INLINE ucs_status_t
+uct_cuda_ipc_post_cuda_sgl_async_copy(uct_ep_h tl_ep, void * const *buffers,
+                                      const size_t *lengths,
+                                      const uint64_t *remote_addrs,
+                                      uct_rkey_t const *rkeys,
+                                      const size_t *counts,
+                                      const size_t *strides, size_t count,
+                                      uct_completion_t *comp, int direction,
+                                      size_t *total_length_p)
 {
     uct_cuda_ipc_iface_t *iface = ucs_derived_of(tl_ep->iface,
                                                  uct_cuda_ipc_iface_t);
@@ -292,11 +296,14 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
     uct_cuda_ipc_sgl_mapping_t *mapping;
     uct_cuda_queue_desc_t *q_desc;
     CUmemcpyAttributes attr;
-    void *mapped_rem_addr;
+    void *local_addr;
     const void *mapped_addr;
-    CUdeviceptr *cuda_dsts;
+    uct_cuda_ipc_cache_region_t *cache_region;
+    CUdeviceptr *local_addrs, *buffer_addrs;
+    CUdeviceptr *dsts, *srcs;
+    size_t *copy_lengths;
     size_t attrs_idx;
-    size_t i, total_length;
+    size_t i, first, num_nonempty, total_length;
     CUdevice cuda_device;
     CUstream *stream;
     ucs_status_t status;
@@ -304,29 +311,40 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
 
     /* TODO: add strided elements support */
     if (ucs_unlikely((counts != NULL) || (strides != NULL))) {
-        ucs_error("cuda_ipc put_sgl_zcopy does not support strided elements");
+        ucs_error("cuda_ipc sgl_zcopy does not support strided elements");
         return UCS_ERR_UNSUPPORTED;
     }
 
+    /* The context and the stream are taken from the first non-empty element,
+     * so also count the empty elements before it */
     total_length = 0;
+    num_nonempty = 0;
+    first        = 0;
     for (i = 0; i < count; i++) {
         total_length += lengths[i];
+        first        += (num_nonempty == 0) & (lengths[i] == 0);
+        num_nonempty += (lengths[i] != 0);
     }
 
     if (ucs_unlikely(total_length == 0)) {
-        ucs_trace_data("Zero length put_sgl_zcopy: skip it");
+        ucs_trace_data("Zero length sgl_zcopy: skip it");
+        *total_length_p = 0;
         return UCS_OK;
     }
 
-    status = uct_cuda_ipc_check_and_push_ctx((CUdeviceptr)buffers[0],
+    status = uct_cuda_ipc_check_and_push_ctx((CUdeviceptr)buffers[first],
                                              &cuda_device, &is_ctx_pushed);
     if (ucs_unlikely(status != UCS_OK)) {
         return status;
     }
 
+    /* Only the elements with data go to the batch, so the mapping also stores
+     * the buffer address and the length of each such element */
     mapping = ucs_malloc(sizeof(*mapping) +
-                         count * (sizeof(*mapping->entries) +
-                                  sizeof(CUdeviceptr)),
+                         num_nonempty * (sizeof(*mapping->entries) +
+                                         sizeof(*local_addrs) +
+                                         sizeof(*buffer_addrs) +
+                                         sizeof(*copy_lengths)),
                          "cuda_ipc_sgl_mapping");
     if (ucs_unlikely(mapping == NULL)) {
         ucs_error("Failed to allocate cuda_ipc sgl mapping");
@@ -335,32 +353,47 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
     }
 
     mapping->count   = 0;
-    mapping->entries = (uct_cuda_ipc_sgl_entry_t *)(mapping + 1);
-    cuda_dsts        = (CUdeviceptr *)(mapping->entries + count);
+    mapping->entries = (uct_cuda_ipc_mapping_t *)(mapping + 1);
+    local_addrs      = (CUdeviceptr *)(mapping->entries + num_nonempty);
+    buffer_addrs     = local_addrs + num_nonempty;
+    copy_lengths     = (size_t *)(buffer_addrs + num_nonempty);
 
     memset(&attr, 0, sizeof(attr));
     attr.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
     attrs_idx           = 0;
 
     for (i = 0; i < count; i++) {
+        /* cuMemcpyBatchAsync does not accept copies of zero length */
+        if (ucs_unlikely(lengths[i] == 0)) {
+            continue;
+        }
+
         key = (uct_cuda_ipc_unpacked_rkey_t *)rkeys[i];
 
-        status = uct_cuda_ipc_get_remote_address(&key->super, remote_addrs[i],
-                                                 cuda_device, &mapped_rem_addr,
-                                                 &mapped_addr);
+        status = uct_cuda_ipc_map_remote_addr(&key->super, remote_addrs[i],
+                                              cuda_device, &mapped_addr,
+                                              &local_addr, &cache_region);
         if (ucs_unlikely(status != UCS_OK)) {
             goto out_unmap;
         }
 
-        mapping->entries[i].pid         = key->super.super.pid;
-        mapping->entries[i].pid_ns      = key->super.pid_ns;
-        mapping->entries[i].d_bptr      = (uintptr_t)key->super.super.d_bptr;
-        mapping->entries[i].mapped_addr = mapped_addr;
-        cuda_dsts[i]                    = (CUdeviceptr)mapped_rem_addr;
+        uct_cuda_ipc_mapping_init(&mapping->entries[mapping->count],
+                                  &key->super, mapped_addr, cache_region);
+        local_addrs[mapping->count]  = (CUdeviceptr)local_addr;
+        buffer_addrs[mapping->count] = (CUdeviceptr)buffers[i];
+        copy_lengths[mapping->count] = lengths[i];
         mapping->count++;
     }
 
-    key    = (uct_cuda_ipc_unpacked_rkey_t *)rkeys[0];
+    if (direction == UCT_CUDA_IPC_PUT) {
+        dsts = local_addrs;
+        srcs = buffer_addrs;
+    } else {
+        dsts = buffer_addrs;
+        srcs = local_addrs;
+    }
+
+    key    = (uct_cuda_ipc_unpacked_rkey_t *)rkeys[first];
     status = uct_cuda_ipc_get_stream_and_event(iface, key->stream_id,
                                                &q_desc, &stream,
                                                &cuda_ipc_event);
@@ -369,9 +402,8 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
     }
 
     status = UCT_CUDADRV_FUNC_LOG_ERR(
-            cuMemcpyBatchAsync(cuda_dsts, (CUdeviceptr *)buffers,
-                               (size_t *)lengths, count, &attr, &attrs_idx, 1,
-                               *stream));
+            cuMemcpyBatchAsync(dsts, srcs, copy_lengths, mapping->count, &attr,
+                               &attrs_idx, 1, *stream));
     if (ucs_unlikely(status != UCS_OK)) {
         ucs_mpool_put(cuda_ipc_event);
         goto out_unmap;
@@ -386,18 +418,13 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
 
     cuda_ipc_event->super.comp  = comp;
     cuda_ipc_event->sgl_mapping = mapping;
-    cuda_ipc_event->mapped_addr = NULL;
-    cuda_ipc_event->d_bptr      = 0;
-    cuda_ipc_event->pid         = 0;
     cuda_ipc_event->cuda_device = cuda_device;
 
     ucs_trace("cuMemcpyBatchAsync issued: count=%zu total_length=%zu",
-              count, total_length);
+              mapping->count, total_length);
 
-    UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, ZCOPY,
-                      total_length);
-
-    status = UCS_INPROGRESS;
+    *total_length_p = total_length;
+    status          = UCS_INPROGRESS;
     goto out_ctx;
 
 out_unmap:
@@ -406,6 +433,50 @@ out_unmap:
 
 out_ctx:
     uct_cuda_ipc_check_and_pop_ctx(is_ctx_pushed);
+    return status;
+}
+
+UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_put_sgl_zcopy,
+                 (tl_ep, buffers, lengths, memhs, remote_addrs, rkeys, counts,
+                  strides, count, comp),
+                 uct_ep_h tl_ep, void * const *buffers,
+                 const size_t *lengths, uct_mem_h const *memhs UCS_V_UNUSED,
+                 const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
+                 const size_t *counts, const size_t *strides,
+                 size_t count, uct_completion_t *comp)
+{
+    size_t total_length = 0;
+    ucs_status_t status;
+
+    status = uct_cuda_ipc_post_cuda_sgl_async_copy(tl_ep, buffers, lengths,
+                                                   remote_addrs, rkeys, counts,
+                                                   strides, count, comp,
+                                                   UCT_CUDA_IPC_PUT,
+                                                   &total_length);
+    UCT_TL_EP_STAT_OP_IF_SUCCESS(status, ucs_derived_of(tl_ep, uct_base_ep_t),
+                                 PUT, ZCOPY, total_length);
+    return status;
+}
+
+UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_get_sgl_zcopy,
+                 (tl_ep, buffers, lengths, memhs, remote_addrs, rkeys, counts,
+                  strides, count, comp),
+                 uct_ep_h tl_ep, void * const *buffers,
+                 const size_t *lengths, uct_mem_h const *memhs UCS_V_UNUSED,
+                 const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
+                 const size_t *counts, const size_t *strides,
+                 size_t count, uct_completion_t *comp)
+{
+    size_t total_length = 0;
+    ucs_status_t status;
+
+    status = uct_cuda_ipc_post_cuda_sgl_async_copy(tl_ep, buffers, lengths,
+                                                   remote_addrs, rkeys, counts,
+                                                   strides, count, comp,
+                                                   UCT_CUDA_IPC_GET,
+                                                   &total_length);
+    UCT_TL_EP_STAT_OP_IF_SUCCESS(status, ucs_derived_of(tl_ep, uct_base_ep_t),
+                                 GET, ZCOPY, total_length);
     return status;
 }
 #endif /* CUDA_VERSION >= 13000 */

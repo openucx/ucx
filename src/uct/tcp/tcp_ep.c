@@ -677,11 +677,19 @@ static ucs_status_t uct_tcp_ep_create_socket_and_connect(uct_tcp_ep_t *ep)
     uct_tcp_iface_t *iface = ucs_derived_of(ep->super.super.iface,
                                             uct_tcp_iface_t);
     struct sockaddr *saddr = (struct sockaddr*)ep->peer_addr;
+    const char *vrf_name   = uct_tcp_iface_vrf_name(iface);
     ucs_status_t status;
 
     status = ucs_socket_create(saddr->sa_family, SOCK_STREAM, 0, &ep->fd);
     if (status != UCS_OK) {
         goto err;
+    }
+
+    if (vrf_name != NULL) {
+        status = ucs_socket_bind_to_device(ep->fd, vrf_name);
+        if (status != UCS_OK) {
+            goto err;
+        }
     }
 
     status = uct_tcp_ep_bind_src_iface(ep);
@@ -1143,9 +1151,7 @@ static inline ssize_t uct_tcp_ep_sendv(uct_tcp_ep_t *ep)
             return 0;
         }
 
-        status = uct_tcp_ep_handle_send_err(ep, status);
-        uct_tcp_ep_zcopy_completed(ep, ctx->comp, status);
-        return status;
+        return uct_tcp_ep_handle_send_err(ep, status);
     }
 
     uct_tcp_ep_tx_completed(ep, sent_length);
@@ -1278,6 +1284,16 @@ static inline void uct_tcp_ep_handle_recv_err(uct_tcp_ep_t *ep,
         uct_tcp_ep_ctx_reset(&ep->rx);
         uct_tcp_ep_handle_disconnected(ep, status);
     }
+}
+
+static UCS_F_NOINLINE void
+uct_tcp_ep_handle_invalid_am_length(uct_tcp_ep_t *ep, uint32_t length,
+                                    size_t max_length)
+{
+    ucs_diag("tcp_ep %p (state %s): received AM length %u exceeds maximum %zu",
+             ep, uct_tcp_ep_cm_state[ep->conn_state].name, length, max_length);
+    uct_tcp_ep_ctx_reset(&ep->rx);
+    uct_tcp_ep_handle_disconnected(ep, UCS_ERR_CONNECTION_RESET);
 }
 
 static inline unsigned uct_tcp_ep_recv(uct_tcp_ep_t *ep, size_t recv_length)
@@ -1435,6 +1451,8 @@ static unsigned uct_tcp_ep_progress_am_rx(uct_tcp_ep_t *ep)
 {
     uct_tcp_iface_t *iface = ucs_derived_of(ep->super.super.iface,
                                             uct_tcp_iface_t);
+    size_t max_am_length   = iface->config.rx_seg_size -
+                             sizeof(uct_tcp_am_hdr_t);
     unsigned handled       = 0;
     uct_tcp_am_hdr_t *hdr;
     size_t recv_length;
@@ -1485,10 +1503,11 @@ static unsigned uct_tcp_ep_progress_am_rx(uct_tcp_ep_t *ep)
         }
 
         hdr = UCS_PTR_BYTE_OFFSET(ep->rx.buf, ep->rx.offset);
-        ucs_assertv(hdr->length <= (iface->config.rx_seg_size - sizeof(*hdr)),
-                    "tcp_ep %p (conn state - %s): %u vs %zu",
-                    ep, uct_tcp_ep_cm_state[ep->conn_state].name, hdr->length,
-                    (iface->config.rx_seg_size - sizeof(*hdr)));
+        if (ucs_unlikely(hdr->length > max_am_length)) {
+            uct_tcp_ep_handle_invalid_am_length(ep, hdr->length,
+                                                max_am_length);
+            goto out;
+        }
 
         if (remaining < (sizeof(*hdr) + hdr->length)) {
             handled++;
@@ -1662,7 +1681,8 @@ static unsigned uct_tcp_ep_progress_magic_number_rx(void *arg)
     return 1;
 
 err:
-    uct_tcp_ep_destroy_internal(&ep->super.super);
+    ucs_assert(!(ep->flags & UCT_TCP_EP_FLAG_CTX_TYPE_TX));
+    uct_tcp_ep_set_failed(ep, UCS_ERR_CONNECTION_RESET);
     return 0;
 }
 

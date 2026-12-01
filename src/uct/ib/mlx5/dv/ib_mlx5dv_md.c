@@ -32,11 +32,6 @@
      UCS_BIT(UCT_IB_DEVX_OBJ_DCI) | UCS_BIT(UCT_IB_DEVX_OBJ_CQ))
 
 
-static uint32_t uct_ib_mlx5_flush_rkey_make()
-{
-    return ((getpid() & 0xff) << 8) | UCT_IB_MD_INVALID_FLUSH_RKEY;
-}
-
 ucs_sys_device_t
 uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
 {
@@ -1001,8 +996,9 @@ uct_ib_mlx5_devx_mem_reg(uct_md_h uct_md, void *address, size_t length,
 
     strict_order_mr =
             uct_ib_md_is_strict_order_mr_required(&md->super, params);
-    status = uct_ib_mlx5_devx_memh_alloc(md, length, flags, strict_order_mr,
-                                         sizeof(memh->mrs[0]), &memh);
+    status = uct_ib_mlx5_devx_memh_alloc(
+            md, length, uct_ib_md_memh_alloc_flags(&md->super, params),
+            strict_order_mr, sizeof(memh->mrs[0]), &memh);
     if (status != UCS_OK) {
         goto err;
     }
@@ -2000,7 +1996,7 @@ err_dereg_mr:
     uct_ib_dereg_mr(md->flush_mr);
     md->flush_mr = NULL;
 err:
-    md->super.flush_rkey = uct_ib_mlx5_flush_rkey_make();
+    md->super.flush_rkey = UCT_IB_MD_INVALID_FLUSH_RKEY;
 }
 
 ucs_status_t uct_ib_mlx5_devx_query_cap(struct ibv_context *ctx, uint32_t opmod,
@@ -2462,6 +2458,10 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
         md->flags |= UCT_IB_MLX5_MD_FLAG_KSM;
     }
 
+    if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, dump_fill_mkey)) {
+        md->flags |= UCT_IB_MLX5_MD_FLAG_DUMP_FILL_MKEY;
+    }
+
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, ext_stride_num_range)) {
         md->flags |= UCT_IB_MLX5_MD_FLAG_MP_RQ;
     }
@@ -2516,6 +2516,9 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
     if (status == UCS_OK) {
         cap_2 = UCT_IB_MLX5DV_ADDR_OF(query_hca_cap_out, cap_2_out, capability);
         uct_ib_mlx5_devx_check_mkey_by_name(md, cap_2, dev);
+        if (UCT_IB_MLX5DV_GET(cmd_hca_cap_2, cap_2, multiplane)) {
+            dev->flags |= UCT_IB_DEVICE_FLAG_MULTIPLANE;
+        }
     } else {
         cap_2 = NULL;
     }
@@ -3200,7 +3203,8 @@ uct_ib_mlx5_devx_md_open(struct ibv_device *ibv_device,
 static ucs_status_t
 uct_ib_md_mlx5_devx_md_mem_elem_pack(uct_md_h md, uct_mem_h memh,
                                      uct_rkey_t rkey,
-                                     uct_device_mem_elem_t *mem_elem_p)
+                                     uct_device_mem_elem_t *mem_elem_p,
+                                     void **pack_resources_p)
 {
     uct_ib_md_device_mem_element_t *mem_elem = (uct_ib_md_device_mem_element_t*)
             mem_elem_p;
@@ -3233,7 +3237,8 @@ static uct_ib_md_ops_t uct_ib_mlx5_devx_md_ops = {
         .mkey_pack          = uct_ib_mlx5_devx_mkey_pack,
         .mem_attach         = uct_ib_mlx5_devx_mem_attach,
         .detect_memory_type = (uct_md_detect_memory_type_func_t)ucs_empty_function_return_unsupported,
-        .mem_elem_pack      = uct_ib_md_mlx5_devx_md_mem_elem_pack
+        .mem_elem_pack      = uct_ib_md_mlx5_devx_md_mem_elem_pack,
+        .mem_elem_release   = (uct_md_mem_elem_release_func_t)ucs_empty_function
     },
     .open = uct_ib_mlx5_devx_md_open,
 };
@@ -3435,7 +3440,7 @@ static ucs_status_t uct_ib_mlx5dv_md_open(struct ibv_device *ibv_device,
     md->direct_nic_sys_dev =
             uct_ib_mlx5dv_check_direct_nic(dev, md_config->ext.direct_nic);
 
-    md->super.flush_rkey = uct_ib_mlx5_flush_rkey_make();
+    md->super.flush_rkey = UCT_IB_MD_INVALID_FLUSH_RKEY;
 
     /* cppcheck-suppress autoVariables */
     *p_md = &md->super;
@@ -3464,7 +3469,8 @@ static uct_ib_md_ops_t uct_ib_mlx5_md_ops = {
         .mkey_pack          = uct_ib_verbs_mkey_pack,
         .mem_attach         = (uct_md_mem_attach_func_t)ucs_empty_function_return_unsupported,
         .detect_memory_type = (uct_md_detect_memory_type_func_t)ucs_empty_function_return_unsupported,
-        .mem_elem_pack      = (uct_md_mem_elem_pack_func_t)ucs_empty_function_return_unsupported
+        .mem_elem_pack      = (uct_md_mem_elem_pack_func_t)ucs_empty_function_return_unsupported,
+        .mem_elem_release   = (uct_md_mem_elem_release_func_t)ucs_empty_function
     },
     .open = uct_ib_mlx5dv_md_open,
 };

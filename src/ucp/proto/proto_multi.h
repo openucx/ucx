@@ -10,6 +10,8 @@
 #include "proto.h"
 #include "proto_common.h"
 
+#include <ucp/core/ucp_gpu_nic_assignment.h>
+#include <ucp/core/ucp_worker.h>
 #include <ucp/dt/datatype_iter.h>
 
 
@@ -61,6 +63,9 @@ typedef struct ucp_proto_send_multi {
 typedef struct {
     ucp_proto_common_lane_priv_t super;
 
+    /* Operation- and topology-limited bandwidth of the lane path */
+    float                        bandwidth;
+
     /* Maximal fragment size on this lane */
     size_t                       max_frag;
 
@@ -85,10 +90,10 @@ typedef struct {
     /* Map of system devices that require a flush operation */
     ucp_sys_dev_map_t            flush_sys_dev_mask;
 
-    /* Maximal number of local SGL buffers per uct_ep_put_sgl_zcopy on this
-     * lane, cached from uct_iface_attr_v2 at protocol init when PUT SGL zcopy
-     * is selected, otherwise zero */
-     size_t                      max_put_sgl_zcopy_count;
+    /* Maximal number of SGL elements per uct_ep_put_sgl_zcopy or
+     * uct_ep_get_sgl_zcopy on this lane, cached from uct_iface_attr_v2 at
+     * protocol init when SGL zcopy is selected, otherwise zero */
+     size_t                      max_sgl_zcopy_count;
 } ucp_proto_multi_lane_priv_t;
 
 
@@ -101,6 +106,7 @@ typedef struct {
 typedef struct {
     ucp_md_map_t                reg_md_map;   /* Memory domains to register on */
     size_t                      min_frag;     /* Largest minimal fragment size */
+    size_t                      min_get_frag; /* Largest GET 'min_zcopy' */
     size_t                      max_frag_sum; /* 'max_frag' sum of all lanes */
     ucp_lane_map_t              lane_map;     /* Map of used lanes */
     ucp_lane_index_t            num_lanes;    /* Number of lanes to use */
@@ -117,7 +123,7 @@ typedef struct {
     ucp_proto_common_init_params_t super;
 
     /* Maximal number of lanes to select */
-    ucp_lane_index_t               max_lanes;
+    ucp_max_rails_t                max_rails;
 
     /* Minimal chunk size. It defines the minimal size of the fragment to split into
      * several parts. The goal is to not split below this limit */
@@ -177,6 +183,27 @@ typedef ucs_status_t (*ucp_proto_multi_lane_send_func_t)(ucp_request_t *req,
                                                          ucp_lane_index_t lane);
 
 
+/**
+ * Post callback for RMA SGL protocols
+ *
+ * @param [in] req          Request to post.
+ * @param [in] lpriv        Lane to post on.
+ * @param [in] buffers      Local buffers array, @a count elements.
+ * @param [in] lengths      Lengths array, @a count elements.
+ * @param [in] memhs        UCT memory handles array, @a count elements.
+ * @param [in] remote_addrs Remote addresses array, @a count elements.
+ * @param [in] rkeys        UCT remote keys array, @a count elements.
+ * @param [in] count        Number of elements in each array.
+ *
+ * @return Post operation status, using same semantics as returned from UCT
+ *         send functions.
+ */
+typedef ucs_status_t (*ucp_proto_rma_sgl_post_func_t)(
+        ucp_request_t *req, const ucp_proto_multi_lane_priv_t *lpriv,
+        void *const *buffers, const size_t *lengths, uct_mem_h const *memhs,
+        const uint64_t *remote_addrs, uct_rkey_t const *rkeys, size_t count);
+
+
 ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                   const char *perf_name,
                                   ucp_proto_perf_t **perf_p,
@@ -186,7 +213,23 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
 size_t ucp_proto_multi_priv_size(const ucp_proto_multi_priv_t *mpriv);
 
 
+/* Scale the lane fragment by measured path bandwidth; NULL skips the lane */
+const ucp_proto_multi_lane_priv_t *ucp_proto_rma_adjust_lane(
+        ucp_request_t *req, const ucp_proto_multi_priv_t *mpriv,
+        const ucp_proto_multi_lane_priv_t *lpriv, ucp_ep_path_bw_op_t op,
+        ucp_proto_multi_lane_priv_t *adjusted);
+
+
 void ucp_proto_multi_probe(const ucp_proto_multi_init_params_t *params);
+
+
+ucs_sys_device_t
+ucp_proto_multi_get_owner_sys_dev(const ucp_proto_multi_init_params_t *params);
+
+
+const ucs_sys_device_bitmap_t *ucp_proto_multi_get_assigned_nic_bitmap(
+        const ucp_proto_multi_init_params_t *params,
+        ucs_sys_device_t owner_sys_dev);
 
 
 void ucp_proto_multi_query_config(const ucp_proto_query_params_t *params,

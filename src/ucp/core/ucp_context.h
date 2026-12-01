@@ -27,6 +27,7 @@
 #include <ucs/type/spinlock.h>
 #include <ucs/sys/checker.h>
 #include <ucs/sys/string.h>
+#include <ucs/sys/topo/base/topo_groups.h>
 #include <ucs/type/param.h>
 
 
@@ -82,6 +83,24 @@ ucp_reg_devices_count(unsigned long max_hca_per_gpu)
 }
 
 
+/* Lane limits of a multi-lane operation */
+typedef struct {
+    /* Limit for buffers that the assigned limit doesn't cover */
+    unsigned max_lanes;
+    /* Limit for GPU buffers with NICs from the GPU-NIC assignment */
+    unsigned max_assigned_lanes;
+} ucp_max_rails_t;
+
+
+/* Same limit for buffers with and without assigned NICs */
+static UCS_F_ALWAYS_INLINE ucp_max_rails_t
+ucp_max_rails_make(unsigned max_lanes)
+{
+    ucp_max_rails_t max_rails = {max_lanes, max_lanes};
+
+    return max_rails;
+}
+
 
 typedef struct ucp_context_config {
     /** Threshold for switching UCP to buffered copy(bcopy) protocol */
@@ -104,6 +123,8 @@ typedef struct ucp_context_config {
     double                                 multi_lane_max_ratio;
     /* Bandwidth efficiency ratio */
     double                                 multi_path_ratio;
+    /** Whether to guarantee device lanes which can access host memory */
+    int                                    host_mem_device_lanes;
     /** Threshold for switching UCP to zero copy protocol */
     size_t                                 zcopy_thresh;
     /** Communication scheme in RNDV protocol */
@@ -126,10 +147,14 @@ typedef struct ucp_context_config {
     size_t                                 rndv_pipeline_send_thresh;
     /** Enabling 2-stage pipeline rndv protocol */
     int                                    rndv_shm_ppln_enable;
+    /** Force intra-node CUDA staging when rendezvous scheme is automatic */
+    int                                    rndv_shm_cuda_staging_force;
     /** Enable error handling for rndv pipeline protocol */
     int                                    rndv_errh_ppln_enable;
-    /** Force-enable the RMA rendezvous put/get protocols */
-    int                                    rma_ppln_enable;
+    /** Maximum memory for concurrent rndv fragments per worker (bytes) */
+    size_t                                 rndv_frag_worker_max_mem;
+    /** Fraction of rndv_frag_worker_max_mem which RTR fragments may use */
+    double                                 rndv_frag_rtr_ratio;
     /** Threshold for using tag matching offload capabilities. Smaller buffers
      *  will not be posted to the transport. */
     size_t                                 tm_thresh;
@@ -152,10 +177,10 @@ typedef struct ucp_context_config {
     int                                    adaptive_progress;
     /** Eager-am multi-lane support */
     unsigned                               max_eager_lanes;
-    /** Rendezvous-get multi-lane support */
-    unsigned                               max_rndv_lanes;
-    /** RMA multi-lane support */
-    unsigned                               max_rma_lanes;
+    /** Rendezvous multi-lane limits */
+    ucp_max_rails_t                        max_rndv_rails;
+    /** RMA multi-lane limits */
+    ucp_max_rails_t                        max_rma_rails;
     /** Minimum allowed chunk size when splitting rndv message over multiple
      *  lanes */
     size_t                                 min_rndv_chunk_size;
@@ -189,6 +214,8 @@ typedef struct ucp_context_config {
     /** Maximal number of recovery rounds before the endpoint is declared
      *  fully failed. Must be non-zero. */
     unsigned                               recovery_retries;
+    /** Failover method for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
+    ucp_failover_mode_t                    failover_mode;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;
     /** Number of usage tracker rounds performed for each progress operation */
@@ -255,11 +282,15 @@ typedef struct ucp_context_config {
     /** Extend endpoint lanes connections of each local device to all remote
      *  devices */
     int                                    connect_all_to_all;
-    /** Use only one network device for all protocols */
+    /** GPU-to-NIC assignment mode */
+    ucp_gpu_nic_assignment_mode_t          gpu_nic_assignment_mode;
+    /** GPU-to-NIC assignment topology grouping criterion */
+    ucs_topo_group_by_t                    gpu_nic_assignment_group_by;
+    /** Restrict lanes to one network device per protocol */
     int                                    proto_use_single_net_device;
     /** Max HCAs for GPU memory registration: auto=closest, N=limit, inf=all */
     unsigned long                          max_hca_per_gpu;
-    /** Local identificator on a single node */
+    /** Local identifier on a single node or UCS_ULUNITS_AUTO */
     unsigned long                          node_local_id;
     /** Print transport/device info and lane info tables during context
      *  and endpoint initialization */
@@ -362,14 +393,14 @@ typedef struct ucp_tl_md {
     uct_md_resource_desc_t rsc;
 
     /**
-     * Memory domain attributes
-     */
-    uct_md_attr_v2_t       attr;
-
-    /**
      * Flags mask parameter for @ref uct_md_mkey_pack_v2
      */
     unsigned               pack_flags_mask;
+
+    /**
+     * Memory domain attributes
+     */
+    uct_md_attr_v2_t       attr;
 
     /**
      * Global VA memory handle
@@ -448,6 +479,9 @@ typedef struct ucp_context {
     ucp_rsc_index_t               num_tls;    /* Number of resources in the array */
     ucp_proto_id_mask_t           proto_bitmap;  /* Enabled protocols */
 
+    /* GPU-to-NIC assignment, set to NULL when not in use */
+    ucp_gpu_nic_assignment_t      *gpu_nic_assignment;
+
     /* Mem handle registration cache */
     ucs_rcache_t                  *rcache;
 
@@ -466,7 +500,7 @@ typedef struct ucp_context {
         /* How many endpoints are expected to be created on single node */
         int                       est_num_ppn;
 
-        /* Local identificator on a single node */
+        /* Local identifier on a single node */
         unsigned long             node_local_id;
 
         struct {
@@ -724,7 +758,7 @@ ucp_memory_detect_internal(ucp_context_h context, const void *address,
         goto out_host_mem;
     }
 
-    status = ucs_memtype_cache_lookup(address, length, mem_info);
+    status = ucs_memtype_lookup(address, length, mem_info);
     if (ucs_likely(status == UCS_ERR_NO_ELEM)) {
         if (ucs_unlikely(RUNNING_ON_VALGRIND)) {
             ucs_trace_req("address %p length %zu: not found in memtype cache, "
@@ -789,6 +823,16 @@ ucp_context_rndv_is_enabled(ucp_context_h context)
            (context->config.ext.rndv_inter_thresh != UCS_MEMUNITS_INF);
 }
 
+/* AUTO is rewritten to SW when indirect atomics are enabled. */
+static UCS_F_ALWAYS_INLINE int
+ucp_context_is_token_failover(ucp_context_h context)
+{
+    ucp_failover_mode_t failover_mode = context->config.ext.failover_mode;
+
+    return (failover_mode == UCP_FAILOVER_MODE_TOKEN) ||
+           (failover_mode == UCP_FAILOVER_MODE_AUTO);
+}
+
 static UCS_F_ALWAYS_INLINE int
 ucp_context_print_transport_tables_enabled(ucp_context_h context)
 {
@@ -800,7 +844,6 @@ ucp_context_print_transport_tables_enabled(ucp_context_h context)
 
     return value == UCS_CONFIG_ON;
 }
-
 void ucp_context_memaccess_tl_bitmap(ucp_context_h context,
                                      uint64_t mem_type_bitmap,
                                      uint64_t md_reg_flags,
@@ -809,11 +852,6 @@ void ucp_context_memaccess_tl_bitmap(ucp_context_h context,
 
 void ucp_context_dev_tl_bitmap(ucp_context_h context, const char *dev_name,
                                ucp_tl_bitmap_t *tl_bitmap);
-
-
-void
-ucp_context_dev_idx_tl_bitmap(ucp_context_h context, ucp_rsc_index_t dev_idx,
-                              ucp_tl_bitmap_t *tl_bitmap);
 
 
 void ucp_tl_bitmap_validate(const ucp_tl_bitmap_t *tl_bitmap,

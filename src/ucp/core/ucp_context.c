@@ -11,6 +11,7 @@
 #endif
 
 #include "ucp_context.h"
+#include "ucp_gpu_nic_assignment.h"
 #include "ucp_request.h"
 #include "ucp_tl_info.h"
 
@@ -18,6 +19,7 @@
 #include <ucs/algorithm/qsort_r.h>
 #include <ucs/algorithm/crc.h>
 #include <ucs/arch/atomic.h>
+#include <ucs/arch/cpu.h>
 #include <ucs/datastruct/mpool.inl>
 #include <ucs/datastruct/queue.h>
 #include <ucs/datastruct/string_set.h>
@@ -108,6 +110,45 @@ static const char *ucp_fence_modes[] = {
     [UCP_FENCE_MODE_LAST]     = NULL
 };
 
+static const char *ucp_failover_modes[] = {
+    [UCP_FAILOVER_MODE_AUTO]  = "auto",
+    [UCP_FAILOVER_MODE_SW]    = "sw",
+    [UCP_FAILOVER_MODE_TOKEN] = "token",
+    [UCP_FAILOVER_MODE_LAST]  = NULL
+};
+
+static const char *ucp_gpu_nic_assignment_modes[] = {
+    [UCP_GPU_NIC_ASSIGNMENT_MODE_AUTO]        = "auto",
+    [UCP_GPU_NIC_ASSIGNMENT_MODE_OFF]         = "off",
+    [UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP]        = "flip",
+    [UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN] = "round_robin",
+    [UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED]      = "shared",
+    [UCP_GPU_NIC_ASSIGNMENT_MODE_LAST]        = NULL
+};
+
+enum {
+    UCP_RAILS_AUTO,
+    UCP_RAILS_LAST
+};
+
+static const char *ucp_rails_auto_names[] = {
+    [UCP_RAILS_AUTO] = "auto",
+    [UCP_RAILS_LAST] = NULL
+};
+
+#define UCP_CONFIG_TYPE_RAILS \
+    UCS_CONFIG_TYPE_KEY_VALUE( \
+            UCS_CONFIG_TYPE_UINT_ENUM(ucp_rails_auto_names), \
+            {"default", "limit for buffers that 'assigned' doesn't cover", \
+             ucs_offsetof(ucp_max_rails_t, max_lanes)}, \
+            {"assigned", \
+             "limit for GPU buffers whose GPU has NICs assigned by " \
+             "UCX_GPU_NIC_ASSIGNMENT_MODE; 'auto' lifts the limit, so these " \
+             "buffers use every lane left after the assignment removes the " \
+             "lanes on other NICs", \
+             ucs_offsetof(ucp_max_rails_t, max_assigned_lanes)}, \
+            {NULL})
+
 static const char *ucp_rndv_modes[] = {
     [UCP_RNDV_MODE_AUTO]         = "auto",
     [UCP_RNDV_MODE_GET_ZCOPY]    = "get_zcopy",
@@ -167,7 +208,7 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "MD whose distance is queried when evaluating transport selection score",
    ucs_offsetof(ucp_context_config_t, select_distance_md), UCS_CONFIG_TYPE_STRING},
 
-  {"MEMTYPE_REG_WHOLE_ALLOC_TYPES", "cuda",
+  {"MEMTYPE_REG_WHOLE_ALLOC_TYPES", "cuda,rocm",
    "Memory types which have whole allocations registered.\n"
    "Allowed memory types: cuda, rocm, rocm-managed, ze-host, ze-device, ze-managed",
    ucs_offsetof(ucp_context_config_t, reg_whole_alloc_bitmap),
@@ -220,6 +261,13 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, multi_path_ratio),
    UCS_CONFIG_TYPE_POS_DOUBLE},
 
+  {"HOST_MEM_DEVICE_LANES", "n",
+   "Guarantee device API lanes over transports which can also access host\n"
+   "memory (e.g. network transports). If disabled, fewer resources are\n"
+   "allocated.",
+   ucs_offsetof(ucp_context_config_t, host_mem_device_lanes),
+   UCS_CONFIG_TYPE_BOOL},
+
   {"MAX_EAGER_LANES", NULL, "",
    ucs_offsetof(ucp_context_config_t, max_eager_lanes), UCS_CONFIG_TYPE_UINT},
 
@@ -227,19 +275,19 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Maximal number of devices on which an eager operation may be executed in parallel",
    ucs_offsetof(ucp_context_config_t, max_eager_lanes), UCS_CONFIG_TYPE_UINT},
 
-  {"MAX_RNDV_LANES", NULL,"",
-   ucs_offsetof(ucp_context_config_t, max_rndv_lanes), UCS_CONFIG_TYPE_UINT},
+  {"MAX_RNDV_LANES", NULL, "",
+   ucs_offsetof(ucp_context_config_t, max_rndv_rails), UCP_CONFIG_TYPE_RAILS},
 
-  {"MAX_RNDV_RAILS", "2",
+  {"MAX_RNDV_RAILS", "2,assigned:auto",
    "Maximal number of devices on which a rendezvous operation may be executed in parallel",
-   ucs_offsetof(ucp_context_config_t, max_rndv_lanes), UCS_CONFIG_TYPE_UINT},
+   ucs_offsetof(ucp_context_config_t, max_rndv_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"MAX_RMA_LANES", NULL, "",
-   ucs_offsetof(ucp_context_config_t, max_rma_lanes), UCS_CONFIG_TYPE_UINT},
+   ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
 
-  {"MAX_RMA_RAILS", "1",
+  {"MAX_RMA_RAILS", "1,assigned:auto",
    "Maximal number of devices on which a RMA operation may be executed in parallel",
-   ucs_offsetof(ucp_context_config_t, max_rma_lanes), UCS_CONFIG_TYPE_UINT},
+   ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"MIN_RNDV_CHUNK_SIZE", "16k",
    "Minimum chunk size to split the message sent with rendezvous protocol on\n"
@@ -385,14 +433,42 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Use two stage pipeline rendezvous protocol for intra-node GPU to GPU transfers",
    ucs_offsetof(ucp_context_config_t, rndv_shm_ppln_enable), UCS_CONFIG_TYPE_BOOL},
 
+  {"RNDV_PIPELINE_SHM_CUDA_STAGING_FORCE", "n",
+   "Prefer the copy-to-attached host-staged path for intra-node\n"
+   "CUDA-to-CUDA tag rendezvous only when RNDV_SCHEME is auto\n"
+   "and the pipeline is enabled and available. AM rdnv and RMA rdnv\n"
+   "are not forced. This parameter is a temporary workaround\n"
+   "and may be removed in future releases.\n"
+   "Other rendezvous protocols remain as fallback.",
+   ucs_offsetof(ucp_context_config_t, rndv_shm_cuda_staging_force),
+   UCS_CONFIG_TYPE_BOOL},
+
   {"RNDV_PIPELINE_ERROR_HANDLING", "n",
    "Allow using error handling protocol in the rendezvous pipeline protocol\n"
    "even if invalidation workflow isn't supported",
    ucs_offsetof(ucp_context_config_t, rndv_errh_ppln_enable), UCS_CONFIG_TYPE_BOOL},
 
-  {"RMA_PPLN_ENABLE", "n",
-   "Force-enable the RMA rendezvous put/get protocols.",
-   ucs_offsetof(ucp_context_config_t, rma_ppln_enable), UCS_CONFIG_TYPE_BOOL},
+  {"RNDV_FRAG_WORKER_MAX_MEM", "auto",
+   "Maximum amount of memory a worker may use for rendezvous staging\n"
+   "fragments. Both \"auto\" and \"inf\" mean no limit. This setting has no\n"
+   "effect when PROTO_ENABLE=n. The same limit is applied independently to\n"
+   "each fragment memory type, and per device when available. It is\n"
+   "converted to a fragment count using RNDV_FRAG_SIZE. When the limit is\n"
+   "reached, further fragment requests are queued until fragments are\n"
+   "released. The limit is at least two fragments. See also\n"
+   "RNDV_FRAG_RTR_RATIO",
+   ucs_offsetof(ucp_context_config_t, rndv_frag_worker_max_mem),
+   UCS_CONFIG_TYPE_MEMUNITS},
+
+  {"RNDV_FRAG_RTR_RATIO", "0.8",
+   "Fraction of RNDV_FRAG_WORKER_MAX_MEM which fragments posted to receive\n"
+   "data (RTR) may use at once, in the range (0, 1). The rest is kept for\n"
+   "the put/get operations which move the data, so that they can always\n"
+   "make progress: an RTR fragment is released only when the peer's data\n"
+   "arrives, and the peer needs a fragment of its own to send it, so\n"
+   "without a reserve both peers could wait for each other forever",
+   ucs_offsetof(ucp_context_config_t, rndv_frag_rtr_ratio),
+   UCS_CONFIG_TYPE_POS_DOUBLE},
 
   {"FLUSH_WORKER_EPS", "y",
    "Enable flushing the worker by flushing its endpoints. Allows completing\n"
@@ -453,6 +529,20 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Applies only to endpoints created with UCP_ERR_HANDLING_MODE_FAILOVER.",
    ucs_offsetof(ucp_context_config_t, recovery_retries),
    UCS_CONFIG_TYPE_UINT},
+
+  {"FAILOVER_MODE", "auto",
+   "Failover method for endpoints created with\n"
+   "UCP_ERR_HANDLING_MODE_FAILOVER.\n"
+   " auto  - auto selected recovery protocol. Transport selection is\n"
+   "         unchanged. Selects software PSN when UCX_IB_INDIRECT_ATOMIC\n"
+   "         is enabled.\n"
+   " sw    - force software PSN based recovery protocol. Transport\n"
+   "         selection is unchanged.\n"
+   " token - force token based retransmits. Transports that do not support\n"
+   "         the required capabilities are disabled. Rejected when\n"
+   "         UCX_IB_INDIRECT_ATOMIC is enabled.",
+   ucs_offsetof(ucp_context_config_t, failover_mode),
+   UCS_CONFIG_TYPE_ENUM(ucp_failover_modes)},
 
   {"DYNAMIC_TL_SWITCH_INTERVAL", "inf",
    "Time interval between dynamic transport switching rounds. Must be\n"
@@ -609,7 +699,50 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, connect_all_to_all),
    UCS_CONFIG_TYPE_BOOL},
 
-  {"SINGLE_NET_DEVICE", "n", "Use only one network device for all protocols.",
+  {"GPU_NIC_ASSIGNMENT_MODE", "auto",
+   "Assign NICs to GPUs within each topology group, and restrict the lanes\n"
+   "for a GPU's memory to the NICs assigned to that GPU.\n"
+   "Only protocol lanes are restricted, not the NICs the memory is\n"
+   "registered on, which UCX_MAX_HCA_PER_GPU controls independently.\n"
+   "The first Active Message lane is not restricted.\n"
+   "UCX_SINGLE_NET_DEVICE=y is not supported while an assignment is active.\n"
+   "All ports of a NIC are assigned together, and all GPUs with the same PCI\n"
+   "address are assigned together (e.g. MLOPart partitions of a GPU).\n"
+   "NICs without memory registration and DPUs are skipped during assignment.\n"
+   "NICs excluded by UCX_NET_DEVICES or UCX_TLS are ignored.\n"
+   "The 'flip', 'round_robin' and 'shared' modes apply on any hardware.\n"
+   "With 'flip' and 'round_robin', a group with fewer NICs than GPUs leaves\n"
+   "some GPUs without any NICs.\n"
+   " - auto        : use 'flip' on hardware with a known GPU-NIC topology,\n"
+   "                 otherwise 'off'.\n"
+   " - off         : do not assign; select lanes from all NICs.\n"
+   " - flip        : assign each NIC to a single GPU, walking the N GPUs of\n"
+   "                 the group forward then backward:\n"
+   "                 0, 1, .., N-1, N-1, .., 1, 0, 0, 1, ..\n"
+   " - round_robin : assign each NIC to a single GPU, walking the N GPUs of\n"
+   "                 the group in ascending order:\n"
+   "                 0, 1, .., N-1, 0, 1, .., N-1, 0, ..\n"
+   " - shared      : assign all NICs of a group to every GPU of that group.",
+   ucs_offsetof(ucp_context_config_t, gpu_nic_assignment_mode),
+   UCS_CONFIG_TYPE_ENUM(ucp_gpu_nic_assignment_modes)},
+
+  {"GPU_NIC_ASSIGNMENT_GROUP_BY", "auto",
+   "Topology grouping criterion used by UCX_GPU_NIC_ASSIGNMENT_MODE.\n"
+   " - auto       : use 'pci_switch' on x86_64, otherwise 'numa'.\n"
+   " - numa       : one group per NUMA node.\n"
+   " - pci_switch : every GPU uses the deepest PCIe switch it shares with\n"
+   "                a NIC, and GPUs using the same PCIe switch share a group.\n"
+   "                A NIC joins the group of the deepest such PCIe switch\n"
+   "                above it. GPUs sharing no PCIe switch with a NIC, GPUs\n"
+   "                whose group got no NIC, and NICs below none of these\n"
+   "                PCIe switches, are grouped by NUMA node.",
+   ucs_offsetof(ucp_context_config_t, gpu_nic_assignment_group_by),
+   UCS_CONFIG_TYPE_ENUM(ucs_topo_group_by_names)},
+
+  {"SINGLE_NET_DEVICE", "n",
+   "Restrict each protocol's lanes to one network device.\n"
+   "The device is picked among the closest eligible network devices using \n"
+   "the NODE_LOCAL_ID hint.",
    ucs_offsetof(ucp_context_config_t, proto_use_single_net_device),
    UCS_CONFIG_TYPE_BOOL},
 
@@ -622,9 +755,12 @@ static ucs_config_field_t ucp_context_config_table[] = {
    UCS_CONFIG_TYPE_ULUNITS},
 
   {"NODE_LOCAL_ID", "auto",
-   "An optimization hint for the local identificator on a single node. Does \n"
-   "not affect semantics, only transport selection criteria and the \n"
-   "resulting performance.",
+   "An optimization hint for the local identifier on a single node.\n"
+   " 'auto' : derive the id from the requesting device's ordinal among the\n"
+   "          devices of its class (e.g. the local GPU index). Devices with no\n"
+   "          such ordinal (e.g. host memory) fall back to 0.\n"
+   " <N>    : use the given id for all selections, overrides the value passed \n"
+   "          through ucp_params_t.node_local_id\n",
    ucs_offsetof(ucp_context_config_t, node_local_id), UCS_CONFIG_TYPE_ULUNITS},
 
   {"PRINT_TRANSPORT_TABLES", "auto",
@@ -763,7 +899,7 @@ static ucp_tl_alias_t ucp_tl_aliases[] = {
   { "dc_x",  { "dc_mlx5", UCP_TL_AUX("ud_mlx5"), NULL } },
   { "ugni",  { "ugni_smsg", UCP_TL_AUX("ugni_udt"), "ugni_rdma", NULL } },
   { "cuda",  { "cuda_copy", "cuda_ipc", "gdr_copy", NULL } },
-  { "rocm",  { "rocm_copy", "rocm_ipc", "rocm_gdr", NULL } },
+  { "rocm",  { "rocm_copy", "rocm_ipc", NULL } },
   { "ze",    { "ze_copy", "ze_ipc", "ze_gdr", NULL } },
   { "gaudi", { "gaudi_gdr", NULL } },
   { "gga",   { "gga_mlx5", NULL } },
@@ -784,7 +920,10 @@ const char *ucp_feature_str[] = {
 };
 
 
-const ucp_tl_bitmap_t ucp_tl_bitmap_max = {{UINT64_MAX, UINT64_MAX}};
+/* All valid resource indices, without the bits added by rounding up to words */
+const ucp_tl_bitmap_t ucp_tl_bitmap_max = {{UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                            UCS_MASK(UCP_MAX_RESOURCES %
+                                                     UCS_BITMAP_BITS_IN_WORD)}};
 const ucp_tl_bitmap_t ucp_tl_bitmap_min = {{0}};
 
 
@@ -1538,7 +1677,7 @@ const char *ucp_tl_bitmap_str(ucp_context_h context,
     p    = str;
     endp = str + max_str_len;
 
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(i, tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(i, tl_bitmap) {
         ucs_snprintf_zero(p, endp - p, "%s ",
                           context->tl_rscs[i].tl_rsc.tl_name);
         p += strlen(p);
@@ -1700,7 +1839,7 @@ static void ucp_fill_sockaddr_cms_prio_list(ucp_context_h context,
          * sockaddr CMs bitmap. Save the cmpt_idx for the client/server usage
          * later */
         cm_cmpts_bitmap_safe = cm_cmpts_bitmap;
-        UCS_STATIC_BITMAP_FOR_EACH_BIT(cmpt_idx, &cm_cmpts_bitmap_safe) {
+        UCP_TL_BITMAP_FOR_EACH_BIT(cmpt_idx, &cm_cmpts_bitmap_safe) {
             if (!strcmp(sockaddr_cm_names[cm_idx], "*") ||
                 !strncmp(sockaddr_cm_names[cm_idx],
                          context->tl_cmpts[cmpt_idx].attr.name,
@@ -2141,6 +2280,67 @@ static void ucp_fill_resources_reg_md_map_update(ucp_context_h context)
     }
 }
 
+/* Effective UCX_IB_INDIRECT_ATOMIC on a selected IB memory domain. IB MD
+ * default and environment, then cached ucp_config_modify() overrides.
+ * Returns 0 when no IB domain was selected. */
+static int ucp_context_query_ib_indirect_atomic(ucp_context_h context)
+{
+    int enabled = 1;
+    ucp_md_index_t md_index;
+    ucp_rsc_index_t cmpt_index;
+    uct_md_config_t *md_config;
+    ucs_status_t status;
+    char value[8];
+
+    for (md_index = 0; md_index < context->num_mds; ++md_index) {
+        cmpt_index = context->tl_mds[md_index].cmpt_index;
+        if (strcmp(context->tl_cmpts[cmpt_index].attr.name, "ib") != 0) {
+            continue;
+        }
+
+        status = uct_md_config_read(context->tl_cmpts[cmpt_index].cmpt,
+                                    NULL, NULL, &md_config);
+        if (status != UCS_OK) {
+            return 1;
+        }
+
+        ucp_apply_uct_config_list(context, md_config);
+        status = uct_config_get(md_config, "INDIRECT_ATOMIC", value,
+                                sizeof(value));
+        if ((status != UCS_OK) ||
+            (ucs_config_sscanf_bool(value, &enabled, NULL) == 0)) {
+            enabled = 1;
+        }
+
+        uct_config_release(md_config);
+        return enabled;
+    }
+
+    return 0;
+}
+
+/* Indirect atomics have no token replay. */
+static ucs_status_t ucp_context_adjust_failover_mode(ucp_context_h context)
+{
+    int enabled = ucp_context_query_ib_indirect_atomic(context);
+
+    if (!enabled) {
+        return UCS_OK;
+    }
+
+    if (context->config.ext.failover_mode == UCP_FAILOVER_MODE_TOKEN) {
+        ucs_error("UCX_FAILOVER_MODE=token requires "
+                  "UCX_IB_INDIRECT_ATOMIC=n");
+        return UCS_ERR_INVALID_PARAM;
+    } else if (context->config.ext.failover_mode == UCP_FAILOVER_MODE_AUTO) {
+        ucs_debug("ib indirect atomic is enabled, failover mode auto "
+                  "selects software psn recovery");
+        context->config.ext.failover_mode = UCP_FAILOVER_MODE_SW;
+    }
+
+    return UCS_OK;
+}
+
 static ucs_status_t
 ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
 {
@@ -2296,6 +2496,11 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
 
     ucp_context_log_tl_info(context, &all_rscs);
 
+    status = ucp_context_adjust_failover_mode(context);
+    if (status != UCS_OK) {
+        goto err_free_resources;
+    }
+
 out_release_components:
     ucs_array_cleanup_dynamic(&all_rscs);
     uct_release_component_list(uct_components);
@@ -2347,7 +2552,8 @@ static void ucp_apply_params(ucp_context_h context, const ucp_params_t *params,
                                                         ESTIMATED_NUM_PPN, 1);
 
     context->config.node_local_id = UCP_PARAM_FIELD_VALUE(params, node_local_id,
-                                                          NODE_LOCAL_ID, 0);
+                                                          NODE_LOCAL_ID,
+                                                          UCS_ULUNITS_AUTO);
 
     if ((params->field_mask & UCP_PARAM_FIELD_MT_WORKERS_SHARED) &&
         params->mt_workers_shared) {
@@ -2423,6 +2629,53 @@ ucp_dynamic_tl_switch_config_valid(const ucp_context_config_t *config)
     return 1;
 }
 
+static int ucp_max_rails_config_valid(const char *env_prefix, const char *name,
+                                      unsigned max_rails)
+{
+    UCS_STATIC_ASSERT(UCP_PROTO_MAX_LANES == UCP_MAX_LANES);
+
+    if (max_rails > UCP_MAX_LANES) {
+        ucs_error("%s%s %u exceeds the maximal number of lanes %d", env_prefix,
+                  name, max_rails, UCP_MAX_LANES);
+        return 0;
+    }
+
+    return 1;
+}
+
+static int ucp_context_resolve_rails(const char *env_prefix, const char *name,
+                                     ucp_max_rails_t *rails)
+{
+    if (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_lanes) == UCP_RAILS_AUTO) {
+        ucs_error("%s%s: 'auto' is supported only for 'assigned', set "
+                  "'<N>,assigned:auto'",
+                  env_prefix, name);
+        return 0;
+    }
+
+    /* Check the default limit first, so a plain number reports it */
+    if (!ucp_max_rails_config_valid(env_prefix, name, rails->max_lanes)) {
+        return 0;
+    }
+
+    if (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_assigned_lanes) ==
+        UCP_RAILS_AUTO) {
+        rails->max_assigned_lanes = UCP_MAX_LANES;
+    } else if (!ucp_max_rails_config_valid(env_prefix, name,
+                                           rails->max_assigned_lanes)) {
+        return 0;
+    }
+
+    if ((rails->max_assigned_lanes == 0) != (rails->max_lanes == 0)) {
+        ucs_error("%s%s: 'default' and 'assigned' must both be 0 or both "
+                  "non-zero",
+                  env_prefix, name);
+        return 0;
+    }
+
+    return 1;
+}
+
 static ucs_status_t ucp_fill_config(ucp_context_h context,
                                     const ucp_params_t *params,
                                     const ucp_config_t *config)
@@ -2462,7 +2715,12 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
         /* node_local_id was set via the env variable. Override current value */
         context->config.node_local_id = context->config.ext.node_local_id;
     }
-    ucs_debug("node local id is %lu", context->config.node_local_id);
+
+    if (context->config.node_local_id == UCS_ULUNITS_AUTO) {
+        ucs_debug("node local id is auto");
+    } else {
+        ucs_debug("node local id is %lu", context->config.node_local_id);
+    }
 
     if (UCS_CONFIG_DBL_IS_AUTO(context->config.ext.bcopy_bw)) {
         /* bcopy_bw wasn't set via the env variable. Calculate the value */
@@ -2493,13 +2751,25 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
     if (context->config.ext.min_rndv_chunk_size == 0) {
         ucs_error("minimum chunk size for rendezvous protocol must be greater"
                   " than 0");
-        return UCS_ERR_INVALID_PARAM;
+        status = UCS_ERR_INVALID_PARAM;
+        goto err_free_config_ext;
     }
 
     if (context->config.ext.min_rma_chunk_size == 0) {
         ucs_error("minimum chunk size for RMA protocol must be greater"
                   " than 0");
-        return UCS_ERR_INVALID_PARAM;
+        status = UCS_ERR_INVALID_PARAM;
+        goto err_free_config_ext;
+    }
+
+    if (!ucp_max_rails_config_valid(config->env_prefix, "MAX_EAGER_RAILS",
+                                    context->config.ext.max_eager_lanes) ||
+        !ucp_context_resolve_rails(config->env_prefix, "MAX_RNDV_RAILS",
+                                   &context->config.ext.max_rndv_rails) ||
+        !ucp_context_resolve_rails(config->env_prefix, "MAX_RMA_RAILS",
+                                   &context->config.ext.max_rma_rails)) {
+        status = UCS_ERR_INVALID_PARAM;
+        goto err_free_config_ext;
     }
 
     /* Save environment prefix to later notify user for unused variables */
@@ -2613,6 +2883,14 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
         goto err_free_alloc_methods;
     }
 
+    if (UCS_CONFIG_DBL_IS_AUTO(context->config.ext.rndv_frag_rtr_ratio) ||
+        !(context->config.ext.rndv_frag_rtr_ratio < 1.0)) {
+        ucs_error("UCX_RNDV_FRAG_RTR_RATIO value %g is not in the range "
+                  "(0, 1)", context->config.ext.rndv_frag_rtr_ratio);
+        status = UCS_ERR_INVALID_PARAM;
+        goto err_free_alloc_methods;
+    }
+
     if (!ucp_dynamic_tl_switch_config_valid(&context->config.ext)) {
         status = UCS_ERR_INVALID_PARAM;
         goto err_free_alloc_methods;
@@ -2641,9 +2919,9 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
         !context->config.ext.proto_enable) {
         ucs_error("UCX_FENCE_MODE=ep_based requires UCX_PROTO_ENABLE=y");
         status = UCS_ERR_INVALID_PARAM;
-        goto err_free_key_list;
+        goto err_free_am_mpool_sizes;
     } else if (context->config.ext.fence_mode == UCP_FENCE_MODE_AUTO) {
-        if ((context->config.ext.max_rma_lanes > 1) ||
+        if ((context->config.ext.max_rma_rails.max_lanes > 1) ||
             context->config.ext.proto_enable) {
             context->config.worker_fence_mode = UCP_FENCE_MODE_STRONG;
         } else {
@@ -2662,6 +2940,8 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
 
     return UCS_OK;
 
+err_free_am_mpool_sizes:
+    ucs_free(context->config.am_mpools.sizes);
 err_free_key_list:
     ucp_cached_key_list_release(&context->cached_key_list);
 err_free_alloc_methods:
@@ -2695,7 +2975,7 @@ static void ucp_context_create_vfs(ucp_context_h context)
 static void
 ucp_version_check(unsigned api_major_version, unsigned api_minor_version)
 {
-    UCS_STRING_BUFFER_ONSTACK(strb, 256);
+    UCS_STRING_BUFFER_ONSTACK(strb, 512);
     unsigned major_version, minor_version, release_number;
     ucs_log_level_t log_level;
     Dl_info dl_info;
@@ -2718,13 +2998,199 @@ ucp_version_check(unsigned api_major_version, unsigned api_minor_version)
     }
 
     if (ucs_log_is_enabled(log_level)) {
+        ucs_string_buffer_appendf(&strb, " (");
+
         ret = dladdr(ucp_init_version, &dl_info);
         if (ret != 0) {
-            ucs_string_buffer_appendf(&strb, " (loaded from %s)",
+            ucs_string_buffer_appendf(&strb, "loaded from %s, ",
                                       dl_info.dli_fname);
         }
+
+        ucs_string_buffer_appendf(&strb, "git branch %s, revision %s)",
+                                  UCT_SCM_BRANCH, UCT_SCM_VERSION);
         ucs_log(log_level, "%s", ucs_string_buffer_cstr(&strb));
     }
+
+    ucs_debug("Configured with: %s", UCX_CONFIGURE_FLAGS);
+}
+
+static int
+ucp_context_is_net_device_assignable(ucp_context_h context,
+                                     const ucp_tl_resource_desc_t *rsc)
+{
+    const uct_tl_resource_desc_t *resource = &rsc->tl_rsc;
+    const ucp_tl_md_t *md                  = &context->tl_mds[rsc->md_index];
+
+    if ((resource->dev_type != UCT_DEVICE_TYPE_NET) ||
+        (resource->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN)) {
+        return 0;
+    }
+
+    if (rsc->flags & UCP_TL_RSC_FLAG_AUX) {
+        ucs_debug(UCT_TL_RESOURCE_DESC_FMT
+                  " is ignored for gpu-nic assignment: auxiliary transport",
+                  UCT_TL_RESOURCE_DESC_ARG(resource));
+        return 0;
+    }
+
+    if (!(md->attr.flags & UCT_MD_FLAG_REG)) {
+        ucs_debug(UCT_TL_RESOURCE_DESC_FMT
+                  " is ignored for gpu-nic assignment: no memory registration",
+                  UCT_TL_RESOURCE_DESC_ARG(resource));
+        return 0;
+    }
+
+    if (ucs_topo_sys_device_get_flags(resource->sys_device) &
+        UCS_TOPO_DEVICE_FLAG_DPU) {
+        ucs_debug(UCT_TL_RESOURCE_DESC_FMT
+                  " is ignored for gpu-nic assignment: dpu device",
+                  UCT_TL_RESOURCE_DESC_ARG(resource));
+        return 0;
+    }
+
+    ucs_trace(UCT_TL_RESOURCE_DESC_FMT " is used for gpu-nic assignment",
+              UCT_TL_RESOURCE_DESC_ARG(resource));
+    return 1;
+}
+
+static void ucp_context_gpu_nic_assignment_net_device_filter_init(
+        ucp_context_h context, ucs_sys_device_bitmap_t *net_device_filter)
+{
+    const ucp_tl_resource_desc_t *rsc;
+
+    ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
+        if (ucp_context_is_net_device_assignable(context, rsc)) {
+            UCS_STATIC_BITMAP_SET(net_device_filter, rsc->tl_rsc.sys_device);
+        }
+    }
+}
+
+static ucs_status_t
+ucp_context_gpu_nic_assignment_check_config(ucp_context_h context,
+                                            ucp_gpu_nic_assignment_mode_t mode)
+{
+    const char *conflict;
+
+    if (!context->config.ext.proto_enable) {
+        conflict = "UCX_PROTO_ENABLE=n";
+    } else if (context->config.ext.proto_use_single_net_device) {
+        conflict = "UCX_SINGLE_NET_DEVICE=y";
+    } else {
+        return UCS_OK;
+    }
+
+    ucs_error("%s is not supported by gpu-nic assignment mode %s, set "
+              "UCX_GPU_NIC_ASSIGNMENT_MODE=off to use it",
+              conflict, ucp_gpu_nic_assignment_modes[mode]);
+    return UCS_ERR_INVALID_PARAM;
+}
+
+/* Handle an error during gpu-nic assignment initialization, when the
+ * assignment mode is AUTO then we log and continue without assignment. */
+static ucs_status_t
+ucp_context_gpu_nic_assignment_unavailable(ucp_context_h context,
+                                           ucp_gpu_nic_assignment_mode_t mode,
+                                           const char *reason)
+{
+    if (context->config.ext.gpu_nic_assignment_mode ==
+        UCP_GPU_NIC_ASSIGNMENT_MODE_AUTO) {
+        ucs_diag("gpu-nic assignment is disabled: %s", reason);
+        return UCS_OK;
+    }
+
+    ucs_error("%s for gpu-nic assignment mode %s, set "
+              "UCX_GPU_NIC_ASSIGNMENT_MODE=off to disable it",
+              reason, ucp_gpu_nic_assignment_modes[mode]);
+    return UCS_ERR_INVALID_PARAM;
+}
+
+static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
+{
+    ucp_gpu_nic_assignment_mode_t mode =
+            context->config.ext.gpu_nic_assignment_mode;
+    ucs_sys_device_bitmap_t net_device_filter =
+            UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+    ucp_gpu_nic_assignment_t *assignment;
+    ucs_topo_groups_t groups;
+    ucs_status_t status;
+
+    if (mode == UCP_GPU_NIC_ASSIGNMENT_MODE_AUTO) {
+        if (!ucp_gpu_nic_assignment_is_vera_rubin()) {
+            ucs_debug("gpu-nic assignment is supported only on vera rubin, "
+                      "skipping");
+            return UCS_OK;
+        }
+
+        mode = UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP;
+    } else if (mode == UCP_GPU_NIC_ASSIGNMENT_MODE_OFF) {
+        ucs_debug("gpu-nic assignment is disabled by configuration");
+        return UCS_OK;
+    }
+
+    ucs_debug("gpu-nic assignment mode %s", ucp_gpu_nic_assignment_modes[mode]);
+
+    /* GPUs hidden from this process are missing from the topology groups, so
+     * processes with different visible GPUs would not build the same groups */
+    if (ucs_topo_device_class_is_incomplete(UCS_TOPO_DEVICE_CLASS_ACC)) {
+        return ucp_context_gpu_nic_assignment_unavailable(
+                context, mode, "incomplete gpu discovery");
+    }
+
+    ucp_context_gpu_nic_assignment_net_device_filter_init(context,
+                                                          &net_device_filter);
+    if (UCS_STATIC_BITMAP_IS_ZERO(net_device_filter)) {
+        return ucp_context_gpu_nic_assignment_unavailable(
+                context, mode, "no assignable network devices");
+    }
+
+    status = ucs_topo_build_groups(
+            &net_device_filter, context->config.ext.gpu_nic_assignment_group_by,
+            &groups);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    if (ucs_array_is_empty(&groups)) {
+        ucs_diag("topology groups are empty, skipping gpu-nic assignment");
+        goto out_release_groups;
+    }
+
+    /* Checked after every case that skips the assignment, so a conflict is
+     * reported only when the assignment is about to be built */
+    status = ucp_context_gpu_nic_assignment_check_config(context, mode);
+    if (status != UCS_OK) {
+        goto out_release_groups;
+    }
+
+    assignment = ucs_malloc(sizeof(*assignment), "ucp gpu-nic assignment");
+    if (assignment == NULL) {
+        ucs_error("failed to allocate gpu-nic assignment");
+        status = UCS_ERR_NO_MEMORY;
+        goto out_release_groups;
+    }
+
+    status = ucp_gpu_nic_assignment_build(&groups, mode, assignment);
+    if (status != UCS_OK) {
+        ucs_free(assignment);
+        goto out_release_groups;
+    }
+
+    context->gpu_nic_assignment = assignment;
+
+out_release_groups:
+    ucs_topo_release_groups(&groups);
+    return status;
+}
+
+static void
+ucp_context_gpu_nic_assignment_cleanup(ucp_gpu_nic_assignment_t *assignment)
+{
+    if (assignment == NULL) {
+        return;
+    }
+
+    ucp_gpu_nic_assignment_release(assignment);
+    ucs_free(assignment);
 }
 
 ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_version,
@@ -2770,6 +3236,11 @@ ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_ver
         goto err_thread_lock_finalize;
     }
 
+    status = ucp_context_gpu_nic_assignment_init(context);
+    if (status != UCS_OK) {
+        goto err_free_res;
+    }
+
     context->uuid             = ucs_generate_uuid((uintptr_t)context);
     context->next_memh_reg_id = 0;
 
@@ -2779,7 +3250,7 @@ ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_ver
             if (config->enable_rcache == UCS_YES) {
                 ucs_error("could not create UCP registration cache: %s",
                           ucs_status_string(status));
-                goto err_free_res;
+                goto err_cleanup_gpu_nic_assignment;
             } else {
                 ucs_diag("could not create UCP registration cache: %s",
                          ucs_status_string(status));
@@ -2804,6 +3275,8 @@ ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_ver
     *context_p = context;
     return UCS_OK;
 
+err_cleanup_gpu_nic_assignment:
+    ucp_context_gpu_nic_assignment_cleanup(context->gpu_nic_assignment);
 err_free_res:
     ucp_free_resources(context);
 err_thread_lock_finalize:
@@ -2823,6 +3296,7 @@ void ucp_cleanup(ucp_context_h context)
 {
     ucs_vfs_obj_remove(context);
     ucp_mem_rcache_cleanup(context);
+    ucp_context_gpu_nic_assignment_cleanup(context->gpu_nic_assignment);
     ucp_free_resources(context);
     ucp_free_config(context);
     UCP_THREAD_LOCK_FINALIZE(&context->mt_lock);
@@ -3023,7 +3497,7 @@ void ucp_context_memaccess_tl_bitmap(ucp_context_h context,
     }
 
     UCS_STATIC_BITMAP_RESET_ALL(tl_bitmap);
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
         md_index = context->tl_rscs[rsc_index].md_index;
         md_attr  = &context->tl_mds[md_index].attr;
         if (md_attr->flags & md_reg_flags) {
@@ -3047,26 +3521,12 @@ ucp_context_dev_tl_bitmap(ucp_context_h context, const char *dev_name,
     ucp_rsc_index_t tl_idx;
 
     UCS_STATIC_BITMAP_RESET_ALL(tl_bitmap);
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(tl_idx, &context->tl_bitmap) {
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_idx, &context->tl_bitmap) {
         if (strcmp(context->tl_rscs[tl_idx].tl_rsc.dev_name, dev_name)) {
             continue;
         }
 
         UCS_STATIC_BITMAP_SET(tl_bitmap, tl_idx);
-    }
-}
-
-void
-ucp_context_dev_idx_tl_bitmap(ucp_context_h context, ucp_rsc_index_t dev_idx,
-                              ucp_tl_bitmap_t *tl_bitmap)
-{
-    ucp_rsc_index_t tl_idx;
-
-    UCS_STATIC_BITMAP_RESET_ALL(tl_bitmap);
-    UCS_STATIC_BITMAP_FOR_EACH_BIT(tl_idx, &context->tl_bitmap) {
-        if (context->tl_rscs[tl_idx].dev_index == dev_idx) {
-            UCS_STATIC_BITMAP_SET(tl_bitmap, tl_idx);
-        }
     }
 }
 

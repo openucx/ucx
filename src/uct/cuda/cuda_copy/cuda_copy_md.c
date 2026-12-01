@@ -9,8 +9,6 @@
 
 #include "cuda_copy_md.h"
 
-#include <string.h>
-#include <limits.h>
 #include <ucs/debug/log.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
@@ -20,16 +18,19 @@
 #include <ucs/type/class.h>
 #include <ucs/sys/ptr_arith.h>
 #include <uct/cuda/base/cuda_ctx.inl>
+#include <uct/cuda/base/cuda_mem.h>
 #include <uct/cuda/base/cuda_util.h>
 #include <uct/api/v2/uct_v2.h>
+
 #include <cuda.h>
 #if CUDA_VERSION >= 11070
 #include <cudaTypedefs.h>
 #endif
 
+#include <string.h>
+#include <limits.h>
 
 #define UCT_CUDA_DEV_NAME_MAX_LEN 64
-
 
 static const char *uct_cuda_pref_loc[] = {
     [UCT_CUDA_PREF_LOC_CPU]  = "cpu",
@@ -191,117 +192,16 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_mem_dereg,
     return UCS_OK;
 }
 
-static ucs_status_t
-uct_cuda_copy_mem_alloc_fabric(uct_cuda_copy_md_t *md,
-                               uct_cuda_copy_alloc_handle_t *alloc_handle,
-                               CUdevice cu_device, unsigned flags)
-{
-#if HAVE_CUDA_FABRIC
-    CUmemAllocationProp prop    = {};
-    CUmemAccessDesc access_desc = {};
-    ucs_log_level_t log_level   = (md->config.enable_fabric == UCS_YES) ?
-                                  UCS_LOG_LEVEL_ERROR : UCS_LOG_LEVEL_DEBUG;
-    ucs_status_t status;
-    uint64_t allowed_types;
-
-    if (!(flags & UCT_MD_MEM_FLAG_HIDE_ERRORS) &&
-        (md->config.enable_fabric == UCS_YES)) {
-        log_level = UCS_LOG_LEVEL_ERROR;
-    } else {
-        log_level = UCS_LOG_LEVEL_DEBUG;
-    }
-
-    prop.type                            = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.requestedHandleTypes            = CU_MEM_HANDLE_TYPE_FABRIC;
-    prop.location.type                   = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id                     = cu_device;
-    prop.allocFlags.gpuDirectRDMACapable = 1;
-
-    if (md->granularity == SIZE_MAX) {
-        status = UCT_CUDADRV_FUNC(cuMemGetAllocationGranularity(
-                &md->granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-                log_level);
-        if (status != UCS_OK) {
-            return status;
-        }
-    }
-
-    alloc_handle->length = ucs_align_up(alloc_handle->length, md->granularity);
-
-    status = UCT_CUDADRV_FUNC(cuMemCreate(&alloc_handle->generic_handle,
-                                          alloc_handle->length, &prop, 0),
-                              log_level);
-    if (status != UCS_OK) {
-        return UCS_ERR_NO_MEMORY;
-    }
-
-    status = UCT_CUDADRV_FUNC(cuMemAddressReserve(
-                                     &alloc_handle->ptr, alloc_handle->length,
-                                     md->granularity, 0, 0),
-                              log_level);
-    if (status != UCS_OK) {
-        goto err_mem_release;
-    }
-
-    status = UCT_CUDADRV_FUNC(cuMemMap(alloc_handle->ptr, alloc_handle->length,
-                                       0, alloc_handle->generic_handle, 0),
-                              log_level);
-    if (status != UCS_OK) {
-        goto err_address_free;
-    }
-
-    access_desc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access_desc.location.id   = cu_device;
-
-    status = UCT_CUDADRV_FUNC(cuMemSetAccess(
-                     alloc_handle->ptr, alloc_handle->length, &access_desc, 1),
-                     log_level);
-    if (status != UCS_OK) {
-        goto err_mem_unmap;
-    }
-
-    status = UCT_CUDADRV_FUNC(
-            cuPointerGetAttribute(&allowed_types,
-                                  CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES,
-                                  alloc_handle->ptr),
-            log_level);
-    if (status != UCS_OK) {
-        goto err_mem_unmap;
-    } else if (!(allowed_types & CU_MEM_HANDLE_TYPE_FABRIC)) {
-        ucs_log(log_level,
-                "allocated memory at %p of size %ld does not have fabric "
-                "property",
-                (void*)alloc_handle->ptr, alloc_handle->length);
-        goto err_mem_unmap;
-    }
-
-    alloc_handle->is_vmm = 1;
-
-    ucs_trace("allocated vmm fabric memory at %p of size %ld",
-              (void*)alloc_handle->ptr, alloc_handle->length);
-    return UCS_OK;
-
-err_mem_unmap:
-    UCT_CUDADRV_FUNC_LOG_DEBUG(
-            cuMemUnmap(alloc_handle->ptr, alloc_handle->length));
-err_address_free:
-    UCT_CUDADRV_FUNC_LOG_DEBUG(
-            cuMemAddressFree(alloc_handle->ptr, alloc_handle->length));
-err_mem_release:
-    UCT_CUDADRV_FUNC_LOG_DEBUG(cuMemRelease(alloc_handle->generic_handle));
-#endif
-    return UCS_ERR_NO_MEMORY;
-}
-
 typedef CUresult (*uct_cuda_cuCtxSetFlags_t)(unsigned);
 
-static ucs_status_t uct_cuda_copy_set_ctx_sync_memops(int log_level)
+ucs_status_t uct_cuda_copy_set_ctx_sync_memops(ucs_log_level_t log_level)
 {
 #if HAVE_CUDA_FABRIC
     static uct_cuda_cuCtxSetFlags_t cuda_cuCtxSetFlags_func =
         (uct_cuda_cuCtxSetFlags_t)ucs_empty_function;
     CUdriverProcAddressQueryResult sym_status;
+    ucs_status_t status;
+    unsigned ctx_flags;
     CUresult cu_err;
 
     if (cuda_cuCtxSetFlags_func ==
@@ -316,6 +216,17 @@ static ucs_status_t uct_cuda_copy_set_ctx_sync_memops(int log_level)
     }
 
     if (cuda_cuCtxSetFlags_func != NULL) {
+        /* CU_CTX_SYNC_MEMOPS is sticky and context-wide, but cuCtxSetFlags()
+         * takes the context write-lock, which deadlocks a progress thread
+         * against an application thread inside cudaLaunchKernel(). This is the
+         * hazard described at the uct_cuda_copy_md_open() call site, which only
+         * covers the context that is current at MD open. Read the flag first
+         * and take the write-lock only when it still has to be set. */
+        status = UCT_CUDADRV_FUNC(cuCtxGetFlags(&ctx_flags), log_level);
+        if ((status == UCS_OK) && (ctx_flags & CU_CTX_SYNC_MEMOPS)) {
+            return UCS_OK;
+        }
+
         /* Synchronize future DMA operations for all memory types */
         UCT_CUDADRV_FUNC(cuda_cuCtxSetFlags_func(CU_CTX_SYNC_MEMOPS),
                          log_level);
@@ -354,7 +265,7 @@ uct_cuda_copy_mem_alloc(uct_md_h uct_md, size_t *length_p, void **address_p,
     uct_cuda_copy_md_t *md = ucs_derived_of(uct_md, uct_cuda_copy_md_t);
     uct_md_mem_attr_v2_t mem_attr;
     ucs_status_t status;
-    uct_cuda_copy_alloc_handle_t *alloc_handle;
+    uct_cuda_mem_t *cuda_mem;
     ucs_log_level_t log_level;
     CUdevice avail_cuda_device, cuda_device;
 
@@ -366,66 +277,29 @@ uct_cuda_copy_mem_alloc(uct_md_h uct_md, size_t *length_p, void **address_p,
     log_level = (flags & UCT_MD_MEM_FLAG_HIDE_ERRORS) ? UCS_LOG_LEVEL_DEBUG :
                 UCS_LOG_LEVEL_ERROR;
 
-    alloc_handle = ucs_malloc(sizeof(*alloc_handle),
-                              "uct_cuda_copy_alloc_handle_t");
-    if (NULL == alloc_handle) {
-        ucs_log(log_level,
-                "failed to allocate memory for uct_cuda_copy_alloc_handle_t");
+    cuda_mem = ucs_malloc(sizeof(*cuda_mem), "uct_cuda_mem_t");
+    if (NULL == cuda_mem) {
+        ucs_log(log_level, "failed to allocate memory for uct_cuda_mem_t");
         return UCS_ERR_NO_MEMORY;
     }
-
-    alloc_handle->length = *length_p;
-    alloc_handle->is_vmm = 0;
 
     status = uct_cuda_ctx_primary_push_avail(md->config.retain_primary_ctx,
                                              sys_dev, &cuda_device,
                                              &avail_cuda_device, log_level);
     if (status != UCS_OK) {
+        ucs_free(cuda_mem);
         return UCS_ERR_NO_DEVICE;
     }
 
-    if (mem_type == UCS_MEMORY_TYPE_CUDA) {
-        if (md->config.enable_fabric != UCS_NO) {
-            status = uct_cuda_copy_mem_alloc_fabric(md, alloc_handle,
-                                                    avail_cuda_device, flags);
-            if (status == UCS_OK) {
-                goto allocated;
-            } else {
-                /* alloc_fabric failed so revert changes to alloc handle */
-                alloc_handle->length = *length_p;
-                alloc_handle->is_vmm = 0;
-            }
-        }
-
-        if (md->config.enable_fabric != UCS_YES) {
-            status = UCT_CUDADRV_FUNC(cuMemAlloc(&alloc_handle->ptr,
-                                                 alloc_handle->length),
-                                      log_level);
-            if (status == UCS_OK) {
-                goto allocated;
-            }
-        }
-
-        ucs_log(log_level, "unable to allocate cuda memory of length %ld bytes",
-                alloc_handle->length);
-        status = UCS_ERR_NO_MEMORY;
-    } else if (mem_type == UCS_MEMORY_TYPE_CUDA_MANAGED) {
-        status = UCT_CUDADRV_FUNC(
-                cuMemAllocManaged(&alloc_handle->ptr, alloc_handle->length,
-                                  CU_MEM_ATTACH_GLOBAL), log_level);
-    } else {
-        ucs_log(log_level,
-                "allocation mem_types supported: cuda, cuda-managed");
-        status = UCS_ERR_INVALID_PARAM;
-    }
-
+    status = uct_cuda_mem_alloc(log_level, mem_type, md->config.enable_fabric,
+                                avail_cuda_device, *length_p, &md->granularity,
+                                cuda_mem);
     if (status != UCS_OK) {
-        ucs_free(alloc_handle);
+        ucs_free(cuda_mem);
         goto out;
     }
 
-allocated:
-    uct_cuda_copy_sync_memops(alloc_handle->ptr, alloc_handle->is_vmm);
+    uct_cuda_copy_sync_memops(cuda_mem->ptr, cuda_mem->is_vmm);
 
     /* Cache memory flags as part of uct_cuda_copy_md_mem_query() before
      * restoring the CUDA context.
@@ -436,16 +310,16 @@ allocated:
                           UCT_MD_MEM_ATTR_V2_FIELD_ALLOC_LENGTH |
                           UCT_MD_MEM_ATTR_V2_FIELD_MEM_FLAGS;
 
-    status = uct_cuda_copy_md_mem_query(uct_md, (void*)alloc_handle->ptr,
-                                        alloc_handle->length, &mem_attr);
+    status = uct_cuda_copy_md_mem_query(uct_md, (void*)cuda_mem->ptr,
+                                        cuda_mem->length, &mem_attr);
     if (status != UCS_OK) {
-        (void)uct_md_mem_free(uct_md, alloc_handle);
+        (void)uct_md_mem_free(uct_md, cuda_mem);
         goto out;
     }
 
-    *memh_p    = alloc_handle;
-    *address_p = (void*)alloc_handle->ptr;
-    *length_p  = alloc_handle->length;
+    *memh_p    = cuda_mem;
+    *address_p = (void*)cuda_mem->ptr;
+    *length_p  = cuda_mem->length;
 
 out:
     if (cuda_device != avail_cuda_device) {
@@ -455,35 +329,24 @@ out:
     return status;
 }
 
-static ucs_status_t
-uct_cuda_copy_mem_release_fabric(uct_cuda_copy_alloc_handle_t *alloc_handle)
-{
-#if HAVE_CUDA_FABRIC
-    ucs_status_t status;
+/* Allocation properties which determine the memory flags */
+typedef struct {
+    int is_async_managed;
+    int is_host_located;
+    /* VMM memory localized to a locality domain */
+    int is_localized;
+    int is_gdr_capable;
+    /* Allocated for GPUDirect RDMA over PCIe, which MPS MLOPart may localize */
+    int is_gdr_over_pcie;
+    /* Stream-ordered memory allocated from a memory pool */
+    int is_pool;
+} uct_cuda_copy_alloc_props_t;
 
-    status = UCT_CUDADRV_FUNC_LOG_ERR(
-            cuMemRelease(alloc_handle->generic_handle));
-    if (status != UCS_OK) {
-        return status;
-    }
-
-    status = UCT_CUDADRV_FUNC_LOG_ERR(
-            cuMemUnmap(alloc_handle->ptr, alloc_handle->length));
-    if (status != UCS_OK) {
-        return status;
-    }
-
-    return UCT_CUDADRV_FUNC_LOG_ERR(
-            cuMemAddressFree(alloc_handle->ptr, alloc_handle->length));
-#else
-    return UCS_ERR_UNSUPPORTED;
-#endif
-}
 
 static int uct_cuda_copy_detect_vmm(const void *address,
                                     ucs_memory_type_t *vmm_mem_type,
                                     CUdevice *cuda_device,
-                                    int *is_host_located)
+                                    uct_cuda_copy_alloc_props_t *props)
 {
 #ifdef HAVE_CUMEMRETAINALLOCATIONHANDLE
     CUmemGenericAllocationHandle alloc_handle;
@@ -498,9 +361,8 @@ static int uct_cuda_copy_detect_vmm(const void *address,
         return 0;
     }
 
-    *vmm_mem_type    = UCS_MEMORY_TYPE_UNKNOWN;
-    *cuda_device     = CU_DEVICE_INVALID;
-    *is_host_located = 0;
+    *vmm_mem_type = UCS_MEMORY_TYPE_UNKNOWN;
+    *cuda_device  = CU_DEVICE_INVALID;
 
     status = UCT_CUDADRV_FUNC_LOG_DEBUG(
             cuMemGetAllocationPropertiesFromHandle(&prop, alloc_handle));
@@ -508,18 +370,31 @@ static int uct_cuda_copy_detect_vmm(const void *address,
         goto out;
     }
 
-    *cuda_device = (CUdevice)prop.location.id;
+    *cuda_device          = (CUdevice)prop.location.id;
+    props->is_gdr_capable = prop.allocFlags.gpuDirectRDMACapable;
+#ifdef CU_MEM_CREATE_USAGE_GPU_DIRECT_RDMA_OVER_PCIE
+    props->is_gdr_over_pcie = props->is_gdr_capable &&
+                              (prop.allocFlags.usage &
+                               CU_MEM_CREATE_USAGE_GPU_DIRECT_RDMA_OVER_PCIE);
+#endif
 #if HAVE_DECL_CU_MEM_LOCATION_TYPE_HOST
     if ((prop.location.type == CU_MEM_LOCATION_TYPE_HOST) ||
         (prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA) ||
         (prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT)) {
         /* TODO: Marking as CUDA to allow cuda_ipc access vmm for now */
-        *vmm_mem_type    = UCS_MEMORY_TYPE_CUDA;
-        *is_host_located = 1;
+        *vmm_mem_type          = UCS_MEMORY_TYPE_CUDA;
+        props->is_host_located = 1;
     } else
 #endif
     if (prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
         *vmm_mem_type = UCS_MEMORY_TYPE_CUDA;
+#if HAVE_DECL_CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
+    } else if (prop.location.type ==
+               CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN) {
+        *cuda_device        = (CUdevice)prop.location.localized.deviceId;
+        props->is_localized = 1;
+        *vmm_mem_type       = UCS_MEMORY_TYPE_CUDA;
+#endif
     }
 
 out:
@@ -532,19 +407,11 @@ out:
 
 static ucs_status_t uct_cuda_copy_mem_free(uct_md_h md, uct_mem_h memh)
 {
-    uct_cuda_copy_alloc_handle_t *alloc_handle = (uct_cuda_copy_alloc_handle_t*)
-            memh;
-    ucs_status_t status;
+    uct_cuda_mem_t *cuda_mem = (uct_cuda_mem_t*)memh;
 
-    if (alloc_handle->is_vmm) {
-        status = uct_cuda_copy_mem_release_fabric(alloc_handle);
-    } else {
-        UCT_CUDADRV_FUNC(cuMemFree(alloc_handle->ptr), UCS_LOG_LEVEL_DIAG);
-        status = UCS_OK;
-    }
-
-    ucs_free(alloc_handle);
-    return status;
+    uct_cuda_mem_free(cuda_mem);
+    ucs_free(cuda_mem);
+    return UCS_OK;
 }
 
 
@@ -639,6 +506,13 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
         ucs_assert(md->config.alloc_whole_reg == UCS_CONFIG_ON);
     }
 
+    /* For multi-handle VMM, the physical allocation containing the address
+     * may not cover the whole requested range */
+    if ((base_address == 0) || /* host-located VMM reports a zero base */
+        (is_vmm && ((base_address + alloc_length) < (address + length)))) {
+        goto out_ctx_pop;
+    }
+
     mem_info->base_address = (void*)base_address;
     mem_info->alloc_length = alloc_length;
 
@@ -649,13 +523,40 @@ out_ctx_pop:
     }
 }
 
+static int uct_cuda_copy_md_is_localized_pool(const void *address)
+{
+#if HAVE_DECL_CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL
+    int locality_domain = -1;
+    ucs_status_t status;
+
+    /* Queried separately, as older drivers fail on the unknown attribute */
+    status = UCT_CUDADRV_FUNC_LOG_DEBUG(
+            cuPointerGetAttribute(&locality_domain,
+                                  CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL,
+                                  (CUdeviceptr)address));
+    if (status != UCS_OK) {
+        return 0;
+    }
+
+    return locality_domain >= 0;
+#else
+    /* Locality is unknown without locality domain support in the CUDA
+     * headers, assume it is not localized */
+    return 0;
+#endif
+}
+
 static ucs_status_t
 uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
                                   const void *address, size_t length,
                                   ucs_memory_info_t *mem_info,
-                                  int *is_async_managed, int *is_host_located)
+                                  uct_cuda_copy_alloc_props_t *props)
 {
+#if HAVE_DECL_CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE
+#define UCT_CUDA_MEM_QUERY_NUM_ATTRS 5
+#else
 #define UCT_CUDA_MEM_QUERY_NUM_ATTRS 4
+#endif
     CUmemorytype cuda_mem_type = CU_MEMORYTYPE_HOST;
     uint32_t is_managed        = 0;
     CUcontext cuda_mem_ctx     = NULL;
@@ -667,11 +568,15 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
     CUresult cu_err;
     ucs_status_t status;
 
-    *is_async_managed = 0;
-    *is_host_located  = 0;
+    props->is_async_managed = 0;
+    props->is_host_located  = 0;
+    props->is_localized     = 0;
+    props->is_gdr_capable   = 0;
+    props->is_gdr_over_pcie = 0;
+    props->is_pool          = 0;
 
     is_vmm = uct_cuda_copy_detect_vmm(address, &mem_info->type, &cuda_device,
-                                      is_host_located);
+                                      props);
     if (is_vmm) {
         if (mem_info->type == UCS_MEMORY_TYPE_UNKNOWN) {
             return UCS_ERR_INVALID_ADDR;
@@ -685,6 +590,12 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
         attr_data[2] = &cuda_device;
         attr_type[3] = CU_POINTER_ATTRIBUTE_CONTEXT;
         attr_data[3] = &cuda_mem_ctx;
+#if HAVE_DECL_CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE
+        attr_type[4] = CU_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE;
+        attr_data[4] = &props->is_gdr_capable;
+#else
+        props->is_gdr_capable = 1;
+#endif
 
         status = UCT_CUDADRV_FUNC_LOG_ERR(
                 cuPointerGetAttributes(ucs_static_array_size(attr_data),
@@ -737,10 +648,11 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
              * false in that case. Therefore, checking whether the allocation
              * was not allocated in a context should also allows us to
              * identify virtual/stream-ordered CUDA allocations. */
-            mem_info->type    = UCS_MEMORY_TYPE_CUDA_MANAGED;
-            *is_async_managed = 1;
+            mem_info->type          = UCS_MEMORY_TYPE_CUDA_MANAGED;
+            props->is_async_managed = 1;
         } else {
             mem_info->type = UCS_MEMORY_TYPE_CUDA;
+            props->is_pool = (cuda_mem_ctx == NULL);
         }
     }
 
@@ -845,49 +757,182 @@ uct_cuda_copy_md_dmabuf_t uct_cuda_copy_md_get_dmabuf(const void *address,
     return dmabuf;
 }
 
+/*
+ * Detect whether the allocation can be opened by a peer residing on a different
+ * node, following the same handle type selection as
+ * uct_cuda_ipc_mem_add_reg(): legacy IPC handles are node-local, while fabric
+ * handles can be exported over MNNVL.
+ */
 static uint8_t
-uct_cuda_copy_md_detect_mem_flags(uct_cuda_copy_md_t *md,
-                                  const ucs_memory_info_t *mem_info,
-                                  int is_async_managed, int is_host_located,
-                                  const uct_cuda_copy_md_dmabuf_t *dmabuf)
+uct_cuda_copy_md_detect_memtype_copy_flags(const ucs_memory_info_t *mem_info)
 {
-    int close_dmabuf = 0;
-    uct_cuda_copy_md_dmabuf_t local_dmabuf;
+#if HAVE_CUDA_FABRIC
+    CUpointer_attribute attr_type[2];
+    void *attr_data[2];
+    uint64_t allowed_handle_types;
+    int legacy_capable;
+    ucs_status_t status;
 
-    if (is_async_managed) {
+    /* Only memory which cuda_ipc can register is relevant */
+    if (mem_info->type != UCS_MEMORY_TYPE_CUDA) {
         return 0;
+    }
+
+    attr_type[0] = CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE;
+    attr_data[0] = &legacy_capable;
+    attr_type[1] = CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES;
+    attr_data[1] = &allowed_handle_types;
+
+    status = UCT_CUDADRV_FUNC_LOG_WARN(
+            cuPointerGetAttributes(ucs_static_array_size(attr_data), attr_type,
+                                   attr_data,
+                                   (CUdeviceptr)mem_info->base_address));
+    if (status != UCS_OK) {
+        return 0;
+    }
+
+    if (legacy_capable || !(allowed_handle_types & CU_MEM_HANDLE_TYPE_FABRIC)) {
+        return 0;
+    }
+
+    return UCS_MEM_FLAG_MEMTYPE_COPY_INTER_NODE;
+#else
+    return 0;
+#endif
+}
+
+/* Whether the device is known not to be shared through MPS */
+static int uct_cuda_copy_md_is_mps_disabled(ucs_sys_device_t sys_dev)
+{
+#if CUDA_VERSION >= 12030
+    CUdevice cuda_device = uct_cuda_get_cuda_device(sys_dev);
+    int mps_enabled;
+
+    if ((cuda_device == CU_DEVICE_INVALID) ||
+        (UCT_CUDADRV_FUNC_LOG_DEBUG(
+                 cuDeviceGetAttribute(&mps_enabled,
+                                      CU_DEVICE_ATTRIBUTE_MPS_ENABLED,
+                                      cuda_device)) != UCS_OK)) {
+        return 0;
+    }
+
+    return !mps_enabled;
+#else
+    return 0;
+#endif
+}
+
+/* Whether the default RDMA mapping of the device supports localized memory */
+static int
+uct_cuda_copy_md_is_localized_rdma_supported(ucs_sys_device_t sys_dev)
+{
+#if HAVE_DECL_CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_LOCALIZED_MEMORY_SUPPORTED
+    CUdevice_attribute attr =
+            CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_LOCALIZED_MEMORY_SUPPORTED;
+    CUdevice cuda_device    = uct_cuda_get_cuda_device(sys_dev);
+    int supported;
+
+    if ((cuda_device != CU_DEVICE_INVALID) &&
+        (UCT_CUDADRV_FUNC_LOG_DEBUG(
+                 cuDeviceGetAttribute(&supported, attr, cuda_device)) ==
+         UCS_OK) &&
+        supported) {
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+static int
+uct_cuda_copy_md_is_registrable(uct_cuda_copy_md_t *md,
+                                const ucs_memory_info_t *mem_info,
+                                const uct_cuda_copy_alloc_props_t *props,
+                                const uct_cuda_copy_md_dmabuf_t *dmabuf)
+{
+    uct_cuda_copy_md_dmabuf_t local_dmabuf;
+    int is_localized;
+    int dmabuf_fd;
+
+    if (props->is_async_managed) {
+        return 0;
+    }
+
+    /* Managed memory is registered through ODP and is not dmabuf-exportable. */
+    if (mem_info->type == UCS_MEMORY_TYPE_CUDA_MANAGED) {
+        return 1;
     }
 
     /* Host-located CUDA VMM is registerable even if dmabuf export fails. */
-    if (is_host_located) {
-        return UCS_MEM_FLAG_REGISTRABLE;
-    }
-
-    if (mem_info->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
-        return UCS_MEM_FLAG_REGISTRABLE;
+    if (props->is_host_located ||
+        (mem_info->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN)) {
+        return 1;
     }
 
     if (!md->config.dmabuf_supported) {
-        return UCS_MEM_FLAG_REGISTRABLE;
+        /* Without dmabuf the NIC pins the pages behind the virtual address,
+         * which the driver only allows for GPUDirect RDMA capable memory. */
+        return props->is_gdr_capable;
     }
 
-    if (dmabuf == NULL) {
-        local_dmabuf = uct_cuda_copy_md_get_dmabuf(mem_info->base_address,
-                                                   mem_info->alloc_length,
-                                                   mem_info->sys_dev);
-        dmabuf       = &local_dmabuf;
-        close_dmabuf = 1;
+    if (dmabuf != NULL) {
+        return dmabuf->fd != UCT_DMABUF_FD_INVALID;
     }
 
-    if (dmabuf->fd == UCT_DMABUF_FD_INVALID) {
-        return 0;
+    /* Avoid the costly dmabuf export when its outcome is known. The dmabuf of
+     * localized memory is mapped via PCIe for a Direct NIC, which VMM memory
+     * must be allocated for, and otherwise via the default RDMA mapping. */
+    is_localized = props->is_localized ||
+                   (props->is_pool &&
+                    uct_cuda_copy_md_is_localized_pool(mem_info->base_address));
+    if (is_localized && !ucs_topo_device_has_sibling(mem_info->sys_dev)) {
+        return uct_cuda_copy_md_is_localized_rdma_supported(mem_info->sys_dev);
     }
 
-    if (close_dmabuf) {
-        ucs_close_fd(&local_dmabuf.fd);
+    if (is_localized && (props->is_pool || props->is_gdr_over_pcie)) {
+        return 1;
     }
 
-    return UCS_MEM_FLAG_REGISTRABLE;
+    /* The driver exports GPUDirect RDMA capable memory, which MPS MLOPart does
+     * not localize unless allocated for PCIe, and other memory unless MPS
+     * localizes all of the device memory, e.g. MPS MLOPart, which the memory
+     * does not report */
+    if (!is_localized &&
+        ((props->is_gdr_capable && !props->is_gdr_over_pcie) ||
+         uct_cuda_copy_md_is_mps_disabled(mem_info->sys_dev))) {
+        return 1;
+    }
+
+    local_dmabuf = uct_cuda_copy_md_get_dmabuf(mem_info->base_address,
+                                               mem_info->alloc_length,
+                                               mem_info->sys_dev);
+    dmabuf_fd    = local_dmabuf.fd;
+    ucs_close_fd(&local_dmabuf.fd);
+    return dmabuf_fd != UCT_DMABUF_FD_INVALID;
+}
+
+static uint8_t
+uct_cuda_copy_md_detect_mem_flags(uct_cuda_copy_md_t *md,
+                                  const ucs_memory_info_t *mem_info,
+                                  const uct_cuda_copy_alloc_props_t *props,
+                                  const uct_cuda_copy_md_dmabuf_t *dmabuf)
+{
+    uint8_t mem_flags = 0;
+
+    if (uct_cuda_copy_md_is_registrable(md, mem_info, props, dmabuf)) {
+        mem_flags |= UCS_MEM_FLAG_REGISTRABLE;
+    }
+
+    /* The driver only pins memory it allocated as GPUDirect RDMA capable,
+     * which excludes memory pools, host-located VMM, localized VMM not
+     * allocated for GPUDirect RDMA over PCIe, and any memory allocated under
+     * an MPS MLOPart device. Memory is assumed capable when the CUDA headers
+     * cannot report it. */
+    if ((mem_info->type == UCS_MEMORY_TYPE_CUDA) && props->is_gdr_capable) {
+        mem_flags |= UCS_MEM_FLAG_GDR_CAPABLE;
+    }
+
+    return mem_flags | uct_cuda_copy_md_detect_memtype_copy_flags(mem_info);
 }
 
 ucs_status_t uct_cuda_copy_md_mem_query(uct_md_h tl_md, const void *address,
@@ -906,12 +951,12 @@ ucs_status_t uct_cuda_copy_md_mem_query(uct_md_h tl_md, const void *address,
         .offset = 0
     };
     int dmabuf_queried         = 0;
-    int is_async_managed       = 0;
-    int is_host_located        = 0;
     CUdevice cur_cuda_device   = CU_DEVICE_INVALID;
     CUdevice avail_cuda_device = CU_DEVICE_INVALID;
+    uct_cuda_copy_alloc_props_t alloc_props = {};
+    ucs_memory_info_t detected_mem_info     = {};
+    ucs_memory_info_t addr_mem_info         = {};
     ucs_memory_info_t cached_mem_info;
-    ucs_memory_info_t addr_mem_info;
     ucs_status_t cache_status;
     ucs_status_t status;
 
@@ -927,18 +972,18 @@ ucs_status_t uct_cuda_copy_md_mem_query(uct_md_h tl_md, const void *address,
     }
 
     if (address != NULL) {
-        cache_status = ucs_memtype_cache_lookup(address, length,
-                                                &cached_mem_info);
+        cache_status = ucs_memtype_lookup(address, length, &cached_mem_info);
         status = uct_cuda_copy_md_query_attributes(md, address, length,
                                                    &addr_mem_info,
-                                                   &is_async_managed,
-                                                   &is_host_located);
+                                                   &alloc_props);
         if (status != UCS_OK) {
             return status;
         }
 
-        /* CUDA reports device symbols as device memory, so preserve the type
-         * explicitly provided by the UCM allocation event. */
+        /* Preserve the driver-reported type for flags. CUDA reports device
+         * symbols as device memory, so use the UCM event type for callers. */
+        detected_mem_info = addr_mem_info;
+
         if ((cache_status == UCS_OK) &&
             (cached_mem_info.type == UCS_MEMORY_TYPE_CUDA_MANAGED)) {
             addr_mem_info.type = cached_mem_info.type;
@@ -992,7 +1037,7 @@ ucs_status_t uct_cuda_copy_md_mem_query(uct_md_h tl_md, const void *address,
 
     if (address != NULL) {
         addr_mem_info.mem_flags = uct_cuda_copy_md_detect_mem_flags(
-                md, &addr_mem_info, is_async_managed, is_host_located,
+                md, &detected_mem_info, &alloc_props,
                 dmabuf_queried ? &dmabuf : NULL);
         ucs_memtype_cache_update(addr_mem_info.base_address,
                                  addr_mem_info.alloc_length, addr_mem_info.type,
@@ -1052,6 +1097,7 @@ static uct_md_ops_t md_ops = {
     .mkey_pack          = (uct_md_mkey_pack_func_t)ucs_empty_function_return_success,
     .mem_attach         = (uct_md_mem_attach_func_t)ucs_empty_function_return_unsupported,
     .mem_elem_pack      = (uct_md_mem_elem_pack_func_t)ucs_empty_function_return_unsupported,
+    .mem_elem_release   = (uct_md_mem_elem_release_func_t)ucs_empty_function,
     .detect_memory_type = uct_cuda_copy_md_detect_memory_type
 };
 

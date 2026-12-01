@@ -53,9 +53,11 @@
 #define UCT_IB_MLX5_DEVX_UAR_KEY         0xdea1ab1eU
 #define UCT_IB_MLX5_RES_DOMAIN_KEY       0x1b1bda7aU
 #define UCT_IB_MLX5_WORKER_DM_KEY        0xacdf1245u
+#define UCT_RC_GDAKI_DEVX_UAR_KEY        0x0009da31u
 #define UCT_IB_MLX5_EXTENDED_UD_AV       0x80 /* htonl(0x80000000) */
 #define UCT_IB_MLX5_AV_GRH_PRESENT       0x40 /* htonl(UCS_BIT(30)) */
 #define UCT_IB_MLX5_BF_REG_SIZE          256
+#define UCT_IB_MLX5_UAR_PAGE_SIZE        4096
 #define UCT_IB_MLX5_CQE_VENDOR_SYND_ODP  0x93
 #define UCT_IB_MLX5_CQE_VENDOR_SYND_PSN  0x99
 #define UCT_IB_MLX5_CQE_OP_OWN_ERR_MASK  0x80
@@ -64,6 +66,8 @@
 #define UCT_IB_MLX5_CQ_SET_CI            0
 #define UCT_IB_MLX5_CQ_ARM_DB            1
 #define UCT_IB_MLX5_LOG_MAX_MSG_SIZE     30
+#define UCT_IB_MLX5_PSN_BITS             24
+#define UCT_IB_MLX5_PSN_MASK             UCS_MASK(UCT_IB_MLX5_PSN_BITS)
 #define UCT_IB_MLX5_ATOMIC_MODE_COMP     1
 #define UCT_IB_MLX5_ATOMIC_MODE_EXT      3
 #define UCT_IB_MLX5_CQE_FLAG_L3_IN_DATA  UCS_BIT(28) /* GRH/IP in the receive buffer */
@@ -88,6 +92,13 @@
 #  define UCT_IB_MLX5_UAR_ALLOC_TYPE_NC MLX5DV_UAR_ALLOC_TYPE_NC_DEDICATED
 #else
 #  define UCT_IB_MLX5_UAR_ALLOC_TYPE_NC (1U << 31)
+#endif
+
+/* BlueFlame copy by AArch64 ST64B is compiled in */
+#if defined(__aarch64__) && HAVE_AARCH64_ST64B_ASM
+#  define UCT_IB_MLX5_HAVE_ST64B 1
+#else
+#  define UCT_IB_MLX5_HAVE_ST64B 0
 #endif
 
 #define UCT_IB_MLX5_OPMOD_EXT_ATOMIC(_log_arg_size) \
@@ -209,6 +220,8 @@ enum {
     UCT_IB_MLX5_MD_FLAG_GVA_RO               = UCS_BIT(17),
     /* Device supports forcing ordering configuration */
     UCT_IB_MLX5_MD_FLAG_DP_ORDERING_FORCE    = UCS_BIT(18),
+    /* Device supports dump/fill memory keys */
+    UCT_IB_MLX5_MD_FLAG_DUMP_FILL_MKEY       = UCS_BIT(19),
 
     /* Object to be created by DevX */
     UCT_IB_MLX5_MD_FLAG_DEVX_OBJS_SHIFT  = 20,
@@ -468,6 +481,14 @@ typedef enum {
 } uct_ib_mlx5_mmio_mode_t;
 
 
+typedef enum {
+    UCT_IB_MLX5_BF_COPY_MODE_AUTO,
+    UCT_IB_MLX5_BF_COPY_MODE_GENERIC,
+    UCT_IB_MLX5_BF_COPY_MODE_ST64B,
+    UCT_IB_MLX5_BF_COPY_MODE_LAST
+} uct_ib_mlx5_bf_copy_mode_t;
+
+
 typedef struct uct_ib_mlx5_iface_config {
 #if HAVE_IBV_DM
     struct {
@@ -475,9 +496,10 @@ typedef struct uct_ib_mlx5_iface_config {
         unsigned             count;
     } dm;
 #endif
-    uct_ib_mlx5_mmio_mode_t  mmio_mode;
-    ucs_ternary_auto_value_t ar_enable;
-    int                      cqe_zip_enable[UCT_IB_DIR_LAST];
+    uct_ib_mlx5_mmio_mode_t     mmio_mode;
+    uct_ib_mlx5_bf_copy_mode_t  bf_copy_mode;
+    ucs_ternary_auto_value_t    ar_enable;
+    int                         cqe_zip_enable[UCT_IB_DIR_LAST];
 } uct_ib_mlx5_iface_config_t;
 
 
@@ -643,6 +665,7 @@ typedef struct uct_ib_mlx5_res_domain {
 typedef struct uct_ib_mlx5_qp_attr {
     uct_ib_qp_attr_t            super;
     uct_ib_mlx5_mmio_mode_t     mmio_mode;
+    uct_ib_mlx5_bf_copy_mode_t  bf_copy_mode;
     uint32_t                    uidx;
     int                         full_handshake;
     int                         rdma_wr_disabled;
@@ -686,6 +709,8 @@ typedef struct uct_ib_mlx5_txwq {
     uct_ib_mlx5_qp_t            super;
     uint16_t                    sw_pi;      /* PI for next WQE */
     uint16_t                    prev_sw_pi; /* PI where last WQE *started*  */
+    uint32_t                    next_wqe_psn; /* 1st PSN of the next WQE to be
+                                                posted */
     uct_ib_mlx5_mmio_reg_t      *reg;
     void                        *curr;
     volatile uint32_t           *dbrec;
@@ -693,12 +718,25 @@ typedef struct uct_ib_mlx5_txwq {
     void                        *qend;
     uint16_t                    bb_max;
     uint16_t                    sig_pi;     /* PI for last signaled WQE */
+    uint16_t                    hw_ci;      /* First BB index of last completed WQE */
+    uint16_t                    ft_ci;      /* First BB index of last ft completed WQE */
+    uint16_t                    path_mtu_mask;  /* Path MTU in bytes - 1 */
+    uint8_t                     path_mtu_shift; /* log2(path MTU in bytes) */
+#if UCT_IB_MLX5_HAVE_ST64B
+    uint8_t                     bf_copy_mode;
+#endif
 #if UCS_ENABLE_ASSERT
-    uint16_t                    hw_ci; /* First BB index of last completed WQE */
     uint8_t                     flags; /* Debug flags */
 #endif
     uct_ib_fence_info_t         fi;
 } uct_ib_mlx5_txwq_t;
+
+
+static UCS_F_ALWAYS_INLINE uint32_t
+uct_ib_mlx5_txwq_get_next_wqe_psn(const uct_ib_mlx5_txwq_t *txwq)
+{
+    return txwq->next_wqe_psn & UCT_IB_MLX5_PSN_MASK;
+}
 
 
 /* Receive work-queue */
@@ -900,10 +938,30 @@ uct_ib_mlx5_get_mmio_mode(uct_priv_worker_t *worker,
  */
 ucs_status_t uct_ib_mlx5_txwq_init(uct_priv_worker_t *worker,
                                    uct_ib_mlx5_mmio_mode_t cfg_mmio_mode,
-                                   uct_ib_mlx5_txwq_t *txwq, struct ibv_qp *verbs_qp);
+                                   uct_ib_mlx5_bf_copy_mode_t bf_copy_mode,
+                                   uct_ib_mlx5_txwq_t *txwq,
+                                   struct ibv_qp *verbs_qp);
+
+ucs_status_t
+uct_ib_mlx5_txwq_init_bf_copy(uct_ib_mlx5_txwq_t *txwq,
+                              uct_ib_mlx5_bf_copy_mode_t bf_copy_mode);
 
 /* Get pointer to a WQE by producer index */
 void *uct_ib_mlx5_txwq_get_wqe(const uct_ib_mlx5_txwq_t *txwq, uint16_t pi);
+
+/* Get the WQE size in bytes from its control segment */
+size_t uct_ib_mlx5_wqe_size(const struct mlx5_wqe_ctrl_seg *ctrl);
+
+/* Get the index of the WQE that follows a WQE of the given size */
+uint16_t uct_ib_mlx5_txwq_next_wqe_index(uint16_t index, size_t wqe_size);
+
+/* Get the opcode of a WQE */
+uint8_t uct_ib_mlx5_wqe_opcode(const struct mlx5_wqe_ctrl_seg *ctrl);
+
+/* Copy 'length' bytes from the send WQ starting at 'src' into 'dst',
+   wrapping around 'qend' if needed */
+void uct_ib_mlx5_txwq_copy_segs(const uct_ib_mlx5_txwq_t *txwq, void *dst,
+                                const void *src, size_t length);
 
 /* Count how many WQEs are currently posted */
 uint16_t uct_ib_mlx5_txwq_num_posted_wqes(const uct_ib_mlx5_txwq_t *txwq,
@@ -996,8 +1054,14 @@ ucs_status_t uct_ib_mlx5_devx_modify_qp(uct_ib_mlx5_qp_t *qp,
                                         const void *in, size_t inlen,
                                         void *out, size_t outlen);
 
+ucs_status_t uct_ib_mlx5_devx_query_qp(uct_ib_mlx5_qp_t *qp, void *in,
+                                       size_t inlen, void *out, size_t outlen);
+
 ucs_status_t uct_ib_mlx5_devx_modify_qp_state(uct_ib_mlx5_qp_t *qp,
                                               enum ibv_qp_state state);
+
+ucs_status_t uct_ib_mlx5_devx_qp_rst2init(uct_ib_iface_t *iface,
+                                          uct_ib_mlx5_qp_t *qp, int qp_type);
 
 void uct_ib_mlx5_devx_destroy_qp(uct_ib_mlx5_md_t *md, uct_ib_mlx5_qp_t *qp);
 
@@ -1190,6 +1254,13 @@ uct_ib_mlx5_devx_modify_qp(uct_ib_mlx5_qp_t *qp,
 
 static inline ucs_status_t
 uct_ib_mlx5_devx_modify_qp_state(uct_ib_mlx5_qp_t *qp, enum ibv_qp_state state)
+{
+    return UCS_ERR_UNSUPPORTED;
+}
+
+static inline ucs_status_t uct_ib_mlx5_devx_qp_rst2init(uct_ib_iface_t *iface,
+                                                        uct_ib_mlx5_qp_t *qp,
+                                                        int qp_type)
 {
     return UCS_ERR_UNSUPPORTED;
 }

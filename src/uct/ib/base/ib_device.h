@@ -18,7 +18,9 @@
 #include <ucs/datastruct/khash.h>
 #include <ucs/datastruct/hlist.h>
 #include <ucs/type/spinlock.h>
+#include <ucs/sys/topo/base/topo.h>
 #include <ucs/sys/sock.h>
+#include <ucs/time/time.h>
 
 #include <endian.h>
 #include <linux/ip.h>
@@ -90,17 +92,20 @@ typedef enum uct_ib_roce_version {
 
 
 enum {
-    UCT_IB_DEVICE_FLAG_MLX4_PRM = UCS_BIT(1),   /* Device supports mlx4 PRM */
-    UCT_IB_DEVICE_FLAG_MLX5_PRM = UCS_BIT(2),   /* Device supports mlx5 PRM */
-    UCT_IB_DEVICE_FLAG_MELLANOX = UCS_BIT(3),   /* Mellanox device */
-    UCT_IB_DEVICE_FLAG_SRQ      = UCS_BIT(4),   /* Supports SRQ */
-    UCT_IB_DEVICE_FLAG_LINK_IB  = UCS_BIT(5),   /* Require only IB */
-    UCT_IB_DEVICE_FLAG_DC_V1    = UCS_BIT(6),   /* Device supports DC ver 1 */
-    UCT_IB_DEVICE_FLAG_DC_V2    = UCS_BIT(7),   /* Device supports DC ver 2 */
-    UCT_IB_DEVICE_FLAG_AV       = UCS_BIT(8),   /* Device supports compact AV */
-    UCT_IB_DEVICE_FLAG_DC       = UCT_IB_DEVICE_FLAG_DC_V1 |
-                                  UCT_IB_DEVICE_FLAG_DC_V2, /* Device supports DC */
-    UCT_IB_DEVICE_FAILED        = UCS_BIT(9)    /* Got fatal error */
+    UCT_IB_DEVICE_FLAG_MLX4_PRM   = UCS_BIT(1), /* Device supports mlx4 PRM */
+    UCT_IB_DEVICE_FLAG_MLX5_PRM   = UCS_BIT(2), /* Device supports mlx5 PRM */
+    UCT_IB_DEVICE_FLAG_MELLANOX   = UCS_BIT(3), /* Mellanox device */
+    UCT_IB_DEVICE_FLAG_SRQ        = UCS_BIT(4), /* Supports SRQ */
+    UCT_IB_DEVICE_FLAG_LINK_IB    = UCS_BIT(5), /* Require only IB */
+    UCT_IB_DEVICE_FLAG_DC_V1      = UCS_BIT(6), /* Device supports DC ver 1 */
+    UCT_IB_DEVICE_FLAG_DC_V2      = UCS_BIT(7), /* Device supports DC ver 2 */
+    UCT_IB_DEVICE_FLAG_AV         = UCS_BIT(8), /* Device supports compact AV */
+    /* Device supports DC */
+    UCT_IB_DEVICE_FLAG_DC         = UCT_IB_DEVICE_FLAG_DC_V1 |
+                                    UCT_IB_DEVICE_FLAG_DC_V2,
+    UCT_IB_DEVICE_FAILED          = UCS_BIT(9), /* Got fatal error */
+    UCT_IB_DEVICE_FLAG_MULTIPLANE = UCS_BIT(10), /* Supports multiplane */
+    UCT_IB_DEVICE_FLAG_DPU        = UCS_BIT(11) /* DPU device */
 };
 
 
@@ -120,7 +125,7 @@ enum {
 
     /* Used for ETH link layer. */
     UCT_IB_ADDRESS_FLAG_ROCE_IPV6      = UCS_BIT(4),
-    /* Used for ETH link layer, following bits are used to pack RoCE version. */
+    /* Used for ETH link layer, this bit and the next one pack RoCE version. */
     UCT_IB_ADDRESS_FLAG_ETH_LAST       = UCS_BIT(5),
 
     /* Used for IB link layer. */
@@ -128,8 +133,18 @@ enum {
     /* Used for IB link layer. */
     UCT_IB_ADDRESS_FLAG_SUBNET64       = UCS_BIT(5),
     /* Used for IB link layer. */
-    UCT_IB_ADDRESS_FLAG_IF_ID          = UCS_BIT(6)
+    UCT_IB_ADDRESS_FLAG_IF_ID          = UCS_BIT(6),
+    /* Administrative fabric id, used for both ETH or IB link layer,
+       see UCX_IB_FABRIC_ID. Last free bit of the flags byte. A peer which
+       predates this flag folds it into the RoCE version and logs
+       '<unknown RoCE version>'. */
+    UCT_IB_ADDRESS_FLAG_FABRIC_ID      = UCS_BIT(7)
 };
+
+
+/* Number of flag bits packing the RoCE version, starting from
+   @ref UCT_IB_ADDRESS_FLAG_ETH_LAST */
+#define UCT_IB_ADDRESS_ROCE_VERSION_BITS 2
 
 
 /**
@@ -137,7 +152,8 @@ enum {
  */
 typedef struct uct_ib_address {
     /* Using flags from UCT_IB_ADDRESS_FLAG_xx
-     * For ETH link layer, the 4 msb's are used to indicate the RoCE version -
+     * For ETH link layer, UCT_IB_ADDRESS_ROCE_VERSION_BITS bits starting from
+     * UCT_IB_ADDRESS_FLAG_ETH_LAST are used to indicate the RoCE version -
      * (by shifting the UCT_IB_DEVICE_ROCE_xx values when packing and unpacking
      * the ib address) */
     uint8_t            flags;
@@ -149,17 +165,13 @@ typedef struct uct_ib_address {
      * - uint64_t subnet64
      * For RoCE:
      * - uint8_t gid[16]
+     * Common tail, following the link layer specific fields:
+     * - uint8_t path_mtu
+     * - uint8_t gid_index
+     * - uint16_t pkey
+     * - uint16_t fabric_id
      */
 } UCS_S_PACKED uct_ib_address_t;
-
-
-/**
- * PCI identifier of a device
- */
-typedef struct {
-    uint16_t                    vendor;
-    uint16_t                    device;
-} uct_ib_pci_id_t;
 
 
 /**
@@ -167,13 +179,29 @@ typedef struct {
  */
 typedef struct uct_ib_device_spec {
     const char                  *name;
-    uct_ib_pci_id_t             pci_id;
+    ucs_sys_pci_id_t            pci_id;
     unsigned                    flags;
     uint8_t                     priority;
 } uct_ib_device_spec_t;
 
 
-KHASH_TYPE(uct_ib_ah, struct ibv_ah_attr, struct ibv_ah*);
+/**
+ * Refcounted, TTL'd address handle cache entry.
+ */
+typedef struct uct_ib_ah_entry {
+    struct ibv_ah *ah;
+    int            refcount;      /* Includes the cache's own reference
+                                    * while the entry is in ah_hash */
+    ucs_time_t     creation_time;
+    /* Peer identity the AH was created for, so that endpoints holding a
+     * reference do not have to keep their own copy of it */
+    uint16_t       dlid;
+    uint8_t        is_global;
+    union ibv_gid  dgid;          /* Valid only if is_global */
+} uct_ib_ah_entry_t;
+
+
+KHASH_TYPE(uct_ib_ah, struct ibv_ah_attr, uct_ib_ah_entry_t*);
 
 
 /**
@@ -227,7 +255,7 @@ typedef struct uct_ib_device {
     int                         max_zcopy_log_sge; /* Maximum sges log for zcopy am */
     UCS_STATS_NODE_DECLARE(stats)
     struct ibv_port_attr        port_attr[UCT_IB_DEV_MAX_PORTS]; /* Cached port attributes */
-    uct_ib_pci_id_t             pci_id;          /* PCI identifiers */
+    ucs_sys_pci_id_t            pci_id;          /* PCI identifiers */
     ucs_sys_device_t            sys_dev;         /* System device id */
     double                      pci_bw;          /* Supported PCI bandwidth */
     unsigned                    flags;
@@ -249,6 +277,7 @@ typedef struct uct_ib_device {
     /* AH hash */
     khash_t(uct_ib_ah)          ah_hash;
     ucs_recursive_spinlock_t    ah_lock;
+    ucs_time_t                  ah_cache_ttl;    /* 0 disables the cache */
     /* Async event subscribers */
     ucs_spinlock_t              async_event_lock;
     khash_t(uct_ib_async_event) async_events_hash;
@@ -387,10 +416,20 @@ ucs_status_t uct_ib_device_find_port(uct_ib_device_t *dev,
 
 const char *uct_ib_wc_status_str(enum ibv_wc_status wc_status);
 
+/**
+ * Get a reference to a cached AH matching ah_attr, creating one if needed.
+ * Release with uct_ib_device_ah_put().
+ */
 ucs_status_t
-uct_ib_device_create_ah_cached(uct_ib_device_t *dev,
-                               struct ibv_ah_attr *ah_attr, struct ibv_pd *pd,
-                               const char *usage, struct ibv_ah **ah_p);
+uct_ib_device_ah_get(uct_ib_device_t *dev, struct ibv_ah_attr *ah_attr,
+                     struct ibv_pd *pd, const char *usage,
+                     uct_ib_ah_entry_t **entry_p);
+
+/* Release a reference obtained from ah_get() or ah_hold(). */
+void uct_ib_device_ah_put(uct_ib_device_t *dev, uct_ib_ah_entry_t *entry);
+
+/* Duplicate a reference already held by the caller. */
+void uct_ib_device_ah_hold(uct_ib_device_t *dev, uct_ib_ah_entry_t *entry);
 
 ucs_status_t uct_ib_device_get_roce_ndev_name(uct_ib_device_t *dev,
                                               uint8_t port_num,
@@ -418,6 +457,11 @@ static inline int uct_ib_device_has_pci_atomics(uct_ib_device_t *dev)
               (sizeof(uint32_t) | sizeof(uint64_t)));
 }
 
+static inline int uct_ib_device_has_srq(const uct_ib_device_t *dev)
+{
+    return IBV_DEV_ATTR(dev, max_srq) != 0;
+}
+
 const char *uct_ib_roce_version_str(uct_ib_roce_version_t roce_ver);
 
 const char *uct_ib_gid_str(const union ibv_gid *gid, char *str, size_t max_size);
@@ -442,6 +486,11 @@ uct_ib_device_async_event_register(uct_ib_device_t *dev,
                                    enum ibv_event_type event_type,
                                    uint32_t resource_id);
 
+/* Mark a registered event as fired and schedule the callbacks of its waiters.
+ * An event which is not registered is ignored. */
+void uct_ib_device_async_event_dispatch(uct_ib_device_t *dev,
+                                        const uct_ib_async_event_t *event);
+
 /* Invoke the callback defined by 'wait_ctx' from callback queue when the event
  * fires. If it has already been fired, the callback is scheduled immediately to
  * the callback queue.
@@ -462,10 +511,6 @@ void uct_ib_device_async_event_cancel(uct_ib_device_t *dev,
 void uct_ib_device_async_event_unregister(uct_ib_device_t *dev,
                                           enum ibv_event_type event_type,
                                           uint32_t resource_id);
-
-ucs_status_t uct_ib_device_get_ah_cached(uct_ib_device_t *dev,
-                                         struct ibv_ah_attr *ah_attr,
-                                         struct ibv_ah **ah_p);
 
 int uct_ib_get_cqe_size(int cqe_size_min);
 
