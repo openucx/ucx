@@ -1180,9 +1180,13 @@ test_unused_env_var() {
 	../test/apps/test_fuzzy_match.py --ucx_info ./src/tools/info/ucx_info
 }
 
+ucx_build_has() {
+	./src/tools/info/ucx_info -b | grep -qP "^#define $1 +1\$"
+}
+
 test_env_var_aliases() {
 	echo "==== Running MLX5 env var aliases test ===="
-	if [[ `./src/tools/info/ucx_info -b | grep -P 'HW_TM *1$'` ]]
+	if ucx_build_has IBV_HW_TM
 	then
 		vars=( "TM_ENABLE" "TM_LIST_SIZE" "TX_MAX_BB" )
 		for var in "${vars[@]}"
