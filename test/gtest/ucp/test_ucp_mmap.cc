@@ -15,6 +15,7 @@ extern "C" {
 #include <ucp/core/ucp_ep.inl>
 #include <ucs/datastruct/mpool.inl>
 #include <ucp/dt/dt.h>
+#include <ucs/memory/rcache_int.h>
 #include <ucs/sys/math.h>
 #include <ucs/type/float8.h>
 #include <ucs/type/serialize.h>
@@ -1355,9 +1356,8 @@ UCS_TEST_P(test_ucp_mmap_atomic, reuse_buffer)
     /* Send/receive from buffers to trigger adding them to registration cache */
     {
         static constexpr uint64_t TAG = 0xdeadbeef;
-        ucp_request_param_t param;
+        ucp_request_param_t param = {};
 
-        param.op_attr_mask = 0;
         auto sreq = ucp_tag_send_nbx(sender().ep(), sbuf.ptr(), sbuf.size(),
                                      TAG, &param);
         auto rreq = ucp_tag_recv_nbx(receiver().worker(), rbuf.ptr(),
@@ -1548,6 +1548,173 @@ UCS_TEST_P(test_ucp_mmap_export, export_import) {
 
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_mmap_export)
 
+
+class test_ucp_rcache_merge : public ucp_test {
+public:
+    static void get_mem_type_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA, UCS_MEMORY_TYPE_HOST,
+                               "host");
+        add_variant_with_value(variants, UCP_FEATURE_RMA, UCS_MEMORY_TYPE_CUDA,
+                               "cuda");
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_values(variants, get_mem_type_variants, 0,
+                           "no_memtype_cache");
+        add_variant_values(variants, get_mem_type_variants, 1, "memtype_cache");
+    }
+
+    virtual void init()
+    {
+        modify_config("MEMTYPE_CACHE", get_variant_value(1) ? "y" : "n");
+        /* Keep CUDA allocations split into adjacent regions */
+        modify_config("MEMTYPE_REG_WHOLE_ALLOC_TYPES", "");
+        /* Force zcopy */
+        modify_config("ZCOPY_THRESH", "0");
+        ucp_test::init();
+        sender().connect(&receiver(), get_ep_params());
+    }
+
+protected:
+    void test_adjacent_registration(bool expect_merge);
+
+    void send_and_verify(ucp_mem_h memh, void *ptr, size_t size,
+                         ucs_memory_type_t mem_type);
+};
+
+void test_ucp_rcache_merge::send_and_verify(ucp_mem_h memh, void *ptr,
+                                            size_t size,
+                                            ucs_memory_type_t mem_type)
+{
+    mapped_buffer target           = mapped_buffer(size, receiver(), 0,
+                                                   UCS_MEMORY_TYPE_HOST);
+    ucs::handle<ucp_rkey_h> rkey   = target.rkey(sender());
+    ucp_request_param_t put_params = {};
+    ucs_status_ptr_t request;
+
+    mem_buffer::pattern_fill(ptr, size, ucs::rand(), mem_type);
+    put_params.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH;
+    put_params.memh         = memh;
+
+    request = ucp_put_nbx(sender().ep(), ptr, size, (uintptr_t)target.ptr(),
+                          rkey, &put_params);
+    ASSERT_UCS_OK(request_wait(request));
+
+    flush_worker(sender());
+    EXPECT_TRUE(mem_buffer::compare(ptr, target.ptr(), size, mem_type,
+                                    UCS_MEMORY_TYPE_HOST));
+}
+
+void test_ucp_rcache_merge::test_adjacent_registration(bool expect_merge)
+{
+    ucs_memory_type_t mem_type = static_cast<ucs_memory_type_t>(
+            get_variant_value());
+    if (!mem_buffer::is_mem_type_supported(mem_type)) {
+        UCS_TEST_SKIP_R("memory type is not supported");
+    }
+
+    const size_t size           = ucs_get_page_size();
+    void *ptr1                  = mem_buffer::allocate(size * 2, mem_type);
+    void *ptr2                  = (char*)ptr1 + size;
+    ucp_context_h context       = sender().ucph();
+    ucs_rcache_t *rcache        = context->rcache;
+    ucp_mem_map_params_t params = {};
+    ucp_mem_h memh1, memh2;
+
+    /* Register first half of buffer */
+    params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                        UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+    params.address    = ptr1;
+    params.length     = size;
+    ASSERT_UCS_OK(ucp_mem_map(context, &params, &memh1));
+    EXPECT_EQ(ptr1, ucp_memh_address(memh1->parent));
+    EXPECT_EQ(size, ucp_memh_length(memh1->parent));
+    EXPECT_EQ(1, rcache->num_regions);
+
+    /* Register second half of buffer */
+    params.address = ptr2;
+    ASSERT_UCS_OK(ucp_mem_map(context, &params, &memh2));
+    EXPECT_EQ(expect_merge ? ptr1 : ptr2, ucp_memh_address(memh2->parent));
+    EXPECT_EQ(expect_merge ? size * 2 : size, ucp_memh_length(memh2->parent));
+    EXPECT_EQ(2, rcache->num_regions);
+
+    /* Verify registrations by performing zcopy put */
+    send_and_verify(memh1, ptr1, size, mem_type);
+    send_and_verify(memh2, ptr2, size, mem_type);
+
+    EXPECT_UCS_OK(ucp_mem_unmap(context, memh2));
+    EXPECT_UCS_OK(ucp_mem_unmap(context, memh1));
+    mem_buffer::release(ptr1, mem_type);
+}
+
+UCS_TEST_P(test_ucp_rcache_merge, merge_adjacent_enabled,
+           "RCACHE_MERGE_ADJACENT=y")
+{
+    test_adjacent_registration(true);
+}
+
+UCS_TEST_P(test_ucp_rcache_merge, merge_adjacent_disabled,
+           "RCACHE_MERGE_ADJACENT=n")
+{
+    test_adjacent_registration(false);
+}
+
+UCS_TEST_P(test_ucp_rcache_merge, adjacent_region_unregistered,
+           "RCACHE_MERGE_ADJACENT=y")
+{
+    ucs_memory_type_t mem_type = static_cast<ucs_memory_type_t>(
+            get_variant_value());
+    if (!mem_buffer::is_mem_type_supported(mem_type)) {
+        UCS_TEST_SKIP_R("memory type is not supported");
+    }
+
+    const size_t size           = ucs_get_page_size();
+    void *ptr1                  = mem_buffer::allocate(size * 2, mem_type);
+    void *ptr2                  = (char*)ptr1 + size;
+    ucp_context_h context       = sender().ucph();
+    ucs_rcache_t *rcache        = context->rcache;
+    ucp_mem_map_params_t params = {};
+    ucp_mem_h memh1, memh2;
+
+    /* Register first half of buffer */
+    params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                        UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+    params.address    = ptr1;
+    params.length     = size;
+    ASSERT_UCS_OK(ucp_mem_map(context, &params, &memh1));
+    EXPECT_EQ(ptr1, ucp_memh_address(memh1->parent));
+    EXPECT_EQ(size, ucp_memh_length(memh1->parent));
+    EXPECT_EQ(1, rcache->num_regions);
+
+    /* Clear rcache region registered flag for first memory region */
+    /* This will prevent the merging of the two adjacent memory regions */
+    memh1->parent->super.flags &= ~UCS_RCACHE_REGION_FLAG_REGISTERED;
+
+    /* Register the second half of the buffer */
+    params.address = ptr2;
+    ASSERT_UCS_OK(ucp_mem_map(context, &params, &memh2));
+    /* Verify rcache regions have not merged: memh2 rcache entry points to */
+    /* the same address as ptr2 */
+    EXPECT_EQ(ptr2, ucp_memh_address(memh2->parent));
+    /* Verify rcache regions have not merged: memh2 rcache entry is the same */
+    /* size as buffer pointed to by ptr2 */
+    EXPECT_EQ(size, ucp_memh_length(memh2->parent));
+    EXPECT_EQ(2, rcache->num_regions);
+
+    memh1->parent->super.flags |= UCS_RCACHE_REGION_FLAG_REGISTERED;
+
+    /* Verify registrations by performing zcopy put */
+    send_and_verify(memh1, ptr1, size, mem_type);
+    send_and_verify(memh2, ptr2, size, mem_type);
+
+    EXPECT_UCS_OK(ucp_mem_unmap(context, memh2));
+    EXPECT_UCS_OK(ucp_mem_unmap(context, memh1));
+    mem_buffer::release(ptr1, mem_type);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rcache_merge, rcx, "rc_x,cuda_copy")
 
 class test_ucp_mmap_max_hca : public ucp_test {
 public:

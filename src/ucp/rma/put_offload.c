@@ -13,9 +13,13 @@
 
 #include <ucp/core/ucp_request.inl>
 #include <ucp/dt/datatype_iter.inl>
+#include <ucp/dt/dt_sgl.h>
 #include <ucp/proto/proto_init.h>
 #include <ucp/proto/proto_multi.inl>
 #include <ucp/proto/proto_single.inl>
+
+
+extern ucp_proto_t ucp_put_am_bcopy_proto;
 
 static ucs_status_t ucp_proto_put_offload_short_progress(uct_pending_req_t *self)
 {
@@ -219,10 +223,12 @@ ucp_proto_put_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
         .super.memtype_op    = UCT_EP_OP_LAST,
         .super.flags         = UCP_PROTO_COMMON_INIT_FLAG_RECV_ZCOPY    |
                                UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS |
-                               UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING,
+                               UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING  |
+                               UCP_PROTO_COMMON_INIT_FLAG_RESUME,
         .super.exclude_map   = 0,
         .super.reg_mem_info  = ucp_mem_info_unknown,
-        .max_lanes           = UCP_PROTO_RMA_MAX_BCOPY_LANES,
+        .max_rails           = ucp_max_rails_make(
+                                       UCP_PROTO_RMA_MAX_BCOPY_LANES),
         .min_chunk           = context->config.ext.min_rma_chunk_size,
         .initial_reg_md_map  = 0,
         .first.tl_cap_flags  = UCT_IFACE_FLAG_PUT_BCOPY,
@@ -255,7 +261,7 @@ ucp_proto_t ucp_put_offload_bcopy_proto = {
     .query    = ucp_proto_multi_query,
     .progress = {ucp_proto_put_offload_bcopy_progress},
     .abort    = ucp_proto_request_bcopy_abort,
-    .reset    = ucp_proto_request_bcopy_reset
+    .reset    = ucp_proto_put_bcopy_reset
 };
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -270,8 +276,15 @@ ucp_proto_put_offload_zcopy_send_func(ucp_request_t *req,
                          req->send.state.dt_iter.offset;
     uct_rkey_t tl_rkey = ucp_rkey_get_tl_rkey(req->send.rma.rkey,
                                               lpriv->super.rkey_index);
+    ucp_proto_multi_lane_priv_t adjusted;
     uct_iov_t iov;
     ucs_status_t status;
+
+    lpriv = ucp_proto_rma_lane_priv(req, req->send.proto_config->priv, lpriv,
+                                    UCP_EP_PATH_BW_OP_PUT, &adjusted);
+    if (ucs_unlikely(lpriv == NULL)) {
+        return ucp_proto_rma_skip_lane(req, next_iter);
+    }
 
     ucp_datatype_iter_next_iov(&req->send.state.dt_iter,
                                ucp_proto_multi_max_payload(req, lpriv, 0),
@@ -333,7 +346,7 @@ ucp_proto_put_offload_zcopy_probe_param(
         .super.exclude_map      = 0,
         .super.reg_mem_info     = ucp_proto_common_select_param_mem_info(
                                                      init_params->select_param),
-        .max_lanes              = context->config.ext.max_rma_lanes,
+        .max_rails              = context->config.ext.max_rma_rails,
         .min_chunk              = context->config.ext.min_rma_chunk_size,
         .initial_reg_md_map     = 0,
         .first.tl_cap_flags     = UCT_IFACE_FLAG_PUT_ZCOPY,
@@ -363,7 +376,7 @@ ucp_proto_t ucp_put_offload_zcopy_proto = {
     .name           = "put/offload/zcopy",
     .desc           = UCP_PROTO_ZCOPY_DESC,
     .flags          = 0,
-    .fallback_class = UCP_PROTO_CLASS_RMA_RNDV,
+    .fallback_class = UCP_PROTO_CLASS_RMA_FALLBACK,
     .dt_mask        = UCP_DT_MASK_CONTIG_IOV,
     .probe          = ucp_proto_put_offload_zcopy_probe,
     .query          = ucp_proto_multi_query,
@@ -403,161 +416,22 @@ ucp_proto_put_sgl_offload_post(ucp_request_t *req,
     return status;
 }
 
-/* Split the SGL by its total length, like a multi-lane contiguous message */
-static UCS_F_ALWAYS_INLINE size_t
-ucp_proto_put_sgl_max_payload(const ucp_request_t *req,
-                              const ucp_proto_multi_lane_priv_t *lpriv)
-{
-    size_t length = req->send.rma.sgl.length;
-
-    return ucp_proto_multi_lane_payload(lpriv, length, length,
-                                        lpriv->max_frag);
-}
-
-static UCS_F_INLINE_OPTIMIZED ucs_status_t
-ucp_proto_put_sgl_offload_send_frags(ucp_request_t *req,
-                                     const ucp_proto_multi_lane_priv_t *lpriv,
-                                     size_t max_frag_count,
-                                     size_t max_payload,
-                                     ucp_datatype_iter_t *next_iter)
-{
-    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
-    ucp_rsc_index_t md_index     = lpriv->super.md_index;
-    ucp_mem_h *sgl_memhs         = dt_iter->type.sgl.memhs;
-    ucp_rkey_h const *sgl_rkeys  = req->send.rma.sgl.rkeys;
-    void *buffers[UCP_MAX_IOV];
-    size_t lengths[UCP_MAX_IOV];
-    uint64_t remote_addrs[UCP_MAX_IOV];
-    size_t elem_indices[UCP_MAX_IOV];
-    uct_mem_h uct_memhs[UCP_MAX_IOV];
-    uct_rkey_t uct_rkeys[UCP_MAX_IOV];
-    size_t frag_count, frag_index, elem_index;
-
-    ucs_assert(max_frag_count <= UCP_MAX_IOV);
-
-    frag_count = ucp_datatype_iter_next_sgl_frags(
-            dt_iter, req->send.rma.sgl.remote_addrs, max_frag_count,
-            max_payload, next_iter, buffers, lengths, remote_addrs,
-            elem_indices);
-    if (frag_count == 0) {
-        return UCS_OK;
-    }
-
-    for (frag_index = 0; frag_index < frag_count; frag_index++) {
-        elem_index            = elem_indices[frag_index];
-        uct_memhs[frag_index] = (sgl_memhs != NULL) ?
-                                ucp_datatype_iter_uct_memh(sgl_memhs[elem_index],
-                                                           md_index) :
-                                UCT_MEM_HANDLE_NULL;
-        uct_rkeys[frag_index] = ucp_rkey_get_tl_rkey(sgl_rkeys[elem_index],
-                                                     lpriv->super.rkey_index);
-    }
-
-    return ucp_proto_put_sgl_offload_post(req, lpriv, buffers, lengths,
-                                          uct_memhs, remote_addrs, uct_rkeys,
-                                          frag_count);
-}
-
 static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_put_sgl_offload_send_func(ucp_request_t *req,
                                     const ucp_proto_multi_lane_priv_t *lpriv,
                                     ucp_datatype_iter_t *next_iter,
                                     ucp_lane_index_t *lane_shift)
 {
-    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
-    ucp_rsc_index_t md_index     = lpriv->super.md_index;
-    ucp_rsc_index_t rkey_index   = lpriv->super.rkey_index;
-    size_t max_payload           = ucp_proto_put_sgl_max_payload(req, lpriv);
-    size_t max_frag_count        = ucs_min(lpriv->max_sgl_zcopy_count,
-                                           UCP_MAX_IOV);
-    ucp_mem_h *sgl_memhs         = dt_iter->type.sgl.memhs;
-    ucp_rkey_h const *sgl_rkeys  = req->send.rma.sgl.rkeys;
-    void *const *buffers         = dt_iter->type.sgl.buffers;
-    const size_t *lengths        = dt_iter->type.sgl.lengths;
-    const uint64_t *remote_addrs = req->send.rma.sgl.remote_addrs;
-    size_t start_index           = dt_iter->offset;
-    size_t max_elem_count        = ucs_min(lpriv->max_sgl_zcopy_count,
-                                           dt_iter->length - start_index);
-    size_t uct_rkeys_size;
-    size_t uct_memhs_size;
-    uct_rkey_t *uct_rkeys;
-    uct_mem_h *uct_memhs;
-    ucs_status_t status;
-    size_t elem_count, idx, length, total_length;
+    ucp_proto_multi_lane_priv_t adjusted;
 
-    ucs_assert(max_payload > 0);
-    ucs_assert(max_elem_count > 0);
-
-    /* Silence compiler warning, in case of an early return below */
-    next_iter->offset               = start_index;
-    next_iter->type.sgl.frag_offset = dt_iter->type.sgl.frag_offset;
-
-    /* The first element must be posted as a whole, otherwise it is fragmented */
-    if (ucs_unlikely((dt_iter->type.sgl.frag_offset != 0) ||
-                     (lengths[start_index] == 0) ||
-                     (lengths[start_index] > max_payload))) {
-        return ucp_proto_put_sgl_offload_send_frags(req, lpriv, max_frag_count,
-                                                    max_payload, next_iter);
+    lpriv = ucp_proto_rma_lane_priv(req, req->send.proto_config->priv, lpriv,
+                                    UCP_EP_PATH_BW_OP_PUT, &adjusted);
+    if (ucs_unlikely(lpriv == NULL)) {
+        return ucp_proto_rma_skip_lane(req, next_iter);
     }
 
-    /* Stop at the lane payload, so that each lane sends its share of the
-     * message */
-    for (elem_count = 0, total_length = 0; elem_count < max_elem_count;
-         elem_count++) {
-        length = lengths[start_index + elem_count];
-        if ((length == 0) || ((total_length + length) > max_payload)) {
-            break;
-        }
-
-        total_length += length;
-    }
-
-    /* A long batch is not redirected, to keep posting the user arrays without
-     * copying them */
-    if (ucs_unlikely((total_length < max_payload) &&
-                     (elem_count < max_frag_count) &&
-                     ((start_index + elem_count) < dt_iter->length))) {
-        return ucp_proto_put_sgl_offload_send_frags(req, lpriv, max_frag_count,
-                                                    max_payload, next_iter);
-    }
-
-    uct_rkeys_size = elem_count * sizeof(uct_rkey_t);
-    uct_memhs_size = elem_count * sizeof(uct_mem_h);
-
-    uct_rkeys = ucs_alloc_on_stack(uct_rkeys_size, "uct_sgl_rkeys");
-    if (uct_rkeys == NULL) {
-        return UCS_ERR_NO_MEMORY;
-    }
-
-    uct_memhs = ucs_alloc_on_stack(uct_memhs_size, "uct_sgl_memhs");
-    if (uct_memhs == NULL) {
-        ucs_free_on_stack(uct_rkeys, uct_rkeys_size);
-        return UCS_ERR_NO_MEMORY;
-    }
-
-    for (idx = 0; idx < elem_count; idx++) {
-        uct_memhs[idx] = (sgl_memhs != NULL) ?
-                         ucp_datatype_iter_uct_memh(sgl_memhs[start_index + idx],
-                                                    md_index) :
-                         UCT_MEM_HANDLE_NULL;
-        uct_rkeys[idx] = ucp_rkey_get_tl_rkey(sgl_rkeys[start_index + idx],
-                                              rkey_index);
-    }
-
-    next_iter->offset               = start_index + elem_count;
-    next_iter->type.sgl.frag_offset = 0;
-
-    status = ucp_proto_put_sgl_offload_post(req, lpriv, &buffers[start_index],
-                                            &lengths[start_index], uct_memhs,
-                                            &remote_addrs[start_index],
-                                            uct_rkeys, elem_count);
-
-    /* coverity[incorrect_free] */
-    ucs_free_on_stack(uct_memhs, uct_memhs_size);
-    /* coverity[incorrect_free] */
-    ucs_free_on_stack(uct_rkeys, uct_rkeys_size);
-
-    return status;
+    return ucp_proto_rma_sgl_offload_send_func(
+            req, lpriv, 0, next_iter, ucp_proto_put_sgl_offload_post);
 }
 
 static ucs_status_t
@@ -575,15 +449,16 @@ ucp_proto_put_sgl_offload_progress(uct_pending_req_t *self)
 }
 
 ucp_proto_t ucp_put_sgl_offload_proto = {
-    .name     = "put/sgl/offload",
-    .desc     = "sgl",
-    .flags    = 0,
-    .dt_mask  = UCS_BIT(UCP_DATATYPE_SGL),
-    .probe    = ucp_proto_put_sgl_offload_probe,
-    .query    = ucp_proto_multi_query,
-    .progress = {ucp_proto_put_sgl_offload_progress},
-    .abort    = ucp_proto_request_zcopy_abort,
-    .reset    = ucp_proto_offload_zcopy_reset
+    .name           = "put/sgl/offload",
+    .desc           = "sgl",
+    .flags          = 0,
+    .fallback_class = UCP_PROTO_CLASS_RMA_FALLBACK,
+    .dt_mask        = UCS_BIT(UCP_DATATYPE_SGL),
+    .probe          = ucp_proto_put_sgl_offload_probe,
+    .query          = ucp_proto_multi_query,
+    .progress       = {ucp_proto_put_sgl_offload_progress},
+    .abort          = ucp_proto_request_zcopy_abort,
+    .reset          = ucp_proto_offload_zcopy_reset
 };
 
 static void
@@ -593,62 +468,57 @@ ucp_proto_put_sgl_offload_sw_probe(const ucp_proto_init_params_t *init_params)
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
+ucp_proto_put_sgl_offload_sw_post(ucp_request_t *req,
+                                  const ucp_proto_multi_lane_priv_t *lpriv,
+                                  void *const *buffers, const size_t *lengths,
+                                  uct_mem_h const *memhs,
+                                  const uint64_t *remote_addrs,
+                                  uct_rkey_t const *rkeys, size_t count)
+{
+    ucp_ep_t *ep    = req->send.ep;
+    uct_ep_h uct_ep = ucp_ep_get_lane(ep, lpriv->super.lane);
+    uct_iov_t iov   = {
+        .buffer = buffers[0],
+        .length = lengths[0],
+        .memh   = memhs[0],
+        .stride = 0,
+        .count  = 1
+    };
+    ucs_status_t status;
+
+    ucs_assertv(count == 1,
+                "count=%zu offset=%zu length=%zu frag_offset=%zu", count,
+                req->send.state.dt_iter.offset,
+                req->send.state.dt_iter.length,
+                req->send.state.dt_iter.type.sgl.frag_offset);
+
+    status = uct_ep_put_zcopy(uct_ep, &iov, 1, remote_addrs[0], rkeys[0],
+                              &req->send.state.uct_comp);
+    if (!UCS_STATUS_IS_ERR(status)) {
+        ucp_proto_put_offload_update_remote_flush(ep, lpriv->flush_sys_dev_mask,
+                                                  rkeys[0], uct_ep,
+                                                  remote_addrs[0]);
+    }
+
+    return status;
+}
+
+static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_put_sgl_offload_sw_send_func(ucp_request_t *req,
                                        const ucp_proto_multi_lane_priv_t *lpriv,
                                        ucp_datatype_iter_t *next_iter,
                                        ucp_lane_index_t *lane_shift)
 {
-    ucp_ep_t *ep                 = req->send.ep;
-    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
-    ucp_lane_index_t lane        = lpriv->super.lane;
-    uct_ep_h uct_ep              = ucp_ep_get_lane(ep, lane);
-    ucp_rsc_index_t md_index     = lpriv->super.md_index;
-    ucp_rsc_index_t rkey_index   = lpriv->super.rkey_index;
-    size_t max_frag_length       = ucp_proto_put_sgl_max_payload(req, lpriv);
-    ucp_mem_h *sgl_memhs         = dt_iter->type.sgl.memhs;
-    ucp_rkey_h const *sgl_rkeys  = req->send.rma.sgl.rkeys;
-    void *buffer                 = NULL;
-    size_t length                = 0;
-    size_t elem_index            = 0;
-    uint64_t remote_addr         = 0;
-    size_t UCS_V_UNUSED desc_count;
-    uct_rkey_t tl_rkey;
-    uct_iov_t iov;
-    ucs_status_t status;
+    ucp_proto_multi_lane_priv_t adjusted;
 
-    ucs_assert(max_frag_length > 0);
-
-    desc_count = ucp_datatype_iter_next_sgl_frags(
-            dt_iter, req->send.rma.sgl.remote_addrs, 1, max_frag_length,
-            next_iter, &buffer, &length, &remote_addr, &elem_index);
-    if (desc_count == 0) {
-        return UCS_OK;
+    lpriv = ucp_proto_rma_lane_priv(req, req->send.proto_config->priv, lpriv,
+                                    UCP_EP_PATH_BW_OP_PUT, &adjusted);
+    if (ucs_unlikely(lpriv == NULL)) {
+        return ucp_proto_rma_skip_lane(req, next_iter);
     }
 
-    ucs_assertv(desc_count == 1,
-                "dt_iter=%p offset=%zu length=%zu frag_offset=%zu "
-                "max_frag_length=%zu",
-                dt_iter, dt_iter->offset, dt_iter->length,
-                dt_iter->type.sgl.frag_offset, max_frag_length);
-
-    tl_rkey    = ucp_rkey_get_tl_rkey(sgl_rkeys[elem_index], rkey_index);
-    iov.buffer = buffer;
-    iov.length = length;
-    iov.memh   = (sgl_memhs != NULL) ?
-                         ucp_datatype_iter_uct_memh(sgl_memhs[elem_index],
-                                                    md_index) :
-                         UCT_MEM_HANDLE_NULL;
-    iov.stride = 0;
-    iov.count  = 1;
-
-    status = uct_ep_put_zcopy(uct_ep, &iov, 1, remote_addr, tl_rkey,
-                              &req->send.state.uct_comp);
-    if (!UCS_STATUS_IS_ERR(status)) {
-        ucp_proto_put_offload_update_remote_flush(ep, lpriv->flush_sys_dev_mask,
-                                                  tl_rkey, uct_ep, remote_addr);
-    }
-
-    return status;
+    return ucp_proto_rma_sgl_offload_send_frags(
+            req, lpriv, 1, 0, next_iter, ucp_proto_put_sgl_offload_sw_post);
 }
 
 static ucs_status_t
@@ -666,13 +536,288 @@ ucp_proto_put_sgl_offload_sw_progress(uct_pending_req_t *self)
 }
 
 ucp_proto_t ucp_put_sgl_offload_sw_proto = {
-    .name     = "put/sgl/offload_sw",
-    .desc     = "sgl per-element " UCP_PROTO_ZCOPY_DESC,
-    .flags    = 0,
-    .dt_mask  = UCS_BIT(UCP_DATATYPE_SGL),
-    .probe    = ucp_proto_put_sgl_offload_sw_probe,
-    .query    = ucp_proto_multi_query,
-    .progress = {ucp_proto_put_sgl_offload_sw_progress},
-    .abort    = ucp_proto_request_zcopy_abort,
-    .reset    = ucp_proto_offload_zcopy_reset
+    .name           = "put/sgl/offload_sw",
+    .desc           = "sgl per-element " UCP_PROTO_ZCOPY_DESC,
+    .flags          = 0,
+    .fallback_class = UCP_PROTO_CLASS_RMA_FALLBACK,
+    .dt_mask        = UCS_BIT(UCP_DATATYPE_SGL),
+    .probe          = ucp_proto_put_sgl_offload_sw_probe,
+    .query          = ucp_proto_multi_query,
+    .progress       = {ucp_proto_put_sgl_offload_sw_progress},
+    .abort          = ucp_proto_request_zcopy_abort,
+    .reset          = ucp_proto_offload_zcopy_reset
+};
+
+static void ucp_proto_rma_sgl_contig_completion(uct_completion_t *self)
+{
+    ucp_request_t *req = ucs_container_of(self, ucp_request_t,
+                                          send.state.uct_comp);
+
+    ucp_datatype_iter_cleanup(&req->send.state.dt_iter, 0,
+                              UCS_BIT(UCP_DATATYPE_SGL));
+    ucp_request_complete_send(req, self->status);
+}
+
+static void ucp_proto_rma_sgl_contig_elem_complete(void *request,
+                                                   ucs_status_t status,
+                                                   void *user_data)
+{
+    ucp_request_t *elem_req = (ucp_request_t*)request - 1;
+    ucp_request_t *req      = user_data;
+
+    ucp_request_put(elem_req);
+    ucp_invoke_uct_completion(&req->send.state.uct_comp, status);
+}
+
+static ucs_status_t
+ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
+                              size_t elem_offset, uint32_t fence_flag)
+{
+    ucp_ep_h ep                  = req->send.ep;
+    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
+    ucp_rkey_h rkey              = req->send.rma.sgl.rkeys[index];
+    ucp_request_param_t param    = {
+        .op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
+                        UCP_OP_ATTR_FIELD_USER_DATA |
+                        (ucp_proto_select_op_attr_unpack(
+                                 req->send.proto_config->select_param.op_attr) &
+                         UCP_PROTO_SELECT_OP_ATTR_MASK),
+        .cb.send      = ucp_proto_rma_sgl_contig_elem_complete,
+        .user_data    = req
+    };
+    ucp_dt_local_sgl_t local;
+    ucp_dt_remote_sgl_t remote;
+    ucp_request_t *elem_req;
+    ucs_status_ptr_t sptr;
+    const void *buffer;
+    ucp_datatype_t datatype;
+    size_t contig_length;
+    size_t send_count;
+
+    elem_req = ucp_request_get(ep->worker);
+    if (ucs_unlikely(elem_req == NULL)) {
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    elem_req->send.rma.rkey             = rkey;
+    elem_req->send.state.completed_size = 0;
+
+    if (count == 1) {
+        buffer        = UCS_PTR_BYTE_OFFSET(dt_iter->type.sgl.buffers[index],
+                                            elem_offset);
+        datatype      = ucp_dt_make_contig(1);
+        contig_length = dt_iter->type.sgl.lengths[index] - elem_offset;
+        send_count    = contig_length;
+        elem_req->send.rma.remote_addr =
+                req->send.rma.sgl.remote_addrs[index] + elem_offset;
+
+        if (dt_iter->type.sgl.memhs != NULL) {
+            param.op_attr_mask |= UCP_OP_ATTR_FIELD_MEMH;
+            param.memh          = dt_iter->type.sgl.memhs[index];
+        }
+    } else {
+        ucs_assertv(elem_offset == 0, "elem_offset=%zu", elem_offset);
+
+        local.field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS |
+                           UCP_DT_LOCAL_SGL_FIELD_LENGTHS;
+        local.buffers    = dt_iter->type.sgl.buffers + index;
+        local.lengths    = dt_iter->type.sgl.lengths + index;
+        if (dt_iter->type.sgl.memhs != NULL) {
+            local.field_mask |= UCP_DT_LOCAL_SGL_FIELD_MEMHS;
+            local.memhs       = dt_iter->type.sgl.memhs + index;
+        }
+
+        remote.field_mask   = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS |
+                              UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
+                              UCP_DT_REMOTE_SGL_FIELD_RKEYS;
+        remote.remote_addrs = req->send.rma.sgl.remote_addrs + index;
+        remote.lengths      = dt_iter->type.sgl.lengths + index;
+        remote.rkeys        = req->send.rma.sgl.rkeys + index;
+
+        param.op_attr_mask |= UCP_OP_ATTR_FIELD_DATATYPE |
+                              UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
+                              UCP_OP_ATTR_FIELD_REMOTE;
+        param.datatype        = ucp_dt_make_sgl();
+        param.remote_datatype = ucp_dt_make_sgl();
+        param.remote          = &remote;
+
+        buffer        = &local;
+        datatype      = ucp_dt_make_sgl();
+        contig_length = 0;
+        send_count    = count;
+        elem_req->send.rma.remote_addr         = UCP_REMOTE_ADDR_INVALID;
+        elem_req->send.rma.sgl.remote_addrs    = remote.remote_addrs;
+        elem_req->send.rma.sgl.rkeys           = remote.rkeys;
+        elem_req->send.rma.sgl.length          = ucp_dt_sgl_length(
+                local.lengths, count, &elem_req->send.rma.sgl.min_elem_length);
+    }
+
+    sptr = ucp_proto_request_send_op_rma(
+            ep, rkey, elem_req, fence_flag,
+            ucp_proto_select_op_id(&req->send.proto_config->select_param),
+            buffer, send_count, datatype, contig_length, &param, 0, 0);
+    if (UCS_PTR_IS_PTR(sptr)) {
+        ++req->send.state.uct_comp.count;
+        return UCS_OK;
+    }
+
+    return UCS_PTR_STATUS(sptr);
+}
+
+ucs_status_t
+ucp_proto_rma_sgl_split_progress(ucp_request_t *req, size_t min_batch_length)
+{
+    const size_t *lengths = req->send.state.dt_iter.type.sgl.lengths;
+    size_t count          = req->send.state.dt_iter.length;
+    uint32_t fence_flag   = req->flags & UCP_REQUEST_FLAG_FENCE_REQUIRED;
+    size_t elem_offset    = req->send.state.dt_iter.type.sgl.frag_offset;
+    ucs_status_t status   = UCS_OK;
+    size_t index, run_count;
+
+    ucp_proto_completion_init(&req->send.state.uct_comp,
+                              ucp_proto_rma_sgl_contig_completion);
+
+    for (index = req->send.state.dt_iter.offset; index < count;
+         index += run_count, elem_offset = 0) {
+        run_count = 1;
+        if (lengths[index] == 0) {
+            continue;
+        }
+
+        if ((elem_offset == 0) && (lengths[index] >= min_batch_length)) {
+            while (((index + run_count) < count) &&
+                   (lengths[index + run_count] >= min_batch_length)) {
+                ++run_count;
+            }
+        }
+
+        status = ucp_proto_rma_sgl_contig_send(req, index, run_count,
+                                               elem_offset, fence_flag);
+        if (status != UCS_OK) {
+            break;
+        }
+
+        /* A weak fence leaves the flag set, so the next element is fenced too.
+         * A strong fence clears it. */
+        if (fence_flag != 0) {
+            fence_flag = ucp_ep_rma_get_fence_flag(req->send.ep);
+        }
+    }
+
+    ucp_invoke_uct_completion(&req->send.state.uct_comp, status);
+    return UCS_OK;
+}
+
+ucs_status_t ucp_proto_rma_sgl_contig_progress(uct_pending_req_t *self)
+{
+    ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
+
+    return ucp_proto_rma_sgl_split_progress(req, SIZE_MAX);
+}
+
+static void
+ucp_proto_rma_sgl_contig_add_variant(
+        const ucp_proto_init_params_t *init_params,
+        ucp_proto_init_elem_t *proto)
+{
+    UCS_STRING_BUFFER_ONSTACK(perf_name, 128);
+    ucp_proto_perf_t *perf;
+    ucs_status_t status;
+
+    ucs_string_buffer_appendf(&perf_name, "SGL contig %s",
+                              ucp_proto_perf_name(proto->perf));
+
+    status = ucp_proto_perf_aggregate(ucs_string_buffer_cstr(&perf_name),
+                                      (const ucp_proto_perf_t**)&proto->perf, 1,
+                                      &perf);
+    if (status != UCS_OK) {
+        return;
+    }
+
+    ucp_proto_select_add_proto(init_params,
+                               (proto->cfg_thresh == UCS_MEMUNITS_INF) ?
+                                       UCS_MEMUNITS_INF : UCS_MEMUNITS_AUTO,
+                               0, perf, NULL, 0);
+}
+
+static int ucp_proto_rma_sgl_contig_has_native(
+        const ucp_proto_init_params_t *init_params)
+{
+    const ucp_proto_select_init_protocols_t *protos = init_params->ctx;
+    const ucp_proto_init_elem_t *elem;
+
+    ucs_array_for_each(elem, &protos->protocols) {
+        if (ucp_proto_id_field(elem->proto_id, fallback_class) &
+            UCP_PROTO_CLASS_RMA_FALLBACK) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/* Fallback for memory without a direct SGL path: send each element as a
+ * contiguous operation, which can use any contig protocol (e.g. rndv). The
+ * @a emulation_proto protocol, if not NULL, is excluded, since the SGL
+ * operation has its own emulation. */
+void ucp_proto_rma_sgl_contig_probe(const ucp_proto_init_params_t *init_params,
+                                    ucp_operation_id_t op_id,
+                                    const ucp_proto_t *emulation_proto)
+{
+    const ucp_proto_select_param_t *select_param = init_params->select_param;
+    const ucp_proto_select_init_protocols_t *proto_init;
+    ucp_proto_select_param_t contig_sel_param;
+    ucp_worker_cfg_index_t rkey_cfg_index;
+    ucp_proto_init_elem_t *proto;
+    ucp_memory_info_t mem_info;
+
+    if (!ucp_proto_init_check_op(init_params, UCS_BIT(op_id)) ||
+        (select_param->dt_class != UCP_DATATYPE_SGL) ||
+        (init_params->rkey_config_key == NULL) ||
+        ucp_proto_rma_sgl_contig_has_native(init_params)) {
+        return;
+    }
+
+    mem_info = ucp_proto_common_select_param_mem_info(select_param);
+    ucp_proto_select_param_init(&contig_sel_param, op_id,
+                                ucp_proto_select_op_attr_unpack(
+                                        select_param->op_attr),
+                                0, UCP_DATATYPE_CONTIG, &mem_info, 1);
+
+    proto_init = ucp_proto_select_lookup_init(init_params, &contig_sel_param,
+                                              &rkey_cfg_index);
+    if (proto_init == NULL) {
+        return;
+    }
+
+    /* Elements are selected again at send time, variants only model their
+     * perf */
+    ucs_array_for_each(proto, &proto_init->protocols) {
+        if ((ucp_protocols[proto->proto_id] != emulation_proto) &&
+            !(ucp_proto_id_field(proto->proto_id, flags) &
+              UCP_PROTO_FLAG_INVALID)) {
+            ucp_proto_rma_sgl_contig_add_variant(init_params, proto);
+        }
+    }
+}
+
+static void
+ucp_proto_put_sgl_contig_probe(const ucp_proto_init_params_t *init_params)
+{
+    ucp_proto_rma_sgl_contig_probe(init_params, UCP_OP_ID_PUT,
+                                   &ucp_put_am_bcopy_proto);
+}
+
+ucp_proto_t ucp_put_sgl_contig_proto = {
+    .name        = "put/sgl/contig",
+    .desc        = "sgl per-element put",
+    .flags       = 0,
+    .proto_class = UCP_PROTO_CLASS_RMA_FALLBACK,
+    .dt_mask     = UCS_BIT(UCP_DATATYPE_SGL),
+    .probe       = ucp_proto_put_sgl_contig_probe,
+    .query       = ucp_proto_default_query,
+    .progress    = {ucp_proto_rma_sgl_contig_progress},
+    .abort       = ucp_proto_request_zcopy_abort,
+    .reset       = (ucp_request_reset_func_t)
+                   ucp_proto_reset_fatal_not_implemented
 };

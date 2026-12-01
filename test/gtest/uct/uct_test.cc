@@ -17,6 +17,10 @@
 #include <malloc.h>
 #endif
 
+extern "C" {
+#include <uct/tcp/tcp.h>
+}
+
 #if HAVE_IB
 #include <uct/ib/base/ib_md.h>
 #if HAVE_MLX5_DV
@@ -239,6 +243,16 @@ uct_test::~uct_test() {
     if (m_md_config != NULL) {
         uct_config_release(m_md_config);
     }
+}
+
+ucs::handle<uct_md_h> uct_test::open_md() const
+{
+    ucs::handle<uct_md_h> md;
+
+    UCS_TEST_CREATE_HANDLE(uct_md_h, md, uct_md_close, uct_md_open,
+                           GetParam()->component, GetParam()->md_name.c_str(),
+                           m_md_config);
+    return md;
 }
 
 void uct_test::init_sockaddr_rsc(resource *rsc, struct sockaddr *listen_addr,
@@ -504,13 +518,14 @@ bool uct_test::is_caps_supported(uint64_t required_flags) {
     return ret;
 }
 
-bool uct_test::check_caps(uint64_t required_flags, uint64_t invalid_flags) {
+bool uct_test::check_caps(uint64_t required_flags, uint64_t invalid_flags,
+                          uint64_t required_v2_flags) {
     FOR_EACH_ENTITY(iter) {
         if (!(*iter)->check_caps(required_flags, invalid_flags)) {
             return false;
         }
     }
-    return true;
+    return (required_v2_flags == 0) || check_caps_v2(required_v2_flags);
 }
 
 bool uct_test::check_caps_v2(uint64_t required_flags) {
@@ -983,27 +998,51 @@ uct_test::entity::entity(const resource& resource, uct_md_config_t *md_config,
     }
 }
 
+static ucs_log_func_rc_t
+drop_errors_logger(const char *file, unsigned line, const char *function,
+                   ucs_log_level_t level,
+                   const ucs_log_component_config_t *comp_conf,
+                   const char *message, va_list ap)
+{
+    if (level != UCS_LOG_LEVEL_ERROR) {
+        return UCS_LOG_FUNC_RC_CONTINUE;
+    }
+
+    /* Drop the message, wrap_errors_logger() aborts after 1000 saved errors */
+    return UCS_LOG_FUNC_RC_STOP;
+}
+
 void uct_test::entity::mem_alloc(size_t length, unsigned mem_flags,
                                  uct_allocated_memory_t *mem,
-                                 ucs_memory_type_t mem_type,
-                                 unsigned num_retries) const
+                                 ucs_memory_type_t mem_type) const
 {
-    void *address       = NULL;
-    uct_md_h uct_md     = md();
-    ucs_status_t status = UCS_OK;
+    void *address         = NULL;
+    uct_md_h uct_md       = md();
+    ucs_status_t status   = UCS_OK;
+    /* Other processes on the host may hold all device memory for a while */
+    double timeout        = (mem_type == UCS_MEMORY_TYPE_RDMA) ? 30.0 : 0.0;
+    ucs_time_t start_time = ucs_get_time();
+    ucs_time_t deadline   = start_time + ucs_time_from_sec(timeout);
+    bool waiting          = false;
     uct_mem_alloc_params_t params;
+    bool last, hide_errors;
 
     params.field_mask      = UCT_MEM_ALLOC_PARAM_FIELD_FLAGS     |
                              UCT_MEM_ALLOC_PARAM_FIELD_ADDRESS   |
                              UCT_MEM_ALLOC_PARAM_FIELD_MEM_TYPE  |
                              UCT_MEM_ALLOC_PARAM_FIELD_NAME;
-    params.flags           = mem_flags;
     params.name            = "uct_test";
     params.mem_type        = mem_type;
     params.address         = address;
 
-    for (unsigned i = 0; i <= num_retries; ++i) {
-        scoped_log_handler slh(wrap_errors_logger);
+    do {
+        /* Do not repeat the allocation errors while waiting */
+        last         = ucs_get_time() >= deadline;
+        hide_errors  = waiting && !last;
+        params.flags = mem_flags |
+                       (hide_errors ? UCT_MD_MEM_FLAG_HIDE_ERRORS : 0);
+        scoped_log_handler slh(hide_errors ? drop_errors_logger :
+                                             wrap_errors_logger);
         if ((md_attr().flags & (UCT_MD_FLAG_ALLOC | UCT_MD_FLAG_REG)) &&
             (mem_type == UCS_MEMORY_TYPE_HOST)) {
             status = uct_iface_mem_alloc(m_iface, length, mem_flags, "uct_test",
@@ -1023,13 +1062,22 @@ void uct_test::entity::mem_alloc(size_t length, unsigned mem_flags,
             break;
         }
 
-        if (i < num_retries) {
-            UCS_TEST_MESSAGE << "Retry " << (i + 1) << "/" << num_retries
-                             << ": Allocation failed - "
-                             << ucs_status_string(status);
-            /* Sleep only if there are more retries remaining */
-            usleep(ucs::rand() % 10000);
+        if (!last) {
+            if (!waiting) {
+                UCS_TEST_MESSAGE << "waiting up to " << timeout
+                                 << " seconds for memory to be released";
+                waiting = true;
+            }
+
+            usleep(ucs::rand_range(10000));
         }
+    } while (!last);
+
+    if (waiting) {
+        UCS_TEST_MESSAGE << "waited "
+                         << ucs_time_to_sec(ucs_get_time() - start_time)
+                         << " seconds for memory: "
+                         << ucs_status_string(status);
     }
 
     ASSERT_UCS_OK(status);
@@ -1320,14 +1368,13 @@ void uct_test::entity::destroy_eps() {
     }
 }
 
-void
-uct_test::entity::connect_to_sockaddr(unsigned index,
-                                      const ucs::sock_addr_storage &remote_addr,
-                                      const ucs::sock_addr_storage *local_addr,
-                                      uct_cm_ep_resolve_callback_t resolve_cb,
-                                      uct_cm_ep_client_connect_callback_t connect_cb,
-                                      uct_ep_disconnect_cb_t disconnect_cb,
-                                      void *user_data)
+ucs_status_t
+uct_test::entity::try_connect_to_sockaddr(
+        unsigned index, const ucs::sock_addr_storage &remote_addr,
+        const ucs::sock_addr_storage *local_addr,
+        uct_cm_ep_resolve_callback_t resolve_cb,
+        uct_cm_ep_client_connect_callback_t connect_cb,
+        uct_ep_disconnect_cb_t disconnect_cb, void *user_data)
 {
     ucs_sock_addr_t ucs_remote_addr = remote_addr.to_ucs_sock_addr();
     ucs_sock_addr_t ucs_local_addr;
@@ -1336,7 +1383,9 @@ uct_test::entity::connect_to_sockaddr(unsigned index,
     ucs_status_t status;
 
     reserve_ep(index);
-    ASSERT_FALSE(m_eps[index]) << "Already connected";
+    if (m_eps[index]) {
+        UCS_TEST_ABORT("Already connected");
+    }
 
     /* Connect to the server */
     params.field_mask = UCT_EP_PARAM_FIELD_USER_DATA                  |
@@ -1361,9 +1410,12 @@ uct_test::entity::connect_to_sockaddr(unsigned index,
     params.sockaddr_cb_client   = connect_cb;
     params.disconnect_cb        = disconnect_cb;
     status                      = uct_ep_create(&params, &ep);
-    ASSERT_UCS_OK(status);
+    if (status != UCS_OK) {
+        return status;
+    }
 
     m_eps[index].reset(ep, uct_ep_destroy);
+    return UCS_OK;
 }
 
 void uct_test::entity::connect_to_ep(unsigned index, entity &other,
@@ -1444,6 +1496,10 @@ void uct_test::entity::connect_to_iface(unsigned index, entity &other,
 
 void uct_test::entity::connect(unsigned index, entity& other, unsigned other_index)
 {
+    if (tcp_vrf_drops_loopback()) {
+        UCS_TEST_SKIP_R("same-host traffic in VRF is dropped");
+    }
+
     if (iface_attr().cap.flags & UCT_IFACE_FLAG_CONNECT_TO_EP) {
         connect_to_ep(index, other, other_index);
     } else if (iface_attr().cap.flags & UCT_IFACE_FLAG_CONNECT_TO_IFACE) {
@@ -1504,8 +1560,8 @@ void uct_test::mapped_buffer::reset()
 uct_test::mapped_buffer::mapped_buffer(size_t size, uint64_t seed,
                                        const entity &entity, size_t offset,
                                        ucs_memory_type_t mem_type,
-                                       unsigned mem_flags, unsigned num_retries) :
-    mapped_buffer(size, entity, offset, mem_type, mem_flags, num_retries)
+                                       unsigned mem_flags) :
+    mapped_buffer(size, entity, offset, mem_type, mem_flags)
 {
     pattern_fill(seed);
 }
@@ -1513,7 +1569,7 @@ uct_test::mapped_buffer::mapped_buffer(size_t size, uint64_t seed,
 uct_test::mapped_buffer::mapped_buffer(size_t size,
                                        const entity &entity, size_t offset,
                                        ucs_memory_type_t mem_type,
-                                       unsigned mem_flags, unsigned num_retries) :
+                                       unsigned mem_flags) :
     m_entity(entity)
 {
     if (size == 0)  {
@@ -1523,7 +1579,7 @@ uct_test::mapped_buffer::mapped_buffer(size_t size,
 
     size_t alloc_size = size + offset;
     if ((mem_type == UCS_MEMORY_TYPE_HOST) || (mem_type == UCS_MEMORY_TYPE_RDMA)) {
-        m_entity.mem_alloc(alloc_size, mem_flags, &m_mem, mem_type, num_retries);
+        m_entity.mem_alloc(alloc_size, mem_flags, &m_mem, mem_type);
     } else {
         m_mem.method     = UCT_ALLOC_METHOD_LAST;
         m_mem.address    = mem_buffer::allocate(alloc_size, mem_type);
@@ -1647,6 +1703,16 @@ void uct_test::entity::async_wrapper::check_miss()
 
 ucs_async_context_t &uct_test::entity::async() const {
     return m_async.m_async;
+}
+
+bool uct_test::entity::tcp_vrf_drops_loopback() const
+{
+    const uct_tcp_iface_t *tcp_iface = ucs_derived_of(iface(), uct_tcp_iface_t);
+
+    /* Same-host IPv6 addresses of a VRF with disabled IPv6 are unreachable */
+    return (m_resource.tl_name == "tcp") &&
+           (tcp_iface->config.ifaddr.ss_family == AF_INET6) &&
+           !tcp_iface->config.vrf_ipv6_local_reachable;
 }
 
 ucs_status_t uct_test::send_am_message(entity *e, uint8_t am_id, int ep_idx)
