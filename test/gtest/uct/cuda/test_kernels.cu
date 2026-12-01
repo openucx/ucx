@@ -166,28 +166,32 @@ ucs_status_t launch_gda_reserve_wqe(ucs_device_level_t level,
 static __global__ void gda_grid_unsupported_kernel(ucs_status_t *statuses)
 {
     unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned size  = gridDim.x * blockDim.x;
 
     /* Unsupported levels must not access endpoint or completion state. */
     statuses[index] =
             uct_rc_mlx5_gda_ep_single<UCS_DEVICE_LEVEL_GRID>(
                     nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, nullptr,
                     MLX5_OPCODE_RDMA_WRITE, false, 0);
-    statuses[gridDim.x * blockDim.x + index] =
+    statuses[size + index] =
             uct_ib_d2p_post_desc<UCS_DEVICE_LEVEL_GRID>(
                     nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    statuses[2 * size + index] =
+            uct_rc_mlx5_gda_ep_flush<UCS_DEVICE_LEVEL_GRID>(nullptr, 0, 0);
 }
 
 ucs_status_t launch_gda_grid_unsupported(unsigned &num_errors)
 {
     constexpr unsigned num_blocks  = 2;
     constexpr unsigned num_threads = 33;
-    std::vector<ucs_status_t> statuses(2 * num_blocks * num_threads,
+    std::vector<ucs_status_t> statuses(3 * num_blocks * num_threads,
                                       UCS_INPROGRESS);
     auto device_statuses = make_device_vector(statuses);
+    ucs_status_t status;
 
     gda_grid_unsupported_kernel<<<num_blocks, num_threads>>>(
             device_statuses.ptr());
-    ucs_status_t status = synchronize();
+    status = synchronize();
     if (status != UCS_OK) {
         return status;
     }
