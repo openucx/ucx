@@ -1323,7 +1323,14 @@ UCS_TEST_P(test_md_dmabuf, mem_query_dmabuf)
 
             ucs_status_t status = uct_md_mem_query(md(), mem_buf.ptr(),
                                                    mem_buf.size(), &mem_attr);
-            if (status == UCS_OK) {
+            if (md_attr().detect_mem_types & UCS_BIT(mem_type)) {
+                /* A memory type the MD detects must be queryable even when
+                 * a dmabuf fd is requested for it */
+                ASSERT_UCS_OK(status, << " mem_type="
+                                      << ucs_memory_type_names[mem_type]);
+                EXPECT_EQ(mem_type, mem_attr.mem_type);
+                EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
+            } else if (status == UCS_OK) {
                 /* MDs may report a valid memory type without a dmabuf fd */
                 EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
             } else {
