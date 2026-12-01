@@ -232,7 +232,8 @@ run_client_server_app() {
 	fi
 	client_pid=$!
 
-	wait ${client_pid}
+	client_rc=0
+	wait ${client_pid} || client_rc=$?
 
 	# Echo captured output so it still appears in the CI log.
 	[ -n "${out_file}" ] && cat "${out_file}" || true
@@ -240,6 +241,10 @@ run_client_server_app() {
 	if [ $error_emulation -eq 1 ]
 	then
 		set -eE
+	elif [ ${client_rc} -ne 0 ]
+	then
+		kill -9 ${server_pid} || true
+		return ${client_rc}
 	fi
 
 	if [ $kill_server -eq 1 ]
@@ -902,8 +907,9 @@ run_device_perftest_at() {
 	export CUDA_VISIBLE_DEVICES=$(($worker%$num_gpus))
 	# TODO: Run with cuda_ipc_tls (cuda_copy,rc,cuda_ipc)
 	export UCX_TLS="cuda_copy,rc,rc_gda"
-	run_client_server_app "${inst}/bin/ucx_perftest" "${ucp_test_args}" \
-		"${ucp_client_args}" 0 0 "${out_file}"
+	# Bound both peers so a hung build cannot stall the job
+	run_client_server_app "timeout 5m ${inst}/bin/ucx_perftest" \
+		"${ucp_test_args}" "${ucp_client_args}" 0 0 "${out_file}"
 	unset UCX_TLS
 	unset CUDA_VISIBLE_DEVICES
 }
