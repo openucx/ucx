@@ -159,6 +159,17 @@ UCS_MT_TEST_P(test_cuda_ipc_md, multiple_mds, 8)
 #if HAVE_CUDA_FABRIC
 UCS_MT_TEST_P(test_cuda_ipc_md, multiple_mds_mempool, 8)
 {
+    int driver_version;
+
+    EXPECT_EQ(CUDA_SUCCESS, cuDriverGetVersion(&driver_version));
+    if (driver_version == 13000) {
+        /* Return, not skip: the test body runs in threads */
+        UCS_TEST_MESSAGE << "not running: in CUDA 13.0 freeing a memory pool "
+                            "crashes after cuMemPoolExportToShareableHandle "
+                            "returned an error";
+        return;
+    }
+
     cuda_context cuda_ctx;
     ucs::handle<uct_md_h> md;
     UCS_TEST_CREATE_HANDLE(uct_md_h, md, uct_md_close, uct_md_open,
