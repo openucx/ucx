@@ -1173,7 +1173,8 @@ UCS_TEST_SKIP_COND_P(test_md, mkey_pack_all_bytes,
         }
 
         /* The buffers differ in every byte, to detect a byte which packing
-         * does not write */
+         * does not write, and have one more byte to detect a write past the
+         * packed key */
         std::vector<uint8_t> rkey_buffer1(rkey_size + 1, 0x00);
         std::vector<uint8_t> rkey_buffer2(rkey_size + 1, 0xff);
 
@@ -1187,6 +1188,8 @@ UCS_TEST_SKIP_COND_P(test_md, mkey_pack_all_bytes,
 
         EXPECT_EQ(0, memcmp(&rkey_buffer1[0], &rkey_buffer2[0], rkey_size))
                 << mem_buffer::mem_type_name(mem_type);
+        EXPECT_EQ(0x00, rkey_buffer1[rkey_size]);
+        EXPECT_EQ(0xff, rkey_buffer2[rkey_size]);
         /* A byte copied from uninitialized memory is equal in both buffers */
         EXPECT_FALSE(VALGRIND_CHECK_MEM_IS_DEFINED(&rkey_buffer1[0],
                                                    rkey_size));
