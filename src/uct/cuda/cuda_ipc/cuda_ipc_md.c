@@ -42,6 +42,9 @@
 /* Multiplier used to derive an emulated host id from the configured host */
 #define UCT_CUDA_IPC_NVLINK_DOMAIN_HOST_MIX 0x9E3779B97F4A7C15ull
 
+/* IMEX channel reported when the NVLink domain is emulated without one */
+#define UCT_CUDA_IPC_NVLINK_DOMAIN_IMEX_CHANNEL 0
+
 typedef struct {
     const void                  *mapped_addr;
     CUdevice                    cu_dev;
@@ -66,10 +69,12 @@ static ucs_config_field_t uct_cuda_ipc_md_config_table[] = {
      "NVLink domain used to check multi-node NVLINK reachability.\n"
      " auto              - fabric cluster UUID and clique ID from NVML.\n"
      " <domain>[:<host>] - emulate host <host> in NVLink domain <domain>:\n"
-     "                     enable multi-node NVLINK even without a GPU\n"
-     "                     fabric, and treat peers configured with another\n"
-     "                     <host> as different hosts, also when they run on\n"
-     "                     the same machine. <host> defaults to <domain>.\n"
+     "                     enable multi-node NVLINK and fabric support even\n"
+     "                     without a GPU fabric or an IMEX channel (then\n"
+     "                     IMEX channel 0 is reported), and treat peers\n"
+     "                     configured with another <host> as different\n"
+     "                     hosts, also when they run on the same machine.\n"
+     "                     <host> defaults to <domain>.\n"
      "                     Values are decimal, hex (0x...) or octal (0...),\n"
      "                     and <host> must be smaller than ULONG_MAX.\n"
      "                     Only reachability is emulated: memory handles\n"
@@ -123,7 +128,7 @@ static uct_cuda_ipc_dev_cache_t *uct_cuda_ipc_create_dev_cache(int dev_num)
 
     cache->dev_num = dev_num;
     for (i = 0; i < num_devices; ++i) {
-        cache->accessible[i] = UCS_TRY;
+        cache->accessible[i] = UCT_CUDA_IPC_ACCESS_UNKNOWN;
     }
 
     return cache;
@@ -144,52 +149,65 @@ static int uct_cuda_ipc_device_supports_fabric(CUdevice cuda_device)
     return supported;
 }
 
+/* The GPU driver uses the lowest IMEX channel accessible by the process for all
+ * fabric handle operations, see
+ * https://docs.nvidia.com/multi-node-nvlink-systems/imex-guide/imexchannels.html */
 static ucs_status_t
-uct_cuda_ipc_md_check_imex_channel_cb(const struct dirent *entry, void *arg)
+uct_cuda_ipc_md_lowest_imex_channel_cb(const struct dirent *entry, void *arg)
 {
     static const char channel_prefix[] = "channel";
-    int *found                         = arg;
+    uint32_t *lowest_channel           = arg;
+    const char *channel_str;
+    unsigned long channel;
     char path[PATH_MAX];
+    char *end;
 
     if (strncmp(entry->d_name, channel_prefix,
                 sizeof(channel_prefix) - 1) != 0) {
         return UCS_OK;
     }
 
+    channel_str = entry->d_name + sizeof(channel_prefix) - 1;
+    channel     = strtoul(channel_str, &end, 10);
+    if ((*channel_str == '\0') || (*end != '\0') ||
+        (channel >= *lowest_channel)) {
+        return UCS_OK;
+    }
+
     ucs_snprintf_safe(path, sizeof(path), "%s/%s",
                       UCT_CUDA_IPC_IMEX_CHANNELS_PATH, entry->d_name);
     if (access(path, R_OK | W_OK) == 0) {
-        *found = 1;
+        *lowest_channel = channel;
     }
 
     return UCS_OK;
 }
 #endif
 
-static int uct_cuda_ipc_md_check_fabric_support(void)
+/* Returns the IMEX channel used for fabric handles, or
+ * UCT_CUDA_IPC_IMEX_CHANNEL_INVALID if CUDA fabric is not supported */
+static uint32_t uct_cuda_ipc_md_get_imex_channel(void)
 {
 #if HAVE_DECL_CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
-    int imex_channel_found = 0;
+    uint32_t imex_channel = UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
     ucs_status_t status;
     CUdevice cu_device;
 
     /* md_open can run without a current context, so query CUDA device 0. */
     status = UCT_CUDADRV_FUNC(cuDeviceGet(&cu_device, 0), UCS_LOG_LEVEL_DEBUG);
     if ((status != UCS_OK) || !uct_cuda_ipc_device_supports_fabric(cu_device)) {
-        return 0;
+        return UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
     }
 
     if (ucs_sys_readdir(UCT_CUDA_IPC_IMEX_CHANNELS_PATH,
-                        uct_cuda_ipc_md_check_imex_channel_cb,
-                        &imex_channel_found) != UCS_OK) {
-        return 0;
+                        uct_cuda_ipc_md_lowest_imex_channel_cb,
+                        &imex_channel) != UCS_OK) {
+        return UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
     }
 
-    ucs_debug("CUDA fabric IPC support on device %d is %s", cu_device,
-              imex_channel_found ? "enabled" : "disabled");
-    return imex_channel_found;
+    return imex_channel;
 #else
-    return 0;
+    return UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
 #endif
 }
 
@@ -284,9 +302,9 @@ uct_cuda_ipc_mem_export_fabric_mempool(const void *addr,
 {
     ucs_status_t status;
 
-    status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemPoolExportToShareableHandle(
+    status = UCT_CUDADRV_FUNC(cuMemPoolExportToShareableHandle(
             (void*)&key->ph.handle.fabric_handle, mempool,
-            CU_MEM_HANDLE_TYPE_FABRIC, 0));
+            CU_MEM_HANDLE_TYPE_FABRIC, 0), UCS_LOG_LEVEL_DIAG);
     if (status != UCS_OK) {
         ucs_debug("unable to export handle for mempool ptr: %p", addr);
         return UCS_ERR_UNSUPPORTED;
@@ -643,17 +661,17 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
      * stream sequentialization */
     rkey->stream_id = cache->dev_num;
     accessible      = &cache->accessible[cu_dev];
-    if (ucs_unlikely(*accessible == UCS_TRY)) { /* unchecked, add to cache */
+    if (ucs_unlikely(*accessible == UCT_CUDA_IPC_ACCESS_UNKNOWN)) {
+        /* unchecked, add to cache */
         peer_accessible = uct_cuda_ipc_nvml_peer_accessible(
                 cu_dev, &rkey->super.super.uuid);
         if (peer_accessible == UCS_NO) {
-            *accessible = UCS_NO;
+            *accessible = UCT_CUDA_IPC_ACCESS_UNREACHABLE;
             ucs_debug("nvml p2p check: device %d has no native p2p access to "
                       "remote memory addr %p len %zu",
                       cu_dev, (void*)rkey->super.super.d_bptr,
                       rkey->super.super.b_len);
-            status = UCS_ERR_UNREACHABLE;
-            goto err;
+            goto out;
         }
 
         /* Check if peer is reachable by trying to open memory handle. This is
@@ -679,11 +697,38 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
             rkey_handle->mapped_addr = mapped_addr;
         }
 
-        *accessible = ((status == UCS_OK) || (status == UCS_ERR_ALREADY_EXISTS))
-                      ? UCS_YES : UCS_NO;
+        if ((status == UCS_OK) || (status == UCS_ERR_ALREADY_EXISTS)) {
+            *accessible = UCT_CUDA_IPC_ACCESS_OK;
+        } else if ((peer_accessible == UCS_YES) &&
+                   (rkey->super.super.ph.handle_type ==
+                    UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC)) {
+            /* The devices have P2P access, but the remote buffer has no IPC
+             * handle (e.g. a memory pool without an exportable handle type),
+             * so other buffers of the peer may still be accessible */
+            *accessible = UCT_CUDA_IPC_ACCESS_NO_HANDLE;
+            ucs_debug("device %d has p2p access, but remote memory addr %p "
+                      "len %zu has no ipc handle",
+                      cu_dev, (void*)rkey->super.super.d_bptr,
+                      rkey->super.super.b_len);
+        } else {
+            /* The failure may be caused by missing P2P access */
+            *accessible = UCT_CUDA_IPC_ACCESS_UNREACHABLE;
+        }
     }
 
-    status = (*accessible == UCS_YES) ? UCS_OK : UCS_ERR_UNREACHABLE;
+out:
+    switch (*accessible) {
+    case UCT_CUDA_IPC_ACCESS_OK:
+        status = UCS_OK;
+        break;
+    case UCT_CUDA_IPC_ACCESS_NO_HANDLE:
+        /* Only this kind of remote memory handle cannot be used */
+        status = UCS_ERR_UNSUPPORTED;
+        break;
+    default:
+        status = UCS_ERR_UNREACHABLE;
+        break;
+    }
 
 err:
     pthread_mutex_unlock(&component->lock);
@@ -1003,7 +1048,13 @@ uct_cuda_ipc_md_emulate_nvlink_domain(uct_cuda_ipc_md_t *md,
     /* Processes with different emulated hosts look like different hosts to
      * each other, while real hosts stay distinguishable */
     md->system_uuid  ^= (host + 1) * UCT_CUDA_IPC_NVLINK_DOMAIN_HOST_MIX;
-    ucs_diag("emulating host %lu in NVLink domain %lu", host, domain);
+    /* Peers on other hosts are reachable only with fabric support */
+    if (!uct_cuda_ipc_md_fabric_supported(md)) {
+        md->imex_channel = UCT_CUDA_IPC_NVLINK_DOMAIN_IMEX_CHANNEL;
+    }
+
+    ucs_diag("emulating host %lu in NVLink domain %lu, IMEX channel %u", host,
+             domain, md->imex_channel);
     return UCS_OK;
 }
 
@@ -1105,10 +1156,16 @@ uct_cuda_ipc_md_open(uct_component_t *component, const char *md_name,
         return UCS_ERR_NO_MEMORY;
     }
 
-    md->super.ops        = &md_ops;
-    md->super.component  = &uct_cuda_ipc_component.super;
-    md->fabric_supported = uct_cuda_ipc_md_check_fabric_support();
-    md->system_uuid      = ucs_get_system_id();
+    md->super.ops       = &md_ops;
+    md->super.component = &uct_cuda_ipc_component.super;
+    md->imex_channel    = uct_cuda_ipc_md_get_imex_channel();
+    md->system_uuid     = ucs_get_system_id();
+    if (uct_cuda_ipc_md_fabric_supported(md)) {
+        ucs_debug("CUDA fabric IPC support is enabled, IMEX channel %u",
+                  md->imex_channel);
+    } else {
+        ucs_debug("CUDA fabric IPC support is disabled");
+    }
 
     if (ipc_config->enable_mnnvl == UCS_NO) {
         ucs_debug("multi-node NVLINK support is disabled");

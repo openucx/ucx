@@ -74,13 +74,20 @@ typedef struct uct_cuda_ipc_md_handle {
 } uct_cuda_ipc_md_handle_t;
 
 
+/* Channels are character devices numbered by their minor, which is below 2^20 */
+#define UCT_CUDA_IPC_IMEX_CHANNEL_INVALID UINT32_MAX
+
+
 /**
  * @brief cuda ipc MD descriptor
  */
 typedef struct uct_cuda_ipc_md {
     uct_md_t                 super;             /**< Domain info */
     int                      enable_mnnvl;      /**< Multi-node NVLINK support status */
-    int                      fabric_supported;  /**< CUDA fabric support status */
+    /** IMEX channel used to export and import fabric handles. Fabric handles
+     *  can be imported only by a process which has access to the same
+     *  channel. */
+    uint32_t                 imex_channel;
     /** NVLink domain of the GPU fabric, valid if enable_mnnvl. GPUs on
      *  different nodes can reach each other over multi-node NVLINK only if
      *  both are equal. */
@@ -90,6 +97,13 @@ typedef struct uct_cuda_ipc_md {
 } uct_cuda_ipc_md_t;
 
 
+static UCS_F_ALWAYS_INLINE int
+uct_cuda_ipc_md_fabric_supported(const uct_cuda_ipc_md_t *md)
+{
+    return md->imex_channel != UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
+}
+
+
 typedef struct {
     uint8_t type;     /**< uct_cuda_ipc_key_handle_t */
     uint8_t is_local; /**< 1 if the key is local (PID+PID_NS), 0 otherwise */
@@ -97,10 +111,26 @@ typedef struct {
 } uct_cuda_ipc_uuid_hash_key_t;
 
 
+/* Accessibility of a remote device from a local device, cached in
+ * uct_cuda_ipc_dev_cache_t */
+typedef enum {
+    /* Not checked yet */
+    UCT_CUDA_IPC_ACCESS_UNKNOWN = 0,
+    /* Remote memory handles can be mapped */
+    UCT_CUDA_IPC_ACCESS_OK,
+    /* NVML reports P2P access, but the remote buffer has no IPC handle, so
+     * other memory of the same peer may still be accessible, and vice versa */
+    UCT_CUDA_IPC_ACCESS_NO_HANDLE,
+    /* The remote device is not accessible: NVML reports no native P2P access,
+     * or mapping a remote memory handle failed */
+    UCT_CUDA_IPC_ACCESS_UNREACHABLE
+} uct_cuda_ipc_access_t;
+
+
 typedef struct {
     /* GPU Device number */
     int     dev_num;
-    /* Cache of accessible devices (ucs_ternary_auto_value_t) */
+    /* Cache of accessible devices (uct_cuda_ipc_access_t) */
     uint8_t accessible[0];
 } uct_cuda_ipc_dev_cache_t;
 

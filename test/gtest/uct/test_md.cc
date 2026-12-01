@@ -213,12 +213,17 @@ bool test_md::is_bf_arm() const
     return false;
 }
 
+void test_md::open_md(ucs::handle<uct_md_h> &md) const
+{
+    UCS_TEST_CREATE_HANDLE(uct_md_h, md, uct_md_close, uct_md_open,
+                           GetParam().component, GetParam().md_name.c_str(),
+                           m_md_config);
+}
+
 void test_md::init()
 {
     ucs::test_base::init();
-    UCS_TEST_CREATE_HANDLE(uct_md_h, m_md, uct_md_close, uct_md_open,
-                           GetParam().component, GetParam().md_name.c_str(),
-                           m_md_config);
+    ASSERT_NO_FATAL_FAILURE(open_md(m_md));
 
     m_md_attr.field_mask = UINT64_MAX;
     ucs_status_t status  = uct_md_query_v2(m_md, &m_md_attr);
@@ -482,6 +487,8 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     ucs_status_t status;
     void *address;
     unsigned mem_type;
+    double timeout;
+    ucs_time_t deadline;
     uct_allocated_memory_t mem;
     uct_mem_alloc_params_t alloc_params;
     uct_md_mkey_pack_params_t pack_params;
@@ -505,6 +512,9 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     max_size               = ucs_align_down_pow2(max_size, sizeof(size_t));
 
     ucs_for_each_bit(mem_type, md_attr().alloc_mem_types) {
+        /* Other processes on the host may hold all device memory for a while */
+        timeout  = (mem_type == UCS_MEMORY_TYPE_RDMA) ? 30.0 : 0.0;
+        deadline = ucs_get_time() + ucs_time_from_sec(timeout);
         for (unsigned i = 0; i < iterations; ++i) {
             size = orig_size = ucs::rand() % max_size;
             if (size == 0) {
@@ -516,11 +526,18 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
             alloc_params.mem_type = (ucs_memory_type_t)mem_type;
 
             ucs_log_push_handler(ignore_alloc_failure_log_handler);
-            status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+            for (;;) {
+                status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+                if ((status != UCS_ERR_NO_MEMORY) ||
+                    (ucs_get_time() >= deadline)) {
+                    break;
+                }
+
+                usleep(ucs::rand_range(10000));
+            }
             ucs_log_pop_handler();
 
             if (status == UCS_ERR_NO_MEMORY) {
-                usleep(ucs::rand_range(10000));
                 num_alloc_failures++;
                 continue;
             }
@@ -1177,9 +1194,9 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     if (pid == 0) {
         char buf[REG_SIZE];
         memset(buf, 42, REG_SIZE);
-        /* child touch the page */
-        EXPECT_EQ(0, memcmp(page, buf, REG_SIZE));
-        exit(0);
+       /* Touch the page in the child and exit without running leak checks,
+        * which report false leaks for parent threads missing in the child */
+        _exit((memcmp(page, buf, REG_SIZE) == 0) ? 0 : 1);
     }
 
     EXPECT_NE(-1, pid);
@@ -1197,15 +1214,13 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     ASSERT_EQ(pid, waitpid(pid, &child_status, 0));
     EXPECT_TRUE(WIFEXITED(child_status)) << ucs::exit_status_info(child_status);
 
-#ifndef __SANITIZE_ADDRESS__
     if (!RUNNING_ON_VALGRIND) {
-        /* Under valgrind or ASAN, leaks are possible due to early exit,
+        /* Under valgrind, leaks are possible due to early exit,
          * so don't expect an exit status of 0
          */
         EXPECT_EQ(0, WEXITSTATUS(child_status)) <<
                 ucs::exit_status_info(child_status);
     }
-#endif
 
     free(page);
 }
@@ -1242,9 +1257,7 @@ protected:
 
 UCS_TEST_P(test_md_memlock_limit, md_open)
 {
-    UCS_TEST_CREATE_HANDLE(uct_md_h, m_md, uct_md_close, uct_md_open,
-                           GetParam().component, GetParam().md_name.c_str(),
-                           m_md_config);
+    open_md(m_md);
 }
 
 UCT_MD_INSTANTIATE_TEST_CASE(test_md_memlock_limit)
