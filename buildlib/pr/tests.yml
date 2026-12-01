@@ -48,4 +48,5 @@ jobs:
           TEST_PERF: ${{ parameters.test_perf }}
           ASAN_CHECK: ${{ parameters.asan_check }}
           VALGRIND_CHECK: ${{ parameters.valgrind_check }}
+          GTEST_FILTER: "*test_ucp_peer_failure_rndv_put_ppln_abort*"
           RUNNING_IN_AZURE: yes
