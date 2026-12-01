@@ -385,6 +385,7 @@ noinst_HEADERS = \
 	uct/test_md.h \
 	uct/test_peer_failure.h \
 	\
+	ucp/rndv_frag_mpools.h \
 	ucp/test_ucp_gpu_nic_assignment.h \
 	ucp/test_ucp_memheap.h \
 	ucp/test_ucp_tag.h \
