@@ -57,11 +57,11 @@ void *ucs_sys_lib_dlsym(const void *lib_addr, const char *symbol);
 
 
 /**
- * Find a symbol in the loaded library with the given soname, or in one of its
- * dependencies. The lookup does not load any library, and the caller must
- * keep the library loaded for as long as it uses the returned address.
+ * Find a symbol in the loaded library with the given soname or path, or in one
+ * of its dependencies. The lookup does not load any library, and the caller
+ * must keep the library loaded for as long as it uses the returned address.
  *
- * @param [in] soname  Soname of the library, e.g. "libibverbs.so.1".
+ * @param [in] soname  Soname or path of the library, e.g. "libibverbs.so.1".
  * @param [in] symbol  Name of the symbol to find.
  *
  * @return Address of the symbol, or NULL if the library is not loaded or the

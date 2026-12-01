@@ -56,8 +56,6 @@ unsigned long ucs_sys_get_lib_base_addr()
 void *ucs_sys_lib_dlsym(const void *lib_addr, const char *symbol)
 {
     Dl_info lib_info, sym_info;
-    const char *error;
-    void *dl_handle;
     void *sym;
 
     if (dladdr(lib_addr, &lib_info) == 0) {
@@ -65,30 +63,16 @@ void *ucs_sys_lib_dlsym(const void *lib_addr, const char *symbol)
         return NULL;
     }
 
-    dl_handle = dlopen(lib_info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-    if (dl_handle == NULL) {
-        error = dlerror();
-        ucs_debug("could not open loaded library %s: %s", lib_info.dli_fname,
-                  (error != NULL) ? error : "unknown error");
+    /* dlsym() also searches the dependencies of the library */
+    sym = ucs_sys_soname_dlsym(lib_info.dli_fname, symbol);
+    if ((sym != NULL) &&
+        ((dladdr(sym, &sym_info) == 0) ||
+         (sym_info.dli_fbase != lib_info.dli_fbase))) {
+        ucs_debug("%s at %p is not defined by %s", symbol, sym,
+                  lib_info.dli_fname);
         return NULL;
     }
 
-    /* dlsym() also searches the dependencies of the library */
-    (void)dlerror();
-    sym = dlsym(dl_handle, symbol);
-    if (sym == NULL) {
-        error = dlerror();
-        ucs_debug("%s is not found in %s: %s", symbol, lib_info.dli_fname,
-                  (error != NULL) ? error : "unknown error");
-    } else if ((dladdr(sym, &sym_info) == 0) ||
-               (sym_info.dli_fbase != lib_info.dli_fbase)) {
-        ucs_debug("%s at %p is not defined by %s", symbol, sym,
-                  lib_info.dli_fname);
-        sym = NULL;
-    }
-
-    /* The library stays loaded, since the caller keeps it loaded */
-    dlclose(dl_handle);
     return sym;
 }
 
