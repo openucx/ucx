@@ -175,7 +175,7 @@ static __global__ void gda_grid_unsupported_kernel(ucs_status_t *statuses)
                     MLX5_OPCODE_RDMA_WRITE, false, 0);
     statuses[size + index] =
             uct_ib_d2p_post_desc<UCS_DEVICE_LEVEL_GRID>(
-                    nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                    nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr);
     statuses[2 * size + index] =
             uct_rc_mlx5_gda_ep_flush<UCS_DEVICE_LEVEL_GRID>(nullptr, 0, 0);
 }
