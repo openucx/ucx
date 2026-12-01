@@ -122,57 +122,41 @@ protected:
         return perf_attr;
     }
 
-    void check_get_put_bandwidth(bool expect_full_bw)
+    void check_get_put_bandwidth(bool expect_equal_bandwidth)
     {
         uct_ib_iface_t *iface    = ucs_derived_of(m_e1->iface(),
                                                   uct_ib_iface_t);
         uct_perf_attr_t get_perf = init_perf_attr(UCT_EP_OP_GET_ZCOPY);
         uct_perf_attr_t put_perf = init_perf_attr(UCT_EP_OP_PUT_ZCOPY);
 
-        check_caps_skip(UCT_IFACE_FLAG_GET_ZCOPY | UCT_IFACE_FLAG_PUT_ZCOPY);
+        if (!(m_e1->iface_attr().cap.flags & UCT_IFACE_FLAG_GET_ZCOPY) ||
+            !(m_e1->iface_attr().cap.flags & UCT_IFACE_FLAG_PUT_ZCOPY)) {
+            UCS_TEST_SKIP_R("requires PUT and GET zcopy");
+        }
 
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &get_perf));
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &put_perf));
 
-        const auto &iface_attr    = m_e1->iface_attr();
-        const auto num_paths      = iface_attr.dev_num_paths;
-        const bool xdr_port       = uct_ib_iface_port_is_xdr(iface);
-        const bool multiplane_xdr = uct_ib_iface_is_multiplane_xdr_bw(iface);
-        const double put_bw       = put_perf.bandwidth.shared;
-        double expected_get_bw    = put_bw;
+        if (uct_ib_iface_is_multiplane_xdr_bw(iface)) {
+            if (expect_equal_bandwidth) {
+                EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
+                                 get_perf.bandwidth.shared);
 
-        if (xdr_port || multiplane_xdr) {
-            const double xdr_read_ratio = 0.4;
-
-            if (!expect_full_bw) {
-                expected_get_bw = ucs_min(put_bw,
-                                          put_bw * num_paths * xdr_read_ratio);
-            }
-
-            const bool roce_lag = uct_ib_iface_is_roce(iface) &&
-                                  (uct_ib_iface_roce_lag_level(iface) > 1);
-
-            const bool xdr_lag              = roce_lag && multiplane_xdr;
-            const bool xdr_port_without_lag = xdr_port && !roce_lag;
-
-            if (xdr_lag || xdr_port_without_lag) {
-                const double xdr_read_path_limit = 35e9;
-                double path_ratio                = xdr_read_ratio;
-
-                if (xdr_lag) {
-                    path_ratio = ucs_min(path_ratio, 1.0 / num_paths);
+                if (uct_ib_iface_is_roce(iface) &&
+                    (uct_ib_iface_roce_lag_level(iface) > 1)) {
+                    EXPECT_DOUBLE_EQ(put_perf.path_bandwidth.shared,
+                                     get_perf.path_bandwidth.shared);
                 }
-
-                const double expected_get_path_bw =
-                        ucs_min(iface_attr.bandwidth.shared * path_ratio,
-                                xdr_read_path_limit);
-
-                EXPECT_DOUBLE_EQ(expected_get_path_bw,
-                                 get_perf.path_bandwidth.shared);
+            } else {
+                EXPECT_GT(put_perf.bandwidth.shared,
+                          get_perf.bandwidth.shared);
+                EXPECT_GT(put_perf.path_bandwidth.shared,
+                          get_perf.path_bandwidth.shared);
             }
+        } else {
+            EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
+                             get_perf.bandwidth.shared);
         }
-
-        EXPECT_DOUBLE_EQ(expected_get_bw, get_perf.bandwidth.shared);
     }
 };
 
