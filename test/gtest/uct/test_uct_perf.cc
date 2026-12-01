@@ -8,6 +8,7 @@
 #include "uct_test.h"
 
 #include <gtest/common/test_perf.h>
+#include <memory>
 extern "C" {
 #include <ucs/arch/cpu.h>
 }
@@ -31,6 +32,11 @@ void test_uct_perf::test_execute(unsigned flags = 0,
                                  UCS_MEMORY_TYPE_HOST) {
     if (has_transport("ugni_udt")) {
         UCS_TEST_SKIP;
+    }
+
+    if (has_transport("tcp") &&
+        std::unique_ptr<entity>(create_entity(0))->tcp_vrf_drops_loopback()) {
+        UCS_TEST_SKIP_R("same-host traffic in VRF is dropped");
     }
 
     /* For SandyBridge CPUs, don't check performance of far-socket devices */
@@ -263,6 +269,16 @@ UCS_TEST_P(test_uct_loopback, envelope)
 UCT_INSTANTIATE_NO_GPU_TEST_CASE(test_uct_loopback);
 
 class test_uct_loopback_cuda : public test_uct_perf {
+protected:
+    void init() override
+    {
+        /* uct_test::modify_config() updates only the test's iface config;
+         * libperf opens a separate iface and needs the environment export. */
+        ucs::test_base::modify_config("CUDA_IPC_ENABLE_SAME_PROCESS", "y",
+                                      SETENV_IF_NOT_EXIST);
+        test_uct_perf::init();
+    }
+
 public:
     const std::vector<std::vector<ucs_memory_type_t>> mem_type_pairs() {
         std::vector<std::vector<ucs_memory_type_t>> result;
@@ -271,7 +287,7 @@ public:
 
         /* gdr_copy test supports from host to GPU mem case only */
         if (has_transport("gdr_copy")) {
-            result.push_back(input);
+            result.push_back(std::move(input));
         } else if (has_transport("cuda_ipc")) {
             /* cuda_ipc test only supports GPU-GPU case */
             result.push_back({UCS_MEMORY_TYPE_CUDA, UCS_MEMORY_TYPE_CUDA});

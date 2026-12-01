@@ -50,6 +50,7 @@ ucs_global_opts_t ucs_global_opts = {
     .stats_filter          = { NULL, 0 },
     .stats_format          = UCS_STATS_FULL,
     .topo_prio             = { NULL, 0 },
+    .topo_pci_p2p_path     = UCS_TOPO_PCI_P2P_PATH_AUTO,
     .vfs_enable            = 1,
     .vfs_thread_affinity   = 0,
     .rcache_check_pfn      = 0,
@@ -166,8 +167,15 @@ static ucs_config_field_t ucs_global_opts_table[] = {
   ucs_offsetof(ucs_global_opts_t, warn_unused_env_vars), UCS_CONFIG_TYPE_BOOL},
 
   {"MEMTYPE_CACHE", "try",
-   "Enable memory type (cuda/rocm) cache",
-   ucs_offsetof(ucs_global_opts_t, enable_memtype_cache), UCS_CONFIG_TYPE_TERNARY},
+   "Enable memory type cache:\n"
+   " n   - disabled.\n"
+   " try - enabled only when UCM memory type events are available.\n"
+   " y   - use UCM events when available. If memory events are disabled\n"
+   "       (UCX_MEM_EVENTS=n), cache only memory mapped by ucp_mem_map() or\n"
+   "       allocated by UCX. Mapped memory must remain allocated until\n"
+   "       ucp_mem_unmap().",
+   ucs_offsetof(ucs_global_opts_t, enable_memtype_cache),
+   UCS_CONFIG_TYPE_TERNARY},
 
  {"ASYNC_MAX_EVENTS", "1024",
   "The configuration parameter is deprecated.\n"
@@ -214,6 +222,25 @@ static ucs_config_field_t ucs_global_opts_table[] = {
   "The list order decides the priority of the providers.",
   ucs_offsetof(ucs_global_opts_t, topo_prio), UCS_CONFIG_TYPE_STRING_ARRAY},
 
+ {"TOPO_PCI_P2P_PATH", "auto",
+  "Assumed path of PCIe peer-to-peer traffic between a PCI device (e.g. NIC)\n"
+  "and another PCI device (e.g. GPU) under the same PCIe root port. It is\n"
+  "used only to select lanes, and does not change the PCI configuration.\n"
+  " - auto   : detect it from the IOMMU groups of the devices and their\n"
+  "            domain type, as the kernel set them up. ACS changes at run\n"
+  "            time (e.g. by setpci), ACS redirect without an IOMMU (e.g. set\n"
+  "            by the BIOS) and peer-to-peer traffic of address-translated\n"
+  "            (ATS) requests are not detected; set it to root or direct for\n"
+  "            them.\n"
+  " - root   : the traffic goes through the root complex, because ACS\n"
+  "            redirects it or the IOMMU translates its addresses, so the\n"
+  "            link of the root port carries it together with the host memory\n"
+  "            traffic of the devices.\n"
+  " - direct : the traffic stays under the root port, e.g. in a PCIe switch.\n"
+  "Must be the same in all processes on a node.",
+  ucs_offsetof(ucs_global_opts_t, topo_pci_p2p_path),
+  UCS_CONFIG_TYPE_ENUM(ucs_topo_pci_p2p_path_names)},
+
  {"DISTANCE_LAT", "phb:300ns,node:300ns,sys:500ns",
   "Estimated latency between system devices", 0,
   UCS_CONFIG_TYPE_KEY_VALUE(UCS_CONFIG_TYPE_TIME,
@@ -223,6 +250,13 @@ static ucs_config_field_t ucs_global_opts_table[] = {
   "Estimated bandwidth between system devices", 0,
   UCS_CONFIG_TYPE_KEY_VALUE(UCS_CONFIG_TYPE_BW,
                             UCS_DISTANCE_KEYS_DESCRIPTION(bandwidth))},
+
+ {"NETLINK_ROUTE_CACHE_TTL", "1s",
+  "How long the route selected by the kernel to a destination address can be\n"
+  "reused for before it is looked up again. Set to inf to never look up\n"
+  "cached routes again, or to 0 to disable the route cache entirely.",
+  ucs_offsetof(ucs_global_opts_t, netlink_route_cache_ttl),
+  UCS_CONFIG_TYPE_TIME},
 
  {NULL}
 };
