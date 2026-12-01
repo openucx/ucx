@@ -10,17 +10,23 @@
 
 #include <ucs/datastruct/pgtable.h>
 #include <ucs/datastruct/list.h>
+#include <ucs/time/time.h>
 #include "rocm_ipc_md.h"
 
 
 typedef struct uct_rocm_ipc_cache {
-    ucs_pgtable_t         pgtable;    /**< Page table to hold the regions */
-    char                  *name;      /**< Name */
+    ucs_pgtable_t         pgtable;     /**< Page table to hold the regions */
+    ucs_list_link_t       detach_list; /**< Freed by owner, still mapped */
+    ucs_list_link_t       detach_seq_list; /**< detach_list entries with a
+                                                known owner_free_seq */
+    char                  *name;       /**< Name */
 } uct_rocm_ipc_cache_t;
 
 typedef struct {
     ucs_pgt_region_t        super;        /**< Base class - page table region */
     ucs_list_link_t         list;         /**< List element */
+    ucs_list_link_t         detach_link;  /**< Element of cache detach_list */
+    ucs_list_link_t         detach_seq_link; /**< Element of detach_seq_list */
     uct_rocm_ipc_key_t      key;          /**< Remote memory key */
     void                    *mapped_addr; /**< Local mapped address */
     uct_rocm_ipc_cache_t    *cache;       /**< Cache that owns the region */
@@ -30,6 +36,9 @@ typedef struct {
     uint32_t                deactivate;   /**< 1 after unmap is claimed */
     uint32_t                handler_done; /**< Async handler entered once */
     int                     handler_armed; /**< Async handler owns signal */
+    uint64_t                owner_free_seq; /**< Owner export_seq at free,
+                                                 0 while live */
+    ucs_time_t              detach_time;  /**< When the detach was deferred */
     unsigned                pin_count;    /**< Consumers holding mapped_addr */
     int                     in_pgtable;   /**< Region is linked in @a cache */
 } uct_rocm_ipc_cache_region_t;
@@ -57,6 +66,12 @@ uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
 void uct_rocm_ipc_cache_unpin(uct_rocm_ipc_cache_region_t *region);
 
 void uct_rocm_ipc_export_init(void);
+
+/**
+ * Return the next owner-wide export sequence number. A key that carries a
+ * sequence above the one stored on free was exported after that free.
+ */
+uint64_t uct_rocm_ipc_export_next_seq(void);
 
 /**
  * Create or reuse an IPC signal for an exported buffer and remember it until

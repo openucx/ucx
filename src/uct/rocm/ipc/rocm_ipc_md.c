@@ -76,7 +76,8 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
         return UCS_ERR_INVALID_ADDR;
     }
 
-    hsa_status = hsa_amd_ipc_memory_create(base_ptr, size, &key->ipc);
+    key->export_seq = uct_rocm_ipc_export_next_seq();
+    hsa_status      = hsa_amd_ipc_memory_create(base_ptr, size, &key->ipc);
     if (hsa_status != HSA_STATUS_SUCCESS) {
         ucs_error("Failed to create ipc for %p/%lx", address, length);
         return UCS_ERR_INVALID_ADDR;
