@@ -254,12 +254,18 @@ protected:
     public:
         mapped_buffer(size_t size, const entity &entity, size_t offset = 0,
                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
-                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL);
+                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL,
+                      unsigned num_retries = 0,
+                      mem_buffer::alloc_mode alloc_mode =
+                              mem_buffer::alloc_mode::DEFAULT);
 
         mapped_buffer(size_t size, uint64_t seed, const entity &entity,
                       size_t offset = 0,
                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
-                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL);
+                      unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL,
+                      unsigned num_retries = 0,
+                      mem_buffer::alloc_mode alloc_mode =
+                              mem_buffer::alloc_mode::DEFAULT);
 
         virtual ~mapped_buffer();
 
