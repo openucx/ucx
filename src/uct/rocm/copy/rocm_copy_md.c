@@ -77,6 +77,9 @@ uct_rocm_copy_mkey_pack(uct_md_h uct_md, uct_mem_h memh, void *address,
     uct_rocm_copy_key_t *packed   = mkey_buffer;
     uct_rocm_copy_mem_t *mem_hndl = memh;
 
+    /* Zero padding so the packed key is fully defined. */
+    memset(packed, 0, sizeof(*packed));
+
     packed->vaddr   = (uint64_t) mem_hndl->vaddr;
     packed->dev_ptr = mem_hndl->dev_ptr;
     packed->is_vmm  = mem_hndl->is_vmm;
