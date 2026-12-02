@@ -375,18 +375,23 @@ void ucp_proto_select_param_str(const ucp_proto_select_param_t *select_param,
         [ucs_ilog2(UCP_PROTO_SELECT_OP_FLAG_AM_RNDV)]  = "rndv"
     };
     uint32_t op_attr_mask, op_flags;
+    int has_memh;
 
     ucs_string_buffer_appendf(
             strb, "%s", operation_names[ucp_proto_select_op_id(select_param)]);
 
     op_attr_mask = ucp_proto_select_op_attr_unpack(select_param->op_attr);
     op_flags     = ucp_proto_select_op_flags(select_param);
+    has_memh     = ucp_proto_select_param_has_memh(select_param);
 
-    if (op_attr_mask || op_flags) {
+    if (op_attr_mask || op_flags || has_memh) {
         ucs_string_buffer_appendf(strb, "(");
         if (op_attr_mask) {
             ucs_string_buffer_append_flags(strb, op_attr_mask, op_attr_names);
             ucs_string_buffer_appendf(strb, ",");
+        }
+        if (has_memh) {
+            ucs_string_buffer_appendf(strb, "memh,");
         }
         if (op_flags) {
             if (ucp_proto_select_is_rndv_op(select_param)) {

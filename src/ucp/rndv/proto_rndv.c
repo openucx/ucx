@@ -616,7 +616,9 @@ static void ucp_proto_rndv_ctrl_variant_probe(
         return;
     }
 
-    status = ucp_proto_init_add_memreg_time(&params->super, rpriv->md_map,
+    status = ucp_proto_init_add_memreg_time(&params->super,
+                                            rpriv->md_map &
+                                            ~params->pre_registered_md_map,
                                             UCP_PROTO_PERF_FACTOR_LOCAL_CPU,
                                             "memory registration",
                                             params->super.min_length,
@@ -1072,6 +1074,8 @@ UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_reply,
     ucp_proto_select_param_init(&sel_param, op_id, op_attr_mask, op_flags,
                                 req->send.state.dt_iter.dt_class,
                                 &req->send.state.dt_iter.mem_info, sg_count);
+    ucp_proto_select_param_set_memh(&sel_param, worker->context,
+                                    &req->send.state.dt_iter);
 
     status = UCS_PROFILE_CALL(ucp_proto_request_lookup_proto, worker, ep, req,
                               proto_select, rkey_cfg_index, &sel_param, length);

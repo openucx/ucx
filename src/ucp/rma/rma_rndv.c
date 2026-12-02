@@ -336,6 +336,9 @@ ucp_proto_get_rndv_probe(const ucp_proto_init_params_t *init_params)
             init_params->select_param);
     ucp_proto_select_param_init(&rndv_sel_param, UCP_OP_ID_RNDV_RECV, 0, 0,
                                 UCP_DATATYPE_CONTIG, &mem_info, 1);
+    if (ucp_proto_select_param_has_memh(init_params->select_param)) {
+        rndv_sel_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_MEMH;
+    }
 
     proto_init = ucp_proto_select_lookup_init(init_params, &rndv_sel_param,
                                               &rkey_cfg_index);
