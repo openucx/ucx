@@ -441,6 +441,8 @@ typedef struct uct_ib_mlx5_md {
     struct ibv_mr            *flush_mr;
     struct mlx5dv_devx_obj   *flush_dvmr;
     uint8_t                  mkey_tag;
+    /* WQE ctrl fence flags for the operation that consumes a UMR mkey */
+    uint8_t                  umr_fence_flag;
 
     /* Cached values of counter set id per port */
     uint8_t                  port_counter_set_ids[UCT_IB_DEV_MAX_PORTS];
@@ -463,7 +465,6 @@ typedef struct uct_ib_mlx5_md {
     /* The maximum number of outstanding RDMA Read/Atomic operations per DC QP. */
     uint8_t                  max_rd_atomic_dc;
     uint8_t                  log_max_dci_stream_channels;
-    uint8_t                  umr_fence;
     uint32_t                 smkey_index;
     struct {
         /* Max dp ordering level per transport in DevX,
