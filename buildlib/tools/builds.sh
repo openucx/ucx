@@ -173,11 +173,21 @@ build_release_pkg() {
 #
 build_distcheck() {
 	local dist_config_args=(--enable-gtest --enable-examples --enable-test-apps)
+	local mpi_home
 
 	if az_module_load $CUDA_MODULE
 	then
 		dist_config_args+=(--with-cuda)
 	fi
+
+	for mpi_home in /usr/mpi/gcc/openmpi-*
+	do
+		if [ -x "${mpi_home}/bin/mpicc" ]
+		then
+			dist_config_args+=(--with-mpi=${mpi_home})
+			break
+		fi
+	done
 
 	echo "==== Build tests and examples from the release tarball ===="
 	${WORKSPACE}/contrib/configure-release
