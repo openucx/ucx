@@ -447,6 +447,37 @@ UCS_TEST_P(test_ze_copy_md, host_import_disabled, "ZE_COPY_HOST_IMPORT=n") {
 
 
 /*
+ * DMABUF=n advertises no DMA-BUF memory types, and the query returns no fd
+ * for the types that are exported otherwise.
+ */
+UCS_TEST_P(test_ze_copy_md, dmabuf_disabled, "ZE_COPY_DMABUF=n") {
+    size_t tested = 0;
+
+    EXPECT_EQ(0ul, md_attr().dmabuf_mem_types);
+
+    for (auto mem_type : {UCS_MEMORY_TYPE_ZE_HOST, UCS_MEMORY_TYPE_ZE_DEVICE}) {
+        if (!mem_buffer::is_mem_type_supported(mem_type)) {
+            continue;
+        }
+
+        mem_buffer buffer(CHUNK, mem_type);
+        uct_md_mem_attr_t mem_attr = {};
+
+        mem_attr.field_mask = UCT_MD_MEM_ATTR_FIELD_MEM_TYPE |
+                              UCT_MD_MEM_ATTR_FIELD_DMABUF_FD;
+        ASSERT_UCS_OK(uct_md_mem_query(md(), buffer.ptr(), CHUNK, &mem_attr));
+        EXPECT_EQ(mem_type, mem_attr.mem_type);
+        EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
+        ++tested;
+    }
+
+    if (tested == 0) {
+        UCS_TEST_SKIP_R("ZE host and device memory are not available");
+    }
+}
+
+
+/*
  * HOST_IMPORT=y opens the MD only when the driver can import host memory.
  */
 UCS_TEST_P(test_ze_copy_md, host_import_required, "ZE_COPY_HOST_IMPORT=try") {
