@@ -423,14 +423,14 @@ protected:
         return UCS_MEMORY_TYPE_HOST;
     }
 
-    virtual bool tx_memtype_async() const
+    virtual mem_buffer::alloc_mode tx_alloc_mode() const
     {
-        return false;
+        return mem_buffer::alloc_mode::DEFAULT;
     }
 
-    virtual bool rx_memtype_async() const
+    virtual mem_buffer::alloc_mode rx_alloc_mode() const
     {
-        return false;
+        return mem_buffer::alloc_mode::DEFAULT;
     }
 
     void reset_counters()
@@ -562,10 +562,7 @@ protected:
                            unsigned flags = 0, unsigned data_cb_flags = 0,
                            uint32_t op_attr_mask = 0)
     {
-        auto sbuf = mem_buffer::allocate(size, tx_memtype(),
-                                         tx_memtype_async() ?
-                                                 mem_buffer::alloc_mode::ASYNC :
-                                                 mem_buffer::alloc_mode::DEFAULT);
+        auto sbuf = mem_buffer::allocate(size, tx_memtype(), tx_alloc_mode());
         mem_buffer::pattern_fill(sbuf, size, SEED, tx_memtype());
         m_hdr.resize(header_size);
         ucs::fill_random(m_hdr);
@@ -592,7 +589,7 @@ protected:
             sender().mem_unmap(memh);
         }
 
-        mem_buffer::release(sbuf, tx_memtype(), tx_memtype_async());
+        mem_buffer::release(sbuf, tx_memtype(), tx_alloc_mode());
         EXPECT_EQ(m_recv_counter, m_send_counter);
     }
 
@@ -633,10 +630,7 @@ protected:
     {
         ucs_status_t status;
 
-        m_rx_buf = mem_buffer::allocate(length, rx_memtype(),
-                                        rx_memtype_async() ?
-                                                mem_buffer::alloc_mode::ASYNC :
-                                                mem_buffer::alloc_mode::DEFAULT);
+        m_rx_buf = mem_buffer::allocate(length, rx_memtype(), rx_alloc_mode());
         mem_buffer::pattern_fill(m_rx_buf, length, 0ul, rx_memtype());
 
         m_rx_dt_desc.make(m_rx_dt, m_rx_buf, length);
@@ -712,7 +706,7 @@ protected:
         if (m_rx_memh != NULL) {
             receiver().mem_unmap(m_rx_memh);
         }
-        mem_buffer::release(m_rx_buf, rx_memtype(), rx_memtype_async());
+        mem_buffer::release(m_rx_buf, rx_memtype(), rx_alloc_mode());
     }
 
     static ucs_status_t am_data_cb(void *arg, const void *header,
@@ -2124,10 +2118,31 @@ public:
 
     void init() override
     {
+        /* Skip ROCm VMM tests over IB. */
+        if (uses_rocm_vmm() && has_ib_transport()) {
+            UCS_TEST_SKIP_R("IB does not support ROCm VMM memory registration");
+        }
         test_ucp_am_nbx::init();
     }
 
 private:
+    bool uses_rocm_vmm() const
+    {
+        return ((tx_alloc_mode() == mem_buffer::alloc_mode::VMM) &&
+                (tx_memtype() == UCS_MEMORY_TYPE_ROCM)) ||
+               ((rx_alloc_mode() == mem_buffer::alloc_mode::VMM) &&
+                (rx_memtype() == UCS_MEMORY_TYPE_ROCM));
+    }
+
+    bool has_ib_transport() const
+    {
+        return has_transport("ib")      || has_transport("rc_v")  ||
+               has_transport("rc_x")    || has_transport("rc_mlx5") ||
+               has_transport("ud_v")    || has_transport("ud_x")  ||
+               has_transport("ud_mlx5") || has_transport("dc_x")  ||
+               has_transport("dc_mlx5");
+    }
+
     static void base_test_generator(variant_vec_t &variants)
     {
         // Do not instantiate test case if no GPU memtypes supported.
@@ -2148,6 +2163,11 @@ private:
             add_variant_values(variants, generator, MEMORY_TYPE_CUDA_ASYNC,
                                "cuda-async");
         }
+
+        if (mem_buffer::is_vmm_supported(UCS_MEMORY_TYPE_ROCM)) {
+            add_variant_values(variants, generator, MEMORY_TYPE_ROCM_VMM,
+                               "rocm-vmm");
+        }
     }
 
     unsigned get_send_flag() const override
@@ -2165,14 +2185,14 @@ private:
         return variant_index_to_mem_type(3);
     }
 
-    bool tx_memtype_async() const override
+    mem_buffer::alloc_mode tx_alloc_mode() const override
     {
-        return get_variant_value(2) == MEMORY_TYPE_CUDA_ASYNC;
+        return variant_value_to_alloc_mode(get_variant_value(2));
     }
 
-    bool rx_memtype_async() const override
+    mem_buffer::alloc_mode rx_alloc_mode() const override
     {
-        return get_variant_value(3) == MEMORY_TYPE_CUDA_ASYNC;
+        return variant_value_to_alloc_mode(get_variant_value(3));
     }
 
     ucs_memory_type_t variant_index_to_mem_type(unsigned index) const
@@ -2187,13 +2207,28 @@ private:
             return static_cast<ucs_memory_type_t>(variant_value);
         case MEMORY_TYPE_CUDA_ASYNC:
             return UCS_MEMORY_TYPE_CUDA;
+        case MEMORY_TYPE_ROCM_VMM:
+            return UCS_MEMORY_TYPE_ROCM;
         default:
             UCS_TEST_ABORT("invalid memory type: " << variant_value);
             return UCS_MEMORY_TYPE_HOST;
         }
     }
 
+    mem_buffer::alloc_mode variant_value_to_alloc_mode(int variant_value) const
+    {
+        switch (variant_value) {
+        case MEMORY_TYPE_CUDA_ASYNC:
+            return mem_buffer::alloc_mode::ASYNC;
+        case MEMORY_TYPE_ROCM_VMM:
+            return mem_buffer::alloc_mode::VMM;
+        default:
+            return mem_buffer::alloc_mode::DEFAULT;
+        }
+    }
+
     static const int MEMORY_TYPE_CUDA_ASYNC = UCS_MEMORY_TYPE_LAST + 1;
+    static const int MEMORY_TYPE_ROCM_VMM   = UCS_MEMORY_TYPE_LAST + 2;
 };
 
 UCS_TEST_P(test_ucp_am_nbx_rndv_memtype, rndv)

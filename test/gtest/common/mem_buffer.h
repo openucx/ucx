@@ -42,7 +42,8 @@ public:
              alloc_mode mode = alloc_mode::DEFAULT);
     /* release buffer of a given memory type */
     static void
-    release(void *ptr, ucs_memory_type_t mem_type, bool async = false);
+    release(void *ptr, ucs_memory_type_t mem_type,
+            alloc_mode mode = alloc_mode::DEFAULT);
 
     /* fill pattern in a host-accessible buffer */
     static void pattern_fill(void *buffer, size_t length, uint64_t seed);
@@ -221,7 +222,8 @@ public:
 
     ~scoped_async_cuda_buffer()
     {
-        mem_buffer::release(m_ptr, UCS_MEMORY_TYPE_CUDA, true);
+        mem_buffer::release(m_ptr, UCS_MEMORY_TYPE_CUDA,
+                            mem_buffer::alloc_mode::ASYNC);
     }
 
     void *ptr() const
