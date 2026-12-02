@@ -163,7 +163,6 @@ hsa_status_t uct_rocm_base_init(void)
         goto end;
     }
 
-    /* Best-effort: a failure leaves VMM IPC to the align-down fallback. */
     uct_rocm_base_vmm_registry_init();
 
     rocm_ucx_initialized = 1;
