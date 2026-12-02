@@ -997,13 +997,13 @@ ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p)
 
     pidfd = syscall(SYS_pidfd_open, pid, 0);
     if (pidfd < 0) {
-        ucs_log(err_level, "pidfd_open(pid=%d) failed: %m", pid);
+        ucs_log(err_level, "pidfd_open(pid %d) failed: %m", pid);
         return UCS_ERR_IO_ERROR;
     }
 
     local_fd = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
     if (local_fd < 0) {
-        ucs_log(err_level, "pidfd_getfd(pid=%d, fd=%d) failed: %m", pid, fd);
+        ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) failed: %m", pid, fd);
         status = UCS_ERR_IO_ERROR;
         goto out_close_pidfd;
     }
@@ -1016,7 +1016,7 @@ out_close_pidfd:
     close(pidfd);
     return status;
 #else
-    ucs_log(err_level, "pidfd_getfd(pid=%d, fd=%d) is not supported", pid, fd);
+    ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) is not supported", pid, fd);
     return UCS_ERR_UNSUPPORTED;
 #endif
 }
