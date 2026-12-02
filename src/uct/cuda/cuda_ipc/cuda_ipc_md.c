@@ -242,6 +242,13 @@ uct_cuda_ipc_get_dev_cache(uct_cuda_ipc_component_t *component,
     }
 }
 
+static size_t uct_cuda_ipc_rkey_packed_size(void)
+{
+    return ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID) ?
+                   sizeof(uct_cuda_ipc_rkey_t) :
+                   sizeof(uct_cuda_ipc_extended_rkey_t);
+}
+
 static ucs_status_t
 uct_cuda_ipc_md_query(uct_md_h md, uct_md_attr_v2_t *md_attr)
 {
@@ -256,9 +263,7 @@ uct_cuda_ipc_md_query(uct_md_h md, uct_md_attr_v2_t *md_attr)
     md_attr->reg_mem_types    = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
     md_attr->cache_mem_types  = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
     md_attr->access_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
-    md_attr->rkey_packed_size = ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID) ?
-                                        sizeof(uct_cuda_ipc_rkey_t) :
-                                        sizeof(uct_cuda_ipc_extended_rkey_t);
+    md_attr->rkey_packed_size = uct_cuda_ipc_rkey_packed_size();
     return UCS_OK;
 }
 
@@ -498,6 +503,9 @@ uct_cuda_ipc_mkey_pack(uct_md_h md, uct_mem_h tl_memh, void *address,
     }
 
 found:
+    /* The packed key is sent as is, so its padding must be defined as well */
+    memset(packed, 0, uct_cuda_ipc_rkey_packed_size());
+
     packed->pid    = memh->pid;
     packed->ph     = key->ph;
     packed->d_bptr = key->d_bptr;

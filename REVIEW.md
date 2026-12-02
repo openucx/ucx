@@ -89,6 +89,62 @@ cover incidental implementation details without a plausible regression risk.
 
 ---
 
+## Copyright Headers
+
+UCX CI does not check copyright headers, so check them in each review. Check
+source, test, script, binding, and build files. Check documentation,
+configuration, and license and notice files only if they already have a
+copyright header. A copyright line can use `(c)` or `(C)`. A copyright issue
+in a changed file is an issue of the PR, also when the diff does not show the
+copyright line.
+
+A file can have copyright lines of more than one organization. Find the
+contributor's organization in this order:
+
+1. The organization of the copyright lines that the PR adds, or whose end
+   year the PR extends
+2. Otherwise, the organization with a copyright line in the majority of the
+   changed files with copyright lines, if possible to determine with high
+   certainty
+3. Otherwise, the organization is unknown. Do not run the other copyright
+   checks. If a changed file has copyright lines but none with the current
+   year, report one PR-level finding. State that the organization could not
+   be inferred, and that the copyright years must follow the copyright
+   guidelines
+
+- **Current year** — 2026. Do not report a later year
+- **Changed files** — if the file has a copyright line of the contributor's
+  organization, that line must include the current year. Extend the end year,
+  for example `YYYY` or `YYYY-<old>` becomes `YYYY-<current>`
+- **New files** — must start with a header in the format of the sibling
+  files. It has a copyright line of the contributor's organization with only
+  the current year, and the license line
+- **Added lines** — a line that the PR adds to a file with copyright lines
+  must be below them and end with the current year. Do not check its first
+  year, because an earlier change can set it
+- **No contributor line** — the file has copyright lines, but none of the
+  contributor's organization. If the change adds or rewrites logic, ask with
+  `minor:` whether to add a line for "your organization" below them. A typo
+  fix, a rename, or a one-line fix does not need one
+- **No copyright line** — if an existing file has none, ask with `minor:`
+  whether to add a header from its creation year to the current year
+- **Lines of other organizations** — do not ask to change them. Report a PR
+  that removes one, or that changes any part of it other than the end year
+- **Copyright-only changes** — ask to revert a file whose only change extends
+  the end year of a copyright line
+
+Report each finding as one comment:
+
+- **Line** — the copyright line, also when the diff does not show it. Use
+  line 1 if the file has no copyright line, or if the finding is about a
+  removed line. For "No contributor line", use the last copyright line. Never
+  use another changed line, because a suggestion replaces that line
+- **Suggestion** — only for a fix to an existing copyright line, or for the
+  header of a new file. Give the complete fixed lines with the comment
+  prefix, such as ` * ` or `# `. In a suggestion on line 1, keep that line
+
+---
+
 ## Review Checklist
 
 Apply the `AGENTS.md` discovery rule from the root guide for changed paths, and
@@ -101,7 +157,7 @@ Review by risk, in order:
 1. API/ABI and wire compatibility.
 2. Correctness, error handling, cleanup, and resource lifetime.
 3. Concurrency and hot-path performance.
-4. Test expectations and build metadata for changed files.
+4. Test expectations, build metadata, and copyright headers for changed files.
 5. Documentation and style.
 
 Focused checks:
@@ -169,6 +225,9 @@ Do not use abbreviations such as "pls", "lgtm", "imo", "idk", etc.
 
 **Actionability:** Omit observations that identify neither a concrete impact
 nor a specific question or requested action.
+
+**Review guide:** do not name `REVIEW.md`, the review skill, or the review
+instructions in a comment. State only the requirement itself.
 
 **Comment order:** For change requests, start with the requested action, then
 briefly explain why it is needed when the reason is not obvious. For uncertainty
