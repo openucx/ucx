@@ -163,16 +163,17 @@ static void uct_rocm_base_vmm_event_cb(ucm_event_type_t event_type,
             return;
         }
 
-        ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
-        uct_rocm_base_vmm_registry_insert(address, size);
-        ucs_spin_unlock(&uct_rocm_base_vmm_registry.lock);
-
-        /* Grant GPU access once at map time to avoid disrupting in-flight copies. */
+        /* Grant access before inserting. */
         status = uct_rocm_base_vmm_set_gpu_access(address, size);
         if (status != HSA_STATUS_SUCCESS) {
             ucs_debug("failed to grant GPU access to vmm mapping %p size 0x%zx: "
                       "%d", address, size, status);
+            return;
         }
+
+        ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
+        uct_rocm_base_vmm_registry_insert(address, size);
+        ucs_spin_unlock(&uct_rocm_base_vmm_registry.lock);
     } else if (event_type & UCM_EVENT_MEM_TYPE_FREE) {
         /* Remove by range; harmless if the range was never a VMM mapping. */
         ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
