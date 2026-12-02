@@ -29,6 +29,7 @@ if !DOCS_ONLY
 perftest_dir = $(pkgdatadir)/perftest
 dist_perftest__DATA = \
 	contrib/ucx_perftest_config/msg_pow2 \
+	contrib/ucx_perftest_config/msg_pow2_iov \
 	contrib/ucx_perftest_config/msg_pow2_large \
 	contrib/ucx_perftest_config/README \
 	contrib/ucx_perftest_config/test_types_uct \
