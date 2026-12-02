@@ -25,8 +25,13 @@ extern "C" {
 #if HAVE_IB
 #include <uct/ib/base/ib_md.h>
 #endif
+#if HAVE_CUDA && HAVE_GDR_COPY
+#include <uct/cuda/gdr_copy/gdr_copy_md.h>
+#include <cuda.h>
+#endif
 }
 #include <sys/resource.h>
+#include <dlfcn.h>
 #include <net/if_arp.h>
 #include <ifaddrs.h>
 #include <netdb.h>
@@ -70,15 +75,17 @@ void* test_md::alloc_thread(void *arg)
 }
 
 ucs_status_t test_md::reg_mem(unsigned flags, void *address, size_t length,
-                              uct_mem_h *memh_p)
+                              uct_mem_h *memh_p, ucs_memory_type_t mem_type)
 {
     /* Register memory respecting MD reg_alignment */
     ucs_align_ptr_range(&address, &length, md_attr().reg_alignment);
 
     uct_md_mem_reg_params_t reg_params;
 
-    reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS;
+    reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS |
+                            UCT_MD_MEM_REG_FIELD_MEM_TYPE;
     reg_params.flags      = flags;
+    reg_params.mem_type   = mem_type;
 
     return uct_md_mem_reg_v2(md(), address, length, &reg_params, memh_p);
 }
@@ -206,12 +213,17 @@ bool test_md::is_bf_arm() const
     return false;
 }
 
+void test_md::open_md(ucs::handle<uct_md_h> &md) const
+{
+    UCS_TEST_CREATE_HANDLE(uct_md_h, md, uct_md_close, uct_md_open,
+                           GetParam().component, GetParam().md_name.c_str(),
+                           m_md_config);
+}
+
 void test_md::init()
 {
     ucs::test_base::init();
-    UCS_TEST_CREATE_HANDLE(uct_md_h, m_md, uct_md_close, uct_md_open,
-                           GetParam().component, GetParam().md_name.c_str(),
-                           m_md_config);
+    ASSERT_NO_FATAL_FAILURE(open_md(m_md));
 
     m_md_attr.field_mask = UINT64_MAX;
     ucs_status_t status  = uct_md_query_v2(m_md, &m_md_attr);
@@ -254,6 +266,43 @@ bool test_md::check_alloc_mem_type(ucs_memory_type_t mem_type)
                 (m_md_attr.alloc_mem_types & UCS_BIT(mem_type))));
 }
 
+/* The MD advertises dmabuf export per memory type, but the device can still
+ * refuse it, as it does under an MPS MLOPart device */
+bool test_md::check_dmabuf_export(ucs_memory_type_t mem_type)
+{
+    bool exported;
+
+    if (!(m_md_attr.dmabuf_mem_types & UCS_BIT(mem_type)) ||
+        !mem_buffer::is_mem_type_supported(mem_type)) {
+        return false;
+    }
+
+    return (mem_buffer::query_dmabuf_export(md(), mem_type, &exported) ==
+            UCS_OK) && exported;
+}
+
+/* Under an MPS MLOPart device the driver allocates no GDR capable memory and
+ * refuses to export it as a dmabuf, which is what leaves it unregistrable.
+ * Gate on that driver property rather than on the flag the guarded tests
+ * assert, so a regression in the registrability detection fails them instead
+ * of skipping them. */
+bool test_md::check_registrable(ucs_memory_type_t mem_type)
+{
+    /* Skip conditions are evaluated before the memory domain is opened, and
+     * again from init() once it is */
+    if (md() == nullptr) {
+        return true;
+    }
+
+    if (!(m_md_attr.access_mem_types & UCS_BIT(mem_type)) ||
+        !mem_buffer::is_mem_type_supported(mem_type)) {
+        return false;
+    }
+
+    return (mem_type != UCS_MEMORY_TYPE_CUDA) ||
+           mem_buffer::cuda_mem_is_gdr_capable();
+}
+
 void test_md::alloc_memory(void **address, size_t size, char *fill_buffer,
                            ucs_memory_type_t mem_type)
 {
@@ -267,6 +316,18 @@ void test_md::check_memory(void *address, void *expect, size_t size,
                            ucs_memory_type_t mem_type)
 {
     EXPECT_TRUE(mem_buffer::compare(expect, address, size, mem_type));
+}
+
+void test_md::check_mem_query_exact_range(void *address, size_t length)
+{
+    uct_md_mem_attr_t mem_attr;
+
+    mem_attr.field_mask = UCT_MD_MEM_ATTR_FIELD_BASE_ADDRESS |
+                          UCT_MD_MEM_ATTR_FIELD_ALLOC_LENGTH;
+    ASSERT_UCS_OK(uct_md_mem_query(md(), address, length, &mem_attr));
+
+    EXPECT_EQ(address, mem_attr.base_address);
+    EXPECT_EQ(length, mem_attr.alloc_length);
 }
 
 void test_md::free_memory(void *address, ucs_memory_type_t mem_type)
@@ -344,7 +405,8 @@ UCS_TEST_SKIP_COND_P(test_md, rkey_ptr, !check_caps(UCT_MD_FLAG_RKEY_PTR)) {
             // allocate memory using system allocator and register it
             alloc_memory(&ptr, size, nullptr, mem_type);
             rva = static_cast<unsigned *>(ptr);
-            ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh));
+            ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh,
+                                  mem_type));
         }
 
         // pack
@@ -425,6 +487,8 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     ucs_status_t status;
     void *address;
     unsigned mem_type;
+    double timeout;
+    ucs_time_t deadline;
     uct_allocated_memory_t mem;
     uct_mem_alloc_params_t alloc_params;
     uct_md_mkey_pack_params_t pack_params;
@@ -448,6 +512,9 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     max_size               = ucs_align_down_pow2(max_size, sizeof(size_t));
 
     ucs_for_each_bit(mem_type, md_attr().alloc_mem_types) {
+        /* Other processes on the host may hold all device memory for a while */
+        timeout  = (mem_type == UCS_MEMORY_TYPE_RDMA) ? 30.0 : 0.0;
+        deadline = ucs_get_time() + ucs_time_from_sec(timeout);
         for (unsigned i = 0; i < iterations; ++i) {
             size = orig_size = ucs::rand() % max_size;
             if (size == 0) {
@@ -459,11 +526,18 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
             alloc_params.mem_type = (ucs_memory_type_t)mem_type;
 
             ucs_log_push_handler(ignore_alloc_failure_log_handler);
-            status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+            for (;;) {
+                status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+                if ((status != UCS_ERR_NO_MEMORY) ||
+                    (ucs_get_time() >= deadline)) {
+                    break;
+                }
+
+                usleep(ucs::rand_range(10000));
+            }
             ucs_log_pop_handler();
 
             if (status == UCS_ERR_NO_MEMORY) {
-                usleep(ucs::rand_range(10000));
                 num_alloc_failures++;
                 continue;
             }
@@ -657,7 +731,8 @@ UCS_TEST_SKIP_COND_P(test_md, reg,
 
             alloc_memory(&address, size, &fill_buffer[0], mem_type);
 
-            status = reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh);
+            status = reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh,
+                             mem_type);
 
             ASSERT_UCS_OK(status);
             ASSERT_TRUE(memh != UCT_MEM_HANDLE_NULL);
@@ -695,7 +770,8 @@ UCS_TEST_SKIP_COND_P(test_md, reg_perf,
             unsigned n = 0;
             while (n < count) {
                 uct_mem_h memh;
-                status = reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh);
+                status = reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh,
+                                 mem_type);
                 ASSERT_UCS_OK(status);
                 ASSERT_TRUE(memh != UCT_MEM_HANDLE_NULL);
 
@@ -1087,6 +1163,47 @@ UCS_TEST_SKIP_COND_P(test_md, rkey_compare,
     EXPECT_UCS_OK(ucs_mmap_free(address, size));
 }
 
+UCS_TEST_SKIP_COND_P(test_md, mkey_pack_all_bytes,
+                     !check_caps(UCT_MD_FLAG_REG | UCT_MD_FLAG_NEED_RKEY))
+{
+    const size_t size                     = 4096;
+    const size_t rkey_size                = md_attr().rkey_packed_size;
+    uct_md_mkey_pack_params_t pack_params = {};
+    uct_mem_h memh;
+    void *address;
+
+    for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (!(md_attr().reg_mem_types & UCS_BIT(mem_type))) {
+            continue;
+        }
+
+        /* The buffers differ in every byte, to detect a byte which packing
+         * does not write, and have one more byte to detect a write past the
+         * packed key */
+        std::vector<uint8_t> rkey_buffer1(rkey_size + 1, 0x00);
+        std::vector<uint8_t> rkey_buffer2(rkey_size + 1, 0xff);
+
+        alloc_memory(&address, size, NULL, mem_type);
+        ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh,
+                              mem_type));
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, address, size,
+                                          &pack_params, &rkey_buffer1[0]));
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, address, size,
+                                          &pack_params, &rkey_buffer2[0]));
+
+        EXPECT_EQ(0, memcmp(&rkey_buffer1[0], &rkey_buffer2[0], rkey_size))
+                << mem_buffer::mem_type_name(mem_type);
+        EXPECT_EQ(0x00, rkey_buffer1[rkey_size]);
+        EXPECT_EQ(0xff, rkey_buffer2[rkey_size]);
+        /* A byte copied from uninitialized memory is equal in both buffers */
+        EXPECT_FALSE(VALGRIND_CHECK_MEM_IS_DEFINED(&rkey_buffer1[0],
+                                                   rkey_size));
+
+        EXPECT_UCS_OK(uct_md_mem_dereg(md(), memh));
+        free_memory(address, mem_type);
+    }
+}
+
 UCT_MD_INSTANTIATE_TEST_CASE(test_md)
 
 class test_md_fork : private ucs::clear_dontcopy_regions, public test_md {
@@ -1118,9 +1235,9 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     if (pid == 0) {
         char buf[REG_SIZE];
         memset(buf, 42, REG_SIZE);
-        /* child touch the page */
-        EXPECT_EQ(0, memcmp(page, buf, REG_SIZE));
-        exit(0);
+       /* Touch the page in the child and exit without running leak checks,
+        * which report false leaks for parent threads missing in the child */
+        _exit((memcmp(page, buf, REG_SIZE) == 0) ? 0 : 1);
     }
 
     EXPECT_NE(-1, pid);
@@ -1138,15 +1255,13 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     ASSERT_EQ(pid, waitpid(pid, &child_status, 0));
     EXPECT_TRUE(WIFEXITED(child_status)) << ucs::exit_status_info(child_status);
 
-#ifndef __SANITIZE_ADDRESS__
     if (!RUNNING_ON_VALGRIND) {
-        /* Under valgrind or ASAN, leaks are possible due to early exit,
+        /* Under valgrind, leaks are possible due to early exit,
          * so don't expect an exit status of 0
          */
         EXPECT_EQ(0, WEXITSTATUS(child_status)) <<
                 ucs::exit_status_info(child_status);
     }
-#endif
 
     free(page);
 }
@@ -1183,9 +1298,7 @@ protected:
 
 UCS_TEST_P(test_md_memlock_limit, md_open)
 {
-    UCS_TEST_CREATE_HANDLE(uct_md_h, m_md, uct_md_close, uct_md_open,
-                           GetParam().component, GetParam().md_name.c_str(),
-                           m_md_config);
+    open_md(m_md);
 }
 
 UCT_MD_INSTANTIATE_TEST_CASE(test_md_memlock_limit)
@@ -1225,6 +1338,16 @@ UCS_TEST_P(test_md_dmabuf, mem_query_dmabuf)
             !(md_attr().access_mem_types & UCS_BIT(mem_type))) {
             UCS_TEST_MESSAGE << "skipping " << ucs_memory_type_names[mem_type]
                              << " (unsupported on system or MD)";
+            continue;
+        }
+
+        /* Only an MPS MLOPart device may refuse an export the MD advertises;
+         * anywhere else a refusal is a genuine failure of the dmabuf path */
+        if (dmabuf_expected && (mem_type == UCS_MEMORY_TYPE_CUDA) &&
+            !mem_buffer::cuda_mem_is_gdr_capable() &&
+            !check_dmabuf_export(mem_type)) {
+            UCS_TEST_MESSAGE << "skipping " << ucs_memory_type_names[mem_type]
+                             << " (device refuses dmabuf export)";
             continue;
         }
 
@@ -1372,7 +1495,7 @@ UCS_TEST_P(test_cuda, sparse_regions)
 
 UCT_MD_INSTANTIATE_TEST_CASE(test_cuda)
 
-#if HAVE_DECL_GDR_PIN_BUFFER_V2
+#if HAVE_CUDA && HAVE_GDR_COPY
 
 class test_gdr_copy : public test_md {
 protected:
@@ -1410,15 +1533,23 @@ protected:
     }
 };
 
+#if HAVE_DECL_GDR_PIN_BUFFER_V2
+
+/* The driver refuses to pin memory it did not allocate as GPUDirect RDMA
+ * capable, which is the case for every allocation under an MPS MLOPart
+ * device */
 UCS_TEST_SKIP_COND_P(test_gdr_copy, gdr_copy_reg_cuda_default_pin,
-                     !check_caps(UCT_MD_FLAG_REG), "GDR_COPY_USE_PCIE?=auto")
+                     !check_caps(UCT_MD_FLAG_REG) ||
+                             !mem_buffer::cuda_mem_is_gdr_capable(),
+                     "GDR_COPY_USE_PCIE?=auto")
 {
     ASSERT_UCS_OK(register_mem());
 }
 
 UCS_TEST_SKIP_COND_P(test_gdr_copy, gdr_copy_reg_cuda_pcie_pin,
                      !mem_buffer::cuda_gpu_has_c2c() ||
-                             !check_caps(UCT_MD_FLAG_REG),
+                             !check_caps(UCT_MD_FLAG_REG) ||
+                             !mem_buffer::cuda_mem_is_gdr_capable(),
                      "GDR_COPY_USE_PCIE?=yes")
 {
     ASSERT_UCS_OK(register_mem());
@@ -1434,10 +1565,93 @@ UCS_TEST_SKIP_COND_P(test_gdr_copy, gdr_copy_reg_cuda_pcie_pin_fail,
 }
 
 UCS_TEST_SKIP_COND_P(test_gdr_copy, gdr_copy_reg_cuda_try_pcie_pin,
-                     !check_caps(UCT_MD_FLAG_REG), "GDR_COPY_USE_PCIE=try")
+                     !check_caps(UCT_MD_FLAG_REG) ||
+                             !mem_buffer::cuda_mem_is_gdr_capable(),
+                     "GDR_COPY_USE_PCIE=try")
 {
     ASSERT_UCS_OK(register_mem());
 }
+
+#endif /* HAVE_DECL_GDR_PIN_BUFFER_V2 */
+
+UCS_TEST_SKIP_COND_P(test_gdr_copy, hide_registration_error,
+                     !check_caps(UCT_MD_FLAG_REG), "GDR_COPY_RCACHE?=no") {
+    void *address;
+    ucs::handle<void*> buffer;
+
+    const int ret = posix_memalign(&address, REG_SIZE, REG_SIZE);
+    if (ret == 0) {
+        buffer.reset(address, free);
+    }
+
+    ASSERT_EQ(0, ret);
+
+    for (unsigned flags : {0u, unsigned(UCT_MD_MEM_FLAG_HIDE_ERRORS)}) {
+        ucs_status_t status;
+
+        m_errors.clear();
+        {
+            scoped_log_handler slh(hide_errors_logger);
+            uct_mem_h memh;
+
+            status = reg_mem(UCT_MD_MEM_ACCESS_ALL | flags, address, REG_SIZE,
+                             &memh);
+        }
+        ASSERT_UCS_STATUS_EQ(UCS_ERR_IO_ERROR, status);
+        if (flags == 0) {
+            EXPECT_GT(m_errors.size(), 0u);
+        } else {
+            EXPECT_EQ(0u, m_errors.size());
+        }
+    }
+}
+
+UCS_TEST_SKIP_COND_P(test_gdr_copy, cuda_async_qualification,
+                     !check_caps(UCT_MD_FLAG_REG)) {
+    using detect_func_t = int (*)(gdr_t);
+    Dl_info plugin_info;
+    int expected = 0;
+
+    ASSERT_NE(0, dladdr(reinterpret_cast<void*>(md()->ops->mem_reg),
+                        &plugin_info));
+    ucs::handle<void*> plugin(dlopen(plugin_info.dli_fname,
+                                     RTLD_LAZY | RTLD_NOLOAD),
+                              [](void *handle) {
+                                  if (handle != nullptr) {
+                                      dlclose(handle);
+                                  }
+                              });
+    ASSERT_NE(nullptr, plugin.get());
+    auto detect = reinterpret_cast<detect_func_t>(
+            dlsym(plugin.get(), "uct_gdr_copy_cuda_async_detect"));
+    ASSERT_NE(nullptr, detect);
+
+#if HAVE_DECL_GDR_GET_ATTRIBUTE && HAVE_DECL_GDR_ATTR_USING_DMA_BUF_MMAP
+    using version_func_t   = void (*)(int*, int*);
+    using attribute_func_t = int (*)(gdr_t, gdr_attr_t, int*);
+    auto version           = reinterpret_cast<version_func_t>(
+            dlsym(plugin.get(), "gdr_runtime_get_version"));
+    auto attribute         = reinterpret_cast<attribute_func_t>(
+            dlsym(plugin.get(), "gdr_get_attribute"));
+    int major, minor, backend, driver;
+
+    ASSERT_NE(nullptr, version);
+    version(&major, &minor);
+    if (((major > 2) || ((major == 2) && (minor >= 6))) &&
+        (attribute != nullptr) &&
+        (cuDriverGetVersion(&driver) == CUDA_SUCCESS) &&
+        (driver >= UCT_GDR_COPY_CUDA_ASYNC_MIN_DRIVER_VERSION) &&
+        (attribute(ucs_derived_of(md(), uct_gdr_copy_md_t)->gdrcpy_ctx,
+                   GDR_ATTR_USING_DMA_BUF_MMAP, &backend) == 0)) {
+        expected = !!backend;
+    }
+#endif
+
+    EXPECT_EQ(expected,
+              detect(ucs_derived_of(md(), uct_gdr_copy_md_t)->gdrcpy_ctx));
+}
+
+#if HAVE_DECL_GDR_PIN_BUFFER_V2
 
 /* Pinning goes through nvidia_p2p_get_pages, so memory which is not GPUDirect
  * RDMA capable must never be offered to this memory domain */
@@ -1457,6 +1671,8 @@ UCS_TEST_SKIP_COND_P(test_gdr_copy, gdr_copy_reg_async_cuda_fail,
     ASSERT_UCS_STATUS_EQ(UCS_ERR_IO_ERROR, register_async_mem());
 }
 
+#endif /* HAVE_DECL_GDR_PIN_BUFFER_V2 */
+
 _UCT_MD_INSTANTIATE_TEST_CASE(test_gdr_copy, gdr_copy)
 
-#endif /* HAVE_DECL_GDR_PIN_BUFFER_V2 */
+#endif /* HAVE_CUDA && HAVE_GDR_COPY */

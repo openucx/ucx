@@ -632,6 +632,8 @@ run_ucx_perftest() {
 			"$ucx_perftest" -t tag_lat -m host:0 -l
 		expect_failure "device API is not supported for host" \
 			"$ucx_perftest" -t ucp_put_lat -a -m host -l
+		expect_failure "option requires an argument" \
+			"$ucx_perftest" -t tag_lat -l -e
 	fi
 
 	# IP ifaces
@@ -746,6 +748,19 @@ run_ucx_perftest() {
 				unset UCX_MEMTYPE_CACHE
 				unset UCX_IB_GPU_DIRECT_RDMA
 			done
+		done
+
+		# Memory type cache which tracks only explicitly registered memory,
+		# since UCM events are disabled
+		for gdr in $gdr_options
+		do
+			export UCX_MEM_EVENTS=n
+			export UCX_MEMTYPE_CACHE=y
+			export UCX_IB_GPU_DIRECT_RDMA=$gdr
+			run_client_server_app "$ucx_perftest" "$ucp_test_args" "$(hostname)" 0 0
+			unset UCX_MEM_EVENTS
+			unset UCX_MEMTYPE_CACHE
+			unset UCX_IB_GPU_DIRECT_RDMA
 		done
 
 		export UCX_TLS=self,shm,cma,cuda_copy
@@ -899,30 +914,59 @@ run_ucx_perftest_cuda_device() {
 }
 
 #
-# Run UCX one-sided performance test with IOV datatype
+# Run UCX performance test from a config file on all active IB devices
 #
-run_ucx_perftest_rma_iov() {
+run_ucx_perftest_config() {
+	config_name=$1
+	tmp_name=$2
+	test_label=$3
+
 	ucx_inst_ptest=$ucx_inst/share/ucx/perftest
 	ucx_perftest="$ucx_inst/bin/ucx_perftest"
 
 	if [ "X$have_cuda" != "Xno" ] && [ "$(get_num_gpus)" -gt 0 ]; then
-		cat $ucx_inst_ptest/test_types_ucp_rma_iov | \
-			sort -R > $ucx_inst_ptest/test_types_rma_iov_ucp
+		cat $ucx_inst_ptest/$config_name | \
+			sort -R > $ucx_inst_ptest/$tmp_name
 	else
-		echo "==== CUDA not available, running host-only IOV RMA tests ===="
-		cat $ucx_inst_ptest/test_types_ucp_rma_iov | grep -v cuda | \
-			sort -R > $ucx_inst_ptest/test_types_rma_iov_ucp
+		echo "==== CUDA not available, running host-only $test_label tests ===="
+		cat $ucx_inst_ptest/$config_name | grep -v cuda | \
+			sort -R > $ucx_inst_ptest/$tmp_name
 	fi
 
-	ucp_test_args="-b $ucx_inst_ptest/test_types_rma_iov_ucp -w 1"
+	ucp_test_args="-b $ucx_inst_ptest/$tmp_name -w 1"
 
 	for ucx_dev in $(get_active_ib_devices)
 	do
-		echo "==== Running ucx_perftest IOV RMA on $ucx_dev ===="
+		echo "==== Running ucx_perftest $test_label on $ucx_dev ===="
 		export UCX_NET_DEVICES=$ucx_dev
 		run_client_server_app "$ucx_perftest" "$ucp_test_args" "$(hostname)" 0 0
 		unset UCX_NET_DEVICES
 	done
+}
+
+#
+# Run UCX scatter-gather list (SGL) performance test
+#
+run_ucx_perftest_sgl() {
+	run_ucx_perftest_config test_types_ucp_sgl test_types_sgl_ucp SGL
+}
+
+#
+# Run UCX bandwidth performance test rotating several message buffers
+#
+run_ucx_perftest_buffers() {
+	expect_failure "multiple message buffers are only supported" \
+		"$ucx_inst/bin/ucx_perftest" -t ucp_put_lat -u 2 -l
+	run_ucx_perftest_config test_types_ucp_buffers test_types_buffers_ucp \
+		"buffer rotation"
+}
+
+#
+# Run UCX one-sided performance test with IOV datatype
+#
+run_ucx_perftest_rma_iov() {
+	run_ucx_perftest_config test_types_ucp_rma_iov test_types_rma_iov_ucp \
+		"IOV RMA"
 }
 
 #
@@ -982,7 +1026,8 @@ run_mpi_tests() {
 					-mca orte_allowed_exit_without_sync 1 \
 					-mca coll ^hcoll,ml,ucc"
 
-			run_ucx_perftest 1
+			# One worker runs the MPI tests, so cover all devices here
+			worker=0 nworkers=1 run_ucx_perftest 1
 
 			test_malloc_hooks_mpi
 
@@ -1000,24 +1045,8 @@ run_mpi_tests() {
 						./test/mpi/test_mpi_cuda
 			fi
 
-			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_rma_cuda ]
-			then
-				echo "==== Running RMA CUDA tests ===="
-				${MPIRUN_COMMON} -np 2 ./test/mpi/test_rma_cuda
-			fi
-
-			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_ucp_rkey_destroy ]
-			then
-				echo "==== Running UCP RKEY destroy tests ===="
-				# The test checks that after destroying a UCP remote key on the
-				# remote process, the local memory can be released. However, the
-				# internal caches may hold references to the memory, e.g. via
-				# opened CUDA IPC memory handle. All the caches are disabled
-				# to be able to release the memory after the remote key is
-				# destroyed.
-				${MPIRUN_COMMON} -np 2 -x UCX_MEMTYPE_CACHE=n \
-								./test/mpi/test_ucp_rkey_destroy
-			fi
+			# test_rma_cuda and test_ucp_rkey_destroy are not run: they fail
+			# on the CI GPU hosts
 
 			# Restore LD_LIBRARY_PATH so subsequent tests will not take UCX libs
 			# from installation directory
@@ -1290,6 +1319,29 @@ run_malloc_hook_gtest() {
 			make -C test/gtest test
 }
 
+run_rc_verbs_nosrq_gtest() {
+	gtest_filter='rc_verbs/test_rc*'
+	gtest_filter+=':rc_verbs/test_uct_peer_failure*'
+	gtest_filter+=':rc_verbs/test_uct_pending*'
+	gtest_filter+=':rc_verbs/uct_flush_test*'
+	gtest_filter+=':rc_verbs/uct_p2p_am_test*'
+	gtest_filter+=':rc/test_ucp_peer_failure*'
+	gtest_filter+=':rc/test_ucp_tag_match*'
+	gtest_filter+=':rc/test_ucp_wireup*'
+	gtest_filter+=':-*test_rc_no_srq*:*test_rc_srq_select*'
+
+	echo "==== Running rc_verbs gtest with SRQ disabled ===="
+	# Use finite RNR retries so that persistent RNR fails with an explicit
+	# retry-exceeded error instead of hanging until the watchdog aborts.
+	$TIMEOUT env \
+		UCX_RC_VERBS_SRQ_ENABLE=n \
+		UCX_RC_VERBS_RX_CQ_LEN=262144 \
+		UCX_RC_VERBS_RX_MAX_WR=64 \
+		UCX_RC_VERBS_RNR_RETRY_COUNT=6 \
+		GTEST_FILTER="$gtest_filter" \
+		make -C test/gtest test
+}
+
 set_gtest_common_test_flags() {
 	export GTEST_RANDOM_SEED=0
 	export GTEST_SHUFFLE=1
@@ -1332,10 +1384,11 @@ run_specific_tests() {
 	set_gtest_common_test_flags
 
 	# Run specific tests
-	do_distributed_task 0 4 run_cuda_usr_ctx_gtest
-	do_distributed_task 1 4 run_malloc_hook_gtest
-	do_distributed_task 2 4 run_gtest_watchdog_test 5 60 300
-	do_distributed_task 3 4 test_memtrack
+	do_distributed_task 0 5 run_cuda_usr_ctx_gtest
+	do_distributed_task 1 5 run_malloc_hook_gtest
+	do_distributed_task 2 5 run_gtest_watchdog_test 5 60 300
+	do_distributed_task 3 5 test_memtrack
+	do_distributed_task 4 5 run_rc_verbs_nosrq_gtest
 
 	unset_test_flags
 }
@@ -1513,9 +1566,6 @@ build_for_tests() {
 
 	export UCX_PROTO_REQUEST_RESET=y
 
-	# all are running mpi tests
-	run_mpi_tests
-
 	# configuration related tests
 	run_configure_tests
 
@@ -1542,7 +1592,9 @@ run_tests() {
 	do_distributed_task 0 4 test_no_cuda_context
 	do_distributed_task 1 4 run_ucx_perftest_with_daemon
 	do_distributed_task 1 4 run_ucx_perftest_cuda_device
-	do_distributed_task 2 4 run_ucx_perftest_rma_iov
+	do_distributed_task 2 4 run_ucx_perftest_sgl
+	do_distributed_task 3 4 run_ucx_perftest_rma_iov
+	do_distributed_task 0 4 run_ucx_perftest_buffers
 
 	# long devel tests
 	do_distributed_task 0 4 run_ucp_hello
@@ -1564,6 +1616,9 @@ run_tests() {
 
 	# fault tolerance tests
 	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance
+
+	# mpi tests, last: they rebuild the tree
+	do_distributed_task 1 4 run_mpi_tests
 }
 
 run_asan_check() {

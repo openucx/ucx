@@ -10,6 +10,7 @@
 #include "cuda_ipc.inl"
 #include "cuda_ipc_cache.h"
 #include "cuda_ipc_md.h"
+#include "cuda_ipc_vmm_multi.h"
 
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
@@ -23,6 +24,8 @@
 #include <uct/cuda/base/cuda_util.h>
 #include <uct/api/device/uct_device_types.h>
 
+#include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <string.h>
 #include <sys/types.h>
@@ -36,17 +39,22 @@
 #define UCT_CUDA_IPC_IMEX_CHANNELS_PATH \
     "/dev/nvidia-caps-imex-channels"
 
+/* Multiplier used to derive an emulated host id from the configured host */
+#define UCT_CUDA_IPC_NVLINK_DOMAIN_HOST_MIX 0x9E3779B97F4A7C15ull
+
+/* IMEX channel reported when the NVLink domain is emulated without one */
+#define UCT_CUDA_IPC_NVLINK_DOMAIN_IMEX_CHANNEL 0
+
 typedef struct {
-    const void *mapped_addr;
-    CUdevice   cu_dev;
+    const void                  *mapped_addr;
+    CUdevice                    cu_dev;
+    uct_cuda_ipc_cache_region_t *cache_region;
+    int                         free_unused_mapping;
 } uct_cuda_ipc_rkey_handle_t;
 
 typedef struct {
-    pid_t        pid;
-    ucs_sys_ns_t pid_ns;
-    uintptr_t    d_bptr;
-    void         *mapped_addr;
-    CUdevice     cu_dev;
+    uct_cuda_ipc_mapping_t mapping;
+    CUdevice               cu_dev;
 } uct_cuda_ipc_mem_elem_release_handle_t;
 
 static ucs_config_field_t uct_cuda_ipc_md_config_table[] = {
@@ -56,6 +64,28 @@ static ucs_config_field_t uct_cuda_ipc_md_config_table[] = {
     {"ENABLE_MNNVL", "try",
      "Enable multi-node NVLINK capabilities.",
      ucs_offsetof(uct_cuda_ipc_md_config_t, enable_mnnvl), UCS_CONFIG_TYPE_TERNARY},
+
+    {"NVLINK_DOMAIN", "auto",
+     "NVLink domain used to check multi-node NVLINK reachability.\n"
+     " auto              - fabric cluster UUID and clique ID from NVML.\n"
+     " <domain>[:<host>] - emulate host <host> in NVLink domain <domain>:\n"
+     "                     enable multi-node NVLINK and fabric support even\n"
+     "                     without a GPU fabric or an IMEX channel (then\n"
+     "                     IMEX channel 0 is reported), and treat peers\n"
+     "                     configured with another <host> as different\n"
+     "                     hosts, also when they run on the same machine.\n"
+     "                     <host> defaults to <domain>.\n"
+     "                     Values are decimal, hex (0x...) or octal (0...),\n"
+     "                     and <host> must be smaller than ULONG_MAX.\n"
+     "                     Only reachability is emulated: memory handles\n"
+     "                     still use the real host, so an emulated remote\n"
+     "                     host on the same machine stays local for the\n"
+     "                     data path. Intended for testing the fallback to\n"
+     "                     other transports.\n"
+     "                     Ignored if ENABLE_MNNVL=n, which disables\n"
+     "                     multi-node NVLINK altogether.",
+     ucs_offsetof(uct_cuda_ipc_md_config_t, nvlink_domain),
+     UCS_CONFIG_TYPE_STRING},
 
     {"CACHE_MAX_REGIONS", "inf",
      "Maximum number of regions in each per-peer CUDA IPC remote handle cache.\n"
@@ -98,7 +128,7 @@ static uct_cuda_ipc_dev_cache_t *uct_cuda_ipc_create_dev_cache(int dev_num)
 
     cache->dev_num = dev_num;
     for (i = 0; i < num_devices; ++i) {
-        cache->accessible[i] = UCS_TRY;
+        cache->accessible[i] = UCT_CUDA_IPC_ACCESS_UNKNOWN;
     }
 
     return cache;
@@ -119,52 +149,65 @@ static int uct_cuda_ipc_device_supports_fabric(CUdevice cuda_device)
     return supported;
 }
 
+/* The GPU driver uses the lowest IMEX channel accessible by the process for all
+ * fabric handle operations, see
+ * https://docs.nvidia.com/multi-node-nvlink-systems/imex-guide/imexchannels.html */
 static ucs_status_t
-uct_cuda_ipc_md_check_imex_channel_cb(const struct dirent *entry, void *arg)
+uct_cuda_ipc_md_lowest_imex_channel_cb(const struct dirent *entry, void *arg)
 {
     static const char channel_prefix[] = "channel";
-    int *found                         = arg;
+    uint32_t *lowest_channel           = arg;
+    const char *channel_str;
+    unsigned long channel;
     char path[PATH_MAX];
+    char *end;
 
     if (strncmp(entry->d_name, channel_prefix,
                 sizeof(channel_prefix) - 1) != 0) {
         return UCS_OK;
     }
 
+    channel_str = entry->d_name + sizeof(channel_prefix) - 1;
+    channel     = strtoul(channel_str, &end, 10);
+    if ((*channel_str == '\0') || (*end != '\0') ||
+        (channel >= *lowest_channel)) {
+        return UCS_OK;
+    }
+
     ucs_snprintf_safe(path, sizeof(path), "%s/%s",
                       UCT_CUDA_IPC_IMEX_CHANNELS_PATH, entry->d_name);
     if (access(path, R_OK | W_OK) == 0) {
-        *found = 1;
+        *lowest_channel = channel;
     }
 
     return UCS_OK;
 }
 #endif
 
-static int uct_cuda_ipc_md_check_fabric_support(void)
+/* Returns the IMEX channel used for fabric handles, or
+ * UCT_CUDA_IPC_IMEX_CHANNEL_INVALID if CUDA fabric is not supported */
+static uint32_t uct_cuda_ipc_md_get_imex_channel(void)
 {
 #if HAVE_DECL_CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
-    int imex_channel_found = 0;
+    uint32_t imex_channel = UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
     ucs_status_t status;
     CUdevice cu_device;
 
     /* md_open can run without a current context, so query CUDA device 0. */
     status = UCT_CUDADRV_FUNC(cuDeviceGet(&cu_device, 0), UCS_LOG_LEVEL_DEBUG);
     if ((status != UCS_OK) || !uct_cuda_ipc_device_supports_fabric(cu_device)) {
-        return 0;
+        return UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
     }
 
     if (ucs_sys_readdir(UCT_CUDA_IPC_IMEX_CHANNELS_PATH,
-                        uct_cuda_ipc_md_check_imex_channel_cb,
-                        &imex_channel_found) != UCS_OK) {
-        return 0;
+                        uct_cuda_ipc_md_lowest_imex_channel_cb,
+                        &imex_channel) != UCS_OK) {
+        return UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
     }
 
-    ucs_debug("CUDA fabric IPC support on device %d is %s", cu_device,
-              imex_channel_found ? "enabled" : "disabled");
-    return imex_channel_found;
+    return imex_channel;
 #else
-    return 0;
+    return UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
 #endif
 }
 
@@ -199,6 +242,13 @@ uct_cuda_ipc_get_dev_cache(uct_cuda_ipc_component_t *component,
     }
 }
 
+static size_t uct_cuda_ipc_rkey_packed_size(void)
+{
+    return ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID) ?
+                   sizeof(uct_cuda_ipc_rkey_t) :
+                   sizeof(uct_cuda_ipc_extended_rkey_t);
+}
+
 static ucs_status_t
 uct_cuda_ipc_md_query(uct_md_h md, uct_md_attr_v2_t *md_attr)
 {
@@ -213,9 +263,7 @@ uct_cuda_ipc_md_query(uct_md_h md, uct_md_attr_v2_t *md_attr)
     md_attr->reg_mem_types    = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
     md_attr->cache_mem_types  = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
     md_attr->access_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
-    md_attr->rkey_packed_size = ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID) ?
-                                        sizeof(uct_cuda_ipc_rkey_t) :
-                                        sizeof(uct_cuda_ipc_extended_rkey_t);
+    md_attr->rkey_packed_size = uct_cuda_ipc_rkey_packed_size();
     return UCS_OK;
 }
 
@@ -259,9 +307,9 @@ uct_cuda_ipc_mem_export_fabric_mempool(const void *addr,
 {
     ucs_status_t status;
 
-    status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemPoolExportToShareableHandle(
+    status = UCT_CUDADRV_FUNC(cuMemPoolExportToShareableHandle(
             (void*)&key->ph.handle.fabric_handle, mempool,
-            CU_MEM_HANDLE_TYPE_FABRIC, 0));
+            CU_MEM_HANDLE_TYPE_FABRIC, 0), UCS_LOG_LEVEL_DIAG);
     if (status != UCS_OK) {
         ucs_debug("unable to export handle for mempool ptr: %p", addr);
         return UCS_ERR_UNSUPPORTED;
@@ -437,6 +485,10 @@ uct_cuda_ipc_mkey_pack(uct_md_h md, uct_mem_h tl_memh, void *address,
     uct_cuda_ipc_extended_rkey_t *ext_rkey;
     uct_cuda_ipc_lkey_t *key;
     ucs_status_t status;
+#if HAVE_CUDA_FABRIC
+    const uct_cuda_ipc_vmm_multi_meta_t *meta;
+    uct_cuda_ipc_vmm_multi_range_t range;
+#endif
 
     ucs_list_for_each(key, &memh->list, link) {
         if (((uintptr_t)address >= key->d_bptr) &&
@@ -451,15 +503,40 @@ uct_cuda_ipc_mkey_pack(uct_md_h md, uct_mem_h tl_memh, void *address,
     }
 
 found:
-    ucs_assertv(((uintptr_t)address + length) <= (key->d_bptr + key->b_len),
-                "buffer 0x%lx..0x%lx region 0x%llx..0x%llx", (uintptr_t)address,
-                (uintptr_t)address + length, key->d_bptr, key->d_bptr +
-                key->b_len);
+    /* The packed key is sent as is, so its padding must be defined as well */
+    memset(packed, 0, uct_cuda_ipc_rkey_packed_size());
 
     packed->pid    = memh->pid;
     packed->ph     = key->ph;
     packed->d_bptr = key->d_bptr;
     packed->b_len  = key->b_len;
+
+#if HAVE_CUDA_FABRIC
+    if ((key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM) &&
+        (((uintptr_t)address + length) > (key->d_bptr + key->b_len))) {
+        status = uct_cuda_ipc_mkey_pack_vmm_multi_chunk(memh, address, length,
+                                                        &meta, &range);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        packed->ph.handle_type          =
+                UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI;
+        packed->ph.handle.fabric_handle = meta->fabric_handle;
+        memset(&packed->ph.ptr, 0, sizeof(packed->ph.ptr));
+        packed->ph.vmm_multi            = range.info;
+        packed->ph.pool                 = NULL;
+        packed->ph.buffer_id            = meta->buffer_id;
+        packed->d_bptr                  = range.d_bptr;
+        packed->b_len                   = range.b_len;
+    }
+#endif
+
+    ucs_assertv(((uintptr_t)address + length) <=
+                        (packed->d_bptr + packed->b_len),
+                "buffer 0x%lx..0x%lx region 0x%llx..0x%llx", (uintptr_t)address,
+                (uintptr_t)address + length, packed->d_bptr,
+                packed->d_bptr + packed->b_len);
 
     if (!ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID)) {
         ext_rkey         = (uct_cuda_ipc_extended_rkey_t*)packed;
@@ -474,7 +551,8 @@ found:
                                                     memh->dev_num));
 }
 
-static uct_cuda_ipc_rkey_handle_t *uct_cuda_ipc_create_rkey_handle()
+static uct_cuda_ipc_rkey_handle_t *
+uct_cuda_ipc_create_rkey_handle(uint64_t flags)
 {
     uct_cuda_ipc_rkey_handle_t *rkey_handle;
 
@@ -484,9 +562,84 @@ static uct_cuda_ipc_rkey_handle_t *uct_cuda_ipc_create_rkey_handle()
         return NULL;
     }
 
-    rkey_handle->mapped_addr = NULL;
-    rkey_handle->cu_dev      = CU_DEVICE_INVALID;
+    rkey_handle->mapped_addr         = NULL;
+    rkey_handle->cu_dev              = CU_DEVICE_INVALID;
+    rkey_handle->cache_region        = NULL;
+    rkey_handle->free_unused_mapping = !!(
+            flags & UCT_RKEY_UNPACK_FLAG_FREE_UNUSED_MAPPING);
     return rkey_handle;
+}
+
+static void uct_cuda_ipc_uuid_to_string(const CUuuid *uuid, char *buffer,
+                                        size_t max)
+{
+    const uint8_t *bytes = (const uint8_t*)uuid->bytes;
+
+    ucs_snprintf_safe(buffer, max,
+                      "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-"
+                      "%02x%02x-%02x%02x%02x%02x%02x%02x",
+                      bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
+                      bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+                      bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                      bytes[15]);
+}
+
+static ucs_status_t
+uct_cuda_ipc_nvml_device_by_uuid(const CUuuid *uuid, nvmlDevice_t *device)
+{
+    char uuid_string[NVML_DEVICE_UUID_BUFFER_SIZE];
+
+    uct_cuda_ipc_uuid_to_string(uuid, uuid_string, sizeof(uuid_string));
+    return UCT_CUDA_NVML_WRAP_CALL(nvmlDeviceGetHandleByUUID, uuid_string,
+                                   device);
+}
+
+ucs_ternary_auto_value_t
+uct_cuda_ipc_nvml_peer_accessible(CUdevice cu_dev, const CUuuid *remote_uuid)
+{
+    static const nvmlGpuP2PCapsIndex_t p2p_caps[] = {NVML_P2P_CAPS_INDEX_READ,
+                                                     NVML_P2P_CAPS_INDEX_WRITE};
+    ucs_ternary_auto_value_t result = UCS_NO;
+    nvmlDevice_t local_device, remote_device;
+    nvmlGpuP2PStatus_t p2p_status;
+    CUuuid local_uuid;
+    unsigned i;
+
+    if (UCT_CUDADRV_FUNC(cuDeviceGetUuid(&local_uuid, cu_dev),
+                         UCS_LOG_LEVEL_DEBUG) != UCS_OK) {
+        return UCS_TRY;
+    }
+
+    if (memcmp(&local_uuid, remote_uuid, sizeof(local_uuid)) == 0) {
+        return UCS_YES;
+    }
+
+    if ((uct_cuda_ipc_nvml_device_by_uuid(&local_uuid, &local_device) !=
+         UCS_OK) ||
+        (uct_cuda_ipc_nvml_device_by_uuid(remote_uuid, &remote_device) !=
+         UCS_OK)) {
+        return UCS_TRY;
+    }
+
+    /* CUDA IPC has a single reachability verdict for both GET and PUT, so
+     * reject the peer only if neither native P2P read nor write is supported */
+    for (i = 0; i < ucs_static_array_size(p2p_caps); ++i) {
+        if (UCT_CUDA_NVML_WRAP_CALL(nvmlDeviceGetP2PStatus, local_device,
+                                    remote_device, p2p_caps[i],
+                                    &p2p_status) != UCS_OK) {
+            return UCS_TRY;
+        }
+
+        if (p2p_status == NVML_P2P_STATUS_OK) {
+            return UCS_YES;
+        }
+
+        if (p2p_status == NVML_P2P_STATUS_UNKNOWN) {
+            result = UCS_TRY;
+        }
+    }
+
+    return result;
 }
 
 static ucs_status_t
@@ -496,8 +649,9 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
                                 CUdevice cu_dev)
 {
     ucs_status_t status;
-    void *d_mapped;
+    void *mapped_addr;
     uct_cuda_ipc_dev_cache_t *cache;
+    ucs_ternary_auto_value_t peer_accessible;
     uint8_t *accessible;
 
     rkey_handle->cu_dev = cu_dev;
@@ -515,7 +669,18 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
      * stream sequentialization */
     rkey->stream_id = cache->dev_num;
     accessible      = &cache->accessible[cu_dev];
-    if (ucs_unlikely(*accessible == UCS_TRY)) { /* unchecked, add to cache */
+    if (ucs_unlikely(*accessible == UCT_CUDA_IPC_ACCESS_UNKNOWN)) {
+        /* unchecked, add to cache */
+        peer_accessible = uct_cuda_ipc_nvml_peer_accessible(
+                cu_dev, &rkey->super.super.uuid);
+        if (peer_accessible == UCS_NO) {
+            *accessible = UCT_CUDA_IPC_ACCESS_UNREACHABLE;
+            ucs_debug("nvml p2p check: device %d has no native p2p access to "
+                      "remote memory addr %p len %zu",
+                      cu_dev, (void*)rkey->super.super.d_bptr,
+                      rkey->super.super.b_len);
+            goto out;
+        }
 
         /* Check if peer is reachable by trying to open memory handle. This is
          * necessary when the device is not visible through CUDA_VISIBLE_DEVICES
@@ -533,17 +698,45 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
          * Now, we immediately insert into cache to save on calling
          * OpenMemHandle for the same handle because the cache is globally
          * accessible using rkey->pid. */
-        status = uct_cuda_ipc_map_memhandle(&rkey->super, cu_dev, &d_mapped,
+        status = uct_cuda_ipc_map_memhandle(&rkey->super, cu_dev, &mapped_addr,
+                                            &rkey_handle->cache_region,
                                             UCS_LOG_LEVEL_DEBUG);
         if (status == UCS_OK) {
-            rkey_handle->mapped_addr = d_mapped;
+            rkey_handle->mapped_addr = mapped_addr;
         }
 
-        *accessible = ((status == UCS_OK) || (status == UCS_ERR_ALREADY_EXISTS))
-                      ? UCS_YES : UCS_NO;
+        if ((status == UCS_OK) || (status == UCS_ERR_ALREADY_EXISTS)) {
+            *accessible = UCT_CUDA_IPC_ACCESS_OK;
+        } else if ((peer_accessible == UCS_YES) &&
+                   (rkey->super.super.ph.handle_type ==
+                    UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC)) {
+            /* The devices have P2P access, but the remote buffer has no IPC
+             * handle (e.g. a memory pool without an exportable handle type),
+             * so other buffers of the peer may still be accessible */
+            *accessible = UCT_CUDA_IPC_ACCESS_NO_HANDLE;
+            ucs_debug("device %d has p2p access, but remote memory addr %p "
+                      "len %zu has no ipc handle",
+                      cu_dev, (void*)rkey->super.super.d_bptr,
+                      rkey->super.super.b_len);
+        } else {
+            /* The failure may be caused by missing P2P access */
+            *accessible = UCT_CUDA_IPC_ACCESS_UNREACHABLE;
+        }
     }
 
-    status = (*accessible == UCS_YES) ? UCS_OK : UCS_ERR_UNREACHABLE;
+out:
+    switch (*accessible) {
+    case UCT_CUDA_IPC_ACCESS_OK:
+        status = UCS_OK;
+        break;
+    case UCT_CUDA_IPC_ACCESS_NO_HANDLE:
+        /* Only this kind of remote memory handle cannot be used */
+        status = UCS_ERR_UNSUPPORTED;
+        break;
+    default:
+        status = UCS_ERR_UNREACHABLE;
+        break;
+    }
 
 err:
     pthread_mutex_unlock(&component->lock);
@@ -562,6 +755,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
     uct_cuda_ipc_unpacked_rkey_t *unpacked;
     uct_cuda_ipc_rkey_handle_t *rkey_handle;
     ucs_sys_device_t sys_dev;
+    uint64_t flags;
     CUdevice cuda_device;
     CUdevice avail_cuda_device;
     ucs_status_t status;
@@ -569,6 +763,17 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
 
     sys_dev = UCS_PARAM_VALUE(UCT_RKEY_UNPACK_FIELD, params, sys_device,
                               SYS_DEVICE, UCS_SYS_DEVICE_ID_UNKNOWN);
+    flags   = UCS_PARAM_VALUE(UCT_RKEY_UNPACK_FIELD, params, flags, FLAGS, 0);
+
+#if HAVE_CUDA_FABRIC
+    if ((packed->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) &&
+        !uct_cuda_ipc_vmm_multi_is_supported(&packed->ph.vmm_multi)) {
+        ucs_debug("unsupported multi-chunk VMM key: version %u handle type %u",
+                  packed->ph.vmm_multi.version,
+                  packed->ph.vmm_multi.handle_type);
+        return UCS_ERR_UNREACHABLE;
+    }
+#endif
 
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_cuda_ipc_unpacked_rkey_t");
     if (NULL == unpacked) {
@@ -580,7 +785,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
     unpacked->super.super      = *packed;
     unpacked->super.super.pid &= ~UCT_CUDA_IPC_RKEY_FLAG_PID_NS;
 
-    rkey_handle = uct_cuda_ipc_create_rkey_handle();
+    rkey_handle = uct_cuda_ipc_create_rkey_handle(flags);
     if (rkey_handle == NULL) {
         status = UCS_ERR_NO_MEMORY;
         goto err_free_key;
@@ -629,22 +834,37 @@ static void uct_cuda_ipc_rkey_release_unmap_memhandle(uct_rkey_t uct_rkey,
                                                       const void *handle)
 {
     const uct_cuda_ipc_rkey_handle_t *rkey_handle = handle;
-    uct_cuda_ipc_unpacked_rkey_t *unpacked_rkey;
     uct_cuda_ipc_extended_rkey_t *extended_rkey;
-    uct_cuda_ipc_rkey_t *rkey;
+    uct_cuda_ipc_mapping_t mapping;
 
-    if ((uct_rkey == 0) || (rkey_handle == NULL) ||
-        (rkey_handle->mapped_addr == NULL)) {
+    if ((uct_rkey == 0) || (rkey_handle == NULL)) {
         return;
     }
 
-    unpacked_rkey = (uct_cuda_ipc_unpacked_rkey_t*)uct_rkey;
-    extended_rkey = &unpacked_rkey->super;
-    rkey          = &extended_rkey->super;
+    if ((rkey_handle->mapped_addr == NULL) &&
+        !rkey_handle->free_unused_mapping) {
+        return;
+    }
 
-    uct_cuda_ipc_unmap_memhandle(rkey->pid, extended_rkey->pid_ns, rkey->d_bptr,
-                                 rkey_handle->mapped_addr, rkey_handle->cu_dev,
-                                 uct_cuda_ipc_component.enable_remote_cache);
+    extended_rkey = (uct_cuda_ipc_extended_rkey_t*)uct_rkey;
+
+#if HAVE_CUDA_FABRIC
+    /* Views are not in the single-allocation page table, and a view at the
+     * key's base may belong to another metadata buffer */
+    if ((rkey_handle->mapped_addr == NULL) &&
+        (extended_rkey->super.ph.handle_type ==
+         UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI)) {
+        uct_cuda_ipc_unmap_unused_view(extended_rkey, rkey_handle->cu_dev);
+        return;
+    }
+#endif
+
+    uct_cuda_ipc_mapping_init(&mapping, extended_rkey,
+                              rkey_handle->mapped_addr,
+                              rkey_handle->cache_region);
+    uct_cuda_ipc_unmap_memhandle(&mapping, rkey_handle->cu_dev,
+                                 uct_cuda_ipc_component.enable_remote_cache &&
+                                         !rkey_handle->free_unused_mapping);
 }
 
 static ucs_status_t uct_cuda_ipc_rkey_release(uct_component_t *component,
@@ -673,6 +893,11 @@ uct_cuda_ipc_mem_reg(uct_md_h md, void *address, size_t length,
     memh->pid     = getpid();
     memh->pid_ns  = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
     ucs_list_head_init(&memh->list);
+#if HAVE_CUDA_FABRIC
+    memh->reg_address = (CUdeviceptr)address;
+    memh->reg_length  = length;
+    memh->vmm_multi   = NULL;
+#endif
 
     *memh_p = memh;
     return UCS_OK;
@@ -686,6 +911,10 @@ uct_cuda_ipc_mem_dereg(uct_md_h md, const uct_md_mem_dereg_params_t *params)
 
     UCT_MD_MEM_DEREG_CHECK_PARAMS(params, 0);
 
+#if HAVE_CUDA_FABRIC
+    uct_cuda_ipc_vmm_multi_meta_destroy(memh);
+#endif
+
     ucs_list_for_each_safe(key, tmp, &memh->list, link) {
         if (key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD) {
             close(key->ph.handle.posix_fd.fd);
@@ -697,26 +926,22 @@ uct_cuda_ipc_mem_dereg(uct_md_h md, const uct_md_mem_dereg_params_t *params)
     return UCS_OK;
 }
 
-static int
-uct_cuda_ipc_md_check_fabric_info(uct_cuda_ipc_md_t *md,
-                                  ucs_ternary_auto_value_t mnnvl_enable)
+/* Set MNNVL support and the NVLink domain of the MD from the GPU fabric info */
+static void uct_cuda_ipc_md_init_mnnvl(uct_cuda_ipc_md_t *md,
+                                       ucs_ternary_auto_value_t mnnvl_enable)
 {
 #if !HAVE_NVML_FABRIC_INFO
     static int mnnvl_supported = 0;
 #else
     static int mnnvl_supported = -1;
+    static uint64_t nvlink_domain;
     nvmlGpuFabricInfoV_t fabric_info;
     nvmlDevice_t device;
     ucs_status_t status;
     char buf[64];
-    int64_t *cluster_uuid;
+    uint64_t cluster_uuid[2];
 
     if (mnnvl_supported != -1) {
-        goto out;
-    }
-
-    if (mnnvl_enable == UCS_NO) {
-        mnnvl_supported = 0;
         goto out;
     }
 
@@ -732,16 +957,24 @@ uct_cuda_ipc_md_check_fabric_info(uct_cuda_ipc_md_t *md,
         goto out_not_supported;
     }
 
-    ucs_debug("fabric_info: state=%u status=%u uuid=%s", fabric_info.state,
-              fabric_info.status,
+    ucs_debug("fabric_info: state=%u status=%u uuid=%s clique=%u",
+              fabric_info.state, fabric_info.status,
               ucs_str_dump_hex(fabric_info.clusterUuid,
                                NVML_GPU_FABRIC_UUID_LEN, buf, sizeof(buf),
-                               SIZE_MAX));
+                               SIZE_MAX),
+              fabric_info.cliqueId);
 
-    cluster_uuid = (int64_t*)fabric_info.clusterUuid;
+    /* Copy to avoid an unaligned access */
+    UCS_STATIC_ASSERT(NVML_GPU_FABRIC_UUID_LEN == sizeof(cluster_uuid));
+    memcpy(cluster_uuid, fabric_info.clusterUuid, sizeof(cluster_uuid));
     if ((fabric_info.state == NVML_GPU_FABRIC_STATE_COMPLETED) &&
         (fabric_info.status == NVML_SUCCESS) &&
         (cluster_uuid[0] | cluster_uuid[1]) != 0) {
+        /* Fold the cluster UUID and clique ID into 64 bits, to keep the device
+         * address short. Peers compare the folded values, so the formula is
+         * part of the wire protocol and must not change between versions. */
+        nvlink_domain = cluster_uuid[0] ^ cluster_uuid[1] ^
+                        fabric_info.cliqueId;
         mnnvl_supported = 1;
         goto out;
     }
@@ -749,15 +982,88 @@ uct_cuda_ipc_md_check_fabric_info(uct_cuda_ipc_md_t *md,
 out_not_supported:
     mnnvl_supported = 0;
 out:
+    md->nvlink_domain = nvlink_domain;
 #endif
+    md->enable_mnnvl = mnnvl_supported;
     if ((mnnvl_enable == UCS_YES) && !mnnvl_supported) {
         ucs_error("multi-node NVLINK support is requested but not supported");
     } else {
         ucs_debug("multi-node NVLINK support is %s", mnnvl_supported ?
                   "enabled" : "disabled");
     }
+}
 
-    return mnnvl_supported;
+/* Parse an unsigned number (decimal, 0x hex or 0 octal), rejecting a sign,
+ * whitespace and overflow, which strtoul() would accept. *end_p is set after
+ * the number. */
+static ucs_status_t
+uct_cuda_ipc_md_parse_ulong(const char *str, unsigned long *value_p,
+                            char **end_p)
+{
+    if (!isdigit((unsigned char)*str)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    errno    = 0;
+    *value_p = strtoul(str, end_p, 0);
+    return (errno == 0) ? UCS_OK : UCS_ERR_INVALID_PARAM;
+}
+
+/* Parse "<domain>[:<host>]", <host> defaults to <domain> */
+static ucs_status_t
+uct_cuda_ipc_md_parse_nvlink_domain(const char *str, unsigned long *domain_p,
+                                    unsigned long *host_p)
+{
+    char *end;
+
+    if (uct_cuda_ipc_md_parse_ulong(str, domain_p, &end) != UCS_OK) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    if (*end == '\0') {
+        *host_p = *domain_p;
+        return UCS_OK;
+    }
+
+    if ((*end != ':') ||
+        (uct_cuda_ipc_md_parse_ulong(end + 1, host_p, &end) != UCS_OK)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    return (*end == '\0') ? UCS_OK : UCS_ERR_INVALID_PARAM;
+}
+
+/* Enable MNNVL and set the NVLink domain and host of the MD from the
+ * "<domain>[:<host>]" configuration, instead of the GPU fabric info */
+static ucs_status_t
+uct_cuda_ipc_md_emulate_nvlink_domain(uct_cuda_ipc_md_t *md,
+                                      const char *nvlink_domain)
+{
+    unsigned long domain, host;
+    ucs_status_t status;
+
+    status = uct_cuda_ipc_md_parse_nvlink_domain(nvlink_domain, &domain,
+                                                 &host);
+    /* Host ULONG_MAX would wrap (host + 1) in the host mix to 0 */
+    if ((status != UCS_OK) || (host == ULONG_MAX)) {
+        ucs_error("invalid NVLink domain '%s', expected "
+                  "\"<domain>[:<host>]\" or \"auto\"", nvlink_domain);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    md->nvlink_domain = domain;
+    md->enable_mnnvl  = 1;
+    /* Processes with different emulated hosts look like different hosts to
+     * each other, while real hosts stay distinguishable */
+    md->system_uuid  ^= (host + 1) * UCT_CUDA_IPC_NVLINK_DOMAIN_HOST_MIX;
+    /* Peers on other hosts are reachable only with fabric support */
+    if (!uct_cuda_ipc_md_fabric_supported(md)) {
+        md->imex_channel = UCT_CUDA_IPC_NVLINK_DOMAIN_IMEX_CHANNEL;
+    }
+
+    ucs_diag("emulating host %lu in NVLink domain %lu, IMEX channel %u", host,
+             domain, md->imex_channel);
+    return UCS_OK;
 }
 
 static void uct_cuda_ipc_md_close(uct_md_h md)
@@ -774,6 +1080,7 @@ uct_cuda_ipc_md_mem_elem_pack(uct_md_h md, uct_mem_h memh, uct_rkey_t rkey,
     uct_cuda_ipc_md_device_mem_element_t *cuda_ipc_md_mem_element =
             (uct_cuda_ipc_md_device_mem_element_t*)mem_elem;
     uct_cuda_ipc_mem_elem_release_handle_t *release_handle;
+    uct_cuda_ipc_cache_region_t *cache_region;
     ucs_status_t status;
     CUdevice cuda_device;
     void *mapped_addr;
@@ -789,7 +1096,7 @@ uct_cuda_ipc_md_mem_elem_pack(uct_md_h md, uct_mem_h memh, uct_rkey_t rkey,
     }
 
     status = uct_cuda_ipc_map_memhandle(&key->super, cuda_device, &mapped_addr,
-                                        UCS_LOG_LEVEL_ERROR);
+                                        &cache_region, UCS_LOG_LEVEL_ERROR);
     if (ucs_unlikely(status != UCS_OK)) {
         ucs_free(release_handle);
         return status;
@@ -798,12 +1105,10 @@ uct_cuda_ipc_md_mem_elem_pack(uct_md_h md, uct_mem_h memh, uct_rkey_t rkey,
     cuda_ipc_md_mem_element->mapped_offset =
             UCS_PTR_BYTE_DIFF(key->super.super.d_bptr, mapped_addr);
 
-    release_handle->pid         = key->super.super.pid;
-    release_handle->pid_ns      = key->super.pid_ns;
-    release_handle->d_bptr      = key->super.super.d_bptr;
-    release_handle->mapped_addr = mapped_addr;
-    release_handle->cu_dev      = cuda_device;
-    *release_handle_p           = release_handle;
+    uct_cuda_ipc_mapping_init(&release_handle->mapping, &key->super,
+                              mapped_addr, cache_region);
+    release_handle->cu_dev = cuda_device;
+    *release_handle_p      = release_handle;
 
     return UCS_OK;
 }
@@ -812,8 +1117,7 @@ static void uct_cuda_ipc_md_mem_elem_release(uct_md_h md, void *release_handle)
 {
     uct_cuda_ipc_mem_elem_release_handle_t *handle = release_handle;
 
-    uct_cuda_ipc_unmap_memhandle(handle->pid, handle->pid_ns, handle->d_bptr,
-                                 handle->mapped_addr, handle->cu_dev,
+    uct_cuda_ipc_unmap_memhandle(&handle->mapping, handle->cu_dev,
                                  uct_cuda_ipc_component.enable_remote_cache);
     ucs_free(handle);
 }
@@ -841,6 +1145,7 @@ uct_cuda_ipc_md_open(uct_component_t *component, const char *md_name,
                                                           uct_cuda_ipc_md_config_t);
     static ucs_init_once_t init_enable_remote_cache = UCS_INIT_ONCE_INITIALIZER;
     uct_cuda_ipc_md_t* md;
+    ucs_status_t status;
 
     UCS_INIT_ONCE(&init_enable_remote_cache) {
         uct_cuda_ipc_component.enable_remote_cache =
@@ -859,36 +1164,66 @@ uct_cuda_ipc_md_open(uct_component_t *component, const char *md_name,
         return UCS_ERR_NO_MEMORY;
     }
 
-    md->super.ops        = &md_ops;
-    md->super.component  = &uct_cuda_ipc_component.super;
-    md->enable_mnnvl     = uct_cuda_ipc_md_check_fabric_info(
-                                                  md, ipc_config->enable_mnnvl);
-    md->fabric_supported = uct_cuda_ipc_md_check_fabric_support();
+    md->super.ops       = &md_ops;
+    md->super.component = &uct_cuda_ipc_component.super;
+    md->imex_channel    = uct_cuda_ipc_md_get_imex_channel();
+    md->system_uuid     = ucs_get_system_id();
+    if (uct_cuda_ipc_md_fabric_supported(md)) {
+        ucs_debug("CUDA fabric IPC support is enabled, IMEX channel %u",
+                  md->imex_channel);
+    } else {
+        ucs_debug("CUDA fabric IPC support is disabled");
+    }
+
+    if (ipc_config->enable_mnnvl == UCS_NO) {
+        ucs_debug("multi-node NVLINK support is disabled");
+    } else if (!strcasecmp(ipc_config->nvlink_domain, UCS_VALUE_AUTO_STR)) {
+        uct_cuda_ipc_md_init_mnnvl(md, ipc_config->enable_mnnvl);
+    } else {
+        status = uct_cuda_ipc_md_emulate_nvlink_domain(
+                md, ipc_config->nvlink_domain);
+        if (status != UCS_OK) {
+            ucs_free(md);
+            return status;
+        }
+    }
+
+#if HAVE_DECL_SYS_PIDFD_GETFD
+    /* Peers import POSIX FD handles with pidfd_getfd(), which requires them to
+     * pass the ptrace access check against this process. Export the handles
+     * even if peers are not allowed: the same process, its descendants and
+     * peers with CAP_SYS_PTRACE still pass the check, and other peers fall
+     * back when the import fails. */
+    ucs_sys_ptrace_enable_peers();
+#endif
 
     uct_cuda_ipc_cache_set_global_limits(ipc_config->cache_max_regions,
                                          ipc_config->cache_max_size);
 
-    *md_p                 = &md->super;
+    *md_p = &md->super;
 
     return UCS_OK;
 }
 
-ucs_status_t uct_cuda_ipc_rkey_ptr(uct_component_t *component, uct_rkey_t rkey,
-                                   void *handle, uint64_t raddr, void **laddr_p)
+static ucs_status_t
+uct_cuda_ipc_rkey_ptr(uct_component_t *component, uct_rkey_t rkey, void *handle,
+                      uint64_t remote_addr, void **local_addr_p)
 {
     uct_cuda_ipc_rkey_handle_t *rkey_handle     = handle;
     uct_cuda_ipc_extended_rkey_t *extended_rkey =
             (uct_cuda_ipc_extended_rkey_t*)rkey;
 
     if (rkey_handle->mapped_addr != NULL) {
-        *laddr_p = uct_cuda_ipc_rkey_get_local_address(
-                &extended_rkey->super, raddr, rkey_handle->mapped_addr);
+        *local_addr_p = uct_cuda_ipc_rkey_get_local_addr(
+                &extended_rkey->super, remote_addr, rkey_handle->mapped_addr);
         return UCS_OK;
     }
 
-    return uct_cuda_ipc_get_remote_address(extended_rkey, raddr,
-                                           rkey_handle->cu_dev, laddr_p,
-                                           &rkey_handle->mapped_addr);
+    return uct_cuda_ipc_map_remote_addr(extended_rkey, remote_addr,
+                                        rkey_handle->cu_dev,
+                                        &rkey_handle->mapped_addr,
+                                        local_addr_p,
+                                        &rkey_handle->cache_region);
 }
 
 uct_cuda_ipc_component_t uct_cuda_ipc_component = {

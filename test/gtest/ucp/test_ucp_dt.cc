@@ -91,8 +91,7 @@ protected:
 
         uint8_t sg_count;
         /* Pass empty param argument to disable memh initialization */
-        ucp_request_param_t param;
-        param.op_attr_mask = 0;
+        ucp_request_param_t param = {};
 
         ucs_status_t status = ucp_datatype_iter_init(
                 m_ucph.get(), m_dt_desc.buf(), m_dt_desc.count(),
@@ -352,21 +351,21 @@ protected:
 
     size_t next_frags(size_t max_frag_count, size_t max_frag_length,
                       void **buffers, size_t *lengths, uint64_t *remote_addrs,
-                      size_t *elem_indices)
+                      size_t *elem_indices, size_t min_frag = 0)
     {
         m_next_iter = {};
         return ucp_datatype_iter_next_sgl_frags(&m_dt_iter,
                                                 m_remote_addrs.data(),
                                                 max_frag_count,
-                                                max_frag_length, &m_next_iter,
-                                                buffers, lengths, remote_addrs,
-                                                elem_indices);
+                                                max_frag_length, min_frag,
+                                                &m_next_iter, buffers, lengths,
+                                                remote_addrs, elem_indices);
     }
 
-    size_t next_frag(size_t max_frag_length)
+    size_t next_frag(size_t max_frag_length, size_t min_frag = 0)
     {
         return next_frags(1, max_frag_length, &m_buffer, &m_length,
-                          &m_remote_addr, &m_elem_index);
+                          &m_remote_addr, &m_elem_index, min_frag);
     }
 
     size_t next_batch(size_t max_frag_count, size_t max_frag_length)
@@ -608,6 +607,39 @@ UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_offset) {
     EXPECT_TRUE(ucp_datatype_iter_is_end(&m_dt_iter));
 }
 
+UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_min_frag) {
+    static constexpr size_t MIN_FRAG = 65;
+
+    init_sgl_iter(1, {300});
+
+    EXPECT_EQ(1u, next_frag(256, MIN_FRAG));
+    check_frag(0, 0, 300 - MIN_FRAG, 0, 300 - MIN_FRAG);
+    advance();
+
+    EXPECT_EQ(1u, next_frag(256, MIN_FRAG));
+    check_frag(0, 300 - MIN_FRAG, MIN_FRAG, 1, 0);
+    advance();
+    EXPECT_TRUE(ucp_datatype_iter_is_end(&m_dt_iter));
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_min_frag_limit) {
+    static constexpr size_t MIN_FRAG = 65;
+
+    init_sgl_iter(1, {1000});
+
+    EXPECT_EQ(1u, next_frag(10, MIN_FRAG));
+    check_frag(0, 0, MIN_FRAG, 0, MIN_FRAG);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_min_frag_no_cut) {
+    static constexpr size_t MIN_FRAG = 65;
+
+    init_sgl_iter(1, {100});
+
+    EXPECT_EQ(1u, next_frag(50, MIN_FRAG));
+    check_frag(0, 0, 100, 1, 0);
+}
+
 UCS_TEST_F(test_ucp_dt_sgl, iter_next_skip_zero_length) {
     init_sgl_iter(3, {64, 0, 32});
 
@@ -655,26 +687,30 @@ UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_zero_length) {
 }
 
 UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_mixed_lengths) {
-    static constexpr size_t MAX_FRAG  = 32;
+    static constexpr size_t MAX_TOTAL = 32;
     static constexpr size_t MAX_COUNT = 2;
 
     init_sgl_iter(3, {16, 80, 16});
 
-    /* A whole element is batched with the first fragment of the next one */
-    ASSERT_EQ(2u, next_batch(MAX_COUNT, MAX_FRAG));
+    /* A whole element is batched with a part of the next one */
+    ASSERT_EQ(2u, next_batch(MAX_COUNT, MAX_TOTAL));
     check_desc(0, 0, 0, 16);
-    check_desc(1, 1, 0, MAX_FRAG);
-    check_next_iter(1, MAX_FRAG);
+    check_desc(1, 1, 0, 16);
+    check_next_iter(1, 16);
     advance();
 
-    /* Two more fragments of the same element, the last one is the remainder */
-    ASSERT_EQ(2u, next_batch(MAX_COUNT, MAX_FRAG));
-    check_desc(0, 1, MAX_FRAG, MAX_FRAG);
-    check_desc(1, 1, 2 * MAX_FRAG, 80 - (2 * MAX_FRAG));
+    ASSERT_EQ(1u, next_batch(MAX_COUNT, MAX_TOTAL));
+    check_desc(0, 1, 16, MAX_TOTAL);
+    check_next_iter(1, 16 + MAX_TOTAL);
+    advance();
+
+    /* The fragment ends exactly at the end of the element */
+    ASSERT_EQ(1u, next_batch(MAX_COUNT, MAX_TOTAL));
+    check_desc(0, 1, 48, MAX_TOTAL);
     check_next_iter(2, 0);
     advance();
 
-    ASSERT_EQ(1u, next_batch(MAX_COUNT, MAX_FRAG));
+    ASSERT_EQ(1u, next_batch(MAX_COUNT, MAX_TOTAL));
     check_desc(0, 2, 0, 16);
     check_next_iter(3, 0);
     advance();

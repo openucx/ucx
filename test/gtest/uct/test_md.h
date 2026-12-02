@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2017. ALL RIGHTS RESERVED.
+* Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -37,20 +38,26 @@ public:
 protected:
     virtual void init();
     virtual void cleanup();
+    /* Open an MD of the tested resource */
+    void open_md(ucs::handle<uct_md_h> &md) const;
     virtual void modify_config(const std::string& name, const std::string& value,
                                modify_config_mode_t mode);
     bool check_caps(uint64_t flags) const;
     bool check_reg_mem_type(ucs_memory_type_t mem_type);
     bool check_alloc_mem_type(ucs_memory_type_t mem_type);
+    bool check_dmabuf_export(ucs_memory_type_t mem_type);
+    bool check_registrable(ucs_memory_type_t mem_type);
     void alloc_memory(void **address, size_t size, char *fill,
                       ucs_memory_type_t mem_type);
     void check_memory(void *address, void *expect, size_t size,
                       ucs_memory_type_t mem_type);
+    void check_mem_query_exact_range(void *address, size_t length);
     void free_memory(void *address, ucs_memory_type_t mem_type);
     static bool is_device_detected(ucs_memory_type_t mem_type);
     static void* alloc_thread(void *arg);
     ucs_status_t reg_mem(unsigned flags, void *address, size_t length,
-                         uct_mem_h *memh_p);
+                         uct_mem_h *memh_p,
+                         ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST);
     void test_reg_mem(unsigned access_mask, unsigned invalidate_flag);
 
     void test_reg_advise(size_t size, size_t advise_size,
