@@ -407,7 +407,6 @@ typedef enum {
 } uct_ib_mlx5_dp_ordering_t;
 
 
-/* UMR fence requirement, as reported by cmd_hca_cap.umr_fence */
 typedef enum {
     /* A strong fence is required */
     UCT_IB_MLX5_UMR_FENCE_STRONG = 0x0,
@@ -441,7 +440,6 @@ typedef struct uct_ib_mlx5_md {
     struct ibv_mr            *flush_mr;
     struct mlx5dv_devx_obj   *flush_dvmr;
     uint8_t                  mkey_tag;
-    /* WQE ctrl fence flags for the operation that consumes a UMR mkey */
     uint8_t                  umr_fence_flag;
 
     /* Cached values of counter set id per port */
