@@ -30,6 +30,7 @@ source $(dirname $0)/../buildlib/tools/common.sh
 
 WORKSPACE=${WORKSPACE:=$PWD}
 ucx_inst=${WORKSPACE}/install
+ft_drop_tool="/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool"
 
 if [ -z "$BUILD_NUMBER" ]; then
 	echo "Running interactive"
@@ -192,12 +193,14 @@ expect_failure() {
 	fi
 }
 
-run_client_server_app() {
+#
+# Run a server and a client of an application in the background, and set
+# server_pid and client_pid
+#
+run_client_server_app_bg() {
 	test_exe=$1
 	test_args=$2
 	server_addr_arg=$3
-	kill_server=$4
-	error_emulation=$5
 
 	server_port_arg="-p $server_port"
 	step_server_port
@@ -210,13 +213,20 @@ run_client_server_app() {
 
 	sleep 15
 
+	taskset -c $affinity_client ${test_exe} ${test_args} ${server_addr_arg} ${server_port_arg} &
+	client_pid=$!
+}
+
+run_client_server_app() {
+	kill_server=$4
+	error_emulation=$5
+
+	run_client_server_app_bg "$1" "$2" "$3"
+
 	if [ $error_emulation -eq 1 ]
 	then
 		set +Ee
 	fi
-
-	taskset -c $affinity_client ${test_exe} ${test_args} ${server_addr_arg} ${server_port_arg} &
-	client_pid=$!
 
 	wait ${client_pid}
 
@@ -496,23 +506,67 @@ kill_background_processes() {
 }
 
 #
+# Check that a fault tolerance test can run, and print why it cannot
+#
+ft_test_supported() {
+	test_name=$1
+	min_devices=$2
+
+	if [[ $(uname -m) != "x86_64" ]]; then
+		echo "==== Skip ${test_name} on $(uname -m) ===="
+		return 1
+	fi
+
+	if [ $(get_active_ib_devnames | wc -w) -lt ${min_devices} ]; then
+		echo "Less than ${min_devices} active IB devices. Skipping ${test_name}"
+		return 1
+	fi
+
+	if [[ ! -x "${ft_drop_tool}" ]]; then
+		echo "Warning: Could not find drop tool at ${ft_drop_tool}"
+		return 1
+	fi
+}
+
+#
+# Send the traffic of a fault tolerance test with a service level and traffic
+# class of this executor, so that the drop tool blocks only this traffic
+#
+ft_env_set() {
+	export UCX_IB_SL=$(( EXECUTOR_NUMBER + 1 ))
+	export UCX_IB_TRAFFIC_CLASS=$(( EXECUTOR_NUMBER + 31 ))
+	export UCX_IB_NUM_PATHS=1
+}
+
+ft_env_unset() {
+	unset UCX_IB_SL
+	unset UCX_IB_TRAFFIC_CLASS
+	unset UCX_IB_NUM_PATHS
+}
+
+#
+# Block the traffic of a fault tolerance test on a device, in the background
+#
+ft_block_device() {
+	dev=$1
+
+	echo "Blocking traffic with service level ${UCX_IB_SL} or traffic class ${UCX_IB_TRAFFIC_CLASS} on device ${dev}..."
+	${ft_drop_tool} -d ${dev} -s ${UCX_IB_SL} -t ${UCX_IB_TRAFFIC_CLASS} &
+}
+
+#
 # Fault Tolerance Test using ucx_perftest
 #
 run_ucx_perftest_fault_tolerance() {
-
-	if [[ $(uname -m) != "x86_64" ]]; then
-		echo "==== Skip UCX Perftest Fault Tolerance Test on $(uname -m) ===="
+	if ! ft_test_supported "UCX Perftest Fault Tolerance Test" 1; then
 		return 0
 	fi
 
 	echo "==== Running UCX Perftest Fault Tolerance Test ===="
 
 	test_exe="${ucx_inst}/bin/ucx_perftest"
-	drop_tool="/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool"
 	output_file=ucx_perftest.stdout
 	settle_seconds=10
-	sl=$(( EXECUTOR_NUMBER + 1 ))
-	tc=$(( EXECUTOR_NUMBER + 31 ))
 	devices=$(get_active_ib_devnames)
 	device_cnt=$(echo ${devices} | wc -w)
 	background_pids=()
@@ -520,25 +574,11 @@ run_ucx_perftest_fault_tolerance() {
 	affinity=$(slice_affinity 0)
 	expected_devices="${devices}"
 
-	if [[ "${devices}" == "" ]];
-	then
-		echo "No IB devices detected. Skipping Fault Tolerance test"
-		return 0 
-	fi
-
-	if [[ ! -x "${drop_tool}" ]];
-	then
-		echo "Warning: Could not find drop tool at ${drop_tool}"
-		return 0 
-	fi
-
-	export UCX_IB_SL=${sl}
-	export UCX_IB_TRAFFIC_CLASS=${tc}
+	ft_env_set
 	export UCX_ZCOPY_THRESH=0
 	export UCX_MIN_RMA_CHUNK_SIZE=64
 	export UCX_PROTO_INFO=y
 	export UCX_RC_MLX5_RETRY_COUNT=2
-	export UCX_IB_NUM_PATHS=1
 	export UCX_NET_DEVICES=$(get_active_ib_devnames | paste -sd,)
 	export UCX_MAX_RMA_RAILS=${device_cnt}
 	export UCX_TLS=rc_x 
@@ -565,8 +605,7 @@ run_ucx_perftest_fault_tolerance() {
 	# Loop through active IB devices. Block each one in turn and verify traffic
 	for dev in $(get_active_ib_devnames)
 	do
-		echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
-		${drop_tool} -d ${dev} -s ${sl} -t ${tc} &
+		ft_block_device ${dev}
 		background_pids+=($!)
 		config_cnt=$((config_cnt + 1))
 
@@ -585,13 +624,11 @@ run_ucx_perftest_fault_tolerance() {
 
 	kill_background_processes "${background_pids[@]}"
 
-	unset UCX_IB_SL
-	unset UCX_IB_TRAFFIC_CLASS
+	ft_env_unset
 	unset UCX_ZCOPY_THRESH
 	unset UCX_MIN_RMA_CHUNK_SIZE
 	unset UCX_PROTO_INFO
 	unset UCX_RC_MLX5_RETRY_COUNT
-	unset UCX_IB_NUM_PATHS
 	unset UCX_NET_DEVICES
 	unset UCX_MAX_RMA_RAILS
 	unset UCX_TLS
@@ -871,24 +908,36 @@ run_ucx_perftest_with_daemon() {
 }
 
 #
-# Run UCX performance cuda device test
+# Check that CUDA device tests can run, and print why they cannot
 #
-run_ucx_perftest_cuda_device() {
+check_cuda_device_tests() {
+	test_name=$1
+
 	if [ "X$have_cuda" == "Xno" ]; then
-		echo "==== CUDA not available, skipping CUDA device tests ===="
-		return 0
+		echo "==== CUDA not available, skipping ${test_name} ===="
+		return 1
 	fi
 
 	if ! has_gpunetio_devel; then
-		echo "==== DOCA not available, skipping CUDA device tests ===="
+		echo "==== DOCA not available, skipping ${test_name} ===="
+		return 1
+	fi
+
+	if [ "$(get_num_gpus)" -eq 0 ]; then
+		echo "==== No NVIDIA GPUs found, skipping ${test_name} ===="
+		return 1
+	fi
+}
+
+#
+# Run UCX performance cuda device test
+#
+run_ucx_perftest_cuda_device() {
+	if ! check_cuda_device_tests "CUDA device tests"; then
 		return 0
 	fi
 
 	num_gpus=$(get_num_gpus)
-	if [ "$num_gpus" -eq 0 ]; then
-		echo "==== No NVIDIA GPUs found, skipping CUDA device tests ===="
-		return 0
-	fi
 
 	# Pin both peers without constraining the installed batch configuration
 	export CUDA_VISIBLE_DEVICES=$(($worker%$num_gpus))
@@ -911,6 +960,55 @@ run_ucx_perftest_cuda_device() {
 	done
 	unset UCX_TLS
 	unset CUDA_VISIBLE_DEVICES
+}
+
+#
+# Fault tolerance test of device lanes: block each active IB device in turn
+# while a CUDA kernel adds to a remote counter, and check that the test
+# completes and the counter is exact
+#
+run_ucx_perftest_device_api_fault_tolerance() {
+	test_name="Device API fault tolerance test"
+
+	# A device lane fails over to a lane of another device
+	if ! ft_test_supported "${test_name}" 2 ||
+	   ! check_cuda_device_tests "${test_name}"; then
+		return 0
+	fi
+
+	echo "==== Running UCX Perftest Device API Fault Tolerance Test ===="
+
+	# Without failover the test hangs after the device is blocked
+	test_exe="timeout -s KILL 300 $ucx_inst/bin/ucx_perftest"
+	# Runs long enough to continue after the device is blocked
+	test_args="-t ucp_add -a -m cuda -s 8 -n 3000000 -e failover"
+
+	ft_env_set
+	export UCX_TLS=cuda_copy,rc,rc_gda
+
+	status=0
+	for dev in $(get_active_ib_devnames)
+	do
+		run_client_server_app_bg "${test_exe}" "${test_args}" "$(hostname)"
+		sleep 10
+
+		ft_block_device ${dev}
+		drop_pid=$!
+
+		wait ${client_pid} || status=$?
+		kill_background_processes ${drop_pid} ${server_pid}
+		wait ${drop_pid} ${server_pid} || true
+
+		if [ ${status} -ne 0 ]; then
+			echo "Error: ucx_perftest failed with status ${status} after blocking ${dev}"
+			break
+		fi
+	done
+
+	ft_env_unset
+	unset UCX_TLS
+
+	return ${status}
 }
 
 #
@@ -1616,6 +1714,7 @@ run_tests() {
 
 	# fault tolerance tests
 	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance
+	do_distributed_task 1 4 run_ucx_perftest_device_api_fault_tolerance
 
 	# mpi tests, last: they rebuild the tree
 	do_distributed_task 1 4 run_mpi_tests
