@@ -303,7 +303,8 @@ stages:
     - template: wire_compat.yml
       parameters:
         name: gpu
-        demands: ucx_gpu -equals yes
+        # GPU model known to every tested release, so performance estimates match
+        demands: ucx_gpu_wirecompat -equals yes
         container: centos7_cuda11
         ucx_targets:
           ucx_1_15:
