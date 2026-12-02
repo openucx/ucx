@@ -1319,18 +1319,10 @@ run_malloc_hook_gtest() {
 			make -C test/gtest test
 }
 
-run_rc_verbs_nosrq_gtest() {
-	gtest_filter='rc_verbs/test_rc*'
-	gtest_filter+=':rc_verbs/test_uct_peer_failure*'
-	gtest_filter+=':rc_verbs/test_uct_pending*'
-	gtest_filter+=':rc_verbs/uct_flush_test*'
-	gtest_filter+=':rc_verbs/uct_p2p_am_test*'
-	gtest_filter+=':rc/test_ucp_peer_failure*'
-	gtest_filter+=':rc/test_ucp_tag_match*'
-	gtest_filter+=':rc/test_ucp_wireup*'
-	gtest_filter+=':-*test_rc_no_srq*:*test_rc_srq_select*'
+run_rc_verbs_nosrq_gtest_filter() {
+	local gtest_filter=$1
+	local rnr_timeout=$2
 
-	echo "==== Running rc_verbs gtest with SRQ disabled ===="
 	# Use finite RNR retries so that persistent RNR fails with an explicit
 	# retry-exceeded error instead of hanging until the watchdog aborts.
 	$TIMEOUT env \
@@ -1338,8 +1330,30 @@ run_rc_verbs_nosrq_gtest() {
 		UCX_RC_VERBS_RX_CQ_LEN=262144 \
 		UCX_RC_VERBS_RX_MAX_WR=64 \
 		UCX_RC_VERBS_RNR_RETRY_COUNT=6 \
+		UCX_RC_VERBS_RNR_TIMEOUT=$rnr_timeout \
 		GTEST_FILTER="$gtest_filter" \
 		make -C test/gtest test
+}
+
+run_rc_verbs_nosrq_gtest() {
+	gtest_filter='rc_verbs/test_rc*'
+	gtest_filter+=':rc_verbs/test_uct_peer_failure*'
+	gtest_filter+=':rc_verbs/test_uct_pending*'
+	gtest_filter+=':rc_verbs/uct_flush_test*'
+	gtest_filter+=':rc_verbs/uct_p2p_am_test*'
+	gtest_filter+=':rc/test_ucp_peer_failure*'
+	gtest_filter+=':rc/test_ucp_wireup*'
+	gtest_filter+=':-*test_rc_no_srq*:*test_rc_srq_select*'
+
+	echo "==== Running rc_verbs gtest with SRQ disabled ===="
+	run_rc_verbs_nosrq_gtest_filter "$gtest_filter" 1ms
+
+	# Without an SRQ, flow control can over-commit the few receive WRs of a QP,
+	# and the receiver of bidirectional tag matching traffic may not repost
+	# them within the default RNR timer. Tests which hit RNR on purpose would
+	# slow down with a longer RNR timer, so use it only here.
+	echo "==== Running tag matching gtest with SRQ disabled ===="
+	run_rc_verbs_nosrq_gtest_filter 'rc/test_ucp_tag_match*' 30ms
 }
 
 set_gtest_common_test_flags() {
