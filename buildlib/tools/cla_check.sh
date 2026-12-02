@@ -155,11 +155,12 @@ failed=$(( ${#missing[@]} + ${#unsigned[@]} > 0 ))
         done < <(printf '%s\n' "${!missing[@]}" | sort)
         # A private GitHub email cannot be matched to a CLA signer
         if [[ "${!missing[*]}" == *@users.noreply.github.com* ]]; then
-            echo "- A \`users.noreply.github.com\` address comes from a commit"
-            echo "  made in the GitHub web UI, such as an applied suggestion,"
-            echo "  by an account that keeps its email private, so it cannot be"
-            echo "  matched to a CLA. Re-author that commit locally with your"
-            echo "  CLA email (\`git commit --amend --reset-author\`, signed)"
+            echo "- A \`users.noreply.github.com\` address usually comes from a"
+            echo "  commit made in the GitHub web UI, such as an applied"
+            echo "  suggestion, by an account that keeps its email private, so"
+            echo "  it cannot be matched to a CLA. Re-author and sign that"
+            echo "  commit locally with your CLA email, for the last commit"
+            echo "  with \`git commit --amend --no-edit --reset-author -S\`,"
             echo "  and force-push. To avoid it next time, clear \"Keep my"
             echo "  email addresses private\" in the GitHub"
             echo "  [email settings]($EMAIL_SETTINGS)."
