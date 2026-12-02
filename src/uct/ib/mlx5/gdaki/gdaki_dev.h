@@ -21,10 +21,7 @@ typedef struct {
 
     uint64_t                     *sq_db;
     uint32_t                     qpn_ds;
-    uint8_t                      pad[4];
-
-    /* Index + 1 of the last GET not yet fenced by a flush, 0 if none */
-    uint64_t                     get_wqe_end;
+    uint8_t                      pad[12];
 } uct_rc_gdaki_dev_qp_t;
 
 
