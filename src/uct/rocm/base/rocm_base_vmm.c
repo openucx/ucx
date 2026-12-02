@@ -415,8 +415,9 @@ void uct_rocm_base_vmm_unmap(void *va, size_t length)
     }
 }
 #else
-/* VMM-less build: the registry and dmabuf export/import are unavailable, so
- * callers that read is_vmm (always 0) never reach these. */
+/* VMM-less build: the registry and dmabuf export/import are unavailable. A
+ * newer peer can still send a VMM rkey, so the import path below must own the
+ * fd its caller dup'd, like the real implementation. */
 void uct_rocm_base_vmm_registry_init(void) { }
 void uct_rocm_base_vmm_registry_cleanup(void) { }
 
@@ -443,6 +444,7 @@ ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p)
 
 ucs_status_t uct_rocm_base_vmm_import_map(int fd, size_t length, void **va_p)
 {
+    close(fd);
     return UCS_ERR_UNSUPPORTED;
 }
 
