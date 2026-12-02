@@ -604,9 +604,8 @@ typedef struct ucp_ep_ext {
      * flush requests submitted after them which wait for their completion, in
      * the order they were added. Such a request may still send fragments on
      * lanes which a later flush has already flushed, also after a restart
-     * selects a multi-lane protocol. When the lanes are discarded, the put and
-     * get requests are completed, and the last one before a waiting flush
-     * resumes it */
+     * selects a multi-lane protocol. The last put or get request before a
+     * waiting flush resumes it, and an endpoint purge completes it */
     ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
     ucs_time_t                    ka_last_round; /* Time of last KA round done */
@@ -991,6 +990,11 @@ void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
 void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
 
 void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
+
+int ucp_ep_pending_rma_reqs_resume_filter(const ucs_callbackq_elem_t *elem,
+                                          void *arg);
+
+void ucp_ep_pending_rma_reqs_purge(ucp_ep_h ep, ucs_status_t status);
 
 void
 ucp_ep_purge_lanes(ucp_ep_h ep, uct_pending_purge_callback_t purge_cb,

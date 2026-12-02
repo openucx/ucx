@@ -656,12 +656,10 @@ void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req)
     ucs_hlist_del(pending_reqs, &req->send.list);
 
     /* Resume from the progress queue, since this request may complete while
-     * a lane pending queue is dispatched or purged. The endpoint must not be
-     * destroyed before the waiting flushes are resumed. */
+     * a lane pending queue is dispatched or purged */
     if (is_head && !ucs_hlist_is_empty(pending_reqs) &&
         ucp_ep_pending_rma_reqs_is_flush(
                 ucs_hlist_head_elem(pending_reqs, ucp_request_t, send.list))) {
-        ucp_ep_refcount_add(ep, flush);
         ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
                                   ucp_ep_pending_rma_reqs_resume, ep);
         ucp_worker_signal_internal(ep->worker);
@@ -673,6 +671,8 @@ static unsigned ucp_ep_pending_rma_reqs_resume(void *arg)
     ucp_ep_h ep = arg;
     ucp_request_t *req;
 
+    /* A completed flush may destroy the endpoint */
+    ucp_ep_refcount_add(ep, flush);
     ucs_hlist_for_each_extract_if(req, &ep->ext->pending_rma_reqs, send.list,
                                   ucp_ep_pending_rma_reqs_is_flush(req)) {
         ucp_trace_req(req, "flush ep %p resume after RMA requests", ep);
@@ -683,6 +683,24 @@ static unsigned ucp_ep_pending_rma_reqs_resume(void *arg)
 
     ucp_ep_refcount_remove(ep, flush);
     return 1;
+}
+
+int ucp_ep_pending_rma_reqs_resume_filter(const ucs_callbackq_elem_t *elem,
+                                          void *arg)
+{
+    return (elem->cb == ucp_ep_pending_rma_reqs_resume) && (elem->arg == arg);
+}
+
+void ucp_ep_pending_rma_reqs_purge(ucp_ep_h ep, ucs_status_t status)
+{
+    ucp_request_t *req;
+
+    ucs_hlist_for_each_extract_if(req, &ep->ext->pending_rma_reqs, send.list,
+                                  ucp_ep_pending_rma_reqs_is_flush(req)) {
+        ucp_trace_req(req, "flush ep %p purge after RMA requests", ep);
+        req->flags &= ~UCP_REQUEST_FLAG_PENDING_RMA;
+        ucp_ep_flush_request_ff(req, status);
+    }
 }
 
 static ucp_request_t *

@@ -535,7 +535,8 @@ static int ucp_ep_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
         ucp_ep_set_failed_remove_filter(elem, arg) ||
         ucp_ep_wireup_eps_progress_filter(elem, arg) ||
         ucp_proto_rndv_mtype_fc_reschedule_filter(elem, arg) ||
-        ucp_ep_tf_purge_remove_filter(elem, arg)) {
+        ucp_ep_tf_purge_remove_filter(elem, arg) ||
+        ucp_ep_pending_rma_reqs_resume_filter(elem, arg)) {
         return 1;
     }
 
@@ -5672,6 +5673,8 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
             ucp_ep_rma_remote_request_completed(ucp_ep);
         }
     }
+
+    ucp_ep_pending_rma_reqs_purge(ucp_ep, status);
 }
 
 static ucs_status_t ucp_ep_query_transport(ucp_ep_h ep, ucp_ep_attr_t *attr)

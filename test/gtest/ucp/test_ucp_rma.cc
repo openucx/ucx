@@ -408,7 +408,8 @@ public:
         add_variant_with_value(variants, UCP_FEATURE_RMA, FLUSH_EP, "flush_ep");
     }
 
-    test_ucp_rma_stalled_lane() : m_flushed(false), m_inprogress_at_flush(0)
+    test_ucp_rma_stalled_lane() :
+        m_flushed(false), m_inprogress_at_flush(0), m_num_stalled_iters(0)
     {
     }
 
@@ -425,60 +426,45 @@ public:
     }
 
 protected:
+    enum teardown_t {
+        TEARDOWN_WORKER_DESTROY, /* Destroy the worker, do not close the ep */
+        TEARDOWN_CLOSE,          /* Close the ep gracefully */
+        TEARDOWN_FORCE_CLOSE     /* Close the ep by force */
+    };
+
     void test_flush_after_stalls(bool is_get)
     {
-        const size_t num_reqs    = 32;
         const unsigned num_iters = 10;
-        mapped_buffer lbuf(num_reqs * REQ_SIZE, sender());
-        mapped_buffer rbuf(num_reqs * REQ_SIZE, receiver());
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
         ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
-        unsigned num_stalled_iters   = 0;
-        void *flush_req;
 
         complete_wireup(is_get, lbuf, rbuf, rkey);
 
         for (unsigned iter = 0; iter < num_iters; ++iter) {
-            if (is_get) {
-                rbuf.pattern_fill(iter);
-                lbuf.memset(0);
-            } else {
-                lbuf.pattern_fill(iter);
-                rbuf.memset(0);
-            }
-
-            for (size_t offset = 0; offset < lbuf.size(); offset += REQ_SIZE) {
-                m_rma_reqs.push_back(rma_nbx(is_get, lbuf, rbuf, rkey, offset));
-            }
-
-            if (!ucs_hlist_is_empty(&sender().ep()->ext->pending_rma_reqs)) {
-                ++num_stalled_iters;
-            }
-
-            flush_req = flush_nbx();
-            ASSERT_UCS_OK(request_wait(flush_req));
-            EXPECT_TRUE(m_flushed);
-            EXPECT_EQ(0u, m_inprogress_at_flush) << "iteration " << iter;
-
-            ASSERT_UCS_OK(requests_wait(m_rma_reqs));
-            if (is_get) {
-                lbuf.pattern_check(iter);
-            } else {
-                flush_workers();
-                rbuf.pattern_check(iter);
-            }
+            flush_after_rma(is_get, lbuf, rbuf, rkey, iter);
         }
 
-        EXPECT_GT(num_stalled_iters, 0u);
+        EXPECT_GT(m_num_stalled_iters, 0u);
     }
 
-    void test_force_close_parked_flush()
+    /* The requests wait for the wireup, and may restart with another
+     * protocol */
+    void test_flush_on_fresh_ep(bool is_get)
     {
-        const size_t num_reqs = 32;
-        mapped_buffer lbuf(num_reqs * REQ_SIZE, sender());
-        mapped_buffer rbuf(num_reqs * REQ_SIZE, receiver());
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
         ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
-        void *flush_req;
 
+        flush_after_rma(is_get, lbuf, rbuf, rkey, 0);
+        if (m_num_stalled_iters == 0) {
+            UCS_TEST_SKIP_R("no request was added to a pending queue");
+        }
+    }
+
+    void post_parked_flush(const mapped_buffer &lbuf, const mapped_buffer &rbuf,
+                           ucp_rkey_h rkey, void **flush_req_p)
+    {
         complete_wireup(false, lbuf, rbuf, rkey);
 
         for (size_t offset = 0; offset < lbuf.size(); offset += REQ_SIZE) {
@@ -490,11 +476,20 @@ protected:
             UCS_TEST_SKIP_R("no request was added to a pending queue");
         }
 
-        /* The flush waits for the queued requests until the close cancels
-         * them */
-        flush_req = flush_nbx();
-        ASSERT_TRUE(UCS_PTR_IS_PTR(flush_req));
+        /* The flush waits for the queued requests */
+        *flush_req_p = flush_nbx();
+        ASSERT_TRUE(UCS_PTR_IS_PTR(*flush_req_p));
         EXPECT_FALSE(m_flushed);
+    }
+
+    void test_force_close_parked_flush()
+    {
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
+        ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+        void *flush_req;
+
+        post_parked_flush(lbuf, rbuf, rkey, &flush_req);
 
         scoped_log_handler slh(wrap_errors_logger);
         rkey.reset();
@@ -505,9 +500,91 @@ protected:
         EXPECT_TRUE(m_flushed);
     }
 
+    /* The worker destroy completes the parked flush without progress */
+    void test_destroy_parked_flush(teardown_t teardown)
+    {
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
+        ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+        uint32_t close_flags         = (teardown == TEARDOWN_FORCE_CLOSE) ?
+                                       UCP_EP_CLOSE_FLAG_FORCE : 0;
+        void *flush_req, *close_req;
+        ucp_ep_h ep;
+
+        if (!is_ep_flush()) {
+            UCS_TEST_SKIP_R("the worker destroy does not complete a worker "
+                            "flush");
+        }
+
+        post_parked_flush(lbuf, rbuf, rkey, &flush_req);
+
+        /* Release the requests at once, as applications do */
+        for (void *req : m_rma_reqs) {
+            if (UCS_PTR_IS_PTR(req)) {
+                ucp_request_free(req);
+            }
+        }
+        m_rma_reqs.clear();
+        /* Keep the callback, which reports the flush completion */
+        ucp_request_release(flush_req);
+        rkey.reset();
+
+        ep = sender().revoke_ep();
+        if (teardown != TEARDOWN_WORKER_DESTROY) {
+            close_req = ep_close_nbx(ep, close_flags);
+            ASSERT_FALSE(UCS_PTR_IS_ERR(close_req));
+            if (close_req != NULL) {
+                ucp_request_free(close_req);
+            }
+        }
+
+        {
+            scoped_log_handler slh_warn(wrap_warns_logger);
+            scoped_log_handler slh_err(wrap_errors_logger);
+
+            sender().destroy_worker();
+            receiver().destroy_worker();
+        }
+
+        EXPECT_TRUE(m_flushed);
+    }
+
 private:
+    static constexpr size_t NUM_REQS  = 32;
     static constexpr size_t FRAG_SIZE = 64 * UCS_KBYTE;
     static constexpr size_t REQ_SIZE  = 4 * FRAG_SIZE;
+
+    void flush_after_rma(bool is_get, mapped_buffer &lbuf, mapped_buffer &rbuf,
+                         ucp_rkey_h rkey, unsigned iter)
+    {
+        if (is_get) {
+            rbuf.pattern_fill(iter);
+            lbuf.memset(0);
+        } else {
+            lbuf.pattern_fill(iter);
+            rbuf.memset(0);
+        }
+
+        for (size_t offset = 0; offset < lbuf.size(); offset += REQ_SIZE) {
+            m_rma_reqs.push_back(rma_nbx(is_get, lbuf, rbuf, rkey, offset));
+        }
+
+        if (!ucs_hlist_is_empty(&sender().ep()->ext->pending_rma_reqs)) {
+            ++m_num_stalled_iters;
+        }
+
+        ASSERT_UCS_OK(request_wait(flush_nbx()));
+        EXPECT_TRUE(m_flushed);
+        EXPECT_EQ(0u, m_inprogress_at_flush) << "iteration " << iter;
+
+        ASSERT_UCS_OK(requests_wait(m_rma_reqs));
+        if (is_get) {
+            lbuf.pattern_check(iter);
+        } else {
+            flush_workers();
+            rbuf.pattern_check(iter);
+        }
+    }
 
     void complete_wireup(bool is_get, const mapped_buffer &lbuf,
                          const mapped_buffer &rbuf, ucp_rkey_h rkey)
@@ -582,6 +659,8 @@ private:
     bool               m_flushed;
     /* Number of RMA requests in progress when the flush completed */
     size_t             m_inprogress_at_flush;
+    /* Number of iterations which added a request to a pending queue */
+    unsigned           m_num_stalled_iters;
 };
 
 UCS_TEST_P(test_ucp_rma_stalled_lane, flush_after_stalled_gets)
@@ -592,6 +671,18 @@ UCS_TEST_P(test_ucp_rma_stalled_lane, flush_after_stalled_gets)
 UCS_TEST_P(test_ucp_rma_stalled_lane, flush_after_stalled_puts)
 {
     test_flush_after_stalls(false);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane, flush_gets_on_fresh_ep,
+           "PROTO_REQUEST_RESET=y")
+{
+    test_flush_on_fresh_ep(true);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane, flush_puts_on_fresh_ep,
+           "PROTO_REQUEST_RESET=y")
+{
+    test_flush_on_fresh_ep(false);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_stalled_lane, rcx, "rc_x")
@@ -613,6 +704,21 @@ protected:
 UCS_TEST_P(test_ucp_rma_stalled_lane_peer, force_close_parked_flush)
 {
     test_force_close_parked_flush();
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, worker_destroy_parked_flush)
+{
+    test_destroy_parked_flush(TEARDOWN_WORKER_DESTROY);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, close_destroy_parked_flush)
+{
+    test_destroy_parked_flush(TEARDOWN_CLOSE);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, force_close_destroy_parked_flush)
+{
+    test_destroy_parked_flush(TEARDOWN_FORCE_CLOSE);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_stalled_lane_peer, rcx, "rc_x")
