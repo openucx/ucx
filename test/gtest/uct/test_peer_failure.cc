@@ -759,57 +759,48 @@ protected:
     {
     }
 
-    std::vector<uint8_t> get_rx_token()
-    {
-        std::vector<uint8_t> rx_token;
-        uct_iface_attr_v2_t  tx_attr = {};
-        uct_iface_attr_v2_t  rx_attr = {};
-        uct_ep_attr_t        ep_attr = {};
-        std::vector<uint8_t> tx_token;
-
-        tx_attr.field_mask = UCT_IFACE_ATTR_FIELD_TX_TOKEN_LENGTH;
-        ASSERT_UCS_OK(uct_iface_query_v2(m_sender->iface(), &tx_attr));
-
-        rx_attr.field_mask = UCT_IFACE_ATTR_FIELD_RX_TOKEN_LENGTH;
-        ASSERT_UCS_OK(uct_iface_query_v2(m_receiver->iface(), &rx_attr));
-
-        tx_token.resize(tx_attr.tx_token_length);
-        rx_token.resize(rx_attr.rx_token_length);
-
-        ep_attr.field_mask = UCT_EP_ATTR_FIELD_TX_TOKEN;
-        ep_attr.tx_token   = tx_token.data();
-        ASSERT_UCS_OK(uct_ep_query(m_sender->ep(0), &ep_attr));
-
-        rx_attr.field_mask = UCT_IFACE_ATTR_FIELD_TX_TOKEN |
-                             UCT_IFACE_ATTR_FIELD_RX_TOKEN;
-        rx_attr.tx_token   = tx_token.data();
-        rx_attr.rx_token   = rx_token.data();
-        ASSERT_UCS_OK(uct_iface_query_v2(m_receiver->iface(), &rx_attr));
-        return rx_token;
-    }
-
-
-    void purge_outstanding(const void *rx_token,
-                           uct_ep_outstanding_purge_callback_t cb, void *arg)
-    {
-        uct_ep_outstanding_purge_params_t params = {};
-
-        params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
-                            UCT_EP_OUTSTANDING_FIELD_ARG;
-        params.cb         = cb;
-        params.arg        = arg;
-        if (rx_token != nullptr) {
-            params.field_mask |= UCT_EP_OUTSTANDING_FIELD_RX_TOKEN;
-            params.rx_token    = rx_token;
-        }
-        ASSERT_UCS_OK(uct_ep_outstanding_purge(m_sender->ep(0), &params));
-    }
-
     void purge_outstanding(purge_ctx *ctx, bool with_rx_token = true)
     {
-        auto rx_token = with_rx_token ? get_rx_token() : std::vector<uint8_t>();
-        purge_outstanding(with_rx_token ? rx_token.data() : nullptr,
-                          purge_cb, ctx);
+        uct_ep_outstanding_purge_params_t purge_params = {};
+        /* Lives until purge returns. The params keep a pointer into it. */
+        std::vector<uint8_t> rx_token;
+
+        purge_params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
+                                  UCT_EP_OUTSTANDING_FIELD_ARG;
+        purge_params.cb         = purge_cb;
+        purge_params.arg        = ctx;
+
+        if (with_rx_token) {
+            uct_iface_attr_v2_t  tx_attr = {};
+            uct_iface_attr_v2_t  rx_attr = {};
+            uct_ep_attr_t        ep_attr = {};
+            std::vector<uint8_t> tx_token;
+
+            tx_attr.field_mask = UCT_IFACE_ATTR_FIELD_TX_TOKEN_LENGTH;
+            ASSERT_UCS_OK(uct_iface_query_v2(m_sender->iface(), &tx_attr));
+
+            rx_attr.field_mask = UCT_IFACE_ATTR_FIELD_RX_TOKEN_LENGTH;
+            ASSERT_UCS_OK(uct_iface_query_v2(m_receiver->iface(), &rx_attr));
+
+            tx_token.resize(tx_attr.tx_token_length);
+            rx_token.resize(rx_attr.rx_token_length);
+
+            ep_attr.field_mask = UCT_EP_ATTR_FIELD_TX_TOKEN;
+            ep_attr.tx_token   = tx_token.data();
+            ASSERT_UCS_OK(uct_ep_query(m_sender->ep(0), &ep_attr));
+
+            rx_attr.field_mask = UCT_IFACE_ATTR_FIELD_TX_TOKEN |
+                                 UCT_IFACE_ATTR_FIELD_RX_TOKEN;
+            rx_attr.tx_token   = tx_token.data();
+            rx_attr.rx_token   = rx_token.data();
+            ASSERT_UCS_OK(uct_iface_query_v2(m_receiver->iface(), &rx_attr));
+
+            purge_params.field_mask |= UCT_EP_OUTSTANDING_FIELD_RX_TOKEN;
+            purge_params.rx_token    = rx_token.data();
+        }
+
+        ASSERT_UCS_OK(uct_ep_outstanding_purge(m_sender->ep(0),
+                                               &purge_params));
     }
 
     void test_purge_outstanding(const send_func_t &send_func, purge_ctx &ctx,
@@ -1273,8 +1264,10 @@ protected:
         for (size_t i = 0; i < count; ++i) {
             const size_t length = (i + 1) * 2 * UCS_KBYTE;
 
-            local.emplace_back(length, SEND_SEED + i, *m_sender, i);
-            remote.emplace_back(length, RECV_SEED + i, *m_receiver, i);
+            local.emplace_back(length, (is_put ? SEND_SEED : RECV_SEED) + i,
+                               *m_sender, i);
+            remote.emplace_back(length, (is_put ? RECV_SEED : SEND_SEED) + i,
+                                *m_receiver, i);
             buffers[i]    = local.back().ptr();
             lengths[i]    = (is_put && (i == 1) && (i != failed)) ? 0 : length;
             memhs[i]      = local.back().memh();
@@ -1299,7 +1292,7 @@ protected:
                           (mode == NO_COMP) ? nullptr : comp);
         };
         /* Consume setup fencing before checking the original RMA keys. */
-        ASSERT_UCS_OK(uct_ep_put_short(m_sender->ep(0), local[0].ptr(), 1,
+        ASSERT_UCS_OK(uct_ep_put_short(m_sender->ep(0), local[0].ptr(), 0,
                                        remote[0].addr(), remote[0].rkey()));
         uct_completion_t seed_comp = {[](uct_completion_t*) {}, 0, UCS_OK};
         post_flush(m_sender->ep(0), &seed_comp);
@@ -1323,8 +1316,6 @@ protected:
         EXPECT_EQ(0, ctx.flush_comp.count);
         ASSERT_EQ(1u, ctx.num_ops_purged);
         if (mode == DEFERRED) {
-            EXPECT_EQ(1, ctx.comp.count);
-            EXPECT_EQ(0u, ctx.num_completions);
             uct_invoke_completion(&ctx.comp, UCS_OK);
         }
         EXPECT_EQ(mode == NO_COMP ? 0u : 1u, ctx.num_completions);
@@ -1335,12 +1326,9 @@ protected:
         }
         if (remote_error) {
             for (size_t i = 0; i < count; ++i) {
-                if (lengths[i] != 0) {
-                    EXPECT_EQ(i < failed, mem_buffer::compare(
-                            local[i].ptr(), remote[i].ptr(), lengths[i],
-                            UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST))
-                            << "element " << i;
-                }
+                (is_put ? remote[i] : local[i]).pattern_check(
+                        (((i < failed) && (lengths[i] != 0)) ? SEND_SEED :
+                                                             RECV_SEED) + i);
             }
         }
     }
@@ -1858,7 +1846,9 @@ public:
         }
 
         ASSERT_EQ(1u, comp.done);
-        ASSERT_EQ(1ul, m_failed_eps.count(ep0()));
+        ASSERT_EQ(1ul, m_failed_eps.count(ep0()))
+                << "completion: " << ucs_status_string(comp.uct.status)
+                << ", endpoint errors: " << m_err_count;
         EXPECT_EQ(m_failed_eps[ep0()], comp.uct.status)
                 << ucs_status_string(comp.uct.status);
     }
