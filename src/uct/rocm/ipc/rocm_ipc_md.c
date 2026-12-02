@@ -138,42 +138,31 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
         }
 
         key->vmm.reg_id = vmm_reg_id;
-        key->address    = (uintptr_t)vmm_base;
-        key->length     = vmm_size;
-        key->dev_num    = uct_rocm_base_get_dev_num(agent);
-        key->is_vmm     = 1;
-        key->pid        = getpid();
-        key->pid_ns     = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
-        /* Export a free-invalidation signal so the owner's vmem_unmap tells
-         * importers to detach, releasing the allocation their mapping pins. */
-        memset(&key->ipc_signal, 0, sizeof(key->ipc_signal));
-        status = uct_rocm_ipc_export_add(key->address, key->length,
-                                         &key->ipc_signal);
-        if (status != UCS_OK) {
-            memset(&key->ipc_signal, 0, sizeof(key->ipc_signal));
+        base_ptr        = vmm_base;
+        size            = vmm_size;
+    } else {
+        hsa_status = hsa_amd_ipc_memory_create(base_ptr, size, &key->ipc);
+        if (hsa_status != HSA_STATUS_SUCCESS) {
+            ucs_error("Failed to create ipc for %p/%lx", address, length);
+            return UCS_ERR_INVALID_ADDR;
         }
-        return UCS_OK;
-    }
-
-    hsa_status = hsa_amd_ipc_memory_create(base_ptr, size, &key->ipc);
-    if (hsa_status != HSA_STATUS_SUCCESS) {
-        ucs_error("Failed to create ipc for %p/%lx", address, length);
-        return UCS_ERR_INVALID_ADDR;
     }
 
     key->address = (uintptr_t)base_ptr;
     key->length  = size;
     key->dev_num = uct_rocm_base_get_dev_num(agent);
-    key->is_vmm  = 0;
+    key->is_vmm  = uct_rocm_base_is_vmem_type(mem_type);
     key->pid     = getpid();
     key->pid_ns  = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
 
-    /* One IPC signal per allocation. Every importer of this key watches it. */
+    /* One IPC signal per allocation; every importer of this key watches it. */
+    memset(&key->ipc_signal, 0, sizeof(key->ipc_signal));
     status = uct_rocm_ipc_export_add(key->address, key->length,
                                      &key->ipc_signal);
     if (status != UCS_OK) {
         ucs_diag("failed to export rocm ipc invalidation signal for %p: %s",
                  address, ucs_status_string(status));
+        memset(&key->ipc_signal, 0, sizeof(key->ipc_signal));
     }
 
     return UCS_OK;
