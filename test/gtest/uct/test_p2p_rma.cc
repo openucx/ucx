@@ -85,13 +85,24 @@ void uct_p2p_rma_test::test_xfer(send_func_t send, size_t length,
     check_buf(sendbuf, recvbuf, flags);
 }
 
-bool uct_p2p_rma_test::rocm_vmm_applicable()
+void uct_p2p_rma_test::test_xfer_multi_vmm(send_func_t send, size_t min_length,
+                                           size_t max_length, unsigned flags)
 {
-    /* Runs in check_skip_test() before init(), so entities do not exist yet;
-     * gate on the transport name (rocm_copy/rocm_ipc are the only ones that
-     * access ROCm memory) rather than sender().md_attr(). */
-    return mem_buffer::is_rocm_vmm_supported() &&
-           (has_transport("rocm_copy") || has_transport("rocm_ipc"));
+    bool tested = false;
+
+    m_alloc_mode = mem_buffer::alloc_mode::VMM;
+    for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (mem_buffer::is_vmm_supported(mem_type) &&
+            is_md_mem_type_supported(mem_type, flags)) {
+            test_xfer_multi_mem_type(send, min_length, max_length, flags,
+                                     mem_type);
+            tested = true;
+        }
+    }
+
+    if (!tested) {
+        UCS_TEST_SKIP_R("no VMM memory type supported");
+    }
 }
 
 void uct_p2p_rma_test::check_buf(mapped_buffer &sendbuf, mapped_buffer &recvbuf,
@@ -152,51 +163,34 @@ UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_zcopy,
                     TEST_UCT_FLAG_RECV_ZCOPY);
 }
 
-/*
- * ROCm VMM variants. Only rocm_copy/rocm_ipc access ROCm memory directly, so
- * rocm_vmm_applicable() skips every other transport. The short variants also
- * exercise the is_vmm guard that keeps VMM device memory off the CPU-copy path.
- */
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, put_short_vmm,
-                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT) ||
-                     !rocm_vmm_applicable()) {
-    m_alloc_mode = mem_buffer::alloc_mode::VMM;
-    test_xfer_multi_mem_type(
+                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT)) {
+    test_xfer_multi_vmm(
             static_cast<send_func_t>(&uct_p2p_rma_test::put_short), 0ul,
-            sender().iface_attr().cap.put.max_short, TEST_UCT_FLAG_SEND_ZCOPY,
-            UCS_MEMORY_TYPE_ROCM);
+            sender().iface_attr().cap.put.max_short, TEST_UCT_FLAG_SEND_ZCOPY);
 }
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_short_vmm,
-                     !check_caps(UCT_IFACE_FLAG_GET_SHORT) ||
-                     !rocm_vmm_applicable()) {
-    m_alloc_mode = mem_buffer::alloc_mode::VMM;
-    test_xfer_multi_mem_type(
+                     !check_caps(UCT_IFACE_FLAG_GET_SHORT)) {
+    test_xfer_multi_vmm(
             static_cast<send_func_t>(&uct_p2p_rma_test::get_short), 0ul,
-            sender().iface_attr().cap.get.max_short, TEST_UCT_FLAG_RECV_ZCOPY,
-            UCS_MEMORY_TYPE_ROCM);
+            sender().iface_attr().cap.get.max_short, TEST_UCT_FLAG_RECV_ZCOPY);
 }
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, put_zcopy_vmm,
-                     !check_caps(UCT_IFACE_FLAG_PUT_ZCOPY) ||
-                     !rocm_vmm_applicable()) {
-    m_alloc_mode = mem_buffer::alloc_mode::VMM;
-    test_xfer_multi_mem_type(
+                     !check_caps(UCT_IFACE_FLAG_PUT_ZCOPY)) {
+    test_xfer_multi_vmm(
             static_cast<send_func_t>(&uct_p2p_rma_test::put_zcopy),
             sender().iface_attr().cap.put.min_zcopy,
-            sender().iface_attr().cap.put.max_zcopy, TEST_UCT_FLAG_SEND_ZCOPY,
-            UCS_MEMORY_TYPE_ROCM);
+            sender().iface_attr().cap.put.max_zcopy, TEST_UCT_FLAG_SEND_ZCOPY);
 }
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_zcopy_vmm,
-                     !check_caps(UCT_IFACE_FLAG_GET_ZCOPY) ||
-                     !rocm_vmm_applicable()) {
-    m_alloc_mode = mem_buffer::alloc_mode::VMM;
-    test_xfer_multi_mem_type(
+                     !check_caps(UCT_IFACE_FLAG_GET_ZCOPY)) {
+    test_xfer_multi_vmm(
             static_cast<send_func_t>(&uct_p2p_rma_test::get_zcopy),
             ucs_max(1ull, sender().iface_attr().cap.get.min_zcopy),
-            sender().iface_attr().cap.get.max_zcopy, TEST_UCT_FLAG_RECV_ZCOPY,
-            UCS_MEMORY_TYPE_ROCM);
+            sender().iface_attr().cap.get.max_zcopy, TEST_UCT_FLAG_RECV_ZCOPY);
 }
 
 UCT_INSTANTIATE_TEST_CASE(uct_p2p_rma_test)

@@ -117,6 +117,9 @@ public:
     /* returns whether ROCM device supports virtual memory management (VMM) */
     static bool is_rocm_vmm_supported();
 
+    /* returns whether VMM allocation is supported for the memory type */
+    static bool is_vmm_supported(ucs_memory_type_t mem_type);
+
     /* returns whether ROCM device supports hipMallocPitch */
     static bool is_rocm_malloc_pitch_supported();
 

@@ -42,9 +42,9 @@ public:
     check_buf(mapped_buffer &sendbuf, mapped_buffer &recvbuf, unsigned flags);
 
 protected:
-    /* True when the MD accesses ROCm memory directly (rocm_copy/rocm_ipc) and
-     * VMM is available. */
-    bool rocm_vmm_applicable();
+    /* Run VMM-buffer transfers over every VMM-capable memory type. */
+    void test_xfer_multi_vmm(send_func_t send, size_t min_length,
+                             size_t max_length, unsigned flags);
 
     mem_buffer::alloc_mode m_alloc_mode = mem_buffer::alloc_mode::DEFAULT;
 };

@@ -251,6 +251,16 @@ bool mem_buffer::is_rocm_vmm_supported()
 #endif
 }
 
+bool mem_buffer::is_vmm_supported(ucs_memory_type_t mem_type)
+{
+    switch (mem_type) {
+    case UCS_MEMORY_TYPE_ROCM:
+        return is_rocm_vmm_supported();
+    default:
+        return false;
+    }
+}
+
 bool mem_buffer::is_rocm_malloc_pitch_supported()
 {
 #if HAVE_ROCM
