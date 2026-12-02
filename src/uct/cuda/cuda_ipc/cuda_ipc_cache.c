@@ -396,7 +396,7 @@ uct_cuda_ipc_open_memhandle_legacy(CUipcMemHandle memh, CUdevice cu_dev,
     return status;
 }
 
-#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || HAVE_PIDFD_GETFD
 static ucs_status_t uct_cuda_ipc_set_memaccess(CUdeviceptr dptr, size_t size,
                                                CUdevice cu_dev,
                                                ucs_log_level_t log_level)
@@ -456,7 +456,7 @@ out:
     return status;
 }
 
-#endif /* HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD */
+#endif /* HAVE_CUDA_FABRIC || HAVE_PIDFD_GETFD */
 #if HAVE_CUDA_FABRIC
 static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
                                                     CUdevice cu_dev,
@@ -619,15 +619,15 @@ out_free_chunks:
 }
 #endif /* HAVE_CUDA_FABRIC */
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_PIDFD_GETFD
 static ucs_status_t
 uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
                                      CUdevice cu_dev, CUdeviceptr *mapped_addr,
                                      ucs_log_level_t log_level)
 {
     uct_cuda_ipc_rkey_t *key = &ext_key->super;
-    int pidfd, local_fd;
     ucs_status_t status;
+    int local_fd;
 
     if (key->ph.handle.posix_fd.system_id != ucs_get_system_id()) {
         ucs_debug("posix_fd import: different machine "
@@ -645,18 +645,10 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
         return UCS_ERR_UNREACHABLE;
     }
 
-    pidfd = syscall(SYS_pidfd_open, (int)key->pid, 0);
-    if (pidfd < 0) {
-        ucs_log(log_level, "pidfd_open(%d) failed: %m", (int)key->pid);
-        return UCS_ERR_IO_ERROR;
-    }
-
-    local_fd = syscall(SYS_pidfd_getfd, pidfd, key->ph.handle.posix_fd.fd, 0);
-    if (local_fd < 0) {
-        ucs_log(log_level, "pidfd_getfd(pidfd=%d, pid=%d, fd=%d) failed: %m",
-                pidfd, (int)key->pid, key->ph.handle.posix_fd.fd);
-        status = UCS_ERR_IO_ERROR;
-        goto close_pidfd;
+    status = ucs_sys_pidfd_getfd(key->pid, key->ph.handle.posix_fd.fd,
+                                 log_level, &local_fd);
+    if (status != UCS_OK) {
+        return status;
     }
 
     status = uct_cuda_ipc_open_memhandle_vmm(
@@ -665,11 +657,9 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
     close(local_fd);
     ucs_trace("posix_fd import from pid=%d: %s", (int)key->pid,
               ucs_status_string(status));
-close_pidfd:
-    close(pidfd);
     return status;
 }
-#endif /* HAVE_DECL_SYS_PIDFD_GETFD */
+#endif /* HAVE_PIDFD_GETFD */
 
 static ucs_status_t
 uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
@@ -695,7 +685,7 @@ uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
         return uct_cuda_ipc_open_memhandle_mempool(key, cu_dev, mapped_addr,
                                                    log_level);
 #endif
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_PIDFD_GETFD
     case UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD:
         return uct_cuda_ipc_open_memhandle_posix_fd(ext_key, cu_dev, mapped_addr,
                                                     log_level);

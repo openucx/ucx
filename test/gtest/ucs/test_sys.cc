@@ -112,6 +112,29 @@ protected:
         ucs_memunits_to_str(cache, memunits, sizeof(memunits));
         UCS_TEST_MESSAGE << name << " cache: " << memunits;
     }
+
+#if HAVE_PIDFD_GETFD
+    /* The kernel or a seccomp filter can reject the system calls at runtime */
+    static void skip_if_no_pidfd_getfd()
+    {
+        int pidfd, fd, err;
+
+        pidfd = syscall(SYS_pidfd_open, getpid(), 0);
+        if ((pidfd < 0) && ((errno == ENOSYS) || (errno == EPERM))) {
+            UCS_TEST_SKIP_R(std::string("pidfd_open: ") + strerror(errno));
+        }
+        ASSERT_GE(pidfd, 0) << "pidfd_open: " << strerror(errno);
+
+        fd  = syscall(SYS_pidfd_getfd, pidfd, pidfd, 0);
+        err = errno;
+        close(pidfd);
+        if ((fd < 0) && ((err == ENOSYS) || (err == EPERM))) {
+            UCS_TEST_SKIP_R(std::string("pidfd_getfd: ") + strerror(err));
+        }
+        ASSERT_GE(fd, 0) << "pidfd_getfd: " << strerror(err);
+        close(fd);
+    }
+#endif
 };
 
 UCS_TEST_F(test_sys, read_file_number) {
@@ -210,6 +233,51 @@ UCS_TEST_F(test_sys, fcntl) {
     EXPECT_FALSE(fl & O_NONBLOCK);
 
     close(fd);
+}
+
+UCS_TEST_F(test_sys, pidfd_getfd) {
+#if HAVE_PIDFD_GETFD
+    const char data = 'x';
+    int pipefd[2], fd, flags;
+    ucs_status_t status;
+    ssize_t nread;
+    char buf;
+
+    skip_if_no_pidfd_getfd();
+
+    EXPECT_EQ(UCS_ERR_IO_ERROR,
+              ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
+
+    ASSERT_EQ(0, pipe(pipefd));
+    status = ucs_sys_pidfd_getfd(getpid(), pipefd[1], UCS_LOG_LEVEL_ERROR, &fd);
+    if (status != UCS_OK) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        FAIL() << "ucs_sys_pidfd_getfd: " << ucs_status_string(status);
+    }
+
+    EXPECT_NE(pipefd[1], fd);
+    flags = fcntl(fd, F_GETFD);
+    EXPECT_GE(flags, 0);
+    EXPECT_TRUE(flags & FD_CLOEXEC);
+
+    /* The new file descriptor refers to the write end of the pipe. Both write
+     * ends are closed before the read, so it returns at once if the write did
+     * not reach the pipe */
+    EXPECT_EQ(1, write(fd, &data, 1));
+    close(fd);
+    close(pipefd[1]);
+    nread = read(pipefd[0], &buf, 1);
+    close(pipefd[0]);
+    ASSERT_EQ(1, nread);
+    EXPECT_EQ(data, buf);
+#else
+    int fd;
+
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+              ucs_sys_pidfd_getfd(getpid(), STDERR_FILENO, UCS_LOG_LEVEL_DEBUG,
+                                  &fd));
+#endif
 }
 
 UCS_TEST_F(test_sys, memory) {
