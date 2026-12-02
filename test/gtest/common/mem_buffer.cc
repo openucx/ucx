@@ -748,7 +748,7 @@ void *mem_buffer::allocate(size_t size, ucs_memory_type_t mem_type,
     }
 }
 
-void mem_buffer::release(void *ptr, ucs_memory_type_t mem_type, bool async)
+void mem_buffer::release(void *ptr, ucs_memory_type_t mem_type, alloc_mode mode)
 {
     try {
         switch (mem_type) {
@@ -758,7 +758,7 @@ void mem_buffer::release(void *ptr, ucs_memory_type_t mem_type, bool async)
 #if HAVE_CUDA
         case UCS_MEMORY_TYPE_CUDA:
         case UCS_MEMORY_TYPE_CUDA_MANAGED:
-            if (async) {
+            if (mode == alloc_mode::ASYNC) {
 #if CUDART_VERSION >= 11020
                 cudaStreamSynchronize(0);
                 CUDA_CALL(cudaFreeAsync(ptr, 0), ": ptr=" << ptr);
@@ -1094,7 +1094,8 @@ mem_buffer::mem_buffer(size_t size, ucs_memory_type_t mem_type,
 }
 
 mem_buffer::~mem_buffer() {
-    release(ptr(), mem_type(), m_async);
+    release(ptr(), mem_type(),
+            m_async ? alloc_mode::ASYNC : alloc_mode::DEFAULT);
 }
 
 ucs_memory_type_t mem_buffer::mem_type() const {
