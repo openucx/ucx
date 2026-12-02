@@ -144,7 +144,7 @@ ucs_status_t uct_rocm_copy_ep_zcopy(uct_ep_h tl_ep, uint64_t remote_addr,
         }
     }
 
-    /* Analyze iov->buffer (always a pool-allocated staging frag, never VMM). */
+    /* Analyze iov->buffer. */
     status = uct_rocm_base_get_ptr_info(iov->buffer, size, &dev_address,
                                         &dev_size, &iov_buffer_mem_type,
                                         &tmp_agent, &dev_type);

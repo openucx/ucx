@@ -46,10 +46,8 @@ typedef struct uct_rocm_base_vmm_region {
 
 /* Monotonic id assigned once per live mapping (under the registry lock). Gives
  * the rocm_ipc rkey a stable identity for the same live chunk, so concurrent
- * re-registrations hit the IPC cache instead of unmapping each other. Started
- * at a high offset so it never collides with the per-registration fallback id
- * used on a registry miss. */
-static uint64_t uct_rocm_base_vmm_reg_id = (1ull << 48);
+ * re-registrations hit the IPC cache instead of unmapping each other. */
+static uint64_t uct_rocm_base_vmm_reg_id = 0;
 
 static struct {
     ucs_spinlock_t lock;
