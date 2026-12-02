@@ -99,6 +99,16 @@ ucs_status_t ucs_topo_bus_id_to_sysfs_path(const ucs_sys_bus_id_t *bus_id,
 
 
 /**
+ * Count the edges between two devices in their cached PCIe hierarchy.
+ *
+ * @return The hop count, or SIZE_MAX if the paths have no common PCI root or
+ *         either path is unavailable.
+ */
+size_t ucs_topo_get_pci_hops(ucs_sys_device_t device1,
+                             ucs_sys_device_t device2);
+
+
+/**
  * Check whether two system devices are the same device, or PCI devices under
  * the same PCIe root port.
  *

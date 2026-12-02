@@ -717,6 +717,29 @@ static int ucs_topo_is_sys_root(const char *path)
     return !strcmp(path, UCS_TOPO_SYSFS_DEVICES_ROOT);
 }
 
+size_t ucs_topo_get_pci_hops(ucs_sys_device_t device1,
+                             ucs_sys_device_t device2)
+{
+    size_t hops     = SIZE_MAX;
+    int root_length = -1;
+    const char *path1, *path2;
+
+    ucs_spin_lock(&ucs_topo_global_ctx.lock);
+    if ((ucs_topo_sys_dev_get_sysfs_path_nolock(device1, &path1) == UCS_OK) &&
+        (ucs_topo_sys_dev_get_sysfs_path_nolock(device2, &path2) == UCS_OK)) {
+        /* coverity[check_return] */
+        sscanf(path1, UCS_TOPO_SYSFS_PCI_ROOT_FMT, &root_length);
+        if ((root_length > 0) &&
+            (ucs_path_common_parent_length(path1, path2) >=
+             (size_t)root_length)) {
+            hops = ucs_path_calc_distance(path1, path2);
+        }
+    }
+    ucs_spin_unlock(&ucs_topo_global_ctx.lock);
+
+    return hops;
+}
+
 static int ucs_topo_is_pci_root(const char *path)
 {
     int count = -1;

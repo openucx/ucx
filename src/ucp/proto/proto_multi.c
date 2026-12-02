@@ -644,7 +644,8 @@ ucp_proto_multi_check_params(const ucp_proto_multi_init_params_t *params)
 static ucs_status_t
 ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
                            ucp_lane_index_t *lanes,
-                           ucp_lane_index_t *num_lanes_p)
+                           ucp_lane_index_t *num_lanes_p,
+                           ucp_lane_map_t *failed_lanes_p)
 {
     ucp_lane_index_t num_lanes;
 
@@ -652,7 +653,7 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
     num_lanes = ucp_proto_common_find_lanes(
             &params->super.super, params->super.flags, params->first.lane_type,
             params->first.tl_cap_flags, params->first.tl_v2_cap_flags,
-            1, 0, ucp_proto_common_filter_min_frag, lanes);
+            1, 0, ucp_proto_common_filter_min_frag, lanes, failed_lanes_p);
     if (num_lanes == 0) {
         ucs_trace("no lanes for %s",
                   ucp_proto_id_field(params->super.super.proto_id, name));
@@ -664,10 +665,127 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
             &params->super.super, params->super.flags, params->middle.lane_type,
             params->middle.tl_cap_flags, params->middle.tl_v2_cap_flags,
             UCP_PROTO_MAX_LANES - 1, UCS_BIT(lanes[0]),
-            ucp_proto_common_filter_min_frag, lanes + 1);
+            ucp_proto_common_filter_min_frag, lanes + 1, NULL);
 
     *num_lanes_p = num_lanes;
     return UCS_OK;
+}
+
+typedef struct {
+    const ucp_gpu_nic_backup_order_t *order;
+    ucp_lane_map_t                    lanes;
+    unsigned                          num_sys_devs;
+    unsigned                          max_spares;
+} ucp_proto_multi_backup_t;
+
+static unsigned
+ucp_proto_multi_backup_rank(const ucp_proto_multi_backup_t *backup,
+                             ucs_sys_device_t sys_dev)
+{
+    return (sys_dev < backup->num_sys_devs) ?
+                   backup->order->rank_by_sys_dev[sys_dev] :
+                   UCS_SYS_DEVICE_ID_UNKNOWN;
+}
+
+/* Offer candidates from just the nearest usable tier. Apply the replacement
+ * limit after the common bandwidth filter has seen all of these lanes. */
+static UCS_F_NOINLINE void ucp_proto_multi_prepare_backups(
+        const ucp_proto_init_params_t *params, ucs_memory_type_t mem_type,
+        const ucs_sys_device_bitmap_t *assigned, ucp_lane_map_t failed_lanes,
+        const ucp_lane_index_t *lanes, ucp_lane_index_t num_lanes,
+        ucp_proto_multi_backup_t *backup)
+{
+    ucp_context_h context = params->worker->context;
+    ucs_sys_device_bitmap_t lost = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+    unsigned best_tier = UCP_GPU_NIC_BACKUP_NUM_TIERS;
+    ucp_lane_index_t i, lane;
+    ucs_sys_device_t sys_dev;
+    unsigned rank, tier;
+    int has_assigned = 0;
+
+    ucs_for_each_bit(lane, failed_lanes) {
+        if (!(params->ep_config_key->lanes[lane].lane_types &
+              UCS_BIT(UCP_LANE_TYPE_RMA_BW)) ||
+            !ucp_proto_common_is_net_dev(params, lane)) {
+            continue;
+        }
+        sys_dev = ucp_proto_common_get_sys_dev(params, lane);
+        rank    = ucp_proto_multi_backup_rank(backup, sys_dev);
+        if (ucp_gpu_nic_bitmap_get(assigned, sys_dev) &&
+            (rank != UCS_SYS_DEVICE_ID_UNKNOWN)) {
+            UCS_STATIC_BITMAP_SET(&lost, rank);
+        }
+    }
+
+    for (i = 0; i < num_lanes; ++i) {
+        lane = lanes[i];
+        if (!ucp_proto_common_is_net_dev(params, lane) ||
+            !UCS_BIT_GET(context->reg_md_map[mem_type],
+                         ucp_proto_common_get_md_index(params, lane))) {
+            continue;
+        }
+        sys_dev = ucp_proto_common_get_sys_dev(params, lane);
+        rank    = ucp_proto_multi_backup_rank(backup, sys_dev);
+        if (ucp_gpu_nic_bitmap_get(assigned, sys_dev)) {
+            has_assigned = 1;
+            if (rank != UCS_SYS_DEVICE_ID_UNKNOWN) {
+                UCS_STATIC_BITMAP_RESET(&lost, rank);
+            }
+        } else if (rank != UCS_SYS_DEVICE_ID_UNKNOWN) {
+            tier = (rank >= backup->order->tier_end[0]) +
+                   (rank >= backup->order->tier_end[1]);
+            if (tier < best_tier) {
+                best_tier     = tier;
+                backup->lanes = 0;
+            }
+            if (tier == best_tier) {
+                backup->lanes |= UCS_BIT(lane);
+            }
+        }
+    }
+
+    backup->max_spares = UCS_STATIC_BITMAP_POPCOUNT(lost);
+    if ((backup->max_spares == 0) || (has_assigned && (best_tier > 0))) {
+        backup->lanes = 0;
+    } else if (best_tier > 0) {
+        backup->max_spares = UCP_MAX_LANES;
+    }
+}
+
+static UCS_F_NOINLINE ucp_lane_index_t ucp_proto_multi_limit_backups(
+        const ucp_proto_init_params_t *params,
+        const ucp_proto_multi_backup_t *backup, ucp_lane_index_t *lanes,
+        ucp_lane_index_t num_lanes)
+{
+    ucs_sys_device_bitmap_t ranks = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+    unsigned remaining = backup->max_spares;
+    unsigned rank, cutoff = UCS_SYS_DEVICE_ID_UNKNOWN;
+    ucp_lane_index_t i, lane, count = 0;
+
+    for (i = 0; i < num_lanes; ++i) {
+        lane = lanes[i];
+        if (backup->lanes & UCS_BIT(lane)) {
+            rank = ucp_proto_multi_backup_rank(
+                    backup, ucp_proto_common_get_sys_dev(params, lane));
+            UCS_STATIC_BITMAP_SET(&ranks, rank);
+        }
+    }
+    UCS_STATIC_BITMAP_FOR_EACH_BIT(rank, &ranks) {
+        if (--remaining == 0) {
+            cutoff = rank;
+            break;
+        }
+    }
+    for (i = 0; i < num_lanes; ++i) {
+        lane = lanes[i];
+        if (!(backup->lanes & UCS_BIT(lane)) ||
+            (ucp_proto_multi_backup_rank(
+                     backup, ucp_proto_common_get_sys_dev(params, lane)) <=
+             cutoff)) {
+            lanes[count++] = lane;
+        }
+    }
+    return count;
 }
 
 /* Resolve the owner GPU's assignment and apply it to the assignable lanes.
@@ -675,6 +793,7 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
 static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
         const ucp_proto_multi_init_params_t *params,
         ucs_sys_device_t gpu_sys_dev, ucp_lane_index_t *lanes,
+        ucp_lane_map_t failed_lanes, ucp_proto_multi_backup_t *backup,
         ucp_lane_index_t *num_lanes_p, ucp_lane_index_t *max_lanes_p)
 {
     const ucp_proto_init_params_t *init_params = &params->super.super;
@@ -684,6 +803,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     ucp_lane_index_t num_bulk_lanes_kept       = 0;
     ucp_lane_index_t num_assigned_lanes_kept   = 0;
     const ucs_sys_device_bitmap_t *assigned_nic_bitmap;
+    ucs_sys_device_bitmap_t allowed_nics;
     ucp_lane_index_t i, lane, num_removed_lanes;
     ucs_memory_type_t mem_type;
     ucp_lane_type_t lane_type;
@@ -699,6 +819,30 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     mem_type = ucp_proto_multi_get_owner_mem_type(params);
+    if ((failed_lanes != 0) &&
+        (init_params->ep_config_key->err_mode ==
+         UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
+        (params->middle.lane_type == UCP_LANE_TYPE_RMA_BW)) {
+        backup->order = ucp_gpu_nic_backup_lookup(context->gpu_nic_assignment,
+                                                  gpu_sys_dev);
+        if (backup->order != NULL) {
+            backup->num_sys_devs =
+                    context->gpu_nic_assignment->backup_num_sys_devs;
+            ucp_proto_multi_prepare_backups(init_params, mem_type,
+                                             assigned_nic_bitmap, failed_lanes,
+                                             lanes, num_lanes, backup);
+            if (backup->lanes != 0) {
+                allowed_nics = *assigned_nic_bitmap;
+                ucs_for_each_bit(lane, backup->lanes) {
+                    lane_sys_dev = ucp_proto_common_get_sys_dev(init_params,
+                                                                lane);
+                    UCS_STATIC_BITMAP_SET(&allowed_nics, lane_sys_dev);
+                }
+                assigned_nic_bitmap = &allowed_nics;
+            }
+        }
+    }
 
     /* Classify before compaction because index zero has the first-lane role. */
     for (i = 0; i < num_lanes; ++i) {
@@ -1120,6 +1264,8 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     ucp_proto_common_tl_perf_t perf;
     ucp_lane_index_t lanes[UCP_PROTO_MAX_LANES];
     ucp_proto_lane_selection_t selection;
+    ucp_proto_multi_backup_t backup = {};
+    ucp_lane_map_t failed_lanes;
     double max_bandwidth, max_frag_ratio, min_bandwidth;
     ucp_lane_index_t num_lanes, max_lanes;
     ucp_md_map_t reg_md_map;
@@ -1132,12 +1278,14 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
         return status;
     }
 
-    status = ucp_proto_multi_find_lanes(params, lanes, &num_lanes);
+    status = ucp_proto_multi_find_lanes(params, lanes, &num_lanes,
+                                        &failed_lanes);
     if (status != UCS_OK) {
         return status;
     }
 
     status = ucp_proto_multi_filter_gpu_nic_lanes(params, owner_sys_dev, lanes,
+                                                  failed_lanes, &backup,
                                                   &num_lanes, &max_lanes);
     if (status != UCS_OK) {
         return status;
@@ -1154,6 +1302,11 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                                          max_bandwidth,
                                                          fixed_first_lane, num_lanes,
                                                          lanes);
+
+    if ((backup.lanes != 0) && (backup.max_spares < UCP_MAX_LANES)) {
+        num_lanes = ucp_proto_multi_limit_backups(init_params, &backup, lanes,
+                                                   num_lanes);
+    }
 
     /* Keep the device-ordinal tie-break with an active assignment too: with
      * flip or round_robin each GPU has exclusive NICs, so the tie-break is a

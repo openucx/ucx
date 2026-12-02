@@ -3148,6 +3148,37 @@ protected:
         ASSERT_UCS_OK(status);
         m_assignment                                   = assignment;
         sender().worker()->context->gpu_nic_assignment = m_assignment;
+        if (sender().ucph()->config.ext.lanes_backup ==
+            UCP_LANES_BACKUP_EAGER) {
+            ASSERT_UCS_OK(ucp_gpu_nic_backup_init(assignment, &groups));
+        }
+    }
+
+    void set_failed_nic(ucs_sys_device_t sys_dev)
+    {
+        ucp_ep_h ep              = sender().ep();
+        ucp_ep_config_key_t key  = ucp_ep_config(ep)->key;
+        const unsigned flags     =
+                ucp_ep_err_mode_init_flags(UCP_ERR_HANDLING_MODE_FAILOVER);
+
+        ucp_ep_config_key_set_err_mode(&key, flags);
+        for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
+            if ((sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) &&
+                (ucp_ep_get_tl_rsc(ep, lane)->sys_device == sys_dev)) {
+                key.lanes[lane].lane_types |= UCS_BIT(UCP_LANE_TYPE_FAILED);
+            }
+        }
+        ASSERT_UCS_OK(ucp_worker_get_ep_config(ep->worker, &key, flags,
+                                               &m_ep_cfg_index));
+    }
+
+    void swap_spare_ranks()
+    {
+        auto *order = const_cast<ucp_gpu_nic_backup_order_t*>(
+                ucp_gpu_nic_backup_lookup(m_assignment, mapped_gpu()));
+        ASSERT_NE(nullptr, order);
+        std::swap(order->rank_by_sys_dev[nic(1)],
+                  order->rank_by_sys_dev[nic(2)]);
     }
 
     void set_nic_bandwidth(unsigned index, double bandwidth)
@@ -3247,7 +3278,7 @@ protected:
             .worker        = sender().worker(),
             .select_param  = &select_key.param,
             .ep_config_key = &ucp_worker_ep_config(sender().worker(),
-                                                   ep_config_index(sender()))
+                                                   selection_ep_config_index())
                                       ->key,
             .msg_length    = UCS_MBYTE
         };
@@ -3458,6 +3489,7 @@ private:
     {
         const ucp_operation_id_t op_id = ucp_proto_select_op_id(&select_param);
         ucp_worker_h worker            = sender().worker();
+        const auto ep_cfg_index        = selection_ep_config_index();
         ucp_worker_cfg_index_t rkey_cfg_index;
         ucp_proto_select_t *proto_select;
         ucp_ep_config_t *ep_config;
@@ -3465,18 +3497,28 @@ private:
 
         /* Send operations without a remote key use the endpoint table */
         if ((op_id == UCP_OP_ID_TAG_SEND) || (op_id == UCP_OP_ID_AM_SEND)) {
-            ep_config = ucp_worker_ep_config(worker, ep_config_index(sender()));
+            ep_config = ucp_worker_ep_config(worker, ep_cfg_index);
             rkey_cfg_index = UCP_WORKER_CFG_INDEX_NULL;
             proto_select   = &ep_config->proto_select;
         } else {
-            rkey_cfg_index = rkey_config_index();
+            auto status = ucp_worker_rkey_resolve_ep_config(
+                    worker, rkey_config_index(), ep_cfg_index, &rkey_cfg_index);
+            if (status != UCS_OK) {
+                return nullptr;
+            }
             rkey_config    = ucp_worker_rkey_config(worker, rkey_cfg_index);
             proto_select   = &rkey_config->proto_select;
         }
 
         return ucp_proto_select_lookup_slow(worker, proto_select, 0,
-                                            ep_config_index(sender()),
+                                            ep_cfg_index,
                                             rkey_cfg_index, &select_param);
+    }
+
+    ucp_worker_cfg_index_t selection_ep_config_index()
+    {
+        return (m_ep_cfg_index == UCP_WORKER_CFG_INDEX_NULL) ?
+                       ep_config_index(sender()) : m_ep_cfg_index;
     }
 
     static const ucp_proto_init_elem_t *
@@ -3510,6 +3552,7 @@ private:
     ucp_md_map_t m_original_reg_md_map[UCS_MEMORY_TYPE_LAST];
     std::vector<std::pair<ucp_md_index_t, uint64_t>> m_original_md_flags;
     ucp_worker_cfg_index_t m_rkey_cfg_index;
+    ucp_worker_cfg_index_t m_ep_cfg_index = UCP_WORKER_CFG_INDEX_NULL;
     bool m_context_state_saved;
     ucs_sys_device_t m_absent_nic;
 };
@@ -3525,6 +3568,30 @@ static const struct {
          {UCP_OP_ID_PUT, UCP_DATATYPE_IOV, 2, "put/offload/zcopy"},
          {UCP_OP_ID_GET, UCP_DATATYPE_IOV, 2, "get/zcopy"},
          {UCP_OP_ID_PUT, UCP_DATATYPE_SGL, 0, "put/sgl/offload_sw"}};
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, eager_spare_order,
+           "LANES_BACKUP=eager", "CONNECT_ALL_TO_ALL=n", "MAX_HCA_PER_GPU=inf")
+{
+    install_assignment({mapped_gpu(), unmapped_gpu()}, endpoint_nics(),
+                        UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
+    expect_direct_candidates(mapped_gpu(), {nic(0)});
+    swap_spare_ranks(); /* Prefer NIC 2 over the earlier NIC 1. */
+    set_failed_nic(nic(0));
+    expect_direct_candidates(mapped_gpu(), {nic(2)});
+    set_failed_nic(UCS_SYS_DEVICE_ID_UNKNOWN);
+    expect_direct_candidates(mapped_gpu(), {nic(0)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, eager_skips_slow_spare,
+           "LANES_BACKUP=eager", "CONNECT_ALL_TO_ALL=n", "MAX_HCA_PER_GPU=inf",
+           "MULTI_LANE_MAX_RATIO=4")
+{
+    set_nic_bandwidth(1, 1e9);
+    install_assignment({mapped_gpu(), unmapped_gpu()}, endpoint_nics(),
+                        UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
+    set_failed_nic(nic(0));
+    expect_direct_candidates(mapped_gpu(), {nic(2)});
+}
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling)
 {

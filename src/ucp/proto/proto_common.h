@@ -308,7 +308,8 @@ ucp_proto_common_find_lanes(const ucp_proto_init_params_t *params,
                             ucp_lane_index_t max_lanes,
                             ucp_lane_map_t exclude_map,
                             ucp_proto_common_filter_lane_cb_t filter,
-                            ucp_lane_index_t *lanes);
+                            ucp_lane_index_t *lanes,
+                            ucp_lane_map_t *failed_lanes_p);
 
 
 ucp_md_map_t

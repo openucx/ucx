@@ -38,7 +38,7 @@ ucs_status_t ucp_proto_single_init(const ucp_proto_single_init_params_t *params,
             &params->super.super, params->super.flags, params->lane_type,
             params->tl_cap_flags, params->tl_v2_cap_flags,
             1, params->super.exclude_map,
-            ucp_proto_common_filter_min_frag, &lane);
+            ucp_proto_common_filter_min_frag, &lane, NULL);
     if (num_lanes == 0) {
         ucs_trace("no lanes for %s",
                   ucp_proto_id_field(params->super.super.proto_id, name));
