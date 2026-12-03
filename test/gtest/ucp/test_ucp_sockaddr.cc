@@ -177,7 +177,7 @@ public:
         return skip;
     }
 
-    void get_sockaddr() {
+    virtual void get_sockaddr() {
         std::set<std::pair<sa_family_t, std::string>> added;
         std::vector<ucs::sock_addr_storage> saddrs;
         struct ifaddrs* ifaddrs;
@@ -1366,6 +1366,93 @@ UCS_TEST_P(test_ucp_sockaddr_conn_request, conn_request_query_worker_id)
 }
 
 UCP_INSTANTIATE_ALL_TEST_CASE(test_ucp_sockaddr_conn_request)
+
+class test_ucp_sockaddr_amo64_basic : public test_ucp_sockaddr {
+public:
+    static void get_cm_variants(std::vector<ucp_test_variant>& variants)
+    {
+        get_test_variants_cm_mode(variants, UCP_FEATURE_TAG |
+                                            UCP_FEATURE_AMO64_BASIC,
+                                  CONN_REQ_TAG, "tag");
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant>& variants)
+    {
+        for (int proto : {0, 1}) {
+            add_variant_values(variants, get_cm_variants, proto,
+                               proto ? "proto_2" : "proto_1");
+        }
+    }
+
+    void init() override
+    {
+        modify_config("PROTO_ENABLE", get_variant_value(1) ? "y" : "n");
+        test_ucp_sockaddr::init();
+    }
+
+    void get_sockaddr() override
+    {
+        test_ucp_sockaddr::get_sockaddr();
+        if (!cm_use_all_devices()) {
+            /* Keep atomics on the only device available to the endpoint. */
+            modify_config("NET_DEVICES", ucs::get_rdmacm_netdev(
+                    m_test_addr.netdev_name().c_str()));
+        }
+    }
+
+    ucp_ep_params_t get_ep_params() override
+    {
+        return ucp_test::get_ep_params();
+    }
+};
+
+UCS_TEST_P(test_ucp_sockaddr_amo64_basic, fadd, "ADDRESS_VERSION=v1",
+           "ATOMIC_MODE=guess", "PROTOS=^amo/*/sw")
+{
+    if (UCS_STATIC_BITMAP_IS_ZERO(sender().worker()->atomic_tls)) {
+        UCS_TEST_SKIP_R("hardware atomics are not supported");
+    }
+    listen_and_communicate(false, SEND_DIRECTION_C2S);
+    if (HasFailure()) {
+        return;
+    }
+    const auto ep   = sender().ep();
+    const auto lane = ucp_ep_config(ep)->key.amo_lanes[0];
+    ASSERT_NE(UCP_NULL_LANE, ucp_ep_get_cm_lane(ep));
+    ASSERT_NE(UCP_NULL_LANE, lane);
+    EXPECT_STREQ("rc_verbs", ucp_ep_get_tl_rsc(ep, lane)->tl_name);
+    uint64_t value = 1, reply = UINT64_MAX;
+    mapped_buffer target(sizeof(value), receiver());
+    auto rkey = target.rkey(sender());
+    target.memset(0);
+    ASSERT_UCS_OK(request_wait(ucp_atomic_fetch_nb(
+            ep, UCP_ATOMIC_FETCH_OP_FADD, value, &reply, sizeof(value),
+            (uintptr_t)target.ptr(), rkey.get(), scomplete_cb)));
+    EXPECT_EQ(0u, reply);
+    EXPECT_EQ(0, memcmp(&value, target.ptr(), sizeof(value)));
+    rkey.reset();
+    flush_workers();
+
+    /* Start both closes before progressing remote disconnect callbacks. */
+    void *sender_close   = sender().disconnect_nb(0, 0, 0);
+    void *receiver_close = receiver().disconnect_nb(0, 0, 0);
+    const auto deadline  = ucs::get_deadline();
+    const std::pair<entity*, void*> closes[] = {
+        {&sender(), sender_close}, {&receiver(), receiver_close}
+    };
+    for (const auto &close : closes) {
+        if (UCS_PTR_IS_PTR(close.second)) {
+            const auto status = request_progress(
+                    close.second, entities(), ucs_time_to_sec(
+                            deadline - std::min(deadline, ucs_get_time())));
+            ASSERT_NE(UCS_INPROGRESS, status);
+            EXPECT_UCS_OK(status);
+        }
+        close.first->close_ep_req_free(close.second);
+    }
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_sockaddr_amo64_basic, rc, "rc_v")
 
 class test_ucp_sockaddr_wireup : public test_ucp_sockaddr {
 public:
