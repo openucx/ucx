@@ -88,6 +88,7 @@ static const ucp_tag_t tag_mask = UINT64_MAX;
 static const char *addr_msg_str = "UCX address message";
 static const char *data_msg_str = "UCX data message";
 static int print_config         = 0;
+static int test_put             = 0;
 
 static parse_cmd_status_t
 parse_cmd(int argc, char *const argv[], char **server_name);
@@ -355,25 +356,34 @@ err:
     return ret;
 }
 
+static ucs_status_t
+wait_status(ucp_worker_h worker, void *request, ucp_request_attr_t *attr)
+{
+    ucs_status_t status;
+
+    if (!UCS_PTR_IS_PTR(request)) {
+        return ((request == NULL) && (attr != NULL)) ?
+               UCS_ERR_INVALID_PARAM : UCS_PTR_STATUS(request);
+    }
+
+    do {
+        ucp_worker_progress(worker);
+        status = ucp_request_check_status(request);
+    } while (status == UCS_INPROGRESS);
+
+    if ((status == UCS_OK) && (attr != NULL)) {
+        status = ucp_request_query(request, attr);
+    }
+
+    ucp_request_free(request);
+    return status;
+}
+
 static ucs_status_t flush_ep(ucp_worker_h worker, ucp_ep_h ep)
 {
     ucp_request_param_t param = {0};
-    void *request;
 
-    request = ucp_ep_flush_nbx(ep, &param);
-    if (request == NULL) {
-        return UCS_OK;
-    } else if (UCS_PTR_IS_ERR(request)) {
-        return UCS_PTR_STATUS(request);
-    } else {
-        ucs_status_t status;
-        do {
-            ucp_worker_progress(worker);
-            status = ucp_request_check_status(request);
-        } while (status == UCS_INPROGRESS);
-        ucp_request_free(request);
-        return status;
-    }
+    return wait_status(worker, ucp_ep_flush_nbx(ep, &param), NULL);
 }
 
 static int run_ucx_server(ucp_worker_h ucp_worker)
@@ -528,6 +538,124 @@ static void progress_worker(void *arg)
     ucp_worker_progress((ucp_worker_h)arg);
 }
 
+static int
+exchange_put_info(int sock, int server, const void *local, size_t local_length,
+                  void *remote, size_t remote_length)
+{
+    if (server && (send(sock, local, local_length, 0) !=
+                  (ssize_t)local_length)) {
+        return -1;
+    }
+    if (recv(sock, remote, remote_length, MSG_WAITALL) !=
+        (ssize_t)remote_length) {
+        return -1;
+    }
+    return (server || (send(sock, local, local_length, 0) ==
+                       (ssize_t)local_length)) ? 0 : -1;
+}
+
+static int
+run_ucx_put(ucp_context_h context, ucp_worker_h worker,
+            const ucp_address_t *local_address, size_t local_address_length,
+            int sock, int server)
+{
+    static const char server_payload[]    = "PUT from server";
+    static const char client_payload[]    = "PUT from client";
+    const char *payload                   = server ? server_payload :
+                                                     client_payload;
+    const char *expected                  = server ? client_payload :
+                                                     server_payload;
+    char received[sizeof(client_payload)] = {0};
+    ucp_mem_map_params_t map_params       = {0};
+    ucp_ep_params_t ep_params             = {0};
+    ucp_request_param_t put_params        = {0};
+    ucp_request_param_t close_params      = {0};
+    ucp_request_attr_t put_attr           = {0};
+    int ret                               = -1;
+    struct {
+        size_t   address_length;
+        size_t   rkey_length;
+        uint64_t address;
+    } local_info, peer_info;
+    char protocol[256];
+    void *local_rkey, *peer_rkey, *peer_address;
+    ucp_mem_h memory;
+    ucp_ep_h ep;
+    ucp_rkey_h rkey;
+    ucs_status_t status;
+
+    map_params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                            UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+    map_params.address    = received;
+    map_params.length     = sizeof(received);
+    status = ucp_mem_map(context, &map_params, &memory);
+    CHKERR_JUMP(status != UCS_OK, "map PUT buffer", out);
+
+    local_info.address_length = local_address_length;
+    local_info.address        = (uintptr_t)received;
+    status = ucp_rkey_pack(context, memory, &local_rkey,
+                           &local_info.rkey_length);
+    CHKERR_JUMP(status != UCS_OK, "pack PUT key", out_memory);
+    CHKERR_JUMP(exchange_put_info(sock, server, &local_info, sizeof(local_info),
+                                 &peer_info, sizeof(peer_info)) != 0,
+                "exchange PUT metadata", out_local_rkey);
+
+    peer_address = malloc(peer_info.address_length);
+    peer_rkey    = malloc(peer_info.rkey_length);
+    CHKERR_JUMP((peer_address == NULL) || (peer_rkey == NULL),
+                "allocate peer address and key", out_peer);
+    CHKERR_JUMP(exchange_put_info(sock, server, local_address,
+                                 local_address_length, peer_address,
+                                 peer_info.address_length) != 0,
+                "exchange PUT worker addresses", out_peer);
+    CHKERR_JUMP(exchange_put_info(sock, server, local_rkey,
+                                 local_info.rkey_length, peer_rkey,
+                                 peer_info.rkey_length) != 0,
+                "exchange PUT keys", out_peer);
+
+    ep_params.field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS;
+    ep_params.address    = peer_address;
+    status = ucp_ep_create(worker, &ep_params, &ep);
+    CHKERR_JUMP(status != UCS_OK, "create PUT endpoint", out_peer);
+    status = ucp_ep_rkey_unpack(ep, peer_rkey, &rkey);
+    CHKERR_JUMP(status != UCS_OK, "unpack PUT key", out_ep);
+
+    put_attr.field_mask        = UCP_REQUEST_ATTR_FIELD_INFO_STRING |
+                                 UCP_REQUEST_ATTR_FIELD_INFO_STRING_SIZE;
+    put_attr.debug_string      = protocol;
+    put_attr.debug_string_size = sizeof(protocol);
+    put_params.op_attr_mask    = UCP_OP_ATTR_FLAG_NO_IMM_CMPL;
+    status = wait_status(worker,
+                         ucp_put_nbx(ep, payload, sizeof(received),
+                                     peer_info.address, rkey, &put_params),
+                         &put_attr);
+    CHKERR_JUMP(status != UCS_OK, "complete PUT", out_rkey);
+    printf("PUT protocol: %s\n", protocol);
+
+    status = flush_ep(worker, ep);
+    CHKERR_JUMP(status != UCS_OK, "flush PUT endpoint", out_rkey);
+    CHKERR_JUMP(barrier(sock, progress_worker, worker) != 0,
+                "synchronize PUT completion", out_rkey);
+    CHKERR_JUMP(memcmp(received, expected, sizeof(received)) != 0,
+                "verify PUT payload", out_rkey);
+    ret = 0;
+
+out_rkey:
+    ucp_rkey_destroy(rkey);
+out_ep:
+    status = wait_status(worker, ucp_ep_close_nbx(ep, &close_params), NULL);
+    CHKERR_ACTION(status != UCS_OK, "close PUT endpoint", ret = -1);
+out_peer:
+    free(peer_rkey);
+    free(peer_address);
+out_local_rkey:
+    ucp_rkey_buffer_release(local_rkey);
+out_memory:
+    ucp_mem_unmap(context, memory);
+out:
+    return ret;
+}
+
 int main(int argc, char **argv)
 {
     /* UCP temporary vars */
@@ -573,7 +701,7 @@ int main(int argc, char **argv)
                               UCP_PARAM_FIELD_REQUEST_SIZE |
                               UCP_PARAM_FIELD_REQUEST_INIT |
                               UCP_PARAM_FIELD_NAME;
-    ucp_params.features     = UCP_FEATURE_TAG;
+    ucp_params.features     = test_put ? UCP_FEATURE_RMA : UCP_FEATURE_TAG;
     if (ucp_test_mode == TEST_MODE_WAIT || ucp_test_mode == TEST_MODE_EVENTFD) {
         ucp_params.features |= UCP_FEATURE_WAKEUP;
     }
@@ -607,10 +735,13 @@ int main(int argc, char **argv)
            (unsigned int)pthread_self(), local_addr_len);
 
     /* OOB connection establishment */
-    if (client_target_name != NULL) {
-        oob_sock = connect_common(client_target_name, server_port, ai_family);
-        CHKERR_JUMP(oob_sock < 0, "client_connect\n", err_addr);
+    oob_sock = connect_common(client_target_name, server_port, ai_family);
+    CHKERR_JUMP(oob_sock < 0, "connect control socket\n", err_addr);
 
+    if (test_put) {
+        ret = run_ucx_put(ucp_context, ucp_worker, local_addr, local_addr_len,
+                          oob_sock, client_target_name == NULL);
+    } else if (client_target_name != NULL) {
         ret = recv(oob_sock, &peer_addr_len, sizeof(peer_addr_len), MSG_WAITALL);
         CHKERR_JUMP_RETVAL(ret != (int)sizeof(peer_addr_len),
                            "receive address length\n", err_addr, ret);
@@ -621,10 +752,9 @@ int main(int argc, char **argv)
         ret = recv(oob_sock, peer_addr, peer_addr_len, MSG_WAITALL);
         CHKERR_JUMP_RETVAL(ret != (int)peer_addr_len,
                            "receive address\n", err_peer_addr, ret);
+        ret = run_ucx_client(ucp_worker, local_addr, local_addr_len,
+                             peer_addr, peer_addr_len);
     } else {
-        oob_sock = connect_common(NULL, server_port, ai_family);
-        CHKERR_JUMP(oob_sock < 0, "server_connect\n", err_peer_addr);
-
         ret = send(oob_sock, &local_addr_len, sizeof(local_addr_len), 0);
         CHKERR_JUMP_RETVAL(ret != (int)sizeof(local_addr_len),
                            "send address length\n", err_peer_addr, ret);
@@ -632,13 +762,6 @@ int main(int argc, char **argv)
         ret = send(oob_sock, local_addr, local_addr_len, 0);
         CHKERR_JUMP_RETVAL(ret != (int)local_addr_len, "send address\n",
                            err_peer_addr, ret);
-    }
-
-    if (client_target_name != NULL) {
-        ret = run_ucx_client(ucp_worker,
-                             local_addr, local_addr_len,
-                             peer_addr, peer_addr_len);
-    } else {
         ret = run_ucx_server(ucp_worker);
     }
 
@@ -687,6 +810,7 @@ static void print_usage()
     fprintf(stderr, "            keepalive - keepalive failure on client side "
                                 "after communication completed\n");
     fprintf(stderr, "  -c      Print UCP configuration\n");
+    fprintf(stderr, "  -P      Exchange and verify short PUTs in host memory\n");
     print_common_help();
     fprintf(stderr, "\n");
 }
@@ -699,7 +823,7 @@ parse_cmd(int argc, char *const argv[], char **server_name)
     err_handling_opt.ucp_err_mode = UCP_ERR_HANDLING_MODE_NONE;
     err_handling_opt.failure_mode = FAILURE_MODE_NONE;
 
-    while ((c = getopt(argc, argv, "wfb6e:n:p:s:m:ch")) != -1) {
+    while ((c = getopt(argc, argv, "wfb6e:n:p:s:m:cPh")) != -1) {
         switch (c) {
         case 'w':
             ucp_test_mode = TEST_MODE_WAIT;
@@ -752,6 +876,9 @@ parse_cmd(int argc, char *const argv[], char **server_name)
         case 'c':
             print_config = 1;
             break;
+        case 'P':
+            test_put = 1;
+            break;
         case 'h':
             print_usage();
             return PARSE_CMD_STATUS_PRINT_HELP;
@@ -760,6 +887,12 @@ parse_cmd(int argc, char *const argv[], char **server_name)
             return PARSE_CMD_STATUS_ERROR;
         }
     }
+    if (test_put && ((test_mem_type != UCS_MEMORY_TYPE_HOST) ||
+                     (err_handling_opt.failure_mode != FAILURE_MODE_NONE))) {
+        fprintf(stderr, "PUT requires host memory and normal error handling\n");
+        return PARSE_CMD_STATUS_ERROR;
+    }
+
     fprintf(stderr, "INFO: UCP_HELLO_WORLD mode = %d server = %s port = %d, pid = %d\n",
             ucp_test_mode, *server_name, server_port, getpid());
 

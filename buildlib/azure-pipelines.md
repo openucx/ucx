@@ -79,23 +79,12 @@ This will duplicate what will happen when running inside AZP.
 
 ## Two-node DC latency wire compatibility
 
-Run this case from a Slurm client with an active two-node allocation. Both
-nodes need the same active InfiniBand device name and support for RC, DC, and
-DevX. The checkout and both UCX installations must be available at the same
-paths on the client and the compute nodes. The current UCX installation must
-be writable for the temporary test executable.
-
-Use a legacy release that predates the DC full-handshake latency estimate,
-such as v1.22.0, and a current build:
+Use shared UCX prefixes and the same InfiniBand device on two Slurm nodes.
 
 ```sh
-buildlib/tools/test_wire_compat_fhs.sh "$SLURM_JOB_ID" \
+buildlib/tools/test_wire_compat.sh --fhs "$SLURM_JOB_ID" \
     /shared/ucx-1.22 /shared/ucx-current mlx5_0:1
 ```
-
-The test expects a DC-to-RC switch on the current peer while verified PUTs
-continue to complete in both directions. Pass additional numeric arguments to
-select the estimated endpoint counts to try near the crossover.
 
 # Release images
 To build release images there is a `docker-compose` config. Here is how to use it:
