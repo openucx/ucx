@@ -2492,7 +2492,8 @@ class test_ucp_proto_mock_rcx_twins_tag : public test_ucp_proto_mock_rcx_twins {
 protected:
     void check_config(const proto_select_data_vec_t &data_vec);
     void check_rndv_get_rail_order(const char *first_device,
-                                  const char *second_device);
+                                  const char *other_device,
+                                  ucp_lane_index_t num_lanes = 2);
 };
 
 void test_ucp_proto_mock_rcx_twins_tag::check_config(
@@ -2506,7 +2507,8 @@ void test_ucp_proto_mock_rcx_twins_tag::check_config(
 }
 
 void test_ucp_proto_mock_rcx_twins_tag::check_rndv_get_rail_order(
-        const char *first_device, const char *second_device)
+        const char *first_device, const char *other_device,
+        ucp_lane_index_t num_lanes)
 {
     const size_t small_size        = 8 * UCS_KBYTE;
     const size_t chunk_size        = 16 * UCS_KBYTE;
@@ -2547,23 +2549,31 @@ void test_ucp_proto_mock_rcx_twins_tag::check_rndv_get_rail_order(
     const auto &priv = static_cast<const ucp_proto_rndv_bulk_priv_t*>(
                               small->proto_config.priv)->mpriv;
 
-    ASSERT_EQ(2, priv.num_lanes);
+    ASSERT_EQ(num_lanes, priv.num_lanes);
 
-    const auto &first  = priv.lanes[0];
-    const auto &second = priv.lanes[1];
+    const auto &first       = priv.lanes[0];
+    const auto weight       = ucs_div_round_up(UCP_PROTO_MULTI_WEIGHT_MAX,
+                                                num_lanes);
+    size_t max_frag_sum     = 0;
+    bool found_other_device = false;
 
     EXPECT_STREQ(first_device,
                  ucp_ep_get_tl_rsc(recv_ep, first.super.lane)->dev_name);
-    EXPECT_STREQ(second_device,
-                 ucp_ep_get_tl_rsc(recv_ep, second.super.lane)->dev_name);
-    EXPECT_EQ(UCP_PROTO_MULTI_WEIGHT_MAX / 2, first.weight_sum);
-    EXPECT_EQ(UCP_PROTO_MULTI_WEIGHT_MAX, second.weight_sum);
-    EXPECT_EQ(first.max_frag, first.max_frag_sum);
-    EXPECT_EQ(first.max_frag + second.max_frag, second.max_frag_sum);
-    EXPECT_EQ(priv.max_frag_sum, second.max_frag_sum);
-    EXPECT_EQ(chunk_size, first.min_end_offset);
-    EXPECT_EQ(2 * chunk_size, second.min_end_offset);
     EXPECT_GE(first.max_frag, small_size);
+
+    for (ucp_lane_index_t i = 0; i < num_lanes; ++i) {
+        const auto &lane = priv.lanes[i];
+        const auto *rsc  = ucp_ep_get_tl_rsc(recv_ep, lane.super.lane);
+
+        found_other_device |= (strcmp(other_device, rsc->dev_name) == 0);
+        max_frag_sum       += lane.max_frag;
+        EXPECT_EQ((i + 1) * weight, lane.weight_sum);
+        EXPECT_EQ(max_frag_sum, lane.max_frag_sum);
+        EXPECT_EQ((i + 1) * chunk_size, lane.min_end_offset);
+    }
+
+    EXPECT_TRUE(found_other_device);
+    EXPECT_EQ(priv.max_frag_sum, max_frag_sum);
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_rank_0,
@@ -2585,6 +2595,23 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_rail_balance_auto,
            "MIN_RNDV_CHUNK_SIZE=16k", "NODE_LOCAL_ID=auto")
 {
     check_rndv_get_rail_order("mock_0:1", "mock_2:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_start_lane_is_net,
+           "IB_NUM_PATHS?=1", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
+           "MIN_RNDV_CHUNK_SIZE=16k", "NODE_LOCAL_ID=0")
+{
+    set_mock_dev_type(receiver().ucph(), "mock_0:1", UCT_DEVICE_TYPE_SHM);
+    check_rndv_get_rail_order("mock_2:1", "mock_0:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, rndv_get_start_lane_distinct_nics,
+           "IB_NUM_PATHS?=2", "SINGLE_NET_DEVICE=n", "RNDV_SCHEME=get_zcopy",
+           "NET_DEVICES=mock_0:1,mock_2:1", "MAX_RNDV_RAILS=3",
+           "MIN_RNDV_CHUNK_SIZE=16k", "NODE_LOCAL_ID=3")
+{
+    /* Rank 3 selects the second NIC even though there are three lanes. */
+    check_rndv_get_rail_order("mock_2:1", "mock_0:1", 3);
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, eager_multi_keeps_am_lane,

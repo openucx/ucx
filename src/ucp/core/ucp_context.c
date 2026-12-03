@@ -756,8 +756,8 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
-   "Multi-lane protocols use the ID to choose the starting lane among the\n"
-   "selected lanes when the first lane is flexible.\n"
+   "Multi-lane protocols use the ID to choose a starting lane from the\n"
+   "closest selected network devices when the first lane is flexible.\n"
    " 'auto' : use the application's ID when available. Otherwise, keep the\n"
    "          default lane order. Single-device selection uses\n"
    "          the requesting device's class ordinal (e.g. local GPU index)\n"
