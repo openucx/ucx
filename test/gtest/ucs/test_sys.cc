@@ -309,11 +309,12 @@ UCS_TEST_F(test_sys, soname_dlsym) {
 
     /* The dynamic loader opens libucs by its soname */
     soname = ucs_basename(ucs_sys_get_lib_path());
-    EXPECT_EQ(ucs_sys_lib_dlsym(libucs_base(), symbol),
-              ucs_sys_soname_dlsym(soname, symbol)) << soname;
-    EXPECT_NE(nullptr, ucs_sys_soname_dlsym(soname, symbol)) << soname;
-    EXPECT_EQ(ucs_sys_soname_dlsym(soname, symbol),
-              ucs_sys_soname_dlsym(ucs_sys_get_lib_path(), symbol));
+
+    void *sym = ucs_sys_lib_dlsym(libucs_base(), symbol);
+
+    ASSERT_NE(nullptr, sym);
+    EXPECT_EQ(sym, ucs_sys_soname_dlsym(soname, symbol)) << soname;
+    EXPECT_EQ(sym, ucs_sys_soname_dlsym(ucs_sys_get_lib_path(), symbol));
     EXPECT_EQ(nullptr,
               ucs_sys_soname_dlsym(soname, "ucs_sys_soname_dlsym_missing"));
     EXPECT_EQ(nullptr, ucs_sys_soname_dlsym("libucs_not_loaded.so.0", symbol));
