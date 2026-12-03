@@ -17,6 +17,7 @@ extern "C" {
 #include <ucp/proto/proto_debug.h>
 #include <ucp/proto/proto_multi.h>
 #include <ucp/proto/proto_select.inl>
+#include <ucp/proto/proto_single.h>
 #include <ucp/rndv/proto_rndv.h>
 #include <uct/base/uct_iface.h>
 #include <ucs/memory/numa.h>
@@ -2485,6 +2486,114 @@ void test_ucp_proto_mock_rcx_twins_tag::check_config(
 
     check_ep_config(sender(), data_vec, key);
 }
+
+class test_ucp_proto_mock_rcx_am_lane_balance :
+        public test_ucp_proto_mock_rcx_twins {
+protected:
+    void post_ucp_init() override
+    {
+        const auto sender_rank = sender().ucph()->config.node_local_id;
+
+        ASSERT_LE(sender_rank, 1ul);
+        receiver().ucph()->config.node_local_id = 1 - sender_rank;
+    }
+
+    void check_am_lanes(const char *sender_device, const char *receiver_device)
+    {
+        ucp_ep_h send_ep = sender().ep();
+        ucp_ep_h recv_ep;
+
+        check_am_lane(send_ep, sender_device);
+        ASSERT_TRUE(send_ep->flags & UCP_EP_FLAG_REMOTE_ID);
+        ASSERT_UCS_OK(ucp_worker_get_ep_by_id(receiver().worker(),
+                                              ucp_ep_remote_id(send_ep),
+                                              &recv_ep));
+        check_am_lane(recv_ep, receiver_device);
+    }
+
+private:
+    static void check_am_lane(ucp_ep_h ep, const char *device_name);
+};
+
+void test_ucp_proto_mock_rcx_am_lane_balance::check_am_lane(
+        ucp_ep_h ep, const char *device_name)
+{
+    ucp_ep_config_t *config        = ucp_ep_config(ep);
+    const ucp_lane_index_t am_lane = config->key.am_lane;
+    const ucp_memory_info_t mem_info{UCS_MEMORY_TYPE_HOST,
+                                     UCS_SYS_DEVICE_ID_UNKNOWN,
+                                     UCS_MEM_FLAG_REGISTRABLE};
+    ucp_proto_select_param_t select_param;
+    const ucp_proto_select_elem_t *select_elem;
+
+    ASSERT_EQ(UCP_NULL_LANE, config->key.tag_lane);
+    ASSERT_NE(UCP_NULL_LANE, am_lane);
+    EXPECT_STREQ(device_name, ucp_ep_get_tl_rsc(ep, am_lane)->dev_name);
+    EXPECT_EQ(am_lane, ucp_ep_get_am_lane(ep));
+
+    ucp_proto_select_param_init(&select_param, UCP_OP_ID_TAG_SEND, 0, 0,
+                                UCP_DATATYPE_CONTIG, &mem_info, 1);
+    select_elem = ucp_proto_select_lookup_slow(
+            ep->worker, &config->proto_select, 0, ep->cfg_index,
+            UCP_WORKER_CFG_INDEX_NULL, &select_param);
+    ASSERT_NE(nullptr, select_elem);
+
+    const auto get_priv = [select_elem](const char *name) -> const void* {
+        const auto &proto_init = select_elem->proto_init;
+        const ucp_proto_init_elem_t *proto;
+
+        ucs_array_for_each(proto, &proto_init.protocols) {
+            if (strcmp(ucp_proto_id_field(proto->proto_id, name), name) == 0) {
+                return &ucs_array_elem(&proto_init.priv_buf,
+                                        proto->priv_offset);
+            }
+        }
+        return nullptr;
+    };
+
+    const auto *short_priv  = static_cast<const ucp_proto_single_priv_t*>(
+            get_priv("egr/short"));
+    const auto *single_priv = static_cast<const ucp_proto_single_priv_t*>(
+            get_priv("egr/single/bcopy"));
+    const auto *multi_priv  = static_cast<const ucp_proto_multi_priv_t*>(
+            get_priv("egr/multi/bcopy"));
+    const auto *rndv_priv   = static_cast<const ucp_proto_rndv_ctrl_priv_t*>(
+            get_priv("tag/rndv"));
+
+    ASSERT_NE(nullptr, short_priv) << "egr/short";
+    EXPECT_EQ(am_lane, short_priv->super.lane);
+    ASSERT_NE(nullptr, single_priv) << "egr/single/bcopy";
+    EXPECT_EQ(am_lane, single_priv->super.lane);
+    ASSERT_NE(nullptr, multi_priv) << "egr/multi/bcopy";
+    ASSERT_EQ(2, multi_priv->num_lanes);
+    EXPECT_EQ(am_lane, multi_priv->lanes[0].super.lane);
+    ASSERT_NE(nullptr, rndv_priv) << "tag/rndv";
+    EXPECT_EQ(am_lane, rndv_priv->lane);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_am_lane_balance, rank_0,
+           "IB_NUM_PATHS?=1", "RC_TM_ENABLE?=n", "MAX_EAGER_RAILS=2",
+           "AM_LANE_BALANCE=y", "NODE_LOCAL_ID=0")
+{
+    check_am_lanes("mock_0:1", "mock_2:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_am_lane_balance, rank_1,
+           "IB_NUM_PATHS?=1", "RC_TM_ENABLE?=n", "MAX_EAGER_RAILS=2",
+           "AM_LANE_BALANCE=y", "NODE_LOCAL_ID=1")
+{
+    check_am_lanes("mock_2:1", "mock_0:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_am_lane_balance, disabled,
+           "IB_NUM_PATHS?=1", "RC_TM_ENABLE?=n", "MAX_EAGER_RAILS=2",
+           "AM_LANE_BALANCE=n", "NODE_LOCAL_ID=1")
+{
+    check_am_lanes("mock_0:1", "mock_0:1");
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_am_lane_balance, rcx,
+                              "rc_x")
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_twins_tag, use_all_net_devices,
            "IB_NUM_PATHS?=2")

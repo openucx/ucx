@@ -279,6 +279,8 @@ typedef struct ucp_context_config {
     unsigned                               max_priority_eps;
     /* Use AM lane to send wireup messages */
     int                                    wireup_via_am_lane;
+    /** Balance the primary active-message lane across local ranks */
+    int                                    am_lane_balance;
     /** Extend endpoint lanes connections of each local device to all remote
      *  devices */
     int                                    connect_all_to_all;
