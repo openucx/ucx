@@ -77,15 +77,6 @@ $ docker run --rm -ti -v `pwd`:`pwd` -w `pwd` ucfconsort.azurecr.io/ucx/centos7:
 
 This will duplicate what will happen when running inside AZP.
 
-## Two-node DC latency wire compatibility
-
-Use shared UCX prefixes and the same InfiniBand device on two Slurm nodes.
-
-```sh
-buildlib/tools/test_wire_compat.sh --fhs "$SLURM_JOB_ID" \
-    /shared/ucx-1.22 /shared/ucx-current mlx5_0:1
-```
-
 # Release images
 To build release images there is a `docker-compose` config. Here is how to use it:
 ```sh
