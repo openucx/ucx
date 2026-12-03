@@ -3549,8 +3549,11 @@ ucp_ep_failover_reconfig(ucp_ep_h ucp_ep, ucp_lane_map_t failed_lanes,
     }
 
     if (ucp_ep_get_live_lanes(ucp_ep) == 0) {
-        /* Discarding here sets UCP_EP_FLAG_FAILED and skips the user error
-         * callback. Recovery would then assert or retry forever. */
+        /* Reconfig moved cfg_index and left the old configuration
+         * referenced. Discard would set UCP_EP_FLAG_FAILED and skip the
+         * user error callback. */
+        ucp_ep_config_reactivate_worker_ifaces(ucp_ep->worker, old_cfg_index,
+                                               ucp_ep->cfg_index);
         return ucp_ep_report_no_alternative_path(ucp_ep);
     }
 
