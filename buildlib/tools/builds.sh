@@ -29,7 +29,7 @@ require_real_ze=${require_real_ze:-}
 [ "${require_real_ze}" = "\$(require_real_ze)" ] && require_real_ze=
 
 case "${build_mode}" in
-long|short|sanity|compilers|soname_suffix|ze)
+long|short|sanity|compilers|soname_suffix|ze|musa)
 	;;
 *)
 	azure_log_error "Unsupported build mode: ${build_mode}"
@@ -433,6 +433,53 @@ build_ze() {
 	make_clean distclean
 }
 
+run_musa_contract() {
+	local expected_md_count=$1
+	shift
+	UCT_MUSA_TEST_EXPECT_MD_COUNT=${expected_md_count} \
+	UCX_PLUGIN_PATH="${ucx_build_dir}/src/uct/musa/.libs" \
+		GTEST_FILTER=test_musa_contract.* $MAKE -C test/gtest test "$@"
+}
+
+build_musa() {
+	local musa_root=${MUSA_SDK_ROOT:-/usr/local/musa}
+
+	[ "${musa_root}" = "\$(MUSA_SDK_ROOT)" ] && musa_root=/usr/local/musa
+	[ -d "${musa_root}/include" ] || {
+		azure_log_error "MUSA SDK not found: ${musa_root}"
+		exit 1
+	}
+
+	echo "==== Build MUSA with an explicit SDK path ===="
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
+		--with-musa="${musa_root}"
+	grep -q '^#define HAVE_MUSA 1$' config.h
+	$MAKEP
+	if [ "${require_real_musa:-}" = yes ]; then
+		run_musa_contract 1
+	else
+		run_musa_contract 0
+		$MAKE -C test/gtest libmusa_one_device.so
+		run_musa_contract 1 \
+			"LAUNCHER=env LD_PRELOAD=${ucx_build_dir}/test/gtest/libmusa_one_device.so"
+	fi
+
+	make_clean distclean
+	echo "==== Check MUSA autodetection and disable paths ===="
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
+		--with-musa=guess
+	grep -q '^#define HAVE_MUSA 1$' config.h
+	make_clean distclean
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
+		"${compile_only_config_args[@]}" --without-musa
+	grep -Fxq '/* #undef HAVE_MUSA */' config.h
+	$MAKEP
+	if [ -e src/uct/musa/libuct_musa.la ]; then
+		azure_log_error "Build with --without-musa produced libuct_musa.la"
+		exit 1
+	fi
+}
+
 #
 # Build with clang compiler
 #
@@ -627,6 +674,9 @@ base_tests=('build_docs' \
 case "${build_mode}" in
 sanity)
 	tests=('build_sanity')
+	;;
+musa)
+	tests=('build_musa')
 	;;
 short)
 	tests=("${base_tests[@]}")
