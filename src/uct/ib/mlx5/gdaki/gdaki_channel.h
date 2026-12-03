@@ -13,11 +13,12 @@
 #include <uct/cuda/base/cuda_mem.h>
 
 #define UCT_GDAKI_DEV_EP_SIZE 64
-#define UCT_GDAKI_DEV_QP_SIZE 128
+#define UCT_GDAKI_DEV_QP_SIZE 256
 
 
 typedef struct {
     uct_ib_mlx5_cq_t   cq;
+    uct_ib_mlx5_cq_t   rx_cq;
     uct_ib_mlx5_txwq_t qp;
 } uct_rc_gdaki_channel_t;
 
@@ -35,8 +36,13 @@ typedef struct {
 } uct_rc_gdaki_channel_block_mem_t;
 
 
+size_t uct_rc_gdaki_rx_cq_size(const uct_rc_gdaki_iface_t *iface);
+
+size_t uct_rc_gdaki_align_if_rx(size_t value, size_t rx_cq_len);
+
 ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                     uint64_t pgsz_bitmap, size_t mem_size,
+                                    size_t dev_ep_size,
                                     uct_rc_gdaki_channel_block_mem_t *mem);
 
 void uct_rc_gdaki_channel_block_reset_qps(uct_rc_gdaki_iface_t *iface,
