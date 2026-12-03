@@ -930,14 +930,15 @@ static ucp_tl_alias_t ucp_tl_aliases[] = {
 
 
 const char *ucp_feature_str[] = {
-    [ucs_ilog2(UCP_FEATURE_TAG)]    = "UCP_FEATURE_TAG",
-    [ucs_ilog2(UCP_FEATURE_RMA)]    = "UCP_FEATURE_RMA",
-    [ucs_ilog2(UCP_FEATURE_AMO32)]  = "UCP_FEATURE_AMO32",
-    [ucs_ilog2(UCP_FEATURE_AMO64)]  = "UCP_FEATURE_AMO64",
-    [ucs_ilog2(UCP_FEATURE_WAKEUP)] = "UCP_FEATURE_WAKEUP",
-    [ucs_ilog2(UCP_FEATURE_STREAM)] = "UCP_FEATURE_STREAM",
-    [ucs_ilog2(UCP_FEATURE_AM)]     = "UCP_FEATURE_AM",
-    [ucs_ilog2(UCP_FEATURE_DEVICE)] = "UCP_FEATURE_DEVICE",
+    [ucs_ilog2(UCP_FEATURE_TAG)]         = "UCP_FEATURE_TAG",
+    [ucs_ilog2(UCP_FEATURE_RMA)]         = "UCP_FEATURE_RMA",
+    [ucs_ilog2(UCP_FEATURE_AMO32)]       = "UCP_FEATURE_AMO32",
+    [ucs_ilog2(UCP_FEATURE_AMO64)]       = "UCP_FEATURE_AMO64",
+    [ucs_ilog2(UCP_FEATURE_WAKEUP)]      = "UCP_FEATURE_WAKEUP",
+    [ucs_ilog2(UCP_FEATURE_STREAM)]      = "UCP_FEATURE_STREAM",
+    [ucs_ilog2(UCP_FEATURE_AM)]          = "UCP_FEATURE_AM",
+    [ucs_ilog2(UCP_FEATURE_DEVICE)]      = "UCP_FEATURE_DEVICE",
+    [ucs_ilog2(UCP_FEATURE_AMO64_BASIC)] = "UCP_FEATURE_AMO64_BASIC",
     NULL
 };
 
@@ -2547,6 +2548,10 @@ static void ucp_apply_params(ucp_context_h context, const ucp_params_t *params,
 
     context->config.features = UCP_PARAM_FIELD_VALUE(params, features, FEATURES,
                                                      0);
+    if (context->config.features & UCP_FEATURE_AMO64) {
+        context->config.features &= ~UCP_FEATURE_AMO64_BASIC;
+    }
+
     if (!context->config.features) {
         ucs_warn("empty features set passed to ucp context create");
     }
@@ -3364,6 +3369,9 @@ void ucp_context_uct_atomic_iface_flags(ucp_context_h context,
     if (context->config.features & UCP_FEATURE_AMO64) {
         atomic->atomic64.op_flags  = UCP_ATOMIC_OP_MASK;
         atomic->atomic64.fop_flags = UCP_ATOMIC_FOP_MASK;
+    } else if (context->config.features & UCP_FEATURE_AMO64_BASIC) {
+        atomic->atomic64.op_flags  = UCP_ATOMIC64_BASIC_OP_MASK;
+        atomic->atomic64.fop_flags = UCP_ATOMIC64_BASIC_FOP_MASK;
     } else {
         atomic->atomic64.op_flags  = 0;
         atomic->atomic64.fop_flags = 0;
