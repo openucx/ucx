@@ -61,7 +61,7 @@ protected:
     }
 
     /* Check that the GPU the test buffers are allocated on has assigned NICs.
-     * With 'flip' and 'round_robin', a GPU may be left without any. */
+     * A GPU in a group without NICs is left without any. */
     static bool is_buffer_gpu_assigned(ucp_context_h context)
     {
         const ucs_sys_device_bitmap_t *bitmap;

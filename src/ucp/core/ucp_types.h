@@ -299,10 +299,10 @@ typedef enum {
     UCP_GPU_NIC_ASSIGNMENT_MODE_OFF,
 
     /**
-     * Assign each NIC, with all of its ports, going forward and then backward
-     * across the N GPUs of the group.
-     * The group's NICs are assigned to the following GPU indices in order:
-     * 0, 1, ..., N-1, N-1, ..., 1, 0, 0, 1, ...
+     * Assign each NIC or function going forward and then backward across the
+     * N GPUs of the group.
+     * The group's NICs or functions are assigned to the following GPU indices
+     * in order: 0, 1, ..., N-1, N-1, ..., 1, 0, 0, 1, ...
      * This targets architectures where only some of the NICs share a PCIe
      * switch with a local SSD, so that each GPU gets NICs both with and without
      * direct SSD access.
@@ -310,14 +310,14 @@ typedef enum {
     UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP,
 
     /**
-     * Assign each NIC, with all of its ports, to the N GPUs of the group
-     * repeatedly in ascending order.
-     * The group's NICs are assigned to the following GPU indices in order:
-     * 0, 1, ..., N-1, 0, 1, ..., N-1, 0, 1, ...
+     * Assign each NIC or function to the N GPUs of the group repeatedly in
+     * ascending order.
+     * The group's NICs or functions are assigned to the following GPU indices
+     * in order: 0, 1, ..., N-1, 0, 1, ..., N-1, 0, 1, ...
      */
     UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN,
 
-    /** Assign every NIC, with all of its ports, to every GPU in the group */
+    /** Assign all functions of every NIC to every GPU in the group */
     UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED,
 
     UCP_GPU_NIC_ASSIGNMENT_MODE_LAST
