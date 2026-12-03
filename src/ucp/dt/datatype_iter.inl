@@ -393,6 +393,7 @@ ucp_datatype_iter_sgl_elem_is_strided(const ucp_datatype_iter_t *dt_iter,
 {
     return (dt_iter->type.sgl.counts != NULL) &&
            (dt_iter->type.sgl.counts[index] > 1) &&
+           (dt_iter->type.sgl.lengths[index] != 0) &&
            (dt_iter->type.sgl.strides[index] !=
             dt_iter->type.sgl.lengths[index]);
 }

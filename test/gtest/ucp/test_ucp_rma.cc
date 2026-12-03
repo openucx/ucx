@@ -1597,15 +1597,16 @@ protected:
     }
 
     static size_t strided_span(size_t length, size_t count, size_t stride) {
-        return (count > 1) ? (((count - 1) * stride) + length) :
-                             (length * count);
+        return ((count > 1) && (length != 0)) ?
+                       (((count - 1) * stride) + length) :
+                       (length * count);
     }
 
     static std::vector<uint8_t> sgl_local_data(const sgl_ctx &ctx, size_t i) {
         std::vector<uint8_t> data(ctx.src[i].size(),
                                   static_cast<uint8_t>(SGL_GAP_SENTINEL));
 
-        for (size_t k = 0; k < ctx.counts[i]; k++) {
+        for (size_t k = 0; (ctx.lengths[i] != 0) && (k < ctx.counts[i]); k++) {
             std::copy_n(ctx.remote_data[i].begin() + (k * ctx.lengths[i]),
                         ctx.lengths[i], data.begin() + (k * ctx.strides[i]));
         }
@@ -2189,6 +2190,8 @@ UCS_TEST_P(test_ucp_rma_sgl_data, strided_empty) {
     test_sgl_strided({0, 64, 128, 256}, {1, 0, 4, 1}, {0, 128, 256, 0});
     test_sgl_strided({64, 128, 0}, {0, 4, 1}, {64, 512, 0});
     test_sgl_strided({0, 64}, {1, 4}, {0, 128}, false);
+    test_sgl_strided({0, 64}, {4, 4}, {UCS_GBYTE, 128});
+    test_sgl_strided({0, 64}, {4, 4}, {UCS_GBYTE, 128}, false);
 }
 
 UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, strided_large,
