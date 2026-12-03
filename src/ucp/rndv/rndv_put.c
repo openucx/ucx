@@ -173,8 +173,9 @@ ucp_proto_rndv_put_common_atp_multi_progress(
     ucs_status_t status;
 
     if (ucs_likely(req->send.state.dt_iter.length >= rpriv->atp_num_lanes)) {
-        return ucp_proto_multi_lane_map_progress(
-                req, &req->send.rndv.put.atp_lane, rpriv->atp_map, send_func);
+        return ucp_proto_multi_lane_map_progress(req,
+                                                 &req->send.rndv.put.atp_lane,
+                                                 rpriv->atp_map, send_func);
     }
 
     /* A short PUT can send fewer ATPs than lanes. Acknowledge data lanes in

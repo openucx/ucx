@@ -350,8 +350,8 @@ struct ucp_request {
                                        in rpriv->flush_map that's >= flush_lane */
                                     ucp_lane_index_t flush_lane;
 
-                                    /* Next ATP protocol slot for short fenced
-                                       PUTs, or a cursor into rpriv->atp_map */
+                                    /* Next ATP protocol slot for short PUTs,
+                                       or a cursor into rpriv->atp_map */
                                     ucp_lane_index_t atp_lane;
 
                                     /* Number of ATP messages sent so far */
