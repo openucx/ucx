@@ -2313,6 +2313,18 @@ static void uct_ib_mlx5dv_check_dm_ksm_reg(uct_ib_mlx5_md_t *md)
 static ucs_status_t
 uct_ib_mlx5dv_check_ddp(struct ibv_context *ctx, uct_ib_mlx5_md_t *md);
 
+static uint8_t uct_ib_mlx5_devx_umr_fence_flag(uint8_t umr_fence)
+{
+    switch (umr_fence) {
+    case UCT_IB_MLX5_UMR_FENCE_NONE:
+        return 0;
+    case UCT_IB_MLX5_UMR_FENCE_SMALL:
+        return UCT_IB_MLX5_WQE_CTRL_FLAG_INITIATOR_SMALL_FENCE;
+    default:
+        return UCT_IB_MLX5_WQE_CTRL_FLAG_STRONG_ORDER;
+    }
+}
+
 ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
                                              struct ibv_device *ibv_device,
                                              const uct_ib_md_config_t *md_config,
@@ -2411,6 +2423,9 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
                                                         log_max_dci_stream_channels);
     md->log_max_dci_stream_channels = ucs_min(md->log_max_dci_stream_channels,
                                               UCT_IB_MLX5_MD_MAX_DCI_CHANNELS);
+
+    md->umr_fence_flag = uct_ib_mlx5_devx_umr_fence_flag(
+            UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, umr_fence));
 
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, log_max_msg) !=
         UCT_IB_MLX5_LOG_MAX_MSG_SIZE) {

@@ -409,6 +409,16 @@ typedef enum {
 } uct_ib_mlx5_dp_ordering_t;
 
 
+typedef enum {
+    /* A strong fence is required */
+    UCT_IB_MLX5_UMR_FENCE_STRONG = 0x0,
+    /* An initiator small fence is required */
+    UCT_IB_MLX5_UMR_FENCE_SMALL  = 0x1,
+    /* No fence is required */
+    UCT_IB_MLX5_UMR_FENCE_NONE   = 0x2,
+} uct_ib_mlx5_umr_fence_t;
+
+
 /**
  * MLX5 IB memory domain.
  */
@@ -432,6 +442,7 @@ typedef struct uct_ib_mlx5_md {
     struct ibv_mr            *flush_mr;
     struct mlx5dv_devx_obj   *flush_dvmr;
     uint8_t                  mkey_tag;
+    uint8_t                  umr_fence_flag;
 
     /* Cached values of counter set id per port */
     uint8_t                  port_counter_set_ids[UCT_IB_DEV_MAX_PORTS];
