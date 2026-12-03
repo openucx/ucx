@@ -74,6 +74,18 @@
                                UCP_DT_LOCAL_SGL_FIELD_MEMHS) && \
                               (_local->memhs == NULL), \
                               "local memhs array must not be NULL"); \
+            UCP_RMA_SGL_CHECK(((_local->field_mask & \
+                                UCP_DT_LOCAL_SGL_FIELD_COUNTS) == 0) != \
+                              ((_local->field_mask & \
+                                UCP_DT_LOCAL_SGL_FIELD_STRIDES) == 0), \
+                              "local counts and strides must be set " \
+                              "together"); \
+            UCP_RMA_SGL_CHECK((_local->field_mask & \
+                               UCP_DT_LOCAL_SGL_FIELD_COUNTS) && \
+                              ((_local->counts == NULL) || \
+                               (_local->strides == NULL)), \
+                              "local counts and strides arrays must not be " \
+                              "NULL"); \
             \
             _remote = (_param)->remote; \
             \
@@ -116,12 +128,15 @@ typedef struct {
         if ((_param)->op_attr_mask & UCP_OP_ATTR_FIELD_DATATYPE) { \
             (_dt_info).datatype = (_param)->datatype; \
             if (UCP_DT_IS_SGL((_dt_info).datatype)) { \
+                const ucp_dt_local_sgl_t *_sgl = (const ucp_dt_local_sgl_t*) \
+                        (_buffer); \
+                \
                 UCP_RMA_SGL_CHECK_PARAMS(_buffer, _count, _remote_addr, \
                                          _rkey, _param); \
                 (_dt_info).remote     = (_param)->remote; \
                 (_rkey)               = (_dt_info).remote->rkeys[0]; \
                 (_dt_info).sgl_length = ucp_dt_sgl_length( \
-                        ((const ucp_dt_local_sgl_t*)(_buffer))->lengths, \
+                        _sgl->lengths, ucp_dt_sgl_local_counts(_sgl), \
                         _count, &(_dt_info).sgl_min_length); \
             } else if (UCP_DT_IS_CONTIG((_dt_info).datatype)) { \
                 (_dt_info).contig_length = \

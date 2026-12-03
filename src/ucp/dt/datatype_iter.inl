@@ -10,6 +10,7 @@
 
 #include "datatype_iter.h"
 #include "dt.inl"
+#include "dt_sgl.h"
 
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_worker.h>
@@ -378,6 +379,63 @@ ucp_datatype_iter_iov_check(const ucp_datatype_iter_t *dt_iter)
                 dt_iter->type.iov.iov_count);
 }
 
+static UCS_F_ALWAYS_INLINE size_t
+ucp_datatype_iter_sgl_elem_length(const ucp_datatype_iter_t *dt_iter,
+                                  size_t index)
+{
+    return ucp_dt_sgl_elem_length(dt_iter->type.sgl.lengths,
+                                  dt_iter->type.sgl.counts, index);
+}
+
+static UCS_F_ALWAYS_INLINE int
+ucp_datatype_iter_sgl_elem_is_strided(const ucp_datatype_iter_t *dt_iter,
+                                      size_t index)
+{
+    return (dt_iter->type.sgl.counts != NULL) &&
+           (dt_iter->type.sgl.counts[index] > 1) &&
+           (dt_iter->type.sgl.strides[index] !=
+            dt_iter->type.sgl.lengths[index]);
+}
+
+static UCS_F_ALWAYS_INLINE size_t
+ucp_datatype_iter_sgl_elem_span(const ucp_datatype_iter_t *dt_iter,
+                                size_t index)
+{
+    if (!ucp_datatype_iter_sgl_elem_is_strided(dt_iter, index)) {
+        return ucp_datatype_iter_sgl_elem_length(dt_iter, index);
+    }
+
+    return ((dt_iter->type.sgl.counts[index] - 1) *
+            dt_iter->type.sgl.strides[index]) +
+           dt_iter->type.sgl.lengths[index];
+}
+
+/* Contiguous local data at 'offset' of an element, up to the block end */
+static UCS_F_ALWAYS_INLINE size_t
+ucp_datatype_iter_sgl_piece(const ucp_datatype_iter_t *dt_iter, size_t index,
+                            size_t offset, void **buffer_p)
+{
+    size_t block_length, block, block_offset;
+
+    ucs_assertv(offset < ucp_datatype_iter_sgl_elem_length(dt_iter, index),
+                "index=%zu offset=%zu elem_length=%zu", index, offset,
+                ucp_datatype_iter_sgl_elem_length(dt_iter, index));
+
+    if (ucs_likely(!ucp_datatype_iter_sgl_elem_is_strided(dt_iter, index))) {
+        *buffer_p = UCS_PTR_BYTE_OFFSET(dt_iter->type.sgl.buffers[index],
+                                        offset);
+        return ucp_datatype_iter_sgl_elem_length(dt_iter, index) - offset;
+    }
+
+    block_length = dt_iter->type.sgl.lengths[index];
+    block        = offset / block_length;
+    block_offset = offset % block_length;
+    *buffer_p    = UCS_PTR_BYTE_OFFSET(
+            dt_iter->type.sgl.buffers[index],
+            (block * dt_iter->type.sgl.strides[index]) + block_offset);
+    return block_length - block_offset;
+}
+
 static UCS_F_ALWAYS_INLINE void
 ucp_datatype_iter_sgl_check(const ucp_datatype_iter_t *dt_iter)
 {
@@ -386,7 +444,8 @@ ucp_datatype_iter_sgl_check(const ucp_datatype_iter_t *dt_iter)
     ucs_assertv(dt_iter->offset <= dt_iter->length,
                 "offset=%zu length=%zu", dt_iter->offset, dt_iter->length);
     if (dt_iter->offset < dt_iter->length) {
-        elem_length = dt_iter->type.sgl.lengths[dt_iter->offset];
+        elem_length = ucp_datatype_iter_sgl_elem_length(dt_iter,
+                                                        dt_iter->offset);
         ucs_assertv((elem_length > 0) ?
                     (dt_iter->type.sgl.frag_offset < elem_length) :
                     (dt_iter->type.sgl.frag_offset == 0),
@@ -681,7 +740,7 @@ ucp_datatype_iter_next_sgl_frags(const ucp_datatype_iter_t *dt_iter,
     size_t frag_offset  = dt_iter->type.sgl.frag_offset;
     size_t desc_count   = 0;
     size_t total_length = 0;
-    size_t elem_length, frag_length;
+    size_t elem_length, piece_length, frag_length;
 
     ucs_assert(dt_iter->dt_class == UCP_DATATYPE_SGL);
     ucs_assert(max_frag_count >= 1);
@@ -690,15 +749,13 @@ ucp_datatype_iter_next_sgl_frags(const ucp_datatype_iter_t *dt_iter,
 
     while ((desc_count < max_frag_count) && (total_length < max_total_length) &&
            (elem_index < dt_iter->length)) {
-        elem_length = dt_iter->type.sgl.lengths[elem_index];
+        elem_length = ucp_datatype_iter_sgl_elem_length(dt_iter, elem_index);
         if (elem_length > 0) {
-            ucs_assert(elem_length > frag_offset);
-            frag_length = ucp_datatype_iter_sgl_next_frag_length(
-                    elem_length - frag_offset, max_total_length - total_length,
-                    min_frag);
+            piece_length = ucp_datatype_iter_sgl_piece(
+                    dt_iter, elem_index, frag_offset, &out_buffers[desc_count]);
+            frag_length  = ucp_datatype_iter_sgl_next_frag_length(
+                    piece_length, max_total_length - total_length, min_frag);
 
-            out_buffers[desc_count]      = UCS_PTR_BYTE_OFFSET(
-                    dt_iter->type.sgl.buffers[elem_index], frag_offset);
             out_lengths[desc_count]      = frag_length;
             out_remote_addrs[desc_count] = remote_addrs[elem_index] +
                                            frag_offset;

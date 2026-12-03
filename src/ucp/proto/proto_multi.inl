@@ -505,8 +505,10 @@ ucp_proto_rma_sgl_offload_send_func(
     next_iter->offset               = start_index;
     next_iter->type.sgl.frag_offset = dt_iter->type.sgl.frag_offset;
 
-    /* The first element must be posted as a whole, otherwise it is fragmented */
-    if (ucs_unlikely((dt_iter->type.sgl.frag_offset != 0) ||
+    /* The first element must be posted as a whole, otherwise it is fragmented.
+     * Strided elements are always fragmented, since 'lengths' are per block */
+    if (ucs_unlikely((dt_iter->type.sgl.counts != NULL) ||
+                     (dt_iter->type.sgl.frag_offset != 0) ||
                      (lengths[start_index] == 0) ||
                      (lengths[start_index] > max_payload))) {
         return ucp_proto_rma_sgl_offload_send_frags(req, lpriv, max_frag_count,

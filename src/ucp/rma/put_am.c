@@ -112,7 +112,8 @@ ucp_proto_put_sgl_am_bcopy_send_func(ucp_request_t *req,
     pack_ctx.buffer      = buffer;
     pack_ctx.remote_addr = remote_addr;
     pack_ctx.length      = length;
-    pack_ctx.elem_length = dt_iter->type.sgl.lengths[elem_index];
+    pack_ctx.elem_length = ucp_datatype_iter_sgl_elem_length(dt_iter,
+                                                             elem_index);
 
     return ucp_rma_sw_do_am_bcopy(req, UCP_AM_ID_PUT, lpriv->super.lane,
                                   ucp_proto_put_sgl_am_bcopy_pack, &pack_ctx,

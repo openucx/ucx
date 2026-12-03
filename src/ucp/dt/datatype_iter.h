@@ -78,6 +78,8 @@ typedef struct {
             const size_t     *lengths;
             ucp_mem_h        *memhs;
             size_t           frag_offset; /* Offset in the current element */
+            const size_t     *counts;     /* Blocks per element, or NULL */
+            const size_t     *strides;    /* Local block strides, or NULL */
             /* length = element count, offset = current element index */
         } sgl;
     } type;

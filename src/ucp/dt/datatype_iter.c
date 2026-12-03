@@ -301,6 +301,9 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
     dt_iter->type.sgl.buffers     = local->buffers;
     dt_iter->type.sgl.lengths     = local->lengths;
     dt_iter->type.sgl.frag_offset = 0;
+    dt_iter->type.sgl.counts      = ucp_dt_sgl_local_counts(local);
+    dt_iter->type.sgl.strides     = (dt_iter->type.sgl.counts != NULL) ?
+                                    local->strides : NULL;
 
     if (ucs_unlikely(count == 0)) {
         dt_iter->type.sgl.memhs = NULL;
@@ -332,8 +335,9 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
     }
 
     if (ENABLE_PARAMS_CHECK && (count > 0)) {
-        status = ucp_dt_sgl_check_matching_lengths(local->lengths,
-                                                   remote->lengths, count);
+        status = ucp_dt_sgl_check_matching_lengths(
+                local->lengths, dt_iter->type.sgl.counts, remote->lengths,
+                count);
         if (status != UCS_OK) {
             return status;
         }
@@ -372,8 +376,8 @@ ucs_status_t ucp_datatype_iter_sgl_mem_reg(ucp_context_h context,
     for (i = 0; i < count; ++i) {
         status = ucp_datatype_iter_mem_reg_single(
                 context, dt_iter->type.sgl.buffers[i],
-                dt_iter->type.sgl.lengths[i], dt_iter->mem_info.type,
-                md_map, uct_flags, &memhs[i]);
+                ucp_datatype_iter_sgl_elem_span(dt_iter, i),
+                dt_iter->mem_info.type, md_map, uct_flags, &memhs[i]);
         if (status != UCS_OK) {
             if (dt_iter->type.sgl.memhs == NULL) {
                 /* Roll back only handles we own */
@@ -490,7 +494,7 @@ int ucp_datatype_iter_is_user_memh_valid(const ucp_datatype_iter_t *dt_iter,
     ucp_mem_h err_memh = memh;
     ucp_memory_info_t cur, ref;
     ucp_mem_h sgl_memh;
-    size_t iov_count;
+    size_t iov_count, elem_span;
     size_t i;
 
     if (memh == NULL) {
@@ -524,14 +528,15 @@ int ucp_datatype_iter_is_user_memh_valid(const ucp_datatype_iter_t *dt_iter,
                 return 0;
             }
 
+            elem_span = ucp_datatype_iter_sgl_elem_span(dt_iter, i);
             if (!ucp_memh_is_buffer_in_range(sgl_memh,
                                              dt_iter->type.sgl.buffers[i],
-                                             dt_iter->type.sgl.lengths[i])) {
+                                             elem_span)) {
                 err_memh = sgl_memh;
                 ucs_string_buffer_appendf(&err_msg,
                                           "sgl[%zu] [buffer %p length %zu]",
                                           i, dt_iter->type.sgl.buffers[i],
-                                          dt_iter->type.sgl.lengths[i]);
+                                          elem_span);
                 goto err_memh_mismatch;
             }
 

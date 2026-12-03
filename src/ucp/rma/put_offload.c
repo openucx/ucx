@@ -571,7 +571,7 @@ static void ucp_proto_rma_sgl_contig_elem_complete(void *request,
 
 static ucs_status_t
 ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
-                              size_t elem_offset, uint32_t fence_flag)
+                              size_t *elem_offset_p, uint32_t *fence_flag_p)
 {
     ucp_ep_h ep                  = req->send.ep;
     ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
@@ -589,7 +589,7 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
     ucp_dt_remote_sgl_t remote;
     ucp_request_t *elem_req;
     ucs_status_ptr_t sptr;
-    const void *buffer;
+    void *buffer;
     ucp_datatype_t datatype;
     size_t contig_length;
     size_t send_count;
@@ -603,20 +603,21 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
     elem_req->send.state.completed_size = 0;
 
     if (count == 1) {
-        buffer        = UCS_PTR_BYTE_OFFSET(dt_iter->type.sgl.buffers[index],
-                                            elem_offset);
+        contig_length = ucp_datatype_iter_sgl_piece(dt_iter, index,
+                                                    *elem_offset_p, &buffer);
         datatype      = ucp_dt_make_contig(1);
-        contig_length = dt_iter->type.sgl.lengths[index] - elem_offset;
         send_count    = contig_length;
         elem_req->send.rma.remote_addr =
-                req->send.rma.sgl.remote_addrs[index] + elem_offset;
+                req->send.rma.sgl.remote_addrs[index] + *elem_offset_p;
 
         if (dt_iter->type.sgl.memhs != NULL) {
             param.op_attr_mask |= UCP_OP_ATTR_FIELD_MEMH;
             param.memh          = dt_iter->type.sgl.memhs[index];
         }
     } else {
-        ucs_assertv(elem_offset == 0, "elem_offset=%zu", elem_offset);
+        ucs_assertv(*elem_offset_p == 0, "elem_offset=%zu", *elem_offset_p);
+        ucs_assertv(dt_iter->type.sgl.counts == NULL, "counts=%p",
+                    dt_iter->type.sgl.counts);
 
         local.field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS |
                            UCP_DT_LOCAL_SGL_FIELD_LENGTHS;
@@ -649,58 +650,69 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
         elem_req->send.rma.sgl.remote_addrs    = remote.remote_addrs;
         elem_req->send.rma.sgl.rkeys           = remote.rkeys;
         elem_req->send.rma.sgl.length          = ucp_dt_sgl_length(
-                local.lengths, count, &elem_req->send.rma.sgl.min_elem_length);
+                local.lengths, NULL, count,
+                &elem_req->send.rma.sgl.min_elem_length);
     }
 
     sptr = ucp_proto_request_send_op_rma(
-            ep, rkey, elem_req, fence_flag,
+            ep, rkey, elem_req, *fence_flag_p,
             ucp_proto_select_op_id(&req->send.proto_config->select_param),
             buffer, send_count, datatype, contig_length, &param, 0, 0);
-    if (UCS_PTR_IS_PTR(sptr)) {
-        ++req->send.state.uct_comp.count;
-        return UCS_OK;
+    if (UCS_PTR_IS_ERR(sptr)) {
+        return UCS_PTR_STATUS(sptr);
     }
 
-    return UCS_PTR_STATUS(sptr);
+    if (UCS_PTR_IS_PTR(sptr)) {
+        ++req->send.state.uct_comp.count;
+    }
+
+    *elem_offset_p += contig_length;
+
+    /* A weak fence leaves the flag set, so the next element is fenced too.
+     * A strong fence clears it. */
+    if (*fence_flag_p != 0) {
+        *fence_flag_p = ucp_ep_rma_get_fence_flag(ep);
+    }
+
+    return UCS_OK;
 }
 
 ucs_status_t
 ucp_proto_rma_sgl_split_progress(ucp_request_t *req, size_t min_batch_length)
 {
-    const size_t *lengths = req->send.state.dt_iter.type.sgl.lengths;
-    size_t count          = req->send.state.dt_iter.length;
-    uint32_t fence_flag   = req->flags & UCP_REQUEST_FLAG_FENCE_REQUIRED;
-    size_t elem_offset    = req->send.state.dt_iter.type.sgl.frag_offset;
-    ucs_status_t status   = UCS_OK;
-    size_t index, run_count;
+    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
+    const size_t *lengths        = dt_iter->type.sgl.lengths;
+    size_t count                 = dt_iter->length;
+    uint32_t fence_flag          = req->flags & UCP_REQUEST_FLAG_FENCE_REQUIRED;
+    size_t elem_offset           = dt_iter->type.sgl.frag_offset;
+    ucs_status_t status          = UCS_OK;
+    size_t index, run_count, elem_length;
 
     ucp_proto_completion_init(&req->send.state.uct_comp,
                               ucp_proto_rma_sgl_contig_completion);
 
-    for (index = req->send.state.dt_iter.offset; index < count;
+    for (index = dt_iter->offset; (index < count) && (status == UCS_OK);
          index += run_count, elem_offset = 0) {
-        run_count = 1;
-        if (lengths[index] == 0) {
-            continue;
-        }
+        run_count   = 1;
+        elem_length = ucp_datatype_iter_sgl_elem_length(dt_iter, index);
 
-        if ((elem_offset == 0) && (lengths[index] >= min_batch_length)) {
+        if ((elem_offset == 0) && (dt_iter->type.sgl.counts == NULL) &&
+            (elem_length >= min_batch_length)) {
             while (((index + run_count) < count) &&
                    (lengths[index + run_count] >= min_batch_length)) {
                 ++run_count;
             }
         }
 
-        status = ucp_proto_rma_sgl_contig_send(req, index, run_count,
-                                               elem_offset, fence_flag);
-        if (status != UCS_OK) {
-            break;
+        if (run_count > 1) {
+            status = ucp_proto_rma_sgl_contig_send(req, index, run_count,
+                                                   &elem_offset, &fence_flag);
+            continue;
         }
 
-        /* A weak fence leaves the flag set, so the next element is fenced too.
-         * A strong fence clears it. */
-        if (fence_flag != 0) {
-            fence_flag = ucp_ep_rma_get_fence_flag(req->send.ep);
+        while ((status == UCS_OK) && (elem_offset < elem_length)) {
+            status = ucp_proto_rma_sgl_contig_send(req, index, 1, &elem_offset,
+                                                   &fence_flag);
         }
     }
 
