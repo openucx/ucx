@@ -991,7 +991,7 @@ int ucs_sys_ptrace_enable_peers()
 ucs_status_t
 ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p)
 {
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     ucs_status_t status;
     int pidfd, local_fd;
 
@@ -1023,7 +1023,7 @@ out_close_pidfd:
 
 void ucs_sys_pidfd_enable_peers()
 {
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     ucs_sys_ptrace_enable_peers();
 #endif
 }

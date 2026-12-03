@@ -317,7 +317,7 @@ protected:
         uuid64[1]       = value1;
     }
 
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     ucs_status_t pack_posix_fd_key(cuda_posix_fd_mem_buffer &buf, size_t size,
                                    uct_mem_h *memh, uct_cuda_ipc_rkey_t *rkey)
     {
@@ -440,7 +440,7 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_mempool)
  */
 UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 {
-#if HAVE_CUDA_FABRIC || HAVE_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
     uct_rkey_unpack_params_t unpack_params = {0};
     uct_cuda_ipc_extended_rkey_t rkey;
@@ -477,7 +477,7 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 
 UCS_TEST_P(test_cuda_ipc_md, mkey_pack_posix_fd)
 {
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_mem_h memh;
     uct_cuda_ipc_rkey_t rkey = {};
@@ -497,7 +497,7 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_posix_fd)
 
 UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
 {
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_mem_h memh;
     uct_cuda_ipc_rkey_t rkey = {};
@@ -1326,7 +1326,7 @@ UCS_TEST_P(test_cuda_ipc_md, nvml_peer_unresolved)
 
 UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
 {
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     size_t size = buf.size();
     uct_mem_h memh;

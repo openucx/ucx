@@ -635,7 +635,7 @@ protected:
     {
         const char *peer_fd = getenv(PEER_FD_ENV);
 
-#if !HAVE_PIDFD_GETFD
+#if !HAVE_DECL_SYS_PIDFD_GETFD
         /* The importer takes the exporter's fd with pidfd_getfd() */
         UCS_TEST_SKIP_R("built without pidfd support");
 #endif

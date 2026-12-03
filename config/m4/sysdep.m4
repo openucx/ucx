@@ -217,17 +217,10 @@ AC_CHECK_HEADERS([sys/capability.h],
 AC_CHECK_DECLS([PR_SET_PTRACER], [], [], [#include <sys/prctl.h>])
 
 #
-# Check for pidfd_open() and pidfd_getfd() system calls, which are needed
-# together to import a file descriptor of another process
+# Check for pidfd_getfd() system call
 #
-AC_CHECK_DECLS([SYS_pidfd_open, SYS_pidfd_getfd], [], [],
+AC_CHECK_DECLS([SYS_pidfd_getfd], [], [],
                [[#include <sys/syscall.h>]])
-AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_open" = xyes &&
-       test "x$ac_cv_have_decl_SYS_pidfd_getfd" = xyes],
-      [AC_DEFINE([HAVE_PIDFD_GETFD], [1],
-                 [pidfd_open() and pidfd_getfd() system calls])],
-      [AC_DEFINE([HAVE_PIDFD_GETFD], [0],
-                 [pidfd_open() and pidfd_getfd() system calls])])
 
 
 #

@@ -113,7 +113,7 @@ protected:
         UCS_TEST_MESSAGE << name << " cache: " << memunits;
     }
 
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     /* The kernel or a seccomp filter can reject the system calls at runtime */
     static void skip_if_no_pidfd_getfd()
     {
@@ -236,12 +236,10 @@ UCS_TEST_F(test_sys, fcntl) {
 }
 
 UCS_TEST_F(test_sys, pidfd_getfd) {
-#if HAVE_PIDFD_GETFD
-    const char data = 'x';
-    int pipefd[2], fd, flags;
+#if HAVE_DECL_SYS_PIDFD_GETFD
+    struct stat st, dup_st;
+    int pipefd[2], fd, flags, err;
     ucs_status_t status;
-    ssize_t nread;
-    char buf;
 
     skip_if_no_pidfd_getfd();
 
@@ -261,16 +259,26 @@ UCS_TEST_F(test_sys, pidfd_getfd) {
     EXPECT_GE(flags, 0);
     EXPECT_TRUE(flags & FD_CLOEXEC);
 
-    /* The new file descriptor refers to the write end of the pipe. Both write
-     * ends are closed before the read, so it returns at once if the write did
-     * not reach the pipe */
-    EXPECT_EQ(1, write(fd, &data, 1));
+    /* The new file descriptor refers to the write end of the same pipe */
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        err = errno;
+        ADD_FAILURE() << "fcntl(F_GETFL) failed: " << strerror(err);
+    } else {
+        EXPECT_EQ(O_WRONLY, flags & O_ACCMODE);
+    }
+
+    if ((fstat(pipefd[1], &st) != 0) || (fstat(fd, &dup_st) != 0)) {
+        err = errno;
+        ADD_FAILURE() << "fstat failed: " << strerror(err);
+    } else {
+        EXPECT_EQ(st.st_dev, dup_st.st_dev);
+        EXPECT_EQ(st.st_ino, dup_st.st_ino);
+    }
+
     close(fd);
-    close(pipefd[1]);
-    nread = read(pipefd[0], &buf, 1);
     close(pipefd[0]);
-    ASSERT_EQ(1, nread);
-    EXPECT_EQ(data, buf);
+    close(pipefd[1]);
 #else
     int fd;
 

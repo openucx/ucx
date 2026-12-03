@@ -207,7 +207,7 @@ static ucs_status_t uct_ze_ipc_open_memhandle(uct_ze_ipc_key_t *key,
         status = ucs_sys_pidfd_getfd(key->pid, remote_fd, UCS_LOG_LEVEL_ERROR,
                                      dup_fd);
         if (status != UCS_OK) {
-            return UCS_ERR_IO_ERROR;
+            return status;
         }
 
         /* zeMemOpenIpcHandle takes a handle whose fd equals the exporter's

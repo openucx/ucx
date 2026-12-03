@@ -72,7 +72,7 @@ ucs_status_t uct_cuda_ipc_create_cache(uct_cuda_ipc_cache_t **cache,
 void uct_cuda_ipc_destroy_cache(uct_cuda_ipc_cache_t *cache, int close_handles);
 
 
-#if HAVE_CUDA_FABRIC || HAVE_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
 /**
  * @brief Import a VMM allocation from a shareable handle and map it locally
  *

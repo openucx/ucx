@@ -397,7 +397,7 @@ uct_cuda_ipc_open_memhandle_legacy(CUipcMemHandle memh, CUdevice cu_dev,
     return status;
 }
 
-#if HAVE_CUDA_FABRIC || HAVE_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
 static ucs_status_t uct_cuda_ipc_set_memaccess(CUdeviceptr dptr, size_t size,
                                                CUdevice cu_dev,
                                                ucs_log_level_t log_level)
@@ -457,7 +457,7 @@ out:
     return status;
 }
 
-#endif /* HAVE_CUDA_FABRIC || HAVE_PIDFD_GETFD */
+#endif /* HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD */
 #if HAVE_CUDA_FABRIC
 static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
                                                     CUdevice cu_dev,
@@ -620,7 +620,7 @@ out_free_chunks:
 }
 #endif /* HAVE_CUDA_FABRIC */
 
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
 static ucs_status_t
 uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
                                      CUdevice cu_dev, CUdeviceptr *mapped_addr,
@@ -660,7 +660,7 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
               ucs_status_string(status));
     return status;
 }
-#endif /* HAVE_PIDFD_GETFD */
+#endif /* HAVE_DECL_SYS_PIDFD_GETFD */
 
 static ucs_status_t
 uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
@@ -686,7 +686,7 @@ uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
         return uct_cuda_ipc_open_memhandle_mempool(key, cu_dev, mapped_addr,
                                                    log_level);
 #endif
-#if HAVE_PIDFD_GETFD
+#if HAVE_DECL_SYS_PIDFD_GETFD
     case UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD:
         return uct_cuda_ipc_open_memhandle_posix_fd(ext_key, cu_dev, mapped_addr,
                                                     log_level);
