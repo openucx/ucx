@@ -764,8 +764,9 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Backup NIC selection for CPU-initiated GPU RMA on failover endpoints\n"
    "with an active GPU-NIC assignment.\n"
    " - off   : restrict GPU RMA to the assigned NICs (default).\n"
-   " - eager : allow backup NICs already connected by wireup, in order of\n"
-   "           GPU proximity. Requires UCX_MAX_HCA_PER_GPU=inf.",
+   " - eager : allow already connected backup NICs, preferring the same PCIe\n"
+   "           bridge, then the same NUMA node, then the rest of the system.\n"
+   "           Requires UCX_MAX_HCA_PER_GPU=inf.",
    ucs_offsetof(ucp_context_config_t, lanes_backup),
    UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_modes)},
 
@@ -3191,7 +3192,11 @@ static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
         goto out_release_groups;
     }
 
-    status = ucp_gpu_nic_assignment_build(&groups, mode, assignment);
+    status = ucp_gpu_nic_assignment_build(
+            &groups, mode,
+            (context->config.ext.lanes_backup == UCP_LANES_BACKUP_EAGER) ?
+                    &net_device_filter : NULL,
+            assignment);
     if (status != UCS_OK) {
         ucs_free(assignment);
         goto out_release_groups;
