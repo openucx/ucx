@@ -1,10 +1,14 @@
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 # Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 # Copyright (C) ARM Ltd. 2017.  ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
+
+EXTRA_DIST = \
+	test_cuda_get_symbol_address.cu \
+	uct_info/uct_info.c
 
 SUBDIRS = profiling
 
