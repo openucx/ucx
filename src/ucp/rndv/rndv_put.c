@@ -139,14 +139,6 @@ ucp_proto_rndv_put_common_atp_send(ucp_request_t *req, ucp_lane_index_t lane)
         return UCS_OK;
     }
 
-    /* Keep the physical lane skip for ATPs sent after flushing. Short fenced
-     * ATPs already follow the data lane order. */
-    if (ucs_unlikely((req->send.state.dt_iter.length < rpriv->atp_num_lanes) &&
-                     (rpriv->flush_map != 0) &&
-                     (lane < req->send.multi_lane_idx))) {
-        return UCS_OK;
-    }
-
     pack_ctx.req = req;
 
     /* When we need to send multiple ATP messages: each will acknowledge 1 byte,
@@ -171,16 +163,48 @@ ucp_proto_rndv_put_common_atp_send(ucp_request_t *req, ucp_lane_index_t lane)
     return UCS_OK;
 }
 
+static UCS_F_ALWAYS_INLINE ucs_status_t
+ucp_proto_rndv_put_common_atp_multi_progress(
+        ucp_request_t *req, ucp_proto_multi_lane_send_func_t send_func)
+{
+    const ucp_proto_rndv_put_priv_t *rpriv = req->send.proto_config->priv;
+    const ucp_proto_multi_priv_t *mpriv    = &rpriv->bulk.mpriv;
+    ucp_lane_index_t lane;
+    ucs_status_t status;
+
+    if (ucs_likely(req->send.state.dt_iter.length >= rpriv->atp_num_lanes)) {
+        return ucp_proto_multi_lane_map_progress(
+                req, &req->send.rndv.put.atp_lane, rpriv->atp_map, send_func);
+    }
+
+    /* A short PUT can send fewer ATPs than lanes. Acknowledge data lanes in
+     * protocol order before unused lanes consume the acknowledgment budget. */
+    lane = mpriv->lanes[req->send.rndv.put.atp_lane].super.lane;
+    if (rpriv->atp_map & UCS_BIT(lane)) {
+        status = send_func(req, lane);
+        if (ucs_unlikely(status != UCS_OK)) {
+            return ucp_proto_multi_handle_send_error(req, lane, status);
+        }
+    }
+
+    if (req->send.rndv.put.atp_count == req->send.state.dt_iter.length) {
+        ucp_request_invoke_uct_completion_success(req);
+        return UCS_OK;
+    }
+
+    if (++req->send.rndv.put.atp_lane == mpriv->num_lanes) {
+        req->send.rndv.put.atp_lane = 0;
+    }
+    return UCS_INPROGRESS;
+}
+
 static ucs_status_t
 ucp_proto_rndv_put_common_atp_progress(uct_pending_req_t *uct_req)
 {
     ucp_request_t *req = ucs_container_of(uct_req, ucp_request_t, send.uct);
-    const ucp_proto_rndv_put_priv_t *rpriv;
 
-    rpriv = req->send.proto_config->priv;
-    return ucp_proto_multi_lane_map_progress(req, &req->send.rndv.put.atp_lane,
-                                             rpriv->atp_map,
-                                             ucp_proto_rndv_put_common_atp_send);
+    return ucp_proto_rndv_put_common_atp_multi_progress(
+            req, ucp_proto_rndv_put_common_atp_send);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -201,33 +225,9 @@ static ucs_status_t
 ucp_proto_rndv_put_common_fenced_atp_progress(uct_pending_req_t *uct_req)
 {
     ucp_request_t *req = ucs_container_of(uct_req, ucp_request_t, send.uct);
-    const ucp_proto_rndv_put_priv_t *rpriv = req->send.proto_config->priv;
-    ucp_lane_index_t lane;
-    ucs_status_t status;
 
-    if (ucs_likely(req->send.state.dt_iter.length >= rpriv->atp_num_lanes)) {
-        return ucp_proto_multi_lane_map_progress(
-                req, &req->send.rndv.put.atp_lane, rpriv->atp_map,
-                ucp_proto_rndv_put_common_fenced_atp_send);
-    }
-
-    /* A short PUT can send fewer ATPs than lanes. Acknowledge data lanes in
-     * protocol order before unused lanes consume the acknowledgment budget. */
-    lane   = rpriv->bulk.mpriv.lanes[req->send.rndv.put.atp_lane].super.lane;
-    status = ucp_proto_rndv_put_common_fenced_atp_send(req, lane);
-    if (ucs_unlikely(status != UCS_OK)) {
-        return ucp_proto_multi_handle_send_error(req, lane, status);
-    }
-
-    if (req->send.rndv.put.atp_count == req->send.state.dt_iter.length) {
-        ucp_request_invoke_uct_completion_success(req);
-        return UCS_OK;
-    }
-
-    if (++req->send.rndv.put.atp_lane == rpriv->atp_num_lanes) {
-        req->send.rndv.put.atp_lane = 0;
-    }
-    return UCS_INPROGRESS;
+    return ucp_proto_rndv_put_common_atp_multi_progress(
+            req, ucp_proto_rndv_put_common_fenced_atp_send);
 }
 
 static UCS_F_INLINE_OPTIMIZED ucs_status_t
@@ -252,9 +252,8 @@ ucp_proto_rndv_put_common_request_init(ucp_request_t *req)
 
     status = ucp_proto_rndv_bulk_request_init(req, &rpriv->bulk);
     if ((status == UCS_OK) &&
-        (rpriv->stage_after_put == UCP_PROTO_RNDV_PUT_STAGE_FENCED_ATP) &&
         (req->send.state.dt_iter.length < rpriv->atp_num_lanes)) {
-        /* Short fenced ATP walks protocol slots from the first data lane. */
+        /* Start the short ATP walk at the first data lane. */
         req->send.rndv.put.atp_lane = req->send.multi_lane_idx;
     }
     return status;

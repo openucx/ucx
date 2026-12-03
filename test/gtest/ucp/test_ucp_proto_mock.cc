@@ -4679,7 +4679,7 @@ protected:
         check_rma(UCP_OP_ID_GET, ep, first, second, size, tolerance);
     }
 
-    void check_fenced_put_atp_lane()
+    void check_rndv_put_atp_lane()
     {
         auto ep          = sender().ep();
         const auto &key = ucp_ep_config(ep)->key;
@@ -5093,7 +5093,15 @@ UCS_TEST_P(test_ucp_proto_mock_path_bw_rcx, rndv_put_single_byte_atp_lane,
            "RNDV_THRESH=1", "RNDV_SCHEME=put_zcopy", "RNDV_PUT_FORCE_FLUSH=n",
            "MAX_RNDV_RAILS=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
 {
-    check_fenced_put_atp_lane();
+    check_rndv_put_atp_lane();
+}
+
+UCS_TEST_P(test_ucp_proto_mock_path_bw_rcx,
+           rndv_put_single_byte_flushed_atp_lane,
+           "RNDV_THRESH=1", "RNDV_SCHEME=put_zcopy", "RNDV_PUT_FORCE_FLUSH=y",
+           "MAX_RNDV_RAILS=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
+{
+    check_rndv_put_atp_lane();
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw_rcx, rcx, "rc_x")
