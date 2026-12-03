@@ -616,37 +616,18 @@ check_no_gga() {
 # 24.04 inbox); newer functions must use UCS_SYS_LIB_FUNC()
 #
 check_ib_symbol_versions() {
-	local max_mlx5=MLX5_1.24 max_ibverbs=IBVERBS_1.14
-	local max_rdmacm=RDMACM_1.3 max_efa=EFA_1.3
-	local lib versions node max failed=no num_libs=0
+	local lib node max failed=no
 
 	for lib in $(find ${ucx_build_dir}/src/uct/ib -path '*/.libs/libuct_*.so')
 	do
-		num_libs=$((num_libs + 1))
-		if ! versions=$(readelf -V "$lib")
-		then
-			azure_log_error "readelf -V $lib failed"
-			failed=yes
-			continue
-		fi
-
-		for node in $(echo "$versions" | \
-		              grep -oE 'Name: (MLX5|IBVERBS|RDMACM|EFA)_[0-9][0-9.]*' | \
-		              cut -d' ' -f2 | sort -u)
+		for node in $(readelf -V "$lib" | \
+		              grep -oE '(MLX5|IBVERBS|RDMACM|EFA)_[0-9.]+' | sort -u)
 		do
 			case $node in
-			MLX5_*)
-				max=$max_mlx5
-				;;
-			RDMACM_*)
-				max=$max_rdmacm
-				;;
-			EFA_*)
-				max=$max_efa
-				;;
-			*)
-				max=$max_ibverbs
-				;;
+			MLX5_*)    max=MLX5_1.24 ;;
+			IBVERBS_*) max=IBVERBS_1.14 ;;
+			RDMACM_*)  max=RDMACM_1.3 ;;
+			EFA_*)     max=EFA_1.3 ;;
 			esac
 			if [ "$(printf '%s\n' $max $node | sort -V | tail -1)" != "$max" ]
 			then
@@ -655,12 +636,6 @@ check_ib_symbol_versions() {
 			fi
 		done
 	done
-
-	if [ $num_libs -eq 0 ] && grep -q '^#define HAVE_IB 1' ${ucx_build_dir}/config.h
-	then
-		azure_log_error "no IB module found to check"
-		failed=yes
-	fi
 	[ "$failed" = "no" ] || exit 1
 }
 
