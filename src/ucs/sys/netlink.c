@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <linux/rtnetlink.h>
+#include <poll.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -242,6 +243,43 @@ err:
     return ucs_netlink_error_status(nlh, err);
 }
 
+/* Wait for the next datagram of a reply, so that a reply which never comes,
+ * e.g. after a missed end of a dump, fails the request instead of blocking */
+static ucs_status_t
+ucs_netlink_wait_reply(int fd, const struct nlmsghdr *nlh)
+{
+    double timeout    = ucs_global_opts.netlink_timeout;
+    ucs_time_t start  = ucs_get_time();
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    double remaining_ms;
+    int timeout_ms, ret;
+
+    /* poll() is not restarted after a signal handler, even with SA_RESTART */
+    do {
+        if (timeout == UCS_INFINITY) {
+            timeout_ms = -1;
+        } else {
+            remaining_ms = (timeout - ucs_time_to_sec(ucs_get_time() - start)) *
+                           UCS_MSEC_PER_SEC;
+            timeout_ms   = ucs_min(ucs_max(ceil(remaining_ms), 0.0), INT_MAX);
+        }
+
+        ret = poll(&pfd, 1, timeout_ms);
+    } while ((ret < 0) && (errno == EINTR));
+
+    if (ret < 0) {
+        ucs_error("poll(fd %d) failed: %m", fd);
+        return UCS_ERR_IO_ERROR;
+    } else if (ret == 0) {
+        ucs_error("no reply to netlink request type %u flags 0x%x on fd %d "
+                  "within %.3f seconds", nlh->nlmsg_type, nlh->nlmsg_flags, fd,
+                  timeout);
+        return UCS_ERR_TIMED_OUT;
+    }
+
+    return UCS_OK;
+}
+
 ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
                                       unsigned short nlmsg_flags,
                                       const void *protocol_header,
@@ -285,6 +323,12 @@ ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
 
     /* get message size */
     do {
+        status = ucs_netlink_wait_reply(netlink_fd, &nlh);
+        if (status != UCS_OK) {
+            status = UCS_ERR_NO_RESOURCE;
+            goto out;
+        }
+
         recv_msg_len = 0;
         status = ucs_socket_recv_nb(netlink_fd, NULL, MSG_PEEK | MSG_TRUNC,
                                     &recv_msg_len);
