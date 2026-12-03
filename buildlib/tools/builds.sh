@@ -613,7 +613,7 @@ check_no_gga() {
 
 #
 # Fail if an IB module needs a version node newer than rdma-core 50 (Ubuntu
-# 24.04 inbox); newer functions must use UCS_SYS_LIB_OPTIONAL_FUNC()
+# 24.04 inbox); newer functions must use UCS_SYS_LIB_FUNC()
 #
 check_ib_symbol_versions() {
 	local max_mlx5=MLX5_1.24 max_ibverbs=IBVERBS_1.14

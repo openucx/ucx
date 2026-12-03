@@ -18,7 +18,6 @@
 
 #include <ucs/arch/atomic.h>
 #include <ucs/profile/profile.h>
-#include <ucs/sys/lib.h>
 #include <ucs/sys/module.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/string.h>
@@ -1777,19 +1776,10 @@ static void uct_ib_log_mellanox_visible_devices()
     }
 }
 
-#if HAVE_DECL_IBV_QUERY_PORT_SPEED
-ucs_typeof(ibv_query_port_speed) *uct_ib_ibv_query_port_speed = NULL;
-#endif
-
 void UCS_F_CTOR uct_ib_init()
 {
     UCS_MODULE_FRAMEWORK_DECLARE(uct_ib);
     ssize_t i;
-
-#if HAVE_DECL_IBV_QUERY_PORT_SPEED
-    uct_ib_ibv_query_port_speed =
-            UCS_SYS_LIB_OPTIONAL_FUNC("libibverbs.so.1", ibv_query_port_speed);
-#endif
 
     ucs_list_add_head(&uct_ib_ops, &UCT_IB_MD_OPS_NAME(verbs).list);
     uct_component_register(&uct_ib_component);

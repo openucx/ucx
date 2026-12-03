@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014. ALL RIGHTS RESERVED.
 * Copyright (C) 2021 Broadcom. ALL RIGHTS RESERVED. The term “Broadcom”
 * refers to Broadcom Inc. and/or its subsidiaries.
@@ -21,7 +21,6 @@
 
 #include <ucs/type/status.h>
 #include <ucs/debug/log.h>
-#include <ucs/sys/compiler_def.h>
 
 /* Read device properties */
 #if HAVE_DECL_IBV_QUERY_DEVICE_EX
@@ -196,11 +195,5 @@ uct_ib_query_qp_peer_info(struct ibv_qp *qp, struct ibv_ah_attr *ah_attr,
 
     return UCS_OK;
 }
-
-
-/* Added after rdma-core 50; NULL if the loaded libibverbs does not define it */
-#if HAVE_DECL_IBV_QUERY_PORT_SPEED
-extern ucs_typeof(ibv_query_port_speed) *uct_ib_ibv_query_port_speed;
-#endif
 
 #endif /* UCT_IB_VERBS_H */

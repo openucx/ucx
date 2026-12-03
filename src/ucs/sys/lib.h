@@ -14,6 +14,7 @@
 
 #include <ucs/sys/compiler_def.h>
 #include <ucs/sys/preprocessor.h>
+#include <ucs/sys/stubs.h>
 #include <ucs/type/status.h>
 
 #include <stdint.h>
@@ -73,7 +74,8 @@ void *ucs_sys_soname_dlsym(const char *soname, const char *symbol);
 /**
  * Get an optional function of a loaded library. Shared objects look it up at
  * runtime, so loading them does not require the library to define it; objects
- * built without PIC (static archives) reference it directly.
+ * built without PIC (static archives) reference it directly. Each call site
+ * looks the function up once and caches the result, without a lock.
  *
  * @param [in] _soname  Soname of the library which defines @a _func.
  * @param [in] _func    Optional function declared by the included headers.
@@ -82,11 +84,19 @@ void *ucs_sys_soname_dlsym(const char *soname, const char *symbol);
  *         it.
  */
 #ifdef UCX_SHARED_LIB
-#  define UCS_SYS_LIB_OPTIONAL_FUNC(_soname, _func) \
-      ((ucs_typeof(_func)*)ucs_sys_soname_dlsym(_soname, \
-                                                UCS_PP_MAKE_STRING(_func)))
+#  define UCS_SYS_LIB_FUNC(_soname, _func) \
+      ({ \
+          static void *_func_p = (void*)ucs_empty_function; \
+          \
+          if (_func_p == (void*)ucs_empty_function) { \
+              _func_p = ucs_sys_soname_dlsym(_soname, \
+                                             UCS_PP_MAKE_STRING(_func)); \
+          } \
+          \
+          (ucs_typeof(_func)*)_func_p; \
+      })
 #else
-#  define UCS_SYS_LIB_OPTIONAL_FUNC(_soname, _func) (&(_func))
+#  define UCS_SYS_LIB_FUNC(_soname, _func) (&(_func))
 #endif
 
 
