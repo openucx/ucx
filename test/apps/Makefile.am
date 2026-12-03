@@ -8,6 +8,7 @@
 
 EXTRA_DIST = \
 	test_cuda_get_symbol_address.cu \
+	test_ucp_wire_compat_rma.c \
 	uct_info/uct_info.c
 
 SUBDIRS = profiling
