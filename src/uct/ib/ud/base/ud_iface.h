@@ -371,8 +371,8 @@ void uct_ud_iface_progress_enable(uct_iface_h tl_iface, unsigned flags);
 
 void uct_ud_iface_progress_disable(uct_iface_h tl_iface, unsigned flags);
 
-void uct_ud_iface_ctl_skb_complete(uct_ud_iface_t *iface,
-                                   uct_ud_ctl_desc_t *cdesc, int is_async);
+void uct_ud_iface_ctl_skb_release(uct_ud_iface_t *iface,
+                                  uct_ud_ctl_desc_t *cdesc);
 
 void uct_ud_iface_vfs_refresh(uct_iface_h iface);
 
