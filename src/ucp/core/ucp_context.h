@@ -480,9 +480,6 @@ typedef struct ucp_context {
     /* GPU-to-NIC assignment, set to NULL when not in use */
     ucp_gpu_nic_assignment_t      *gpu_nic_assignment;
 
-    /* Whether the assigned NICs excluded from registration were reported */
-    volatile uint32_t             reg_policy_logged;
-
     /* Mem handle registration cache */
     ucs_rcache_t                  *rcache;
 
@@ -862,17 +859,14 @@ void ucp_tl_bitmap_validate(const ucp_tl_bitmap_t *tl_bitmap,
 const char* ucp_context_cm_name(ucp_context_h context, ucp_rsc_index_t cm_idx);
 
 
+/* Returns the MDs in md_map to register memory of mem_sys_dev on, keeping the
+ * non-network MDs and applying UCX_MAX_HCA_PER_GPU to the network MDs */
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
                                         ucs_sys_device_t mem_sys_dev);
 
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context);
-
-
-ucp_md_map_t
-ucp_context_get_sys_devs_md_map(ucp_context_h context, ucp_md_map_t md_map,
-                                const ucs_sys_device_bitmap_t *device_bitmap);
 
 
 ucs_status_t

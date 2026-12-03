@@ -1772,40 +1772,30 @@ protected:
                              function, level, comp_conf, message, ap);
     }
 
-    /* Maps a CUDA buffer of the current device twice, collecting the diag
-     * messages, and counts it if the memh misses assigned NICs */
+    /* Maps a CUDA buffer of the current device, and counts it if the memh
+     * misses assigned NICs */
     void map_cuda_buffer(ucp_context_h ucph, size_t *num_missing_p)
     {
         const mem_buffer buffer(4096, UCS_MEMORY_TYPE_CUDA);
         ucp_mem_map_params_t params;
-        ucp_mem_h memhs[2];
+        ucp_mem_h memh;
 
         params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
                             UCP_MEM_MAP_PARAM_FIELD_LENGTH;
         params.address    = buffer.ptr();
         params.length     = buffer.size();
 
-        {
-            const ucs::scoped_log_level enable_diag(
-                    std::max(ucs_global_opts.log_component.log_level,
-                             UCS_LOG_LEVEL_DIAG));
-            const scoped_log_handler slh(reg_policy_logger);
-            for (ucp_mem_h &memh : memhs) {
-                ASSERT_UCS_OK(ucp_mem_map(ucph, &params, &memh));
-            }
-        }
-
-        if (unregistered_assigned_md_map(ucph, memhs[0]) != 0) {
+        ASSERT_UCS_OK(ucp_mem_map(ucph, &params, &memh));
+        if (unregistered_assigned_md_map(ucph, memh) != 0) {
             ++(*num_missing_p);
         }
 
-        for (ucp_mem_h memh : memhs) {
-            ASSERT_UCS_OK(ucp_mem_unmap(ucph, memh));
-        }
+        ASSERT_UCS_OK(ucp_mem_unmap(ucph, memh));
     }
 
     /* Creates a context with the flip assignment and the given
-     * UCX_MAX_HCA_PER_GPU, and skips the test if no assignment is built */
+     * UCX_MAX_HCA_PER_GPU, collecting the diag messages of its
+     * initialization, and skips the test if no assignment is built */
     void create_assigned_context(const char *max_hca_per_gpu,
                                  ucs::handle<ucp_context_h> &context)
     {
@@ -1820,8 +1810,13 @@ protected:
         ASSERT_UCS_OK(ucp_config_modify(config.get(), "MAX_HCA_PER_GPU",
                                         max_hca_per_gpu));
 
+        m_reg_policy_messages.clear();
         {
-            const scoped_log_handler slh(hide_errors_logger);
+            const ucs::scoped_log_level enable_diag(
+                    std::max(ucs_global_opts.log_component.log_level,
+                             UCS_LOG_LEVEL_DIAG));
+            const scoped_log_handler slh_errors(hide_errors_logger);
+            const scoped_log_handler slh_reg_policy(reg_policy_logger);
             status = ucp_init(&get_variant_ctx_params(), config.get(), &ucph);
         }
 
@@ -1836,14 +1831,13 @@ protected:
         }
     }
 
-    /* Maps a CUDA buffer on every GPU, collecting the diag messages, and
-     * counts the buffers that miss assigned NICs */
+    /* Maps a CUDA buffer on every GPU, and counts the buffers that miss
+     * assigned NICs */
     void map_gpu_buffers(ucp_context_h ucph, size_t *num_missing_p)
     {
         const scoped_cuda_device device_guard;
 
         *num_missing_p = 0;
-        m_reg_policy_messages.clear();
         for (int gpu = 0; gpu < mem_buffer::get_device_count(); ++gpu) {
             mem_buffer::set_device(gpu);
             ASSERT_NO_FATAL_FAILURE(map_cuda_buffer(ucph, num_missing_p));
@@ -1993,15 +1987,14 @@ UCS_TEST_P(test_ucp_mmap_max_hca, logs_excluded_assigned_nics) {
     EXPECT_EQ(0u, num_missing);
     EXPECT_EQ(0u, m_reg_policy_messages.size());
 
+    /* One message per GPU whose buffer misses assigned NICs */
     ASSERT_NO_FATAL_FAILURE(create_assigned_context("1", context));
     ASSERT_NO_FATAL_FAILURE(map_gpu_buffers(context.get(), &num_missing));
+    EXPECT_EQ(num_missing, m_reg_policy_messages.size());
     if (num_missing == 0) {
         UCS_TEST_SKIP_R("every gpu buffer is registered on all its assigned "
                         "nics with UCX_MAX_HCA_PER_GPU=1");
     }
-
-    /* One message per context, however many buffers miss assigned NICs */
-    EXPECT_EQ(1u, m_reg_policy_messages.size());
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_mmap_max_hca, all, "all")
