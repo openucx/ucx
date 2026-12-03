@@ -110,9 +110,9 @@ static ucm_hook_func_t ucm_rocm_funcs[] = {
 
 static ucs_status_t ucm_rocmmem_install(int events)
 {
-    static int installed_hooks           = 0;
     static pthread_mutex_t install_mutex = PTHREAD_MUTEX_INITIALIZER;
     ucs_status_t status                  = UCS_OK;
+    static ucm_hook_state_t installed_hooks;
     ucs_status_t bistro_status, reloc_status;
 
     if (!(events & (UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE))) {
@@ -150,7 +150,7 @@ static ucs_status_t ucm_rocmmem_install(int events)
     }
 
     /* Success as long as at least one hooking mode was installed. */
-    if (installed_hooks & UCM_GPU_HOOK_MODES_MASK) {
+    if (installed_hooks.installed_modes & UCM_GPU_HOOK_MODES_MASK) {
         status = UCS_OK;
         if ((bistro_status != UCS_OK) || (reloc_status != UCS_OK)) {
             ucm_warn("rocm hooks installed with one mechanism only (bistro: %d, "
