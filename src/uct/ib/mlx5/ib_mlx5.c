@@ -358,7 +358,10 @@ void uct_ib_mlx5_iface_put_res_domain(uct_ib_mlx5_qp_t *qp)
 void uct_ib_mlx5_wq_calc_sizes(uct_ib_mlx5_qp_attr_t *attr)
 {
     attr->max_tx = uct_ib_mlx5_devx_sq_length(attr->super.cap.max_send_wr);
-    attr->len    = attr->max_tx * MLX5_SEND_WQE_BB;
+    attr->max_rx = (attr->super.srq_num != 0) ? 0 : uct_ib_mlx5_devx_rq_length(attr->super.cap.max_recv_wr);
+    /* A private RQ precedes the SQ in a DevX QP's WQ UMEM. */
+    attr->len    = attr->max_tx * MLX5_SEND_WQE_BB +
+                   attr->max_rx * ucs_roundup_pow2(ucs_max(1u, attr->super.cap.max_recv_sge)) * sizeof(struct mlx5_wqe_data_seg);
 }
 
 ucs_status_t uct_ib_mlx5_iface_create_qp(uct_ib_iface_t *iface,
@@ -1158,6 +1161,11 @@ void uct_ib_mlx5_destroy_qp(uct_ib_mlx5_md_t *md, uct_ib_mlx5_qp_t *qp)
 size_t uct_ib_mlx5_devx_sq_length(size_t tx_qp_length)
 {
     return ucs_roundup_pow2_or0(tx_qp_length * UCT_IB_MLX5_MAX_BB);
+}
+
+size_t uct_ib_mlx5_devx_rq_length(size_t rx_qp_length)
+{
+    return ucs_roundup_pow2_or0(rx_qp_length);
 }
 
 /* Keep the function as a separate to test SL selection */
