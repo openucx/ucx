@@ -251,6 +251,81 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
 
 /**
  * @ingroup UCP_DEVICE
+ * @brief Post one RDMA write with a notification.
+ *
+ * Uses the same lane/channel mapping and arguments as ucp_device_put, plus
+ * the host-order 32-bit notification. Earlier writes to the same peer on this
+ * channel precede the notification. The destination polls for it with
+ * @ref ucp_device_poll_notif. No payload word or atomic notification is
+ * substituted by this operation.
+ */
+template<ucs_device_level_t level = UCS_DEVICE_LEVEL_THREAD>
+UCS_F_DEVICE ucs_status_t ucp_device_put_with_notif(
+        ucp_device_local_mem_list_h src_mem_list_h,
+        unsigned src_mem_list_index, size_t src_offset,
+        ucp_device_remote_mem_list_h dst_mem_list_h,
+        unsigned dst_mem_list_index, size_t dst_offset, size_t length,
+        uint32_t notif, unsigned channel_id, uint64_t flags,
+        ucp_device_request_t *req)
+{
+    unsigned uct_channel_id, lane;
+    const void *address;
+    const uct_device_mem_elem_t *uct_elem, *src_uct_elem;
+    uint64_t remote_address;
+    uct_device_completion_t *comp;
+    uct_device_ep_t *device_ep;
+    ucs_status_t status;
+
+    UCP_DEVICE_GET_LANE(dst_mem_list_h, channel_id, lane, uct_channel_id);
+    status = ucp_device_prepare_send(src_mem_list_h, src_mem_list_index,
+            dst_mem_list_h, dst_mem_list_index, address, remote_address,
+            lane, req, device_ep, src_uct_elem, uct_elem, comp);
+    if (status != UCS_OK) {
+        return status;
+    }
+    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put_with_notif, device_ep,
+            req, src_uct_elem, uct_elem,
+            UCS_PTR_BYTE_OFFSET(address, src_offset),
+            remote_address + dst_offset, length, notif, uct_channel_id,
+            flags, comp);
+}
+
+/**
+ * @ingroup UCP_DEVICE
+ * @brief Poll for a notification at the given absolute index in the channel's
+ *        completion queue.
+ *
+ * On UCS_OK, the call performs a system-scope acquire and writes the
+ * notification to @a notif. Each reader advances its own notification index
+ * after a successful poll. On each channel, callers must successfully poll
+ * the last entry of each successive half of the completion queue in order.
+ * Limit each cycle to half the queue's capacity. All readers must finish
+ * before the next cycle starts.
+ *
+ * On the receiving rc_gda interface, set UCX_RC_GDA_RX_QUEUE_LEN to a value
+ * from 4 through 32768 to enable polling. The default of 0 disables polling.
+ * UCX rounds the configured depth up to a power of two. For example, with
+ * UCX_RC_GDA_RX_QUEUE_LEN=64, each channel has a capacity of 64 entries and
+ * each cycle is limited to 32 notifications. Successfully polling indices
+ * 31, 63, 95, and so on returns receive credits at each half-queue boundary.
+ */
+UCS_F_DEVICE ucs_status_t ucp_device_poll_notif(
+        const ucp_device_remote_mem_list_h mem_list_h, unsigned index,
+        unsigned channel_id, uint64_t notif_index, uint32_t *notif)
+{
+    ucs_status_t status = ucp_device_check_params(mem_list_h, index);
+    unsigned lane, uct_channel_id;
+    if (status != UCS_OK) {
+        return status;
+    }
+    UCP_DEVICE_GET_LANE(mem_list_h, channel_id, lane, uct_channel_id);
+    const auto elem = UCP_DEVICE_GET_ELEM(mem_list_h, index);
+    return uct_device_ep_poll_notif(elem->tl[lane].ep, uct_channel_id,
+                                    notif_index, notif);
+}
+
+/**
+ * @ingroup UCP_DEVICE
  * @brief Posts one memory increment operation.
  *
  * This device routine posts one increment operation using memory descriptor

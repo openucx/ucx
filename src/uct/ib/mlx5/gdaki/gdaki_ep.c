@@ -22,6 +22,7 @@
 #define UCT_GDAKI_CQ_PAGE_OFFSET_SHIFT 6
 
 void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
+                                     size_t rx_cq_len,
                                      size_t *dev_ep_size_p,
                                      uint64_t *pgsz_bitmap_p)
 {
@@ -30,10 +31,12 @@ void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
 
     UCS_STATIC_ASSERT(sizeof(uct_rc_gdaki_dev_ep_t) == UCT_GDAKI_DEV_EP_SIZE);
     UCS_STATIC_ASSERT(sizeof(uct_rc_gdaki_dev_qp_t) == UCT_GDAKI_DEV_QP_SIZE);
+    UCS_STATIC_ASSERT((ucs_offsetof(uct_rc_gdaki_dev_qp_t, rx_cq_dbrec) & 7) == 0);
 
     wq_umem_offset = UCT_GDAKI_DEV_EP_SIZE +
                      (UCT_GDAKI_DEV_QP_SIZE * num_channels);
-    *dev_ep_size_p = wq_umem_offset + wq_len * num_channels;
+    wq_umem_offset = uct_rc_gdaki_align_if_rx(wq_umem_offset, rx_cq_len);
+    *dev_ep_size_p = uct_rc_gdaki_align_if_rx(wq_umem_offset + (wq_len + rx_cq_len) * num_channels, rx_cq_len);
     max_page_size  = ucs_min(UCT_GDAKI_DEV_EP_SIZE, UCT_GDAKI_DEV_QP_SIZE)
                      << UCT_GDAKI_CQ_PAGE_OFFSET_SHIFT;
     *pgsz_bitmap_p = (max_page_size << 1) - 1;
@@ -85,9 +88,11 @@ uct_rc_gdaki_ep_init_channels_direct(uct_rc_gdaki_iface_t *iface,
     ucs_status_t status;
 
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
-                           iface->super.super.config.tx_qp_len, 0, NULL);
+                           iface->super.super.config.tx_qp_len,
+                           iface->super.super.config.rx_qp_len, NULL);
     uct_ib_mlx5_wq_calc_sizes(&qp_attr);
     uct_rc_gdaki_calc_dev_ep_layout(iface->num_channels, qp_attr.len,
+                                    uct_rc_gdaki_rx_cq_size(iface),
                                     &dev_ep_size, &pgsz_bitmap);
 
     ep->channel_block = ucs_calloc(1, channel_block_size, "gdaki channels");
@@ -95,7 +100,7 @@ uct_rc_gdaki_ep_init_channels_direct(uct_rc_gdaki_iface_t *iface,
         return UCS_ERR_NO_MEMORY;
     }
 
-    status = uct_rc_gdaki_init_umem(iface, pgsz_bitmap, dev_ep_size, &ep->mem);
+    status = uct_rc_gdaki_init_umem(iface, pgsz_bitmap, dev_ep_size, dev_ep_size, &ep->mem);
     if (status != UCS_OK) {
         goto err_block;
     }
@@ -290,8 +295,11 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
     uct_rc_gdaki_channel_t *channel;
     ucs_status_t status;
     CUdeviceptr sq_db;
-    unsigned i;
-    size_t dev_ep_host_size;
+    struct mlx5_wqe_data_seg *rq_wqes = NULL;
+    unsigned i, j;
+    size_t dev_ep_host_size, rq_bytes, rx_cq_bytes;
+    uintptr_t rx_cq_base, wq_base;
+    unsigned sq_wqe_num, rq_wqe_num;
 
     pthread_mutex_lock(&iface->ep_init_lock);
 
@@ -301,6 +309,8 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
             goto out_unlock;
         }
 
+        sq_wqe_num = uct_ib_mlx5_devx_sq_length(iface->super.super.config.tx_qp_len);
+        rq_wqe_num = uct_ib_mlx5_devx_rq_length(iface->super.super.config.rx_qp_len);
         dev_ep_host_size = UCT_GDAKI_DEV_EP_SIZE +
                            iface->num_channels * UCT_GDAKI_DEV_QP_SIZE;
         dev_ep           = ucs_calloc(1, dev_ep_host_size, "dev_ep");
@@ -312,21 +322,59 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
             goto out_ctx;
         }
 
+        rq_bytes = rq_wqe_num * sizeof(*rq_wqes);
+        rx_cq_bytes = uct_rc_gdaki_rx_cq_size(iface);
+        if (rq_wqe_num != 0) {
+            const uint32_t invalid_lkey = htonl(MLX5_INVALID_LKEY);
+
+            rq_wqes = ucs_calloc(rq_wqe_num, sizeof(*rq_wqes), "gdaki rq");
+            if (rq_wqes == NULL) {
+                status = UCS_ERR_NO_MEMORY;
+                goto out_free;
+            }
+            /* A zero-SGE receive is represented by the invalid-lkey terminator.
+             * RDMA WRITE_WITH_IMM uses the RQ only for notification, not payload. */
+            for (j = 0; j < rq_wqe_num; ++j) {
+                rq_wqes[j].lkey = invalid_lkey;
+            }
+        }
+
         dev_ep->atomic_va    = iface->atomic_buff;
         dev_ep->atomic_lkey  = htonl(iface->atomic_mr->lkey);
-        dev_ep->sq_wqe_num   = uct_ib_mlx5_devx_sq_length(
-                iface->super.super.config.tx_qp_len);
+        dev_ep->sq_wqe_num   = sq_wqe_num;
         dev_ep->sq_fc_mask   = (dev_ep->sq_wqe_num >> 1) - 1;
         dev_ep->channel_mask = iface->num_channels - 1;
-        dev_ep->sq_wqe_daddr = (uint8_t*)(ep->channel_block->gpu_ptr +
-                                          UCT_GDAKI_DEV_EP_SIZE +
-                                          iface->num_channels *
-                                                  UCT_GDAKI_DEV_QP_SIZE);
+        dev_ep->rq_wqe_num   = rq_wqe_num;
+        dev_ep->wq_stride    = sq_wqe_num * MLX5_SEND_WQE_BB + rq_bytes;
+        wq_base             = ep->channel_block->gpu_ptr + dev_ep_host_size;
+        wq_base             = uct_rc_gdaki_align_if_rx(wq_base, rx_cq_bytes);
+        rx_cq_base          = wq_base + (size_t)iface->num_channels * dev_ep->wq_stride;
+        dev_ep->sq_wqe_daddr = (uint8_t*)(wq_base + rq_bytes);
+
+        if (rq_wqe_num != 0) {
+            status = UCT_CUDADRV_FUNC_LOG_ERR(
+                    cuMemsetD8((CUdeviceptr)rx_cq_base, 0xff, iface->num_channels * rx_cq_bytes));
+            if (status != UCS_OK) {
+                goto out_free;
+            }
+        }
 
         sq_db = iface->uar_wrap->device_ptr;
         for (i = 0; i < iface->num_channels; ++i) {
             channel = &ep->channel_block->channels[i];
             ucs_assert(channel->qp.reg == &iface->uar_wrap->uar->super);
+            if (rq_wqe_num != 0) {
+                status = UCT_CUDADRV_FUNC_LOG_ERR(
+                        cuMemcpyHtoD((CUdeviceptr)(wq_base + i * dev_ep->wq_stride), rq_wqes, rq_bytes));
+                if (status != UCS_OK) {
+                    goto out_free;
+                }
+                dev_ep->qps[i].rx_cq_daddr = (uint8_t*)(rx_cq_base + i * rx_cq_bytes);
+                /* This synchronous copy publishes the initially prepared RQ
+                 * entries after QP setup, and works with an already-RTS QP. */
+                dev_ep->qps[i].qp_dbrec[MLX5_RCV_DBR] = htonl(rq_wqe_num);
+            }
+
             dev_ep->qps[i].sq_db  = (uint64_t*)sq_db;
             dev_ep->qps[i].sq_num = channel->qp.super.qp_num;
             dev_ep->qps[i].qpn_ds = htonl(channel->qp.super.qp_num
@@ -341,6 +389,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
             goto out_free;
         }
 
+        ucs_free(rq_wqes);
         ucs_free(dev_ep);
         (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
 
@@ -352,6 +401,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
     return UCS_OK;
 
 out_free:
+    ucs_free(rq_wqes);
     ucs_free(dev_ep);
 out_ctx:
     (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));

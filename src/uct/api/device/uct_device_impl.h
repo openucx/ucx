@@ -135,6 +135,96 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
 
 /**
  * @ingroup UCT_DEVICE
+ * @brief Posts one memory put operation with a notification.
+ *
+ * This device routine writes a single memory block from @a address to
+ * @a remote_address and produces a remote receive completion carrying
+ * @a notif. The local memory element @a src_uct_elem and remote memory
+ * element @a mem_elem must describe the transferred memory regions.
+ *
+ * User can pass @a comp to track sender-side completion. The remote peer polls
+ * the receive completion using @ref uct_device_ep_poll_notif.
+ *
+ * @param [in]  device_ep       Device endpoint to be used for the operation.
+ * @param [in]  src_uct_elem    Local memory element for the source region.
+ * @param [in]  mem_elem        Remote memory element for the destination region.
+ * @param [in]  address         Local virtual address to send data from.
+ * @param [in]  remote_address  Remote virtual address to write data to.
+ * @param [in]  length          Length in bytes of the data to send.
+ * @param [in]  notif           Host-order 32-bit value in the remote completion.
+ * @param [in]  channel_id      Channel ID to use for the transfer.
+ * @param [in]  flags           Flags to modify the function behavior.
+ * @param [in]  comp            Completion object to track the progress of operation.
+ *
+ * @return UCS_INPROGRESS     - Operation successfully posted, use @ref
+ *                              uct_device_ep_progress and @ref
+ *                              uct_device_ep_check_completion to
+ *                              check for completion.
+ * @return UCS_ERR_NO_RESOURCE - No send queue space; retry the operation.
+ * @return UCS_ERR_UNSUPPORTED - Operation is unsupported by the transport.
+ * @return Error code as defined by @ref ucs_status_t
+ */
+template<ucs_device_level_t level>
+UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
+        uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_uct_elem,
+        const uct_device_mem_elem_t *mem_elem, const void *address,
+        uint64_t remote_address, size_t length, uint32_t notif,
+        unsigned channel_id, uint64_t flags, uct_device_completion_t *comp)
+{
+#if UCT_RC_MLX5_GDA_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
+        return uct_rc_mlx5_gda_ep_put_with_notif<level>(device_ep, src_uct_elem,
+                mem_elem, address, remote_address, length, notif,
+                channel_id, flags, comp);
+    }
+#endif
+    return UCS_ERR_UNSUPPORTED;
+}
+
+/**
+ * @ingroup UCT_DEVICE
+ * @brief Poll for a notification at the given absolute index in the channel's
+ *        completion queue.
+ *
+ * On UCS_OK, the call performs a system-scope acquire and writes the
+ * notification to @a notif. Each reader advances its own notification index
+ * after a successful poll. On each channel, callers must successfully poll
+ * the last entry of each successive half of the completion queue in order.
+ * Limit each cycle to half the queue's capacity. All readers must finish
+ * before the next cycle starts.
+ *
+ * On the receiving rc_gda interface, set UCX_RC_GDA_RX_QUEUE_LEN to a value
+ * from 4 through 32768 to enable polling. The default of 0 disables polling.
+ * UCX rounds the configured depth up to a power of two. For example, with
+ * UCX_RC_GDA_RX_QUEUE_LEN=64, each channel has a capacity of 64 entries and
+ * each cycle is limited to 32 notifications. Successfully polling indices
+ * 31, 63, 95, and so on returns receive credits at each half-queue boundary.
+ *
+ * @param [in]     device_ep         Device endpoint to be used for the operation.
+ * @param [in]     channel_id        ID of the channel whose completion queue is polled.
+ * @param [in]     notif_index       Absolute notification index in that queue.
+ * @param [out]    notif             Host-order 32-bit value from the completion.
+ *
+ * @return UCS_OK              - Completion read.
+ * @return UCS_INPROGRESS      - No completion is ready at the supplied index.
+ * @return UCS_ERR_UNSUPPORTED - Operation is unsupported by the transport.
+ * @return Error code as defined by @ref ucs_status_t
+ */
+UCS_F_DEVICE ucs_status_t uct_device_ep_poll_notif(
+        uct_device_ep_h device_ep, unsigned channel_id,
+        uint64_t notif_index, uint32_t *notif)
+{
+#if UCT_RC_MLX5_GDA_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
+        return uct_rc_mlx5_gda_ep_poll_notif(device_ep, channel_id,
+                                             notif_index, notif);
+    }
+#endif
+    return UCS_ERR_UNSUPPORTED;
+}
+
+/**
+ * @ingroup UCT_DEVICE
  * @brief Posts one atomic add operation.
  *
  * This device routine increments a single memory value by @a inc_value using the

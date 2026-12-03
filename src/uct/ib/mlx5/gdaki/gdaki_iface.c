@@ -49,7 +49,7 @@ static const char *uct_rc_gdaki_ep_alloc_mode_names[] = {
 };
 
 ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
-    {UCT_IB_CONFIG_PREFIX, "", NULL,
+    {UCT_IB_CONFIG_PREFIX, "IB_RX_QUEUE_LEN=0;FC_ENABLE=n", NULL,
      ucs_offsetof(uct_rc_gdaki_iface_config_t, super),
      UCS_CONFIG_TYPE_TABLE(uct_rc_iface_common_config_table)},
 
@@ -152,7 +152,7 @@ uct_rc_gdaki_pool_chunk_alloc(ucs_mpool_t *mp, size_t *size_p, void **chunk_p)
 
     gpu_alloc_size = num_elems * priv->dev_ep_size;
     status = uct_rc_gdaki_init_umem(iface, priv->pgsz_bitmap, gpu_alloc_size,
-                                    hdr);
+                                    priv->dev_ep_size, hdr);
     if (status != UCS_OK) {
         goto err_free_hdr;
     }
@@ -226,11 +226,13 @@ uct_rc_gdaki_iface_init_channel_pool(uct_rc_gdaki_iface_t *iface,
     }
 
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
-                           iface->super.super.config.tx_qp_len, 0, NULL);
+                           iface->super.super.config.tx_qp_len,
+                           iface->super.super.config.rx_qp_len, NULL);
     uct_ib_mlx5_wq_calc_sizes(&qp_attr);
 
     priv = ucs_mpool_priv(&iface->channel_pool);
     uct_rc_gdaki_calc_dev_ep_layout(iface->num_channels, qp_attr.len,
+                                    uct_rc_gdaki_rx_cq_size(iface),
                                     &priv->dev_ep_size, &priv->pgsz_bitmap);
 
     return UCS_OK;
@@ -413,6 +415,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
 {
     uct_rc_gdaki_iface_config_t *config =
             ucs_derived_of(tl_config, uct_rc_gdaki_iface_config_t);
+    unsigned rx_queue_len = config->super.super.rx.queue_len;
     uct_ib_mlx5_md_t *md = ucs_derived_of(tl_md, uct_ib_mlx5_md_t);
     uct_ib_iface_init_attr_t init_attr = {};
     uct_md_mem_reg_params_t reg_params = {};
@@ -426,6 +429,12 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
 
     if (config->num_channels > UINT8_MAX + 1) {
         ucs_error("num_channels exceeds maximum value of 256");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    /* Four 16-byte RQ entries align the SQ. The 4-bit log_rq_size allows up to 2^15 entries. */
+    if ((rx_queue_len != 0) && ((rx_queue_len < 4) || (rx_queue_len > 32768))) {
+        ucs_error("rc_gda RX_QUEUE_LEN must be 0 or between 4 and 32768 (got %u)", rx_queue_len);
         return UCS_ERR_INVALID_PARAM;
     }
 

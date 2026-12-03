@@ -19,6 +19,16 @@
 #include <uct/ib/base/ib_verbs.h>
 #include <uct/ib/mlx5/ib_mlx5.h>
 
+size_t uct_rc_gdaki_rx_cq_size(const uct_rc_gdaki_iface_t *iface)
+{
+    return uct_ib_mlx5_devx_rq_length(iface->super.super.config.rx_qp_len) * sizeof(struct mlx5_cqe64);
+}
+
+size_t uct_rc_gdaki_align_if_rx(size_t value, size_t rx_cq_len)
+{
+    return (rx_cq_len != 0) ? ucs_align_up_pow2(value, ucs_get_page_size()) : value;
+}
+
 static ucs_status_t uct_rc_gdaki_alloc(size_t size, size_t align,
                                        size_t *granularity_p,
                                        uct_cuda_mem_t *cuda_mem, void **buf_p)
@@ -95,6 +105,7 @@ uct_rc_gdaki_umem_reg(const uct_ib_md_t *md, struct ibv_context *ibv_context,
 
 ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                     uint64_t pgsz_bitmap, size_t mem_size,
+                                    size_t dev_ep_size,
                                     uct_rc_gdaki_channel_block_mem_t *mem)
 {
     uct_ib_md_t *md = ucs_derived_of(iface->super.super.super.super.md,
@@ -111,6 +122,15 @@ ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                 &mem->gpu_mem);
     if (status != UCS_OK) {
         goto out_ctx;
+    }
+
+    if (iface->super.super.config.rx_qp_len != 0) {
+        /* Initialize doorbell records before creating CQs and QPs. */
+        status = UCT_CUDADRV_FUNC_LOG_ERR(
+                cuMemsetD2D8((CUdeviceptr)mem->gpu_mem, dev_ep_size, 0, UCT_GDAKI_DEV_EP_SIZE + iface->num_channels * UCT_GDAKI_DEV_QP_SIZE, mem_size / dev_ep_size));
+        if (status != UCS_OK) {
+            goto err_umem;
+        }
     }
 
     mem->umem = uct_rc_gdaki_umem_reg(md, md->dev.ibv_context, mem->gpu_mem,
@@ -188,6 +208,9 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
             channel = &channel_block->channels[channel_index];
             uct_ib_mlx5_devx_destroy_qp_common(&channel->qp.super);
             uct_ib_mlx5_qp_mmio_cleanup(&channel->qp.super, channel->qp.reg);
+            if (iface->super.super.config.rx_qp_len != 0) {
+                uct_ib_mlx5_devx_destroy_cq_common(&channel->rx_cq);
+            }
             uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
         }
     }
@@ -201,9 +224,10 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
 {
     uct_ib_iface_init_attr_t init_attr = {};
     uct_ib_mlx5_cq_attr_t cq_attr      = {};
+    uct_ib_mlx5_cq_attr_t rx_cq_attr   = {};
     uct_ib_mlx5_qp_attr_t qp_attr      = {};
     uct_ib_mlx5_dbrec_t dbrec;
-    size_t ep_offset, ep_qp_offset, ep_wq_offset;
+    size_t ep_offset, ep_qp_offset, ep_wq_offset, ep_rx_cq_offset;
     unsigned ep_index, channel_index;
     uct_rc_gdaki_channel_block_t *channel_block;
     uct_rc_gdaki_channel_t *channel;
@@ -212,8 +236,16 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
     init_attr.cq_len[UCT_IB_DIR_TX] = 1;
     uct_ib_mlx5_cq_calc_sizes(&iface->super.super.super, UCT_IB_DIR_TX,
                               &init_attr, 0, &cq_attr);
+    if (iface->super.super.config.rx_qp_len != 0) {
+        init_attr.cq_len[UCT_IB_DIR_RX] = iface->super.super.config.rx_qp_len;
+        uct_ib_mlx5_cq_calc_sizes(&iface->super.super.super, UCT_IB_DIR_RX, &init_attr, 0, &rx_cq_attr);
+        /* The device receiver parses ordinary 64-byte, uncompressed CQEs. */
+        rx_cq_attr.cqe_size = sizeof(struct mlx5_cqe64);
+        rx_cq_attr.umem_len = uct_rc_gdaki_rx_cq_size(iface);
+    }
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
-                           iface->super.super.config.tx_qp_len, 0, NULL);
+                           iface->super.super.config.tx_qp_len,
+                           iface->super.super.config.rx_qp_len, NULL);
 
     cq_attr.flags        |= UCT_IB_MLX5_CQ_IGNORE_OVERRUN;
     qp_attr.mmio_mode     = UCT_IB_MLX5_MMIO_MODE_DB;
@@ -224,6 +256,8 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
 
     ep_qp_offset = UCT_GDAKI_DEV_EP_SIZE;
     ep_wq_offset = ep_qp_offset + iface->num_channels * UCT_GDAKI_DEV_QP_SIZE;
+    ep_wq_offset = uct_rc_gdaki_align_if_rx(ep_wq_offset, rx_cq_attr.umem_len);
+    ep_rx_cq_offset = ep_wq_offset + (size_t)iface->num_channels * qp_attr.len;
     dbrec.mem_id = mem->umem->umem_id;
 
     for (channel_index = 0; channel_index < iface->num_channels;
@@ -254,14 +288,31 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                 goto err_cleanup;
             }
 
+            if (qp_attr.max_rx != 0) {
+                channel->rx_cq.devx.mem.mem = mem->umem;
+                rx_cq_attr.umem_offset = ep_offset + ep_rx_cq_offset + channel_index * rx_cq_attr.umem_len;
+                dbrec.offset = ep_offset + ep_qp_offset + ch_cq_offset + ucs_offsetof(uct_rc_gdaki_dev_qp_t, rx_cq_dbrec);
+                channel->rx_cq.devx.dbrec = &dbrec;
+                status = uct_ib_mlx5_devx_create_cq_common(&iface->super.super.super,
+                        UCT_IB_DIR_RX, &rx_cq_attr, &channel->rx_cq, 0, 0);
+                if (status != UCS_OK) {
+                    uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
+                    goto err_cleanup;
+                }
+            }
+
             qp_attr.umem_offset = ep_offset + ep_wq_offset + ch_wq_offset;
             dbrec.offset        = cq_attr.umem_offset +
                                   ucs_offsetof(uct_rc_gdaki_dev_qp_t, qp_dbrec);
             channel->qp.super.devx.dbrec = &dbrec;
             status                       = uct_ib_mlx5_devx_create_qp_common(
-                    &iface->super.super.super, &channel->cq, &channel->cq,
+                    &iface->super.super.super, &channel->cq,
+                    (qp_attr.max_rx != 0) ? &channel->rx_cq : &channel->cq,
                     &channel->qp.super, &channel->qp, &qp_attr);
             if (status != UCS_OK) {
+                if (qp_attr.max_rx != 0) {
+                    uct_ib_mlx5_devx_destroy_cq_common(&channel->rx_cq);
+                }
                 uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
                 goto err_cleanup;
             }
