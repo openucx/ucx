@@ -1329,6 +1329,18 @@ UCS_TEST_SKIP_COND_F(malloc_hook, test_event_unmap,
     EXPECT_TRUE(status == UCS_OK);
 }
 
+UCS_TEST_SKIP_COND_F(malloc_hook, shmdt_unattached, RUNNING_ON_VALGRIND) {
+    mmap_event<malloc_hook> event(this);
+
+    ASSERT_UCS_OK(event.set(UCM_EVENT_VM_UNMAPPED));
+    m_got_event = 0;
+
+    /* The address returned by a failed shmat(): nothing is attached there, so
+     * shmdt() fails and must not report an unmap */
+    EXPECT_EQ(-1, shmdt((void*)-1));
+    EXPECT_EQ(0, m_got_event);
+}
+
 class memtype_hooks : public ucs::test_with_param<ucs_memory_type_t> {
 public:
     void mem_event(ucm_event_type_t event_type, ucm_event_t *event)
