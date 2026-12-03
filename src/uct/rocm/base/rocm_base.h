@@ -72,6 +72,8 @@ int uct_rocm_base_vmm_is_pooled(const void *base, size_t size);
 /* True if [addr, addr+length) overlaps any registered VMM mapping. */
 int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length);
 
+int uct_rocm_base_vmm_registry_is_active(void);
+
 /* Export a dmabuf fd for the VMM allocation at @a base. */
 ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p);
 

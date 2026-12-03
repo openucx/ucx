@@ -319,6 +319,11 @@ int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length)
     return found;
 }
 
+int uct_rocm_base_vmm_registry_is_active(void)
+{
+    return uct_rocm_base_vmm_registry.initialized;
+}
+
 static hsa_status_t uct_rocm_base_vmm_set_gpu_access(void *va, size_t size)
 {
     hsa_amd_memory_access_desc_t *descs;
@@ -434,6 +439,11 @@ int uct_rocm_base_vmm_is_pooled(const void *base, size_t size)
 int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length)
 {
     return 0;
+}
+
+int uct_rocm_base_vmm_registry_is_active(void)
+{
+    return 1;
 }
 
 ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p)

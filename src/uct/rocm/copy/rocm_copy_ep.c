@@ -35,6 +35,9 @@ uct_rocm_copy_is_vmm(uct_rkey_t rkey, uint64_t remote_addr, size_t length)
     if (rkey != UCT_INVALID_RKEY) {
         return ((const uct_rocm_copy_key_t*)rkey)->is_vmm;
     }
+    if (!uct_rocm_base_vmm_registry_is_active()) {
+        return 1;
+    }
     return uct_rocm_base_vmm_range_overlaps((void*)remote_addr, length);
 }
 
@@ -296,29 +299,21 @@ ucs_status_t uct_rocm_copy_ep_put_short(uct_ep_h tl_ep, const void *buffer,
 {
     uct_rocm_copy_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_copy_iface_t);
     ucs_status_t status          = UCS_OK;
-    uct_iov_t *iov;
+    uct_iov_t iov;
 
     if ((length <= iface->config.h2d_thresh) &&
         !uct_rocm_copy_is_vmm(rkey, remote_addr, length)) {
         uct_rocm_memcpy_h2d((void*)remote_addr, buffer, length);
     } else {
-        iov = ucs_malloc(sizeof(uct_iov_t), "uct_iov_t");
-        if (iov == NULL) {
-            ucs_error("failed to allocate memory for uct_iov_t");
-            return UCS_ERR_NO_MEMORY;
-        }
-
-        iov->buffer = (void*)buffer;
-        iov->length = length;
-        iov->count  = 1;
-        status      = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
-                                              remote_addr, iov, rkey, 1, NULL);
+        iov.buffer = (void*)buffer;
+        iov.length = length;
+        iov.count  = 1;
+        status     = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
+                                             remote_addr, &iov, rkey, 1, NULL);
         if (status != UCS_OK) {
             ucs_error("error in uct_rocm_copy_ep_zcopy %s",
                       ucs_status_string(status));
         }
-
-        ucs_free(iov);
     }
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, SHORT, length);
@@ -333,29 +328,21 @@ ucs_status_t uct_rocm_copy_ep_get_short(uct_ep_h tl_ep, void *buffer,
 {
     uct_rocm_copy_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_copy_iface_t);
     ucs_status_t status          = UCS_OK;
-    uct_iov_t *iov;
+    uct_iov_t iov;
 
     if ((length <= iface->config.d2h_thresh) &&
         !uct_rocm_copy_is_vmm(rkey, remote_addr, length)) {
         uct_rocm_memcpy_d2h(buffer, (void*)remote_addr, length);
     } else {
-        iov = ucs_malloc(sizeof(uct_iov_t), "uct_iov_t");
-        if (iov == NULL) {
-            ucs_error("failed to allocate memory for uct_iov_t");
-            return UCS_ERR_NO_MEMORY;
-        }
-
-        iov->buffer = buffer;
-        iov->length = length;
-        iov->count  = 1;
-        status      = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
-                                              remote_addr, iov, rkey, 0, NULL);
+        iov.buffer = buffer;
+        iov.length = length;
+        iov.count  = 1;
+        status     = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
+                                             remote_addr, &iov, rkey, 0, NULL);
         if (status != UCS_OK) {
             ucs_error("error in uct_rocm_copy_ep_zcopy %s",
                       ucs_status_string(status));
         }
-
-        ucs_free(iov);
     }
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), GET, SHORT, length);
