@@ -21,7 +21,7 @@ typedef struct uct_rc_gdaki_ep {
 
 
 void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
-                                     size_t *dev_ep_size_p,
+                                     size_t rx_cq_len, size_t *dev_ep_size_p,
                                      uint64_t *pgsz_bitmap_p);
 
 

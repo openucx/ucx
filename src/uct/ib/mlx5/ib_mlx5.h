@@ -684,6 +684,7 @@ typedef struct uct_ib_mlx5_qp_attr {
     int                         rdma_wr_disabled;
     uint8_t                     log_num_dci_stream_channels;
     unsigned                    max_tx;
+    unsigned                    max_rx;
     unsigned                    len;
     size_t                      umem_offset;
     /* Configure the SQ with NO_DBR_INT so the NIC does not read the send
@@ -1037,6 +1038,8 @@ void uct_ib_mlx5_parse_cqe_zipping(uct_ib_mlx5_md_t *md,
                                    uct_ib_iface_init_attr_t *init_attr);
 
 size_t uct_ib_mlx5_devx_sq_length(size_t tx_qp_length);
+
+size_t uct_ib_mlx5_devx_rq_length(size_t rx_qp_length);
 
 /**
  * DEVX QP API
