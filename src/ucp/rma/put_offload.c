@@ -603,8 +603,9 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
     elem_req->send.state.completed_size = 0;
 
     if (count == 1) {
-        contig_length = ucp_datatype_iter_sgl_piece(dt_iter, index,
-                                                    *elem_offset_p, &buffer);
+        contig_length = ucp_datatype_iter_sgl_piece(
+                dt_iter, &req->send.rma.sgl.blocks, index, *elem_offset_p,
+                &buffer);
         datatype      = ucp_dt_make_contig(1);
         send_count    = contig_length;
         elem_req->send.rma.remote_addr =
@@ -616,8 +617,8 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
         }
     } else {
         ucs_assertv(*elem_offset_p == 0, "elem_offset=%zu", *elem_offset_p);
-        ucs_assertv(dt_iter->type.sgl.counts == NULL, "counts=%p",
-                    dt_iter->type.sgl.counts);
+        ucs_assertv(req->send.rma.sgl.blocks.counts == NULL, "counts=%p",
+                    req->send.rma.sgl.blocks.counts);
 
         local.field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS |
                            UCP_DT_LOCAL_SGL_FIELD_LENGTHS;
@@ -652,6 +653,7 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
         elem_req->send.rma.sgl.length          = ucp_dt_sgl_length(
                 local.lengths, NULL, count,
                 &elem_req->send.rma.sgl.min_elem_length);
+        elem_req->send.rma.sgl.blocks = ucp_dt_sgl_local_blocks(&local);
     }
 
     sptr = ucp_proto_request_send_op_rma(
@@ -680,12 +682,14 @@ ucp_proto_rma_sgl_contig_send(ucp_request_t *req, size_t index, size_t count,
 ucs_status_t
 ucp_proto_rma_sgl_split_progress(ucp_request_t *req, size_t min_batch_length)
 {
-    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
-    const size_t *lengths        = dt_iter->type.sgl.lengths;
-    size_t count                 = dt_iter->length;
-    uint32_t fence_flag          = req->flags & UCP_REQUEST_FLAG_FENCE_REQUIRED;
-    size_t elem_offset           = dt_iter->type.sgl.frag_offset;
-    ucs_status_t status          = UCS_OK;
+    ucp_datatype_iter_t *dt_iter      = &req->send.state.dt_iter;
+    const ucp_dt_sgl_blocks_t *blocks = &req->send.rma.sgl.blocks;
+    const size_t *lengths             = dt_iter->type.sgl.lengths;
+    size_t count                      = dt_iter->length;
+    uint32_t fence_flag               = req->flags &
+                                        UCP_REQUEST_FLAG_FENCE_REQUIRED;
+    size_t elem_offset                = dt_iter->type.sgl.frag_offset;
+    ucs_status_t status               = UCS_OK;
     size_t index, run_count, elem_length;
 
     ucp_proto_completion_init(&req->send.state.uct_comp,
@@ -694,9 +698,10 @@ ucp_proto_rma_sgl_split_progress(ucp_request_t *req, size_t min_batch_length)
     for (index = dt_iter->offset; (index < count) && (status == UCS_OK);
          index += run_count, elem_offset = 0) {
         run_count   = 1;
-        elem_length = ucp_datatype_iter_sgl_elem_length(dt_iter, index);
+        elem_length = ucp_datatype_iter_sgl_elem_length(dt_iter, blocks,
+                                                        index);
 
-        if ((elem_offset == 0) && (dt_iter->type.sgl.counts == NULL) &&
+        if ((elem_offset == 0) && (blocks->counts == NULL) &&
             (elem_length >= min_batch_length)) {
             while (((index + run_count) < count) &&
                    (lengths[index + run_count] >= min_batch_length)) {

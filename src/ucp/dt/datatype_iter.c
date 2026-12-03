@@ -71,7 +71,7 @@ ucs_status_t ucp_datatype_iov_iter_init(ucp_context_h context, void *buffer,
         dt_iter->type.iov.memh = NULL;
         ucp_memory_info_set_host(&dt_iter->mem_info);
     } else if (param->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) {
-        status = ucp_datatype_iter_init_mem_info_from_user_memh(dt_iter,
+        status = ucp_datatype_iter_init_mem_info_from_user_memh(dt_iter, NULL,
                                                                 param->memh);
         if (status != UCS_OK) {
             return status;
@@ -290,6 +290,7 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
                                         size_t count,
                                         const ucp_request_param_t *param)
 {
+    ucp_dt_sgl_blocks_t blocks = ucp_dt_sgl_local_blocks(local);
     ucs_status_t status;
 
     /* For Coverity */
@@ -301,9 +302,6 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
     dt_iter->type.sgl.buffers     = local->buffers;
     dt_iter->type.sgl.lengths     = local->lengths;
     dt_iter->type.sgl.frag_offset = 0;
-    dt_iter->type.sgl.counts      = ucp_dt_sgl_local_counts(local);
-    dt_iter->type.sgl.strides     = (dt_iter->type.sgl.counts != NULL) ?
-                                    local->strides : NULL;
 
     if (ucs_unlikely(count == 0)) {
         dt_iter->type.sgl.memhs = NULL;
@@ -313,8 +311,8 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
                     local->memhs[0]);
         dt_iter->type.sgl.memhs = (ucp_mem_h*)local->memhs;
 
-        status = ucp_datatype_iter_init_mem_info_from_user_memh(dt_iter,
-                                                                local->memhs[0]);
+        status = ucp_datatype_iter_init_mem_info_from_user_memh(
+                dt_iter, &blocks, local->memhs[0]);
         if (status != UCS_OK) {
             return status;
         }
@@ -335,9 +333,9 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
     }
 
     if (ENABLE_PARAMS_CHECK && (count > 0)) {
-        status = ucp_dt_sgl_check_matching_lengths(
-                local->lengths, dt_iter->type.sgl.counts, remote->lengths,
-                count);
+        status = ucp_dt_sgl_check_matching_lengths(local->lengths,
+                                                   blocks.counts,
+                                                   remote->lengths, count);
         if (status != UCS_OK) {
             return status;
         }
@@ -353,6 +351,7 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
 
 ucs_status_t ucp_datatype_iter_sgl_mem_reg(ucp_context_h context,
                                            ucp_datatype_iter_t *dt_iter,
+                                           const ucp_dt_sgl_blocks_t *blocks,
                                            ucp_md_map_t md_map,
                                            unsigned uct_flags)
 {
@@ -376,7 +375,7 @@ ucs_status_t ucp_datatype_iter_sgl_mem_reg(ucp_context_h context,
     for (i = 0; i < count; ++i) {
         status = ucp_datatype_iter_mem_reg_single(
                 context, dt_iter->type.sgl.buffers[i],
-                ucp_datatype_iter_sgl_elem_span(dt_iter, i),
+                ucp_datatype_iter_sgl_elem_span(dt_iter, blocks, i),
                 dt_iter->mem_info.type, md_map, uct_flags, &memhs[i]);
         if (status != UCS_OK) {
             if (dt_iter->type.sgl.memhs == NULL) {
@@ -488,6 +487,7 @@ void ucp_datatype_iter_str(const ucp_datatype_iter_t *dt_iter,
 }
 
 int ucp_datatype_iter_is_user_memh_valid(const ucp_datatype_iter_t *dt_iter,
+                                         const ucp_dt_sgl_blocks_t *sgl_blocks,
                                          const ucp_mem_h memh)
 {
     UCS_STRING_BUFFER_ONSTACK(err_msg, 256);
@@ -528,7 +528,8 @@ int ucp_datatype_iter_is_user_memh_valid(const ucp_datatype_iter_t *dt_iter,
                 return 0;
             }
 
-            elem_span = ucp_datatype_iter_sgl_elem_span(dt_iter, i);
+            elem_span = ucp_datatype_iter_sgl_elem_span(dt_iter, sgl_blocks,
+                                                        i);
             if (!ucp_memh_is_buffer_in_range(sgl_memh,
                                              dt_iter->type.sgl.buffers[i],
                                              elem_span)) {

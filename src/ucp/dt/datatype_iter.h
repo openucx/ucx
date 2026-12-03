@@ -9,6 +9,7 @@
 
 #include "dt.h"
 #include "dt_generic.h"
+#include "dt_sgl.h"
 
 #include <ucp/api/ucp.h>
 #include <ucp/core/ucp_mm.h>
@@ -78,8 +79,6 @@ typedef struct {
             const size_t     *lengths;
             ucp_mem_h        *memhs;
             size_t           frag_offset; /* Offset in the current element */
-            const size_t     *counts;     /* Blocks per element, or NULL */
-            const size_t     *strides;    /* Local block strides, or NULL */
             /* length = element count, offset = current element index */
         } sgl;
     } type;
@@ -114,6 +113,7 @@ void ucp_datatype_iter_str(const ucp_datatype_iter_t *dt_iter,
                            ucs_string_buffer_t *strb);
 
 int ucp_datatype_iter_is_user_memh_valid(const ucp_datatype_iter_t *dt_iter,
+                                         const ucp_dt_sgl_blocks_t *sgl_blocks,
                                          const ucp_mem_h memh);
 
 ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
@@ -125,6 +125,7 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
 
 ucs_status_t ucp_datatype_iter_sgl_mem_reg(ucp_context_h context,
                                            ucp_datatype_iter_t *dt_iter,
+                                           const ucp_dt_sgl_blocks_t *blocks,
                                            ucp_md_map_t md_map,
                                            unsigned uct_flags);
 

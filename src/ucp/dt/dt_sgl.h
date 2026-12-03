@@ -16,11 +16,23 @@
     (((_datatype) & UCP_DATATYPE_CLASS_MASK) == UCP_DATATYPE_SGL)
 
 
-static UCS_F_ALWAYS_INLINE const size_t*
-ucp_dt_sgl_local_counts(const ucp_dt_local_sgl_t *local)
+typedef struct {
+    const size_t *counts;  /* Blocks per element, or NULL */
+    const size_t *strides; /* Local block strides, or NULL */
+} ucp_dt_sgl_blocks_t;
+
+
+static UCS_F_ALWAYS_INLINE ucp_dt_sgl_blocks_t
+ucp_dt_sgl_local_blocks(const ucp_dt_local_sgl_t *local)
 {
-    return (local->field_mask & UCP_DT_LOCAL_SGL_FIELD_COUNTS) ? local->counts :
-                                                                 NULL;
+    ucp_dt_sgl_blocks_t blocks = {NULL, NULL};
+
+    if (local->field_mask & UCP_DT_LOCAL_SGL_FIELD_COUNTS) {
+        blocks.counts  = local->counts;
+        blocks.strides = local->strides;
+    }
+
+    return blocks;
 }
 
 

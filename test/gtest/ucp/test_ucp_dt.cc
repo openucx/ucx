@@ -337,6 +337,7 @@ protected:
             m_local.counts      = m_counts.data();
             m_local.strides     = m_strides.data();
         }
+        m_blocks = ucp_dt_sgl_local_blocks(&m_local);
 
         m_remote              = {};
         m_remote.field_mask   = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS |
@@ -370,7 +371,7 @@ protected:
         m_next_iter = {};
         return ucp_datatype_iter_next_sgl_frags(&m_dt_iter,
                                                 m_remote_addrs.data(),
-                                                max_frag_count,
+                                                &m_blocks, max_frag_count,
                                                 max_frag_length, min_frag,
                                                 &m_next_iter, buffers, lengths,
                                                 remote_addrs, elem_indices);
@@ -461,6 +462,7 @@ protected:
     std::vector<size_t>        m_remote_lengths;
     std::vector<size_t>        m_counts;
     std::vector<size_t>        m_strides;
+    ucp_dt_sgl_blocks_t        m_blocks;
     std::vector<uint64_t>      m_remote_addrs;
     ucp_datatype_iter_t        m_dt_iter;
     ucp_datatype_iter_t        m_next_iter;
@@ -511,9 +513,8 @@ UCS_TEST_F(test_ucp_dt_sgl, mem_reg_provided_memh_missing_md) {
     dt_iter.type.sgl.frag_offset = 0;
     ucp_memory_info_set_host(&dt_iter.mem_info);
 
-    EXPECT_UCS_OK(ucp_datatype_iter_mem_reg(m_ucph, &dt_iter,
-                                            UCS_BIT(md_index), FLAGS,
-                                            UCS_BIT(UCP_DATATYPE_SGL)));
+    EXPECT_UCS_OK(ucp_datatype_iter_sgl_mem_reg(m_ucph, &dt_iter, NULL,
+                                                UCS_BIT(md_index), FLAGS));
 
     for (size_t i = 0; i < NUM_ELEMS; ++i) {
         EXPECT_TRUE(memhs[i]->md_map & UCS_BIT(md_index));
@@ -836,9 +837,8 @@ UCS_TEST_F(test_ucp_dt_sgl, mem_reg_strided) {
     init_sgl_iter(1, {LENGTH}, {COUNT}, {STRIDE});
     m_buffers[0] = data.data();
 
-    ASSERT_UCS_OK(ucp_datatype_iter_mem_reg(m_ucph, &m_dt_iter, md_map,
-                                            UCT_MD_MEM_ACCESS_RMA,
-                                            UCS_BIT(UCP_DATATYPE_SGL)));
+    ASSERT_UCS_OK(ucp_datatype_iter_sgl_mem_reg(m_ucph, &m_dt_iter, &m_blocks,
+                                                md_map, UCT_MD_MEM_ACCESS_RMA));
     EXPECT_TRUE(ucp_memh_is_buffer_in_range(m_dt_iter.type.sgl.memhs[0],
                                             data.data(), SPAN));
     ucp_datatype_iter_mem_dereg(&m_dt_iter, UCS_BIT(UCP_DATATYPE_SGL));

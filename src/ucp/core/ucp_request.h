@@ -275,6 +275,7 @@ struct ucp_request {
                         size_t           length; /* Total length in bytes */
                         size_t           min_elem_length; /* Shortest non-zero
                                                              element length */
+                        ucp_dt_sgl_blocks_t blocks;
                     } sgl;
                 } rma;
 
