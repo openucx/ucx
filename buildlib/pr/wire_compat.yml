@@ -134,3 +134,39 @@ jobs:
           AZP_AGENT_ID: $(AZP_AGENT_ID)
         displayName: ucp_hello_world (no sm) with UCX $(ucx_tag)
         timeoutInMinutes: 2
+      - ${{ if eq(parameters.name, 'gpu') }}:
+        - bash: |
+            set -e
+            check_latency() {
+                local latency=$1 transport=$2 stage=$3 output
+
+                if ! output=$(WIRE_COMPAT_STAGE_ID="$stage" \
+                    UCX_DC_MLX5_FULL_HANDSHAKE_LATENCY="$latency" \
+                    buildlib/tools/test_wire_compat.sh "$(test_dir)/ucp_hworld" -n "" 2>&1); then
+                    printf '%s\n' "$output"
+                    return 1
+                fi
+                printf '%s\n' "$output"
+
+                if [[ $(grep -cF "tag($transport/" <<< "$output") -lt 4 ||
+                      $(grep -cxF 'ABCDEFGHIJKLMNO' <<< "$output") -ne 2 ]]; then
+                    echo "Expected both version orders to exchange data over $transport at $latency"
+                    return 1
+                fi
+            }
+
+            check_latency 0ns dc_mlx5 5
+            check_latency 140ns rc_mlx5 6
+          env:
+            UCX_TLS: rc_x,dc_x
+            UCX_NET_DEVICES: mlx5_0:1
+            UCX_ADDRESS_VERSION: v1
+            UCX_DC_MLX5_DCI_FULL_HANDSHAKE: 'y'
+            # Keep the estimate between the RC/DC crossovers at 0ns and 140ns.
+            UCX_NUM_EPS: '96'
+            UCX_PR_LIB_PATH: $(System.DefaultWorkingDirectory)/$(ucx_current)/lib
+            UCX_LEGACY_LIB_PATH: $(System.DefaultWorkingDirectory)/$(ucx_legacy)/lib
+            AZP_AGENT_ID: $(AZP_AGENT_ID)
+          displayName: ucp_hello_world with DC FHS latency and UCX $(ucx_tag)
+          condition: and(succeeded(), eq(variables.ucx_tag, 'v1.22.x'))
+          timeoutInMinutes: 2
