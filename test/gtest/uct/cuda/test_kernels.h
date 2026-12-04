@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -21,6 +21,12 @@ ucs_status_t launch_uct_put(uct_device_ep_h ep,
 ucs_status_t launch_uct_atomic(uct_device_ep_h ep,
                                uct_device_mem_elem_t *mem_elem, uint64_t rva,
                                uint64_t add);
+
+#if HAVE_GDA
+ucs_status_t launch_gda_reserve_wqe(ucs_device_level_t level,
+                                    unsigned num_threads, unsigned &num_errors);
+ucs_status_t launch_gda_grid_unsupported(unsigned &num_errors);
+#endif
 
 ucs_status_t launch_uct_flush(uct_device_ep_h ep,
                               uct_device_mem_elem_t *mem_elem, uint64_t rva,

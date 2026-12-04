@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -150,15 +150,13 @@ UCS_F_DEVICE void
 uct_rc_mlx5_gda_reserv_wqe(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                            unsigned count, unsigned lane_id, uint64_t &wqe_base)
 {
+    uint64_t value = 0;
+
     if (lane_id == 0) {
-        wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, count);
+        value = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, count);
     }
 
-    if (level == UCS_DEVICE_LEVEL_WARP) {
-        wqe_base = __shfl_sync(0xffffffff, wqe_base, 0);
-    } else if (level == UCS_DEVICE_LEVEL_BLOCK) {
-        __syncthreads();
-    }
+    wqe_base = uct_dev_bcast<level>(value, lane_id);
 }
 
 UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
@@ -265,11 +263,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
         uct_device_completion_t *tl_comp, uint32_t opcode, bool is_atomic,
         uint64_t add)
 {
-    uct_rc_gda_completion_t *comp = &tl_comp->rc_gda;
-    unsigned cflag                = 0;
+    unsigned cflag = 0;
     uint64_t wqe_base;
     unsigned lane_id;
     unsigned num_lanes;
+
+    /* A grid-wide reservation broadcast is not implemented. */
+    if (level == UCS_DEVICE_LEVEL_GRID) {
+        return UCS_ERR_UNSUPPORTED;
+    }
 
     uct_dev_exec_init<level>(lane_id, num_lanes);
     uct_rc_mlx5_gda_reserv_wqe<level>(ep, cid, 1, lane_id, wqe_base);
@@ -279,11 +281,11 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
 
     if (lane_id == 0) {
         uint16_t wqe_idx = (uint16_t)wqe_base;
-        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
+        if ((tl_comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
             cflag = DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
-            if (comp != nullptr) {
-                comp->wqe_idx    = wqe_base;
-                comp->channel_id = cid;
+            if (tl_comp != nullptr) {
+                tl_comp->rc_gda.wqe_idx    = wqe_base;
+                tl_comp->rc_gda.channel_id = cid;
             }
         }
 
@@ -407,13 +409,18 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
                                                    unsigned channel_id,
                                                    uint64_t flags)
 {
-    auto ep  = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
-    auto cid = channel_id & ep->channel_mask;
+    auto ep = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
+    unsigned cid;
     ucs_status_t status = UCS_INPROGRESS;
     uint64_t wqe_base;
     unsigned lane_id;
     unsigned num_lanes;
 
+    if (level == UCS_DEVICE_LEVEL_GRID) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
+    cid = channel_id & ep->channel_mask;
     uct_dev_exec_init<level>(lane_id, num_lanes);
 
     if (lane_id == 0) {
