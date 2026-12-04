@@ -2862,6 +2862,14 @@ UCS_TEST_SKIP_COND_P(test_rc_flow_control, general_disabled,
     test_general(8, 4, 2, false);
 }
 
+/* With equal soft and hard thresholds only hard requests are sent, and each of
+ * them must be granted */
+UCS_TEST_SKIP_COND_P(test_rc_flow_control, hard_request_only,
+                     !check_caps(UCT_IFACE_FLAG_AM_BCOPY))
+{
+    test_general(4, 1, 1, true);
+}
+
 /* Test the scenario when ep is being destroyed while there is
  * FC grant message in the pending queue */
 UCS_TEST_SKIP_COND_P(test_rc_flow_control, pending_only_fc,
@@ -2884,6 +2892,27 @@ UCS_TEST_SKIP_COND_P(test_rc_flow_control, pending_purge,
                      !check_caps(UCT_IFACE_FLAG_AM_BCOPY))
 {
     test_pending_purge(2, 5);
+}
+
+/* Check that the peer still gets the FC grant when the pending FC grant
+ * message is purged */
+UCS_TEST_SKIP_COND_P(test_rc_flow_control, pending_purge_grant,
+                     !check_caps(UCT_IFACE_FLAG_AM_BCOPY))
+{
+    int wnd = 2;
+
+    disable_entity(m_e2);
+    set_fc_attributes(m_e1, true, wnd, wnd, 1);
+
+    send_am_and_flush(m_e1, wnd);
+    send_am_messages(m_e1, 1, UCS_ERR_NO_RESOURCE);
+
+    uct_ep_pending_purge(m_e2->ep(0), NULL, NULL);
+    enable_entity(m_e2);
+
+    send_am_messages(m_e2, 1, UCS_OK);
+    validate_grant(m_e1);
+    send_am_messages(m_e1, 1, UCS_OK);
 }
 
 UCS_TEST_SKIP_COND_P(test_rc_flow_control, pending_grant,
@@ -2954,6 +2983,77 @@ UCS_TEST_SKIP_COND_P(test_rc_flow_control_stats, soft_request,
     v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e1)->stats, UCT_RC_FC_STAT_RX_GRANT);
     EXPECT_EQ(1ul, v);
     v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e2)->stats, UCT_RC_FC_STAT_TX_GRANT);
+    EXPECT_EQ(1ul, v);
+}
+
+/* The grant for the soft request is piggy-backed before the receiver gets the
+ * hard request of the same window, so no pure grant must follow */
+UCS_TEST_SKIP_COND_P(test_rc_flow_control_stats, hard_request_after_grant,
+                     !check_caps(UCT_IFACE_FLAG_AM_BCOPY))
+{
+    uint64_t v;
+    int wnd      = 8;
+    int s_thresh = 4;
+    int h_thresh = 2;
+
+    set_fc_attributes(m_e1, true, wnd, s_thresh, h_thresh);
+    send_am_and_flush(m_e1, wnd - (s_thresh - 1));
+
+    /* m_e1 must not receive the grant before it sends the hard request */
+    send_am_messages(m_e2, 1, UCS_OK);
+
+    m_am_rx_count = 0;
+    send_am_messages(m_e1, s_thresh - 2, UCS_OK);
+    send_am_messages(m_e1, 1, UCS_OK, FLUSH_AM_ID);
+    send_am_messages(m_e1, 1, UCS_ERR_NO_RESOURCE);
+    wait_for_cond([]() { return m_am_rx_count > 0; },
+                  [this]() { m_e2->progress(); });
+    ASSERT_EQ(1u, m_am_rx_count);
+
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e2)->stats,
+                              UCT_RC_FC_STAT_RX_HARD_REQ);
+    EXPECT_EQ(1ul, v);
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e2)->stats,
+                              UCT_RC_FC_STAT_TX_PURE_GRANT);
+    EXPECT_EQ(0ul, v);
+
+    validate_grant(m_e1);
+    send_am_messages(m_e1, 1, UCS_OK);
+
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e1)->stats, UCT_RC_FC_STAT_RX_GRANT);
+    EXPECT_EQ(1ul, v);
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e1)->stats,
+                              UCT_RC_FC_STAT_RX_PURE_GRANT);
+    EXPECT_EQ(0ul, v);
+    flush();
+}
+
+/* The pure grant answers both requests of the window, so the next AM from the
+ * receiver must not carry another grant */
+UCS_TEST_SKIP_COND_P(test_rc_flow_control_stats, pure_grant_answers_soft,
+                     !check_caps(UCT_IFACE_FLAG_AM_BCOPY))
+{
+    uint64_t v;
+    int wnd      = 8;
+    int s_thresh = 4;
+    int h_thresh = 2;
+
+    set_fc_attributes(m_e1, true, wnd, s_thresh, h_thresh);
+    send_am_and_flush(m_e1, wnd);
+    validate_grant(m_e1);
+
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e2)->stats,
+                              UCT_RC_FC_STAT_RX_SOFT_REQ);
+    EXPECT_EQ(1ul, v);
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e2)->stats,
+                              UCT_RC_FC_STAT_TX_PURE_GRANT);
+    EXPECT_EQ(1ul, v);
+
+    send_am_and_flush(m_e2, 1);
+
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e2)->stats, UCT_RC_FC_STAT_TX_GRANT);
+    EXPECT_EQ(0ul, v);
+    v = UCS_STATS_GET_COUNTER(get_fc_ptr(m_e1)->stats, UCT_RC_FC_STAT_RX_GRANT);
     EXPECT_EQ(1ul, v);
 }
 
