@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -399,10 +399,84 @@ ucp_proto_am_zcopy_multi_common_send_func(
                            &req->send.state.uct_comp);
 }
 
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_length(const ucp_request_t *req)
+{
+    return (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL) ?
+           req->send.rma.sgl.length : req->send.state.dt_iter.length;
+}
+
+/* Length of the lane ring, in which every lane owns its minimal chunk */
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_ring_length(const ucp_proto_multi_priv_t *mpriv)
+{
+    return mpriv->lanes[mpriv->num_lanes - 1].min_end_offset;
+}
+
+/* A message shorter than the ring is split into equal fragments of at least
+ * the smallest minimal chunk, on fewer lanes than there are; a longer message
+ * is split on all lanes by their weights */
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_frag_size(const ucp_proto_multi_priv_t *mpriv,
+                        const ucp_proto_multi_lane_priv_t *lpriv, size_t length)
+{
+    size_t num_frags, frag_size;
+
+    if (length >= ucp_proto_rma_ring_length(mpriv)) {
+        frag_size = ucp_proto_multi_scaled_length(lpriv->weight, length);
+    } else {
+        num_frags = ucs_min((size_t)mpriv->num_lanes - 1,
+                            length / mpriv->min_chunk);
+        frag_size = ucs_div_round_up(length, ucs_max(num_frags, 1));
+    }
+
+    return ucs_min(ucs_max(frag_size, 1), lpriv->max_frag);
+}
+
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_max_payload(ucp_request_t *req,
+                          const ucp_proto_multi_lane_priv_t *lpriv)
+{
+    /* Path samples split the message by the lane positions */
+    if (ucs_unlikely(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+        return ucp_proto_multi_max_payload(req, lpriv, 0);
+    }
+
+    return ucp_proto_rma_frag_size(req->send.proto_config->priv, lpriv,
+                                   req->send.state.dt_iter.length);
+}
+
+/* Start on the lane which owns the endpoint's offset in the lane ring, and
+ * move the offset by the message length, so that the lanes take requests in
+ * turn, in proportion to their minimal chunks */
+static UCS_F_ALWAYS_INLINE void
+ucp_proto_rma_start_lane(ucp_request_t *req,
+                         const ucp_proto_multi_priv_t *mpriv)
+{
+    ucp_ep_ext_t *ep_ext      = req->send.ep->ext;
+    size_t ring_length        = ucp_proto_rma_ring_length(mpriv);
+    size_t offset             = ep_ext->rma_lane_offset % ring_length;
+    ucp_lane_index_t lane_idx = 0;
+
+    while (offset >= mpriv->lanes[lane_idx].min_end_offset) {
+        ++lane_idx;
+    }
+
+    req->send.multi_lane_idx = lane_idx;
+    ep_ext->rma_lane_offset  = (offset + ucs_max(ucp_proto_rma_length(req),
+                                                 mpriv->min_chunk)) %
+                               ring_length;
+}
+
 static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_multi_rma_init_func(ucp_request_t *req)
 {
     const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
+
+    if ((mpriv->num_lanes > 1) &&
+        !(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+        ucp_proto_rma_start_lane(req, mpriv);
+    }
 
     return ucp_ep_rma_handle_fence(req->send.ep, req, mpriv->lane_map);
 }
@@ -414,8 +488,13 @@ ucp_proto_rma_sgl_max_payload(const ucp_request_t *req,
 {
     size_t length = req->send.rma.sgl.length;
 
-    return ucp_proto_multi_lane_payload(lpriv, length, length,
-                                        lpriv->max_frag);
+    if (ucs_unlikely(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+        return ucp_proto_multi_lane_payload(lpriv, length, length,
+                                            lpriv->max_frag);
+    }
+
+    return ucp_proto_rma_frag_size(req->send.proto_config->priv, lpriv,
+                                   length);
 }
 
 /* Copy up to max_frag_count fragments (splitting elements if needed) to local

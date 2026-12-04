@@ -957,6 +957,7 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
     mpriv->min_get_frag = 0;
     mpriv->max_frag_sum = 0;
     mpriv->align_thresh = 1;
+    mpriv->min_chunk    = SIZE_MAX;
     perf->max_frag      = 0;
     weight_sum          = 0;
     min_end_offset      = 0;
@@ -1030,6 +1031,7 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
         weight_sum           += lpriv->weight;
         perf->min_length      = ucs_max(perf->min_length, min_length);
         min_end_offset       += min_chunk;
+        mpriv->min_chunk      = ucs_min(mpriv->min_chunk, min_chunk);
         mpriv->min_frag       = ucs_max(mpriv->min_frag, lane_perf->min_length);
         mpriv->max_frag_sum  += lpriv->max_frag;
         lpriv->weight_sum     = weight_sum;
