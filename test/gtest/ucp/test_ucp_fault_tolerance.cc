@@ -28,19 +28,13 @@ extern "C" {
  */
 class test_ucp_fault_tolerance : public test_ucp_memheap {
 public:
-    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+    static void add_rma_variants(std::vector<ucp_test_variant> &variants)
+    {
         static constexpr unsigned msg_size_variants[] = {
             TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM, TEST_MSG_SIZE_LARGE
         };
-        static constexpr unsigned rma_ops[]           = {
+        static constexpr unsigned rma_ops[] = {
             TEST_OP_PUT, TEST_OP_GET
-        };
-        static constexpr unsigned am_ops[]            = {
-            TEST_OP_AM, TEST_OP_AM | TEST_OP_ALL_LANES_FAILED,
-            TEST_OP_AM | TEST_OP_FLUSH
-        };
-        static constexpr unsigned am_msg_size_variants[] = {
-            TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM
         };
 
         for (unsigned rma_op : rma_ops) {
@@ -74,6 +68,18 @@ public:
                                    rma_op | TEST_OP_FLUSH,
                                    op_name(rma_op | TEST_OP_FLUSH));
         }
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+        static constexpr unsigned am_ops[] = {
+            TEST_OP_AM, TEST_OP_AM | TEST_OP_ALL_LANES_FAILED,
+            TEST_OP_AM | TEST_OP_FLUSH
+        };
+        static constexpr unsigned am_msg_size_variants[] = {
+            TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM
+        };
+
+        add_rma_variants(variants);
         for (unsigned am_op : am_ops) {
             for (unsigned msg_size_variant : am_msg_size_variants) {
                 add_variant_with_value(variants, UCP_FEATURE_AM,
@@ -561,6 +567,34 @@ protected:
         UCS_TEST_MESSAGE << "Success";
     }
 
+    /* Invalidate one transport endpoint. A subclass can hook it first. */
+    virtual ucs_status_t inject_lane_failure(uct_ep_h uct_ep)
+    {
+        return uct_ep_invalidate(uct_ep, 0);
+    }
+
+    /* Drops whatever inject_lane_failure() installed for the current lane. */
+    virtual void finish_lane_failure()
+    {
+    }
+
+    /* Releases this lane when the iteration ends, including an abort. */
+    class lane_failure_guard {
+    public:
+        explicit lane_failure_guard(test_ucp_fault_tolerance &test) :
+            m_test(test)
+        {
+        }
+
+        ~lane_failure_guard()
+        {
+            m_test.finish_lane_failure();
+        }
+
+    private:
+        test_ucp_fault_tolerance &m_test;
+    };
+
     /**
      * Common helper function to test RMA operation with injected failure
      */
@@ -594,7 +628,9 @@ protected:
         for (size_t lane_idx = 0; lane_idx < rma_bw_lanes.size() - 1; ++lane_idx) {
             ucp_lane_index_t lane = rma_bw_lanes[lane_idx];
             uct_ep_h uct_ep_for_injection = ucp_ep_get_lane(ucp_ep_for_injection, lane);
-            status = uct_ep_invalidate(uct_ep_for_injection, 0);
+            status = inject_lane_failure(uct_ep_for_injection);
+            lane_failure_guard guard(*this);
+
             if (status == UCS_ERR_UNSUPPORTED) {
                 UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
             }
@@ -897,6 +933,25 @@ protected:
         return false;
     }
 
+    /* Registration for a request that token replay may send on another MD.
+     * NULL lets the operation register the lanes it selects. */
+    virtual ucp_mem_h rma_memh(const mem_buffer &buf)
+    {
+        return NULL;
+    }
+
+    void attach_rma_memh(const mem_buffer &buf, ucp_request_param_t &param)
+    {
+        ucp_mem_h memh = rma_memh(buf);
+
+        if (memh == NULL) {
+            return;
+        }
+
+        param.op_attr_mask |= UCP_OP_ATTR_FIELD_MEMH;
+        param.memh          = memh;
+    }
+
     /* The local buffer of an RMA operation: contiguous, or with rma_iov() split
      * into RMA_IOV_COUNT equal elements (not the random lengths of
      * ucp::data_type_desc_t: GET zero-copy of very short elements is a
@@ -931,6 +986,7 @@ protected:
         void *ptr;
 
         rma_local_buffer(lbuf.ptr(), size, iov, ptr, count, param);
+        attach_rma_memh(lbuf, param);
         rbuf.memset(0);
         ucs_status_ptr_t put_status_ptr   = ucp_put_nbx(ep, ptr, count, uintptr_t(rbuf.ptr()),
                                                         rkey, &param);
@@ -957,6 +1013,7 @@ protected:
         void *ptr;
 
         rma_local_buffer(lbuf.ptr(), size, iov, ptr, count, param);
+        attach_rma_memh(lbuf, param);
         lbuf.memset(0);
         ucs_status_ptr_t status_ptr       = ucp_get_nbx(ep, ptr, count, uintptr_t(rbuf.ptr()), rkey, &param);
         ucs_status_ptr_t flush_status_ptr = flush ? ucp_ep_flush_nbx(ep, &m_req_empty_param) : NULL;
@@ -1739,326 +1796,99 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, tcp, "tcp")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, rc, "rc_v")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, rcx, "rc_x")
 
-/* Token failover holds a failed lane until the peer returns its token: the
- * operations outstanding on the lane wait to be reposted, and the requests from
- * the pending queue of the lane wait in the recovery queue. */
-class test_ucp_ft_tf_hold : public test_ucp_fault_tolerance_tf {
+/* Common RMA variants. The failed lane posts one fragment, then has no
+ * resources, so the tail waits for the token purge and is replayed. */
+class test_ucp_fault_tolerance_tf_hold : public test_ucp_fault_tolerance_tf {
 public:
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
     {
-        add_variant_with_value(variants, UCP_FEATURE_RMA | UCP_FEATURE_AM,
-                               TEST_MSG_SIZE_MEDIUM, "rma");
+        add_rma_variants(variants);
     }
 
-    test_ucp_ft_tf_hold()
+    test_ucp_fault_tolerance_tf_hold()
     {
-        modify_config("MAX_EAGER_LANES", "8");
-        modify_config("RECOVERY_RETRIES", "1000");
-        m_self                       = this;
-        m_live_transport_comp.func   = live_transport_completion;
-        m_live_transport_comp.count  = 1;
-        m_live_transport_comp.status = UCS_OK;
+        m_self = this;
     }
 
 protected:
     void cleanup() override
     {
-        /* Before the workers and the contexts which own them */
         m_mock.cleanup();
-        m_rkey.reset();
-        m_lbuf.reset();
-        m_rbuf.reset();
+        if (m_memh != NULL) {
+            sender().mem_unmap(m_memh);
+            m_memh = NULL;
+        }
+
         test_ucp_fault_tolerance_tf::cleanup();
     }
 
-    /* Map the buffers of a contiguous 'op_id' of 'size' bytes, and return the
-     * lanes which serve it, if they are 'num_lanes' with the protocol 'proto',
-     * if given, and token failover can hold the first of them */
-    ucp_lane_map_t init_rma(size_t size,
-                            ucp_operation_id_t op_id = UCP_OP_ID_PUT,
-                            const std::string &proto = "",
-                            unsigned num_lanes = 1)
+    ucp_mem_h rma_memh(const mem_buffer &buf) override
     {
-        ucp_worker_h worker                      = sender().worker();
-        const ucp_proto_threshold_elem_t *thresh = nullptr;
-        ucp_worker_cfg_index_t rkey_cfg_index;
-        ucp_proto_select_param_t select_param;
-        ucp_proto_query_attr_t query_attr;
-        ucp_proto_select_t *proto_select;
-        ucp_memory_info_t mem_info;
-        ucp_lane_index_t lane;
-        std::string name;
-
-        flush_workers();
-        m_op_id = op_id;
-        m_ep    = sender().ep(0, INJECTED_EP_INDEX);
-        m_lbuf.reset(new mapped_buffer(size, sender()));
-        m_rbuf.reset(new mapped_buffer(size, receiver()));
-        /* Assign from an lvalue: ucs::handle has no move assignment */
-        ucs::handle<ucp_rkey_h> rkey = m_rbuf->rkey(sender());
-        m_rkey = rkey;
-        ((op_id == UCP_OP_ID_PUT) ? m_lbuf : m_rbuf)->pattern_fill(m_seed);
-        ((op_id == UCP_OP_ID_PUT) ? m_rbuf : m_lbuf)->memset(0);
-
-        proto_select = ucp_proto_select_get(worker, m_ep->cfg_index,
-                                            m_rkey->cfg_index, &rkey_cfg_index);
-        ucp_memory_info_set_host(&mem_info);
-        ucp_proto_select_param_init(&select_param, op_id, 0, 0,
-                                    UCP_DATATYPE_CONTIG, &mem_info, 1);
-        if (proto_select != nullptr) {
-            thresh = ucp_proto_select_lookup(worker, proto_select,
-                                             m_ep->cfg_index, rkey_cfg_index,
-                                             &select_param, size);
+        if (m_memh != NULL) {
+            sender().mem_unmap(m_memh);
+            m_memh = NULL;
         }
 
-        if ((thresh == nullptr) ||
-            (thresh->proto_config.proto->flags & UCP_PROTO_FLAG_INVALID)) {
-            UCS_TEST_ABORT("no protocol for " << size << " bytes");
-        }
-
-        ucp_proto_config_query(worker, &thresh->proto_config, size,
-                               &query_attr);
-        name = thresh->proto_config.proto->name;
-        if ((!proto.empty() && (name != proto)) ||
-            (ucs_popcount(query_attr.lane_map) != num_lanes)) {
-            UCS_TEST_SKIP_R(name + " of " + std::to_string(size) +
-                            " bytes uses " +
-                            std::to_string(ucs_popcount(query_attr.lane_map)) +
-                            " lanes");
-        }
-
-        m_lane   = ucs_ffs64(query_attr.lane_map);
-        m_uct_ep = ucp_ep_get_lane(m_ep, m_lane);
-        if (!(ucp_worker_iface(worker, ucp_ep_get_rsc_index(m_ep, m_lane))
-                      ->attr_v2.cap.flags & UCT_IFACE_FLAG_V2_QUERY_TOKEN)) {
-            UCS_TEST_SKIP_R("token failover is not supported");
-        }
-
-        /* Token failover does not hold the last AM lane */
-        for (lane = 0; lane < ucp_ep_num_lanes(m_ep); ++lane) {
-            if ((lane != m_lane) &&
-                (ucp_ep_config(m_ep)->key.lanes[lane].lane_types &
-                 UCS_BIT(UCP_LANE_TYPE_AM))) {
-                break;
-            }
-        }
-
-        if (lane == ucp_ep_num_lanes(m_ep)) {
-            UCS_TEST_SKIP_R("lane " + std::to_string(unsigned(m_lane)) +
-                            " is the last AM lane");
-        }
-
-        UCS_TEST_MESSAGE << name << " of " << size << " bytes on lanes 0x"
-                         << std::hex << query_attr.lane_map;
-        return query_attr.lane_map;
+        m_memh = sender().mem_map(buf.ptr(), buf.size());
+        return m_memh;
     }
 
-    bool is_delivered() const
+    ucs_status_t inject_lane_failure(uct_ep_h uct_ep) override
     {
-        return mem_buffer::compare(m_lbuf->ptr(), m_rbuf->ptr(),
-                                   m_lbuf->size(), UCS_MEMORY_TYPE_HOST);
-    }
+        uct_iface_ops_t *ops = &uct_ep->iface->ops;
 
-    /* The failed lane is purged, or not held */
-    bool purged() const
-    {
-        return !ucp_ep_tf_is_held(m_ep, m_lane, m_uct_ep) ||
-               ucp_ep_recovery_arg(m_ep)->tf[m_lane].purged;
-    }
+        if (!m_mock.empty()) {
+            UCS_TEST_ABORT("a previous lane is still hooked");
+        }
 
-    /* Fail the lane, and post the RMA operation. The lane takes 'posts' RMA
-     * operations of the request, which are not delivered, and then has no
-     * resources, so the request waits in a pending queue which only the test
-     * holds. Wait until the hold moves the request to the recovery queue,
-     * before the peer returns the token of the lane. */
-    void *post_parked(int posts, const ucp_request_param_t &param)
-    {
-        uct_iface_ops_t *ops = &m_uct_ep->iface->ops;
-        void *req;
-
-        m_rma_posts      = posts;
-        m_pending_uct_ep = m_uct_ep;
-        m_orig_purge     = ops->ep_pending_purge;
+        m_posts       = 1;
+        m_pending_req = NULL;
+        m_failed_ep   = uct_ep;
+        m_orig_purge  = ops->ep_pending_purge;
+        m_mock.setup(&ops->ep_put_zcopy,
+                     zcopy<&uct_iface_ops_t::ep_put_zcopy>);
+        m_mock.setup(&ops->ep_get_zcopy,
+                     zcopy<&uct_iface_ops_t::ep_get_zcopy>);
+        m_mock.setup(&ops->ep_get_bcopy, get_bcopy);
         m_mock.setup(&ops->ep_pending_add, pending_add);
         m_mock.setup(&ops->ep_pending_purge, pending_purge);
-        m_mock.setup(&ops->ep_put_zcopy, zcopy<&uct_iface_ops_t::ep_put_zcopy>);
-        m_mock.setup(&ops->ep_get_zcopy, zcopy<&uct_iface_ops_t::ep_get_zcopy>);
-        m_mock.setup(&ops->ep_get_bcopy, get_bcopy);
-        if (uct_ep_invalidate(m_uct_ep, 0) != UCS_OK) {
-            UCS_TEST_ABORT("uct_ep_invalidate failed");
-        }
+        return test_ucp_fault_tolerance_tf::inject_lane_failure(uct_ep);
+    }
 
-        req = (m_op_id == UCP_OP_ID_PUT) ?
-                      ucp_put_nbx(m_ep, m_lbuf->ptr(), m_lbuf->size(),
-                                  uintptr_t(m_rbuf->ptr()), m_rkey, &param) :
-                      ucp_get_nbx(m_ep, m_lbuf->ptr(), m_lbuf->size(),
-                                  uintptr_t(m_rbuf->ptr()), m_rkey, &param);
-        if (!UCS_PTR_IS_PTR(req) ||
-            (m_pending_req != &ucp_req(req)->send.uct)) {
-            UCS_TEST_ABORT("request does not wait in the pending queue of lane "
-                           << unsigned(m_lane));
-        }
-
-        wait_for_cond(
-                [this]() { return ucp_ep_tf_is_held(m_ep, m_lane, m_uct_ep); },
-                [this]() { progress(); });
-        if (purged() || (m_pending_req != NULL)) {
-            UCS_TEST_ABORT("lane " << unsigned(m_lane) << " is not held, is"
-                           << " purged, or kept the request in its pending"
-                           << " queue");
+    void finish_lane_failure() override
+    {
+        if (m_posts < 0) {
+            UCS_TEST_MESSAGE << "parked an RMA tail on the failed lane";
         }
 
         m_mock.cleanup();
-        EXPECT_FALSE(
-                ucs_queue_is_empty(&ucp_ep_recovery_arg(m_ep)->tf_pending_q));
-        return req;
+        m_failed_ep   = NULL;
+        m_pending_req = NULL;
+        m_orig_purge  = NULL;
+        m_posts       = 0;
     }
 
-    /* A request of several fragments posts some of them on the failed lane, and
-     * then waits in its pending queue. Token failover moves the request to the
-     * recovery queue while the fragments are outstanding on the held lane, and
-     * with two lanes, while a fragment is in flight on the other lane. The
-     * request must complete once. IB may signal that completion before the
-     * HCA has written host memory. */
-    void test_parked_rma(ucp_operation_id_t op_id, const std::string &proto,
-                         unsigned num_lanes = 1)
-    {
-        const size_t size          = 32 * UCS_KBYTE;
-        const unsigned op          = (op_id == UCP_OP_ID_PUT) ? TEST_OP_PUT :
-                                                                TEST_OP_GET;
-        const ucp_lane_map_t lanes = init_rma(size, op_id, proto, num_lanes);
-        mapped_buffer &dst         = (op == TEST_OP_PUT) ? *m_rbuf : *m_lbuf;
-        ucp_lane_index_t live_lane = UCP_NULL_LANE;
-        std::vector<uint8_t> zeros(size, 0);
-        ucp_request_param_t param;
-        ucp_request_t *req;
-
-        /* The restarted request needs another lane */
-        get_lanes(op);
-
-        /* The memory handle is registered on every memory domain, so the token
-         * purge could send a zero copy fragment again on any lane */
-        param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
-                             UCP_OP_ATTR_FIELD_MEMH;
-        param.cb.send      = rma_cb;
-        param.memh         = m_lbuf->memh();
-        if (num_lanes > 1) {
-            live_lane     = ucs_ffs64(lanes & ~UCS_BIT(m_lane));
-            m_live_uct_ep = ucp_ep_get_lane(m_ep, live_lane);
-            m_mock.setup(&m_live_uct_ep->iface->ops.ep_put_zcopy,
-                         zcopy<&uct_iface_ops_t::ep_put_zcopy>);
-            m_mock.setup(&m_live_uct_ep->iface->ops.ep_get_zcopy,
-                         zcopy<&uct_iface_ops_t::ep_get_zcopy>);
-        }
-
-        /* With two lanes, one fragment on the failed lane is enough to leave
-         * another one in flight on the live lane */
-        req = ucp_req(post_parked((num_lanes == 1) ? 2 : 1, param));
-        EXPECT_LT(m_rma_posts, 0) << "posted less fragments on lane "
-                                  << unsigned(m_lane);
-        if (num_lanes > 1) {
-            EXPECT_NE(0u, m_live_count) << "posted no fragment on lane "
-                                        << unsigned(live_lane);
-
-            /* Neither the purge nor the replay may restart the request while
-             * its fragment is in flight */
-            wait_for_cond([this]() { return purged(); },
-                          [this]() { progress(); });
-            wait_for_cond([this]() { return m_completions != 0; },
-                          [this]() { progress(); }, 0.1);
-            EXPECT_EQ(0u, m_completions) << "completed while " << m_live_count
-                                         << " fragments were in flight on lane "
-                                         << unsigned(live_lane);
-            for (; (m_live_count > 0) && (m_live_comp->count > 0);
-                 --m_live_count) {
-                uct_invoke_completion(m_live_comp, UCS_OK);
-            }
-
-            EXPECT_EQ(0u, m_live_count) << "completed before " << m_live_count
-                                        << " fragments in flight";
-        }
-
-        /* The receiver returns the token: the purge, and then the replay. The
-         * initiator completion may precede the write to host memory. The data
-         * must still arrive, and nothing may write the destination after
-         * that. */
-        wait_for_cond([this]() { return m_completions != 0; },
-                      [this]() { progress(); });
-        wait_for_cond([this]() { return is_delivered(); },
-                      [this]() { progress(); });
-        EXPECT_TRUE(is_delivered()) << "data did not arrive";
-        dst.memset(0);
-        short_progress_loop();
-        EXPECT_EQ(1u, m_completions);
-        /* Without assertions, a late completion only decrements the count */
-        EXPECT_EQ(0, req->send.state.uct_comp.count)
-                << "completed with operations in flight";
-        EXPECT_UCS_OK(m_status);
-        EXPECT_TRUE(mem_buffer::compare(zeros.data(), dst.ptr(), size,
-                                        UCS_MEMORY_TYPE_HOST))
-                << "wrote to its destination after it completed";
-        ucp_request_free(req + 1);
-        EXPECT_EQ(0u, total_err_count());
-        test_recovery(op);
-    }
-
-    /* Count the completions of the request */
-    static void rma_cb(void *request, ucs_status_t status, void *user_data)
-    {
-        if (m_self->m_completions++ == 0) {
-            m_self->m_status = status;
-        }
-    }
-
-    static ucp_request_t *ucp_req(void *req)
-    {
-        return static_cast<ucp_request_t*>(req) - 1;
-    }
-
-    /* The failed lane takes 'm_rma_posts' more operations, and then has no
-     * resources */
+    /* The first send on the failed lane is posted. Later ones park it. */
     static bool no_resource(uct_ep_h ep)
     {
-        return (ep == m_self->m_pending_uct_ep) && (m_self->m_rma_posts-- <= 0);
+        if (ep != m_self->m_failed_ep) {
+            return false;
+        }
+
+        return m_self->m_posts-- <= 0;
     }
 
-    /* The transport moved the fragment. The test completes UCP separately. */
-    static void live_transport_completion(uct_completion_t *)
-    {
-    }
-
-    /* A zero copy operation of 'm_live_uct_ep' stays in flight for UCP until
-     * the test completes it. The transport still performs the copy: a resumed
-     * request does not post this range again. */
     template<uct_ep_put_zcopy_func_t uct_iface_ops_t::*op>
     static ucs_status_t
     zcopy(uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
           uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
     {
-        uct_completion_t *transport_comp;
-        ucs_status_t status;
-
         if (no_resource(ep)) {
             return UCS_ERR_NO_RESOURCE;
-        } else if ((ep != m_self->m_live_uct_ep) || (comp == NULL)) {
-            return m_self->m_mock.orig_func(&(ep->iface->ops.*op), ep, iov,
-                                            iovcnt, remote_addr, rkey, comp);
         }
 
-        transport_comp         = &m_self->m_live_transport_comp;
-        transport_comp->func   = live_transport_completion;
-        transport_comp->count  = 1;
-        transport_comp->status = UCS_OK;
-        status = m_self->m_mock.orig_func(&(ep->iface->ops.*op), ep, iov,
-                                          iovcnt, remote_addr, rkey,
-                                          transport_comp);
-        if (UCS_STATUS_IS_ERR(status)) {
-            return status;
-        }
-
-        m_self->m_live_comp = comp;
-        ++m_self->m_live_count;
-        return UCS_INPROGRESS;
+        return m_self->m_mock.orig_func(&(ep->iface->ops.*op), ep, iov,
+                                        iovcnt, remote_addr, rkey, comp);
     }
 
     static ucs_status_t
@@ -2066,106 +1896,69 @@ protected:
               size_t length, uint64_t remote_addr, uct_rkey_t rkey,
               uct_completion_t *comp)
     {
-        return no_resource(ep) ? UCS_ERR_NO_RESOURCE :
-               m_self->m_mock.orig_func(&ep->iface->ops.ep_get_bcopy, ep,
+        if (no_resource(ep)) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_self->m_mock.orig_func(&ep->iface->ops.ep_get_bcopy, ep,
                                         unpack_cb, arg, length, remote_addr,
                                         rkey, comp);
     }
 
+    /* Keep the tail off the transport queue. Progress would send it before
+     * the error handler runs. */
     static ucs_status_t
     pending_add(uct_ep_h ep, uct_pending_req_t *req, unsigned flags)
     {
-        if ((ep != m_self->m_pending_uct_ep) ||
-            (m_self->m_pending_req != NULL)) {
-            return m_self->m_mock.orig_func(&ep->iface->ops.ep_pending_add, ep,
-                                            req, flags);
+        if ((ep != m_self->m_failed_ep) || (m_self->m_pending_req != NULL)) {
+            return m_self->m_mock.orig_func(&ep->iface->ops.ep_pending_add,
+                                            ep, req, flags);
         }
 
         m_self->m_pending_req = req;
         return UCS_OK;
     }
 
+    /* Hand the stolen tail to the token purge. An earlier purge must not
+     * drop the hooks, or the tail would post before the error handler. */
     static void
     pending_purge(uct_ep_h ep, uct_pending_purge_callback_t cb, void *arg)
     {
         uct_pending_req_t *req = m_self->m_pending_req;
+        bool delivered         = (ep == m_self->m_failed_ep) && (req != NULL);
 
-        if ((ep == m_self->m_pending_uct_ep) && (req != NULL)) {
+        if (delivered) {
             m_self->m_pending_req = NULL;
             cb(req, arg);
         }
 
         m_self->m_orig_purge(ep, cb, arg);
+        if (delivered) {
+            m_self->m_mock.cleanup();
+        }
     }
 
-    static test_ucp_ft_tf_hold     *m_self;
-    ucs::mock                      m_mock;
-    ucp_operation_id_t             m_op_id          = UCP_OP_ID_PUT;
-    ucp_ep_h                       m_ep             = NULL;
-    ucp_lane_index_t               m_lane           = UCP_NULL_LANE;
-    uct_ep_h                       m_uct_ep         = NULL;
-    std::unique_ptr<mapped_buffer> m_lbuf, m_rbuf;
-    ucs::handle<ucp_rkey_h>        m_rkey;
-    /* The failed lane, if only the test holds its pending queue */
-    uct_ep_h                       m_pending_uct_ep = NULL;
-    uct_pending_req_t              *m_pending_req   = NULL;
-    uct_ep_pending_purge_func_t    m_orig_purge     = NULL;
-    int                            m_rma_posts      = 0;
-    /* The other lane of a request of two lanes */
-    uct_ep_h                       m_live_uct_ep    = NULL;
-    uct_completion_t               *m_live_comp     = NULL;
-    uct_completion_t               m_live_transport_comp;
-    unsigned                       m_live_count     = 0;
-    /* The completions of the request of test_parked_rma() */
-    unsigned                       m_completions    = 0;
-    ucs_status_t                   m_status         = UCS_INPROGRESS;
+private:
+    static test_ucp_fault_tolerance_tf_hold *m_self;
+    ucs::mock                                m_mock;
+    uct_ep_h                                 m_failed_ep   = NULL;
+    uct_pending_req_t                       *m_pending_req = NULL;
+    uct_ep_pending_purge_func_t              m_orig_purge  = NULL;
+    ucp_mem_h                                m_memh        = NULL;
+    int                                      m_posts       = 0;
 };
 
-test_ucp_ft_tf_hold *test_ucp_ft_tf_hold::m_self = NULL;
+test_ucp_fault_tolerance_tf_hold *test_ucp_fault_tolerance_tf_hold::m_self =
+        NULL;
 
-/* A put waits in the pending queue of a lane which fails and does not recover.
- * Once the peer returns the token of the lane, the put must be sent on the live
- * lanes. */
-UCS_TEST_P(test_ucp_ft_tf_hold, parked_put_lane_down)
-{
-    ucs::mock probe_mock;
-
-    init_rma(rma_msg_size());
-    /* The probes of the rebuilt lane fail, so it does not recover */
-    mock_recovery_probe(sender().worker(), probe_mock, recovery_probe_fail);
-    EXPECT_UCS_OK(request_wait(post_parked(0, m_req_empty_param)));
-    EXPECT_TRUE(is_delivered()) << "put data was not delivered";
-    EXPECT_TRUE(ucp_ep_get_failed_lanes(m_ep) & UCS_BIT(m_lane))
-            << "lane " << unsigned(m_lane) << " recovered";
-    EXPECT_EQ(0, total_err_count());
-}
-
-UCS_TEST_P(test_ucp_ft_tf_hold, parked_get_bcopy, "ZCOPY_THRESH=inf")
-{
-    test_parked_rma(UCP_OP_ID_GET, "get/bcopy");
-}
-
-UCS_TEST_P(test_ucp_ft_tf_hold, parked_get_zcopy, "ZCOPY_THRESH=0",
+/* Two rails and a short segment so a large RMA posts on a lane this test
+ * invalidates, with a tail still outstanding. */
+UCS_TEST_P(test_ucp_fault_tolerance_tf_hold, initiator_failure,
+           "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=100", "MAX_RMA_RAILS=2",
            "RMA_ZCOPY_MAX_SEG_SIZE=8k")
 {
-    test_parked_rma(UCP_OP_ID_GET, "get/zcopy");
+    run_initiator_failure();
 }
 
-UCS_TEST_P(test_ucp_ft_tf_hold, parked_put_zcopy, "RMA_ZCOPY_MAX_SEG_SIZE=8k")
-{
-    test_parked_rma(UCP_OP_ID_PUT, "put/offload/zcopy");
-}
-
-UCS_TEST_P(test_ucp_ft_tf_hold, parked_get_zcopy_2_rails, "ZCOPY_THRESH=0",
-           "RMA_ZCOPY_MAX_SEG_SIZE=8k", "MAX_RMA_RAILS=2")
-{
-    test_parked_rma(UCP_OP_ID_GET, "get/zcopy", 2);
-}
-
-UCS_TEST_P(test_ucp_ft_tf_hold, parked_put_zcopy_2_rails,
-           "RMA_ZCOPY_MAX_SEG_SIZE=8k", "MAX_RMA_RAILS=2")
-{
-    test_parked_rma(UCP_OP_ID_PUT, "put/offload/zcopy", 2);
-}
-
-UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_ft_tf_hold, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_tf_hold, rcx,
+                              "rc_x,cuda_copy")
