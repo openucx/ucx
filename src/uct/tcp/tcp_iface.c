@@ -425,7 +425,12 @@ static void uct_tcp_iface_handle_events(void *callback_data,
     unsigned *count  = (unsigned*)arg;
     uct_tcp_ep_t *ep = (uct_tcp_ep_t*)callback_data;
 
-    ucs_assertv(ep->conn_state != UCT_TCP_EP_CONN_STATE_CLOSED, "ep=%p", ep);
+    if (ep->conn_state == UCT_TCP_EP_CONN_STATE_CLOSED) {
+        /* Handling an earlier event of the same batch closed the endpoint and
+         * removed it from the event set */
+        ucs_assertv(ep->events == 0, "ep=%p events=0x%x", ep, ep->events);
+        return;
+    }
 
     if (events & UCS_EVENT_SET_EVREAD) {
         *count += uct_tcp_ep_cm_state[ep->conn_state].rx_progress(ep);
