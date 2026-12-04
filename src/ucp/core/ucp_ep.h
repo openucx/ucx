@@ -635,6 +635,8 @@ typedef struct ucp_ep_ext {
 
     ucp_lane_map_t                unflushed_lanes; /* Bitmap of lanes which have
                                                       unflushed operations */
+    size_t                        rma_lane_offset; /* Offset in the lane ring of
+                                                      the next multi-lane RMA */
     uint64_t                      fence_seq;       /* Sequence number for fence
                                                       detection */
 

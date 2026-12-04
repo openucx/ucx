@@ -179,7 +179,7 @@ ucp_proto_get_offload_zcopy_send_func(ucp_request_t *req,
     }
 
     ucp_datatype_iter_next_iov(&req->send.state.dt_iter,
-                               ucp_proto_multi_max_payload(req, lpriv, 0),
+                               ucp_proto_rma_max_payload(req, lpriv),
                                lpriv->super.md_index, UCP_DT_MASK_CONTIG_IOV,
                                next_iter, &iov, 1);
 
