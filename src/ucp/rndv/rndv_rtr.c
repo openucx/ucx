@@ -493,7 +493,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
     };
     ucs_memory_type_t frag_mem_type;
     ucp_proto_rndv_rtr_mtype_priv_t rpriv;
-    ucp_md_map_t dummy_md_map;
+    ucp_md_map_t frag_md_map;
     ucp_md_index_t md_index;
     ucs_status_t status;
 
@@ -504,7 +504,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
 
     ucs_for_each_bit(frag_mem_type, context->config.ext.rndv_frag_mem_types) {
         status = ucp_proto_rndv_mtype_init(init_params, frag_mem_type,
-                                           &dummy_md_map,
+                                           &frag_md_map,
                                            &params.super.max_length);
         if (status != UCS_OK) {
             continue;
@@ -523,6 +523,10 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
              * allocate them with MD */
             continue;
         }
+
+        /* The fragment pool registers its buffer on these MDs at allocation.
+         * Do not charge that registration for every RTR message. */
+        params.pre_registered_md_map = frag_md_map;
 
         status = ucp_proto_perf_create("rtr/mtype unpack", &params.unpack_perf);
         if (status != UCS_OK) {

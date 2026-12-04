@@ -50,7 +50,15 @@ ucp_proto_select_op_attr_unpack(uint8_t op_attr)
     UCS_STATIC_ASSERT(
             (UCP_PROTO_SELECT_OP_ATTR_MASK / UCP_PROTO_SELECT_OP_ATTR_BASE) <
             UCP_PROTO_SELECT_OP_FLAGS_BASE);
-    return op_attr * UCP_PROTO_SELECT_OP_ATTR_BASE;
+    return (op_attr & (UCP_PROTO_SELECT_OP_ATTR_MASK /
+                       UCP_PROTO_SELECT_OP_ATTR_BASE)) *
+           UCP_PROTO_SELECT_OP_ATTR_BASE;
+}
+
+static UCS_F_ALWAYS_INLINE int
+ucp_proto_select_param_has_memh(const ucp_proto_select_param_t *select_param)
+{
+    return !!(select_param->op_attr & UCP_PROTO_SELECT_OP_ATTR_MEMH);
 }
 
 static UCS_F_ALWAYS_INLINE ucp_operation_id_t
@@ -144,6 +152,38 @@ static UCS_F_ALWAYS_INLINE void ucp_proto_select_param_init_common(
     select_param->mem_type      = mem_info->type;
     select_param->sys_dev       = mem_info->sys_dev;
     select_param->sg_count      = sg_count;
+}
+
+static UCS_F_ALWAYS_INLINE void
+ucp_proto_select_param_set_memh(ucp_proto_select_param_t *select_param,
+                                ucp_context_h context,
+                                const ucp_datatype_iter_t *dt_iter)
+{
+    ucp_mem_h memh;
+    ucp_md_map_t missing_md_map;
+    ucp_md_index_t md_index;
+
+    if (dt_iter->dt_class != UCP_DATATYPE_CONTIG) {
+        return;
+    }
+
+    memh = dt_iter->type.contig.memh;
+    if (memh == NULL) {
+        return;
+    }
+
+    missing_md_map = context->reg_md_map[dt_iter->mem_info.type] &
+                     ~memh->md_map;
+    /* Registration skips MDs whose required memory flags are not present. */
+    ucs_for_each_bit(md_index, missing_md_map) {
+        if (ucs_test_all_flags(
+                    memh->mem_flags,
+                    context->tl_mds[md_index].attr.required_mem_flags)) {
+            return;
+        }
+    }
+
+    select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_MEMH;
 }
 
 static UCS_F_ALWAYS_INLINE void
