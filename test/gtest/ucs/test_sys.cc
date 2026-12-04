@@ -113,10 +113,10 @@ protected:
         UCS_TEST_MESSAGE << name << " cache: " << memunits;
     }
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
     /* The kernel or a seccomp filter can reject the system calls at runtime */
     static void skip_if_no_pidfd_getfd()
     {
+#if HAVE_DECL_SYS_PIDFD_GETFD
         int pidfd, fd, err;
 
         pidfd = syscall(SYS_pidfd_open, getpid(), 0);
@@ -133,8 +133,8 @@ protected:
         }
         ASSERT_GE(fd, 0) << "pidfd_getfd: " << strerror(err);
         close(fd);
-    }
 #endif
+    }
 };
 
 UCS_TEST_F(test_sys, read_file_number) {
@@ -236,56 +236,33 @@ UCS_TEST_F(test_sys, fcntl) {
 }
 
 UCS_TEST_F(test_sys, pidfd_getfd) {
-#if HAVE_DECL_SYS_PIDFD_GETFD
-    struct stat st, dup_st;
-    int pipefd[2], fd, flags, err;
+    const bool supported = HAVE_DECL_SYS_PIDFD_GETFD;
+    struct stat st = {}, dup_st = {};
+    int pipefd[2], fd;
     ucs_status_t status;
 
     skip_if_no_pidfd_getfd();
 
-    EXPECT_EQ(UCS_ERR_IO_ERROR,
+    EXPECT_EQ(supported ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
               ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
 
     ASSERT_EQ(0, pipe(pipefd));
-    status = ucs_sys_pidfd_getfd(getpid(), pipefd[1], UCS_LOG_LEVEL_ERROR, &fd);
-    if (status != UCS_OK) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        FAIL() << "ucs_sys_pidfd_getfd: " << ucs_status_string(status);
-    }
-
-    EXPECT_NE(pipefd[1], fd);
-    flags = fcntl(fd, F_GETFD);
-    EXPECT_GE(flags, 0);
-    EXPECT_TRUE(flags & FD_CLOEXEC);
-
-    /* The new file descriptor refers to the write end of the same pipe */
-    flags = fcntl(fd, F_GETFL);
-    if (flags < 0) {
-        err = errno;
-        ADD_FAILURE() << "fcntl(F_GETFL) failed: " << strerror(err);
-    } else {
-        EXPECT_EQ(O_WRONLY, flags & O_ACCMODE);
-    }
-
-    if ((fstat(pipefd[1], &st) != 0) || (fstat(fd, &dup_st) != 0)) {
-        err = errno;
-        ADD_FAILURE() << "fstat failed: " << strerror(err);
-    } else {
+    status = ucs_sys_pidfd_getfd(getpid(), pipefd[1], UCS_LOG_LEVEL_DEBUG, &fd);
+    EXPECT_EQ(supported ? UCS_OK : UCS_ERR_UNSUPPORTED, status);
+    if (status == UCS_OK) {
+        /* The new file descriptor refers to the write end of the same pipe */
+        EXPECT_NE(pipefd[1], fd);
+        EXPECT_EQ(FD_CLOEXEC, fcntl(fd, F_GETFD));
+        EXPECT_EQ(O_WRONLY, fcntl(fd, F_GETFL) & O_ACCMODE);
+        EXPECT_EQ(0, fstat(pipefd[1], &st));
+        EXPECT_EQ(0, fstat(fd, &dup_st));
         EXPECT_EQ(st.st_dev, dup_st.st_dev);
         EXPECT_EQ(st.st_ino, dup_st.st_ino);
+        close(fd);
     }
 
-    close(fd);
     close(pipefd[0]);
     close(pipefd[1]);
-#else
-    int fd;
-
-    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
-              ucs_sys_pidfd_getfd(getpid(), STDERR_FILENO, UCS_LOG_LEVEL_DEBUG,
-                                  &fd));
-#endif
 }
 
 UCS_TEST_F(test_sys, memory) {
