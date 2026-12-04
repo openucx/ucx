@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2023. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2023-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -11,7 +11,10 @@
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <dlfcn.h>
+#include <signal.h>
 #include <stdio.h>
+#include <string.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -33,6 +36,56 @@ typedef struct {
     double       thread_timeout;
     void         *dl_handle;
 } context_t;
+
+/* Address of the patched function called by the threads */
+static uintptr_t mmap_addr;
+
+static uintptr_t get_pc(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return uc->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+    return uc->uc_mcontext.pc;
+#else
+    return 0;
+#endif
+}
+
+/*
+ * The hooks are installed before libucs sets its own signal handlers, so this
+ * is the only report of a thread crashing while a function is patched. Use
+ * write() rather than stdio streams or dladdr(), the main thread may hold
+ * their locks while loading the library.
+ */
+static void fault_handler(int signo, siginfo_t *info, void *context)
+{
+    uintptr_t pc = get_pc(context);
+    ssize_t UCS_V_UNUSED nwrite;
+    char msg[128];
+
+    snprintf(msg, sizeof(msg),
+             "caught signal %d at pc 0x%lx (mmap%+ld), address %p\n", signo,
+             pc, (long)(pc - mmap_addr), info->si_addr);
+    nwrite = write(STDERR_FILENO, msg, strlen(msg));
+
+    raise(signo);
+}
+
+static void install_fault_handlers(void)
+{
+    static const int signals[] = {SIGSEGV, SIGILL, SIGBUS, SIGTRAP};
+    struct sigaction sa;
+    size_t i;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = fault_handler;
+    sa.sa_flags     = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+
+    for (i = 0; i < (sizeof(signals) / sizeof(signals[0])); ++i) {
+        sigaction(signals[i], &sa, NULL);
+    }
+}
 
 static ucs_status_t ctx_init(context_t *ctx, const char *filename,
                              int thread_count, int thread_timeout)
@@ -167,6 +220,9 @@ int main(int argc, char **argv)
             return -1;
         }
     }
+
+    mmap_addr = (uintptr_t)dlsym(RTLD_DEFAULT, "mmap");
+    install_fault_handlers();
 
     status = ctx_init(&ctx, UCS_PP_MAKE_STRING(LIB_PATH), thread_count,
                       thread_timeout);
