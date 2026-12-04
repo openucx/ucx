@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -82,7 +82,8 @@ ucs_status_t
 ucs_netlink_parse_rt_entry_cb(const struct nlmsghdr *nlh, void *arg);
 
 /**
- * Send a netlink request and parse the response.
+ * Send a netlink request and parse the response. Each reply message is waited
+ * for up to UCX_NETLINK_TIMEOUT.
  *
  * @param [in]  protocol         Netlink protocol (e.g. NETLINK_ROUTE).
  * @param [in]  nlmsg_type       Protocol message type (e.g. RTM_GETROUTE).
@@ -97,8 +98,8 @@ ucs_netlink_parse_rt_entry_cb(const struct nlmsghdr *nlh, void *arg);
  *         interrupted (NLM_F_DUMP_INTR) and should be retried,
  *         UCS_ERR_UNREACHABLE if the kernel replied that it has no usable
  *         route, UCS_ERR_NO_RESOURCE if the request could not be sent or its
- *         reply could not be received, UCS_ERR_IO_ERROR if the kernel replied
- *         with another error, or error code otherwise.
+ *         reply could not be received in time, UCS_ERR_IO_ERROR if the kernel
+ *         replied with another error, or error code otherwise.
  */
 ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
                                       unsigned short nlmsg_flags,
