@@ -61,12 +61,13 @@
     folder: "UCX-OSS"
     project-type: pipeline
     disabled: false
+    jjb_num_to_keep: 1000
     properties:
       - github:
           url: "https://github.com/openucx/ucx"
       - build-discarder:
           days-to-keep: 14
-          num-to-keep: 1000
+          num-to-keep: "{jjb_num_to_keep}"
       - inject:
           keep-system-variables: true
           properties-content: |
@@ -145,6 +146,8 @@
     jjb_proj: "ucx-build-oss"
     jjb_conf_file: ".ci/pipeline/build_matrix.yaml"
     jjb_description: "UCX Build job (GitHub Blossom). Do NOT edit via Web GUI!"
+    # The console log of one build is about 300 MB
+    jjb_num_to_keep: 60
     jobs:
       - "{jjb_proj}"
 
