@@ -19,6 +19,14 @@ BEGIN_C_DECLS
 
 
 #define UCP_GPU_NIC_BITMAP_INDEX_INVALID UCS_SYS_DEVICE_ID_COUNT
+#define UCP_GPU_NIC_BACKUP_NUM_TIERS      3
+
+
+typedef struct {
+    /* Exclusive end rank of each tier, starting with the primary. */
+    uint8_t tier_end[UCP_GPU_NIC_BACKUP_NUM_TIERS];
+    uint8_t rank_by_sys_dev[];
+} ucp_gpu_nic_backup_order_t;
 
 
 struct ucp_gpu_nic_assignment {
@@ -30,6 +38,10 @@ struct ucp_gpu_nic_assignment {
 
     /* Maps each GPU sys_dev to a nic_sys_dev_bitmaps index, or INVALID. */
     uint8_t bitmap_idx_by_gpu_sys_dev[UCS_SYS_DEVICE_ID_COUNT];
+
+    /* Optional backup order, indexed by the same GPU indices as the bitmaps. */
+    uint8_t  *backup_orders;
+    unsigned backup_num_sys_devs;
 };
 
 
@@ -59,6 +71,17 @@ ucs_status_t
 ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
                              ucp_gpu_nic_assignment_mode_t mode,
                              ucp_gpu_nic_assignment_t *assignment_p);
+
+
+/** Build the optional per-GPU NIC orders using the existing topology groups. */
+ucs_status_t ucp_gpu_nic_backup_init(ucp_gpu_nic_assignment_t *assignment,
+                                      const ucs_topo_groups_t *groups);
+
+
+/** Look up a GPU's precomputed NIC order, or NULL if it has no order. */
+const ucp_gpu_nic_backup_order_t *
+ucp_gpu_nic_backup_lookup(const ucp_gpu_nic_assignment_t *assignment,
+                           ucs_sys_device_t gpu_sys_dev);
 
 
 /**

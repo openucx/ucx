@@ -83,7 +83,7 @@ static void ucp_proto_repost_probe(const ucp_proto_init_params_t *params)
 
     num_lanes = ucp_proto_common_find_lanes(params, 0, UCP_LANE_TYPE_LAST,
                                             UCP_PROTO_REPOST_TL_CAP_FLAGS, 0,
-                                            1, 0, NULL, &lane);
+                                            1, 0, NULL, &lane, NULL);
     rpriv.lane = (num_lanes == 0) ? UCP_NULL_LANE : lane;
 
     status = ucp_proto_perf_create("repost", &perf);

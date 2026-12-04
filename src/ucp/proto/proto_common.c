@@ -589,7 +589,8 @@ ucp_proto_common_find_lanes(const ucp_proto_init_params_t *params,
                             ucp_lane_index_t max_lanes,
                             ucp_lane_map_t exclude_map,
                             ucp_proto_common_filter_lane_cb_t filter,
-                            ucp_lane_index_t *lanes)
+                            ucp_lane_index_t *lanes,
+                            ucp_lane_map_t *failed_lanes_p)
 {
     UCS_STRING_BUFFER_ONSTACK(sel_param_strb, UCP_PROTO_SELECT_PARAM_STR_MAX);
     ucp_context_h context                        = params->worker->context;
@@ -607,6 +608,10 @@ ucp_proto_common_find_lanes(const ucp_proto_init_params_t *params,
     ucp_md_index_t md_index;
     ucp_lane_map_t lane_map;
     char lane_desc[64];
+
+    if (failed_lanes_p != NULL) {
+        *failed_lanes_p = failed_lanes;
+    }
 
     if (max_lanes == 0) {
         return 0;
