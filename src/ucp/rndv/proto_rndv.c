@@ -1248,7 +1248,8 @@ ucp_proto_rndv_rtr_req_send_atp_err(ucp_ep_h ep,
         return;
     }
 
-    ucp_proto_request_send_init(req, ep, 0);
+    req->send.ep = ep;
+    req->flags   = 0;
     ucp_rndv_req_send_ack(req, 0, remote_req_id, status, UCP_AM_ID_RNDV_ATP,
                           "send_atp_err");
 }
