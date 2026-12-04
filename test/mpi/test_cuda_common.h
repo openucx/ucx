@@ -26,21 +26,34 @@ typedef struct init_params *init_params_h;
 
 
 typedef struct {
+    CUdeviceptr ptr;
+    size_t      size;
+    void        *obj;
+} alloc_mem_t;
+
+
+typedef struct {
     int         rank;
-    CUdeviceptr send_ptr;
-    CUdeviceptr recv_ptr;
+    alloc_mem_t send;
+    alloc_mem_t recv;
     size_t      size;
     const void  *xfer_args;
+    void        *xfer_data;
 } xfer_params_t;
 
 
 typedef void (*xfer_t)(const xfer_params_t*);
 
 
+typedef void (*xfer_init_t)(xfer_params_t*);
+typedef void (*xfer_cleanup_t)(xfer_params_t*);
+
+
 int test_cuda_init(int argc, char **argv, init_params_h *init_params_p);
 
 
 void test_cuda(const init_params_h init_params, const xfer_t xfer,
+               const xfer_init_t init, const xfer_cleanup_t cleanup,
                const void *xfer_args);
 
 
