@@ -133,8 +133,9 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
         /* Grant remote_agent's copy engine access to the local buffer. */
         if (uct_rocm_base_is_vmem_type(local_mem_type) &&
             uct_rocm_base_vmm_range_overlaps(local_addr, size)) {
-            /* Registered VMM buffer already granted access at map time. */
-            status = HSA_STATUS_SUCCESS;
+            /* VMM needs vmem_set_access; grant once per mapping on first use. */
+            status = (uct_rocm_base_vmm_ensure_access(local_addr) == UCS_OK) ?
+                     HSA_STATUS_SUCCESS : HSA_STATUS_ERROR;
         } else {
             num_gpu = uct_rocm_base_get_gpu_agents(&gpu_agents);
             status  = UCS_PROFILE_CALL_ALWAYS(hsa_amd_agents_allow_access,

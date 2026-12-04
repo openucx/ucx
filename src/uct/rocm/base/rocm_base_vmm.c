@@ -42,6 +42,7 @@ typedef struct uct_rocm_base_vmm_region {
     void             *base;  /**< exact allocation base */
     size_t           size;   /**< exact allocation size */
     uint64_t         reg_id; /**< stable id for this live mapping */
+    int              granted;/**< GPU access granted once on first use */
 } uct_rocm_base_vmm_region_t;
 
 /* Monotonic id assigned once per live mapping (under the registry lock). Gives
@@ -130,6 +131,7 @@ static void uct_rocm_base_vmm_registry_insert(void *address, size_t size)
     region->base        = address;
     region->size        = size;
     region->reg_id      = ++uct_rocm_base_vmm_reg_id;
+    region->granted     = 0;
 
     status = ucs_pgtable_insert(&uct_rocm_base_vmm_registry.pgtable,
                                 &region->super);
@@ -163,14 +165,7 @@ static void uct_rocm_base_vmm_event_cb(ucm_event_type_t event_type,
             return;
         }
 
-        /* Grant access before inserting. */
-        status = uct_rocm_base_vmm_set_gpu_access(address, size);
-        if (status != HSA_STATUS_SUCCESS) {
-            ucs_debug("failed to grant GPU access to vmm mapping %p size 0x%zx: "
-                      "%d", address, size, status);
-            return;
-        }
-
+        /* Record the mapping only; access is granted lazily on first use. */
         ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
         uct_rocm_base_vmm_registry_insert(address, size);
         ucs_spin_unlock(&uct_rocm_base_vmm_registry.lock);
@@ -324,6 +319,51 @@ int uct_rocm_base_vmm_registry_is_active(void)
     return uct_rocm_base_vmm_registry.initialized;
 }
 
+/* Grant RW access to all local GPU agents for the mapping holding @a ptr, once
+ * per mapping. Called from the copy path on first use, so unused mappings
+ * recorded by the mem-type hook are never touched. */
+ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr)
+{
+    uct_rocm_base_vmm_region_t *region;
+    ucs_pgt_region_t *pgt_region;
+    void *base  = NULL;
+    size_t size = 0;
+
+    if (!uct_rocm_base_vmm_registry.initialized) {
+        return UCS_OK;
+    }
+
+    ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
+    pgt_region = ucs_pgtable_lookup(&uct_rocm_base_vmm_registry.pgtable,
+                                    (ucs_pgt_addr_t)(uintptr_t)ptr);
+    if (pgt_region != NULL) {
+        region = ucs_derived_of(pgt_region, uct_rocm_base_vmm_region_t);
+        if (!region->granted) {
+            base = region->base;
+            size = region->size;
+        }
+    }
+    ucs_spin_unlock(&uct_rocm_base_vmm_registry.lock);
+
+    if (base == NULL) {
+        return UCS_OK; /* untracked, or already granted */
+    }
+
+    if (uct_rocm_base_vmm_set_gpu_access(base, size) != HSA_STATUS_SUCCESS) {
+        ucs_debug("failed to grant GPU access to vmm mapping %p", base);
+        return UCS_ERR_IO_ERROR;
+    }
+
+    ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
+    pgt_region = ucs_pgtable_lookup(&uct_rocm_base_vmm_registry.pgtable,
+                                    (ucs_pgt_addr_t)(uintptr_t)ptr);
+    if (pgt_region != NULL) {
+        ucs_derived_of(pgt_region, uct_rocm_base_vmm_region_t)->granted = 1;
+    }
+    ucs_spin_unlock(&uct_rocm_base_vmm_registry.lock);
+    return UCS_OK;
+}
+
 static hsa_status_t uct_rocm_base_vmm_set_gpu_access(void *va, size_t size)
 {
     hsa_amd_memory_access_desc_t *descs;
@@ -444,6 +484,11 @@ int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length)
 int uct_rocm_base_vmm_registry_is_active(void)
 {
     return 1;
+}
+
+ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr)
+{
+    return UCS_OK;
 }
 
 ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p)

@@ -130,6 +130,12 @@ ucs_status_t uct_rocm_copy_ep_zcopy(uct_ep_h tl_ep, uint64_t remote_addr,
         } else {
             remote_addr_is_host = 1;
         }
+        if (uct_rocm_base_is_vmem_type(remote_addr_mem_type) &&
+            (uct_rocm_base_vmm_ensure_access((void*)remote_addr) != UCS_OK)) {
+            ucs_error("failed to grant vmm access to remote addr %p",
+                      (void*)remote_addr);
+            return UCS_ERR_IO_ERROR;
+        }
     } else if ((remote_addr_mem_type == HSA_EXT_POINTER_TYPE_LOCKED) &&
                (size == dev_size)) {
         /* locked host memory, e.g. hipHostRegister, OR previously registered */
@@ -164,6 +170,12 @@ ucs_status_t uct_rocm_copy_ep_zcopy(uct_ep_h tl_ep, uint64_t remote_addr,
             agent = tmp_agent;
         } else {
             iov_buffer_is_host = 1;
+        }
+        if (uct_rocm_base_is_vmem_type(iov_buffer_mem_type) &&
+            (uct_rocm_base_vmm_ensure_access(iov->buffer) != UCS_OK)) {
+            ucs_error("failed to grant vmm access to iov buffer %p",
+                      iov->buffer);
+            return UCS_ERR_IO_ERROR;
         }
     } else if ((iov_buffer_mem_type == HSA_EXT_POINTER_TYPE_LOCKED) &&
                (size == dev_size)) {
