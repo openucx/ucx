@@ -2574,9 +2574,19 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
+    failed = ucp_ep_get_failed_lanes(ep);
+    if ((failed != 0) && (ucp_ep_get_live_lanes(ep) == 0)) {
+        /* Includes UCX_RECOVERY_RETRIES=inf. Keepalive can observe this
+         * before the deferred failure runs. set_lanes_failed() cannot run
+         * under the async lock held by this progress call. */
+        status = ucp_ep_report_no_alternative_path(ep);
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+        ret = 1;
+        goto done;
+    }
+
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
-    failed = ucp_ep_get_failed_lanes(ep);
     if (failed == 0) {
         /* A peer request moves the transport endpoint to error and waits
          * for that completion before this lane is failed. Recovery stays
@@ -2637,15 +2647,6 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
          * round (failed == 0) does not trip the recovery_arg == NULL
          * assertion. */
         ucp_ep_recovery_arg_free(ep);
-        goto done;
-    }
-
-    if (ucp_ep_get_live_lanes(ep) == 0) {
-        /* Includes UCX_RECOVERY_RETRIES=inf. set_lanes_failed() cannot run
-         * under the async lock held by this progress call. */
-        status = ucp_ep_report_no_alternative_path(ep);
-        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
-        ret = 1;
         goto done;
     }
 
