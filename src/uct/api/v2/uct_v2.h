@@ -1085,7 +1085,10 @@ typedef enum uct_md_attr_field {
     UCT_MD_ATTR_FIELD_GVA_MEM_TYPES             = UCS_BIT(17),
 
     /** Memory flags required for registration by this MD. */
-    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18)
+    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18),
+
+    /** Indicate memory types supported for stream-ordered short copies. */
+    UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES  = UCS_BIT(19)
 } uct_md_attr_field_t;
 
 
@@ -1164,6 +1167,12 @@ typedef struct {
     uint64_t          dmabuf_mem_types;
 
     /**
+     * Registration memory types for stream-ordered short copies without
+     * requiring @ref UCS_MEM_FLAG_GDR_CAPABLE.
+     */
+    uint64_t          stream_ordered_mem_types;
+
+    /**
      * Memory registration cost estimation (time,seconds) as a linear function
      * of the buffer size.
      */
@@ -1214,7 +1223,7 @@ typedef struct {
  * @brief  Memory domain capability flags.
  */
 typedef enum {
-    UCT_MD_FLAG_V2_FIRST         = UCT_MD_FLAG_LAST,
+    UCT_MD_FLAG_V2_FIRST                = UCT_MD_FLAG_LAST,
 
     /**
      * Memory domain supports invalidation of memory handle registered by
@@ -1222,7 +1231,7 @@ typedef enum {
      * key by @ref uct_md_mkey_pack_v2 with
      * @ref UCT_MD_MKEY_PACK_FLAG_INVALIDATE_RMA flag.
      */
-    UCT_MD_FLAG_INVALIDATE_RMA   = UCT_MD_FLAG_V2_FIRST,
+    UCT_MD_FLAG_INVALIDATE_RMA          = UCT_MD_FLAG_V2_FIRST,
 
     /**
      * Memory domain supports invalidation of memory handle registered by
@@ -1230,13 +1239,13 @@ typedef enum {
      * packed key by @ref uct_md_mkey_pack_v2 with
      * @ref UCT_MD_MKEY_PACK_FLAG_INVALIDATE_AMO flag.
      */
-    UCT_MD_FLAG_INVALIDATE_AMO   = UCS_BIT(12),
+    UCT_MD_FLAG_INVALIDATE_AMO          = UCS_BIT(12),
 
     /**
      * Memory domain supports interfaces that perform inter-process memory type
      * copy operations.
      */
-    UCT_MD_FLAG_IPC_MEMTYPE_COPY = UCS_BIT(13)
+    UCT_MD_FLAG_IPC_MEMTYPE_COPY        = UCS_BIT(13)
 } uct_md_flags_v2_t;
 
 

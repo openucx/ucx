@@ -648,6 +648,20 @@ UCS_TEST_P(test_md, mem_type_detect_mds) {
     }
 }
 
+UCS_TEST_P(test_md, query_stream_ordered_mem_types) {
+    uct_md_attr_v2_t attr = {};
+
+    attr.field_mask               = UCT_MD_ATTR_FIELD_FLAGS;
+    attr.stream_ordered_mem_types = UINT64_MAX;
+    ASSERT_UCS_OK(uct_md_query_v2(md(), &attr));
+    EXPECT_EQ(UINT64_MAX, attr.stream_ordered_mem_types);
+
+    attr.field_mask = UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES;
+    ASSERT_UCS_OK(uct_md_query_v2(md(), &attr));
+    EXPECT_EQ(md_attr().stream_ordered_mem_types,
+              attr.stream_ordered_mem_types);
+}
+
 UCS_TEST_P(test_md, mem_query) {
     ASSERT_GT(md_attr().reg_alignment, 0);
 
