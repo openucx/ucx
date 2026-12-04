@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) 2021 Broadcom. ALL RIGHTS RESERVED. The term "Broadcom"
 * refers to Broadcom Inc. and/or its subsidiaries.
 * Copyright (C) Huawei Technologies Co., Ltd. 2020.  ALL RIGHTS RESERVED.
@@ -23,6 +23,7 @@
 #include <ucs/type/serialize.h>
 #include <ucs/debug/log.h>
 #include <ucs/time/time.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/netlink.h>
 #include <ucs/sys/sock.h>
 #include <net/if.h>
@@ -1577,12 +1578,19 @@ uct_ib_iface_query_port_speed_gbps(uct_ib_iface_t *iface)
 {
 #if HAVE_DECL_IBV_QUERY_PORT_SPEED
     uct_ib_device_t *dev = uct_ib_iface_device(iface);
+    ucs_typeof(ibv_query_port_speed) *query_port_speed;
     ucs_log_level_t log_level;
     uint64_t port_speed;
     int ret;
 
-    ret = ibv_query_port_speed(dev->ibv_context, iface->config.port_num,
-                               &port_speed);
+    query_port_speed = UCS_SYS_LIB_FUNC("libibverbs.so.1",
+                                        ibv_query_port_speed);
+    if (query_port_speed == NULL) {
+        return 0.0;
+    }
+
+    ret = query_port_speed(dev->ibv_context, iface->config.port_num,
+                           &port_speed);
     if (ret != 0) {
         log_level = ((errno == EOPNOTSUPP) ||
                      (errno == EPROTONOSUPPORT) ||
