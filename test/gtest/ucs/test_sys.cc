@@ -10,7 +10,6 @@ extern "C" {
 #include <ucs/sys/lib.h>
 #include <ucs/sys/module.h>
 #include <ucs/sys/module_int.h>
-#include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/sock.h>
 #include <ucs/type/spinlock.h>
