@@ -28,19 +28,13 @@ extern "C" {
  */
 class test_ucp_fault_tolerance : public test_ucp_memheap {
 public:
-    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+    static void add_rma_variants(std::vector<ucp_test_variant> &variants)
+    {
         static constexpr unsigned msg_size_variants[] = {
             TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM, TEST_MSG_SIZE_LARGE
         };
-        static constexpr unsigned rma_ops[]           = {
+        static constexpr unsigned rma_ops[] = {
             TEST_OP_PUT, TEST_OP_GET
-        };
-        static constexpr unsigned am_ops[]            = {
-            TEST_OP_AM, TEST_OP_AM | TEST_OP_ALL_LANES_FAILED,
-            TEST_OP_AM | TEST_OP_FLUSH
-        };
-        static constexpr unsigned am_msg_size_variants[] = {
-            TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM
         };
 
         for (unsigned rma_op : rma_ops) {
@@ -74,6 +68,18 @@ public:
                                    rma_op | TEST_OP_FLUSH,
                                    op_name(rma_op | TEST_OP_FLUSH));
         }
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+        static constexpr unsigned am_ops[] = {
+            TEST_OP_AM, TEST_OP_AM | TEST_OP_ALL_LANES_FAILED,
+            TEST_OP_AM | TEST_OP_FLUSH
+        };
+        static constexpr unsigned am_msg_size_variants[] = {
+            TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM
+        };
+
+        add_rma_variants(variants);
         for (unsigned am_op : am_ops) {
             for (unsigned msg_size_variant : am_msg_size_variants) {
                 add_variant_with_value(variants, UCP_FEATURE_AM,
@@ -561,6 +567,34 @@ protected:
         UCS_TEST_MESSAGE << "Success";
     }
 
+    /* Invalidate one transport endpoint. A subclass can hook it first. */
+    virtual ucs_status_t inject_lane_failure(uct_ep_h uct_ep)
+    {
+        return uct_ep_invalidate(uct_ep, 0);
+    }
+
+    /* Drops whatever inject_lane_failure() installed for the current lane. */
+    virtual void finish_lane_failure()
+    {
+    }
+
+    /* Releases this lane when the iteration ends, including an abort. */
+    class lane_failure_guard {
+    public:
+        explicit lane_failure_guard(test_ucp_fault_tolerance &test) :
+            m_test(test)
+        {
+        }
+
+        ~lane_failure_guard()
+        {
+            m_test.finish_lane_failure();
+        }
+
+    private:
+        test_ucp_fault_tolerance &m_test;
+    };
+
     /**
      * Common helper function to test RMA operation with injected failure
      */
@@ -594,7 +628,9 @@ protected:
         for (size_t lane_idx = 0; lane_idx < rma_bw_lanes.size() - 1; ++lane_idx) {
             ucp_lane_index_t lane = rma_bw_lanes[lane_idx];
             uct_ep_h uct_ep_for_injection = ucp_ep_get_lane(ucp_ep_for_injection, lane);
-            status = uct_ep_invalidate(uct_ep_for_injection, 0);
+            status = inject_lane_failure(uct_ep_for_injection);
+            lane_failure_guard guard(*this);
+
             if (status == UCS_ERR_UNSUPPORTED) {
                 UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
             }
@@ -897,6 +933,25 @@ protected:
         return false;
     }
 
+    /* Registration for a request that token replay may send on another MD.
+     * NULL lets the operation register the lanes it selects. */
+    virtual ucp_mem_h rma_memh(const mem_buffer &buf)
+    {
+        return NULL;
+    }
+
+    void attach_rma_memh(const mem_buffer &buf, ucp_request_param_t &param)
+    {
+        ucp_mem_h memh = rma_memh(buf);
+
+        if (memh == NULL) {
+            return;
+        }
+
+        param.op_attr_mask |= UCP_OP_ATTR_FIELD_MEMH;
+        param.memh          = memh;
+    }
+
     /* The local buffer of an RMA operation: contiguous, or with rma_iov() split
      * into RMA_IOV_COUNT equal elements (not the random lengths of
      * ucp::data_type_desc_t: GET zero-copy of very short elements is a
@@ -931,6 +986,7 @@ protected:
         void *ptr;
 
         rma_local_buffer(lbuf.ptr(), size, iov, ptr, count, param);
+        attach_rma_memh(lbuf, param);
         rbuf.memset(0);
         ucs_status_ptr_t put_status_ptr   = ucp_put_nbx(ep, ptr, count, uintptr_t(rbuf.ptr()),
                                                         rkey, &param);
@@ -957,6 +1013,7 @@ protected:
         void *ptr;
 
         rma_local_buffer(lbuf.ptr(), size, iov, ptr, count, param);
+        attach_rma_memh(lbuf, param);
         lbuf.memset(0);
         ucs_status_ptr_t status_ptr       = ucp_get_nbx(ep, ptr, count, uintptr_t(rbuf.ptr()), rkey, &param);
         ucs_status_ptr_t flush_status_ptr = flush ? ucp_ep_flush_nbx(ep, &m_req_empty_param) : NULL;
@@ -1738,3 +1795,170 @@ UCS_TEST_P(test_ucp_fault_tolerance_teardown, inflight_am_force_close)
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, tcp, "tcp")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, rc, "rc_v")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, rcx, "rc_x")
+
+/* Common RMA variants. The failed lane posts one fragment, then has no
+ * resources, so the tail waits for the token purge and is replayed. */
+class test_ucp_fault_tolerance_tf_hold : public test_ucp_fault_tolerance_tf {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_rma_variants(variants);
+    }
+
+    test_ucp_fault_tolerance_tf_hold()
+    {
+        m_self = this;
+    }
+
+protected:
+    void cleanup() override
+    {
+        m_mock.cleanup();
+        if (m_memh != NULL) {
+            sender().mem_unmap(m_memh);
+            m_memh = NULL;
+        }
+
+        test_ucp_fault_tolerance_tf::cleanup();
+    }
+
+    ucp_mem_h rma_memh(const mem_buffer &buf) override
+    {
+        if (m_memh != NULL) {
+            sender().mem_unmap(m_memh);
+            m_memh = NULL;
+        }
+
+        m_memh = sender().mem_map(buf.ptr(), buf.size());
+        return m_memh;
+    }
+
+    ucs_status_t inject_lane_failure(uct_ep_h uct_ep) override
+    {
+        uct_iface_ops_t *ops = &uct_ep->iface->ops;
+
+        if (!m_mock.empty()) {
+            UCS_TEST_ABORT("a previous lane is still hooked");
+        }
+
+        m_posts       = 1;
+        m_pending_req = NULL;
+        m_failed_ep   = uct_ep;
+        m_orig_purge  = ops->ep_pending_purge;
+        m_mock.setup(&ops->ep_put_zcopy,
+                     zcopy<&uct_iface_ops_t::ep_put_zcopy>);
+        m_mock.setup(&ops->ep_get_zcopy,
+                     zcopy<&uct_iface_ops_t::ep_get_zcopy>);
+        m_mock.setup(&ops->ep_get_bcopy, get_bcopy);
+        m_mock.setup(&ops->ep_pending_add, pending_add);
+        m_mock.setup(&ops->ep_pending_purge, pending_purge);
+        return test_ucp_fault_tolerance_tf::inject_lane_failure(uct_ep);
+    }
+
+    void finish_lane_failure() override
+    {
+        if (m_posts < 0) {
+            UCS_TEST_MESSAGE << "parked an RMA tail on the failed lane";
+        }
+
+        m_mock.cleanup();
+        m_failed_ep   = NULL;
+        m_pending_req = NULL;
+        m_orig_purge  = NULL;
+        m_posts       = 0;
+    }
+
+    /* The first send on the failed lane is posted. Later ones park it. */
+    static bool no_resource(uct_ep_h ep)
+    {
+        if (ep != m_self->m_failed_ep) {
+            return false;
+        }
+
+        return m_self->m_posts-- <= 0;
+    }
+
+    template<uct_ep_put_zcopy_func_t uct_iface_ops_t::*op>
+    static ucs_status_t
+    zcopy(uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
+          uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
+    {
+        if (no_resource(ep)) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_self->m_mock.orig_func(&(ep->iface->ops.*op), ep, iov,
+                                        iovcnt, remote_addr, rkey, comp);
+    }
+
+    static ucs_status_t
+    get_bcopy(uct_ep_h ep, uct_unpack_callback_t unpack_cb, void *arg,
+              size_t length, uint64_t remote_addr, uct_rkey_t rkey,
+              uct_completion_t *comp)
+    {
+        if (no_resource(ep)) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_self->m_mock.orig_func(&ep->iface->ops.ep_get_bcopy, ep,
+                                        unpack_cb, arg, length, remote_addr,
+                                        rkey, comp);
+    }
+
+    /* Keep the tail off the transport queue. Progress would send it before
+     * the error handler runs. */
+    static ucs_status_t
+    pending_add(uct_ep_h ep, uct_pending_req_t *req, unsigned flags)
+    {
+        if ((ep != m_self->m_failed_ep) || (m_self->m_pending_req != NULL)) {
+            return m_self->m_mock.orig_func(&ep->iface->ops.ep_pending_add,
+                                            ep, req, flags);
+        }
+
+        m_self->m_pending_req = req;
+        return UCS_OK;
+    }
+
+    /* Hand the stolen tail to the token purge. An earlier purge must not
+     * drop the hooks, or the tail would post before the error handler. */
+    static void
+    pending_purge(uct_ep_h ep, uct_pending_purge_callback_t cb, void *arg)
+    {
+        uct_pending_req_t *req = m_self->m_pending_req;
+        bool delivered         = (ep == m_self->m_failed_ep) && (req != NULL);
+
+        if (delivered) {
+            m_self->m_pending_req = NULL;
+            cb(req, arg);
+        }
+
+        m_self->m_orig_purge(ep, cb, arg);
+        if (delivered) {
+            m_self->m_mock.cleanup();
+        }
+    }
+
+private:
+    static test_ucp_fault_tolerance_tf_hold *m_self;
+    ucs::mock                                m_mock;
+    uct_ep_h                                 m_failed_ep   = NULL;
+    uct_pending_req_t                       *m_pending_req = NULL;
+    uct_ep_pending_purge_func_t              m_orig_purge  = NULL;
+    ucp_mem_h                                m_memh        = NULL;
+    int                                      m_posts       = 0;
+};
+
+test_ucp_fault_tolerance_tf_hold *test_ucp_fault_tolerance_tf_hold::m_self =
+        NULL;
+
+/* Two rails and a short segment so a large RMA posts on a lane this test
+ * invalidates, with a tail still outstanding. */
+UCS_TEST_P(test_ucp_fault_tolerance_tf_hold, initiator_failure,
+           "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=100", "MAX_RMA_RAILS=2",
+           "RMA_ZCOPY_MAX_SEG_SIZE=8k")
+{
+    run_initiator_failure();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_tf_hold, rcx,
+                              "rc_x,cuda_copy")
