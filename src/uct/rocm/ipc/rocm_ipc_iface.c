@@ -48,6 +48,13 @@ static ucs_config_field_t uct_rocm_ipc_iface_config_table[] = {
      ucs_offsetof(uct_rocm_ipc_iface_config_t, params.signal_invalidate),
      UCS_CONFIG_TYPE_BOOL},
 
+    {"SIGNAL_DETACH_DELAY", "1s",
+     "Maximal time a cached ROCm IPC mapping of a buffer freed by its owner\n"
+     "stays attached. The mapping is detached earlier when a key exported by\n"
+     "the owner after the free is mapped.",
+     ucs_offsetof(uct_rocm_ipc_iface_config_t, params.signal_detach_delay),
+     UCS_CONFIG_TYPE_TIME},
+
     {NULL}
 };
 
@@ -274,10 +281,14 @@ UCT_TL_DEFINE(&uct_rocm_ipc_component.super, rocm_ipc,
               uct_rocm_base_query_devices, uct_rocm_ipc_iface_t, "ROCM_IPC_",
               uct_rocm_ipc_iface_config_table, uct_rocm_ipc_iface_config_t);
 
-int uct_rocm_ipc_signal_invalidate_enabled(void)
+static const uct_rocm_ipc_iface_config_params_t *
+uct_rocm_ipc_global_config(void)
 {
     static ucs_init_once_t once = UCS_INIT_ONCE_INITIALIZER;
-    static int enabled         = 1;
+    static uct_rocm_ipc_iface_config_params_t params = {
+        .signal_invalidate   = 1,
+        .signal_detach_delay = 1.0
+    };
 
     UCS_INIT_ONCE(&once) {
         uct_rocm_ipc_iface_config_t config;
@@ -286,14 +297,25 @@ int uct_rocm_ipc_signal_invalidate_enabled(void)
         status = ucs_config_parser_fill_opts(&config, &uct_rocm_ipc_tl.config,
                                              UCS_DEFAULT_ENV_PREFIX, 0);
         if (status == UCS_OK) {
-            enabled = config.params.signal_invalidate;
+            params.signal_invalidate   = config.params.signal_invalidate;
+            params.signal_detach_delay = config.params.signal_detach_delay;
             ucs_config_parser_release_opts(&config,
                                            uct_rocm_ipc_iface_config_table);
         }
-        if (!enabled) {
+        if (!params.signal_invalidate) {
             ucs_diag("rocm ipc signal invalidation is disabled");
         }
     }
 
-    return enabled;
+    return &params;
+}
+
+int uct_rocm_ipc_signal_invalidate_enabled(void)
+{
+    return uct_rocm_ipc_global_config()->signal_invalidate;
+}
+
+double uct_rocm_ipc_signal_detach_delay(void)
+{
+    return uct_rocm_ipc_global_config()->signal_detach_delay;
 }
