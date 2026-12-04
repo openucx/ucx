@@ -933,6 +933,11 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
                           ucp_proto_multi_priv_t *mpriv,
                           ucp_md_map_t *reg_md_map_p)
 {
+    const int balanced_first_lane  =
+            (params->super.super.ep_config_key->flags &
+             UCP_EP_CONFIG_KEY_FLAG_BALANCED_AM) &&
+            (params->first.lane_type != params->middle.lane_type);
+    ucp_lane_map_t remaining_lanes = selection->lane_map;
     const ucp_proto_common_tl_perf_t *lane_perf;
     ucp_proto_multi_lane_priv_t *lpriv;
     const uct_iface_attr_v2_t *attr_v2;
@@ -961,7 +966,11 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
     weight_sum          = 0;
     min_end_offset      = 0;
 
-    ucs_for_each_bit(lane, selection->lane_map) {
+    /* The first fragment starts at slot zero, regardless of lane numbering. */
+    lane = balanced_first_lane ? selection->lanes[0] :
+                                ucs_ffs64_safe(remaining_lanes);
+    for (; remaining_lanes != 0; lane = ucs_ffs64_safe(remaining_lanes)) {
+        remaining_lanes &= ~UCS_BIT(lane);
         lpriv     = &mpriv->lanes[mpriv->num_lanes++];
         lane_perf = &lanes_perf[lane];
 

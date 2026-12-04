@@ -2914,6 +2914,164 @@ static ucs_status_t ucp_wireup_select_set_locality_flags(
     return UCS_OK;
 }
 
+static void
+ucp_wireup_balance_am_lane(const ucp_wireup_select_params_t *select_params,
+                           const ucp_wireup_select_context_t *select_ctx,
+                           ucp_ep_config_key_t *key)
+{
+    const ucp_unpacked_address_t *address = select_params->address;
+    ucp_ep_h ep                           = select_params->ep;
+    ucp_worker_h worker                   = ep->worker;
+    ucp_context_h context                 = worker->context;
+    const ucp_lane_index_t am_lane        = key->am_lane;
+    const ucp_lane_type_mask_t am_type    = UCS_BIT(UCP_LANE_TYPE_AM);
+    const uint64_t am_caps                = UCT_IFACE_FLAG_AM_SHORT |
+                                           UCT_IFACE_FLAG_AM_BCOPY |
+                                           UCT_IFACE_FLAG_AM_ZCOPY;
+    const uint64_t events                 =
+            (ucp_ep_get_context_features(ep) & UCP_FEATURE_WAKEUP) ?
+                    UCP_WIREUP_UCT_EVENT_CAP_FLAGS : 0;
+    ucp_lane_index_t num_candidates       = 1;
+    struct {
+        ucs_sys_device_t sys_dev;
+        ucp_lane_index_t lane;
+    } candidates[UCP_MAX_FAST_PATH_LANES];
+    const ucp_wireup_lane_desc_t *primary, *candidate;
+    const uct_tl_resource_desc_t *primary_tl, *candidate_tl;
+    const ucp_address_entry_t *primary_addr, *candidate_addr;
+    const ucp_worker_iface_t *primary_iface, *candidate_iface;
+    const ucp_ep_config_key_t *old_key;
+    ucp_lane_index_t lane, index;
+    double score, bandwidth;
+    int cmp, priority;
+
+    if (ep->cfg_index != UCP_WORKER_CFG_INDEX_NULL) {
+        old_key = &ucp_ep_config(ep)->key;
+        if (!(old_key->flags & UCP_EP_CONFIG_KEY_FLAG_INTERMEDIATE)) {
+            if (!(old_key->flags & UCP_EP_CONFIG_KEY_FLAG_BALANCED_AM)) {
+                return;
+            }
+
+            lane = ucp_ep_config_find_match_lane(old_key, old_key->am_lane,
+                                                 key);
+            if ((lane >= UCP_MAX_FAST_PATH_LANES) ||
+                (key->lanes[lane].dst_sys_dev !=
+                 old_key->lanes[old_key->am_lane].dst_sys_dev) ||
+                ((lane != am_lane) &&
+                 (key->lanes[am_lane].lane_types == am_type))) {
+                return;
+            }
+
+            /* Keep the ordered connection when wireup sees a new address. */
+            goto select_lane;
+        }
+    }
+
+    primary       = &select_ctx->lane_descs[am_lane];
+    primary_tl    = &context->tl_rscs[primary->rsc_index].tl_rsc;
+    primary_iface = ucp_worker_iface(worker, primary->rsc_index);
+    primary_addr  = &address->address_list[primary->addr_index];
+    if ((primary_tl->dev_type != UCT_DEVICE_TYPE_NET) ||
+        (primary_tl->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN) ||
+        (primary->lane_types == am_type)) {
+        return;
+    }
+
+    score                 = primary->score[UCP_LANE_TYPE_AM];
+    priority              = primary_iface->attr.priority +
+                            primary_addr->iface_attr.priority;
+    bandwidth             = ucp_wireup_tiebreak_func(primary_iface, NULL,
+                                                     address, primary_addr,
+                                                     0, NULL);
+    candidates[0].sys_dev = primary_tl->sys_device;
+    candidates[0].lane    = am_lane;
+
+    for (lane = 0; lane < ucs_min(key->num_lanes, UCP_MAX_FAST_PATH_LANES);
+         ++lane) {
+        candidate = &select_ctx->lane_descs[lane];
+        if ((lane == am_lane) ||
+            (candidate->rsc_index == UCP_NULL_RESOURCE) ||
+            (key->lanes[lane].path_index != key->lanes[am_lane].path_index)) {
+            continue;
+        }
+
+        candidate_tl = &context->tl_rscs[candidate->rsc_index].tl_rsc;
+        if ((candidate_tl->dev_type != UCT_DEVICE_TYPE_NET) ||
+            (candidate_tl->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN) ||
+            (candidate_tl->sys_device == primary_tl->sys_device) ||
+            strcmp(candidate_tl->tl_name, primary_tl->tl_name)) {
+            continue;
+        }
+
+        candidate_iface = ucp_worker_iface(worker, candidate->rsc_index);
+        candidate_addr  = &address->address_list[candidate->addr_index];
+        if (!ucs_test_all_flags(candidate_iface->attr.cap.flags,
+                                primary_iface->attr.cap.flags & am_caps) ||
+            !ucs_test_all_flags(candidate_iface->attr.cap.event_flags,
+                                events) ||
+            !(candidate_addr->iface_attr.flags & UCP_ADDR_IFACE_FLAG_AM_SYNC) ||
+            (candidate_iface->attr.cap.am.max_short <
+             primary_iface->attr.cap.am.max_short) ||
+            (candidate_iface->attr.cap.am.max_bcopy <
+             primary_iface->attr.cap.am.max_bcopy) ||
+            (candidate_iface->attr.cap.am.max_iov <
+             primary_iface->attr.cap.am.max_iov) ||
+            ((primary_iface->attr.cap.flags & UCT_IFACE_FLAG_AM_ZCOPY) &&
+             ((candidate_iface->attr.cap.am.max_zcopy <
+               primary_iface->attr.cap.am.max_zcopy) ||
+              (candidate_iface->attr.cap.am.min_zcopy >
+               primary_iface->attr.cap.am.min_zcopy))) ||
+            (candidate->seg_size != primary->seg_size) ||
+            (ucp_score_prio_cmp(ucp_wireup_am_score_func(
+                                        candidate_iface, NULL, address,
+                                        candidate_addr, 0, NULL),
+                                candidate_iface->attr.priority +
+                                        candidate_addr->iface_attr.priority,
+                                score, priority) != 0) ||
+            (ucs_fp_compare(ucp_wireup_tiebreak_func(
+                                    candidate_iface, NULL, address,
+                                    candidate_addr, 0, NULL),
+                            bandwidth) != 0)) {
+            continue;
+        }
+
+        /* Each NIC contributes one lane in PCI order. */
+        cmp = 1;
+        for (index = 0; index < num_candidates; ++index) {
+            cmp = ucs_topo_sys_device_cmp(candidate_tl->sys_device,
+                                         candidates[index].sys_dev);
+            if (cmp <= 0) {
+                break;
+            }
+        }
+
+        if (cmp != 0) {
+            memmove(&candidates[index + 1], &candidates[index],
+                    (num_candidates - index) * sizeof(candidates[0]));
+            candidates[index].sys_dev = candidate_tl->sys_device;
+            candidates[index].lane    = lane;
+            ++num_candidates;
+        }
+    }
+
+    if (num_candidates < 2) {
+        return;
+    }
+
+    index = context->config.node_local_id % num_candidates;
+    lane  = candidates[index].lane;
+
+select_lane:
+    key->flags |= UCP_EP_CONFIG_KEY_FLAG_BALANCED_AM;
+    if (lane != am_lane) {
+        /* Keep the physical peer pairings and wireup lane intact. Eager and
+         * rendezvous RTS share the primary AM connection for ordering. */
+        key->lanes[am_lane].lane_types &= ~am_type;
+        key->lanes[lane].lane_types    |= am_type;
+        key->am_lane                   = lane;
+    }
+}
+
 static UCS_F_NOINLINE ucs_status_t
 ucp_wireup_construct_lanes(const ucp_wireup_select_params_t *select_params,
                            ucp_wireup_select_context_t *select_ctx,
@@ -3120,6 +3278,7 @@ ucp_wireup_select_lanes(ucp_ep_h ep, unsigned ep_init_flags,
                         int show_error)
 {
     ucp_worker_h worker                = ep->worker;
+    ucp_context_h context              = worker->context;
     ucp_tl_bitmap_t scalable_tl_bitmap = worker->scalable_tl_bitmap;
     ucp_tl_bitmap_t tl_bitmap_filtered;
     /* TODO: remove initialization after all ucp_wireup_add_X_lanes functions
@@ -3166,6 +3325,19 @@ out:
                                         addr_indices, key);
     if (status != UCS_OK) {
         return status;
+    }
+
+    if (context->config.ext.am_lane_balance &&
+        context->config.ext.proto_enable &&
+        !context->config.ext.wireup_via_am_lane &&
+        (ucp_ep_get_context_features(ep) & UCP_FEATURE_TAG) &&
+        (context->config.node_local_id < UCS_ULUNITS_AUTO) &&
+        !(ep_init_flags & UCP_EP_INIT_FLAG_INTERNAL) &&
+        !(key->flags & UCP_EP_CONFIG_KEY_FLAG_SELF) &&
+        (key->err_mode == UCP_ERR_HANDLING_MODE_NONE) &&
+        (key->cm_lane == UCP_NULL_LANE) && (key->tag_lane == UCP_NULL_LANE) &&
+        (key->am_lane < UCP_MAX_FAST_PATH_LANES)) {
+        ucp_wireup_balance_am_lane(&select_params, &select_ctx, key);
     }
 
     /* Only two lanes must be created during CM phase (CM lane and TL lane) of
