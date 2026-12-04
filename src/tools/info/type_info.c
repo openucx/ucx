@@ -50,7 +50,8 @@
 #  if HAVE_MLX5_DV
 #    include <uct/ib/mlx5/rc/rc_mlx5.h>
 #    if HAVE_CUDA
-#      include <uct/ib/mlx5/gdaki/gdaki.h>
+#      include <uct/ib/mlx5/gdaki/gdaki_iface.h>
+#      include <uct/ib/mlx5/gdaki/gdaki_ep.h>
 #      include <uct/ib/mlx5/gdaki/gdaki_dev.h>
 #    endif
 #  endif
