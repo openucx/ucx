@@ -449,9 +449,9 @@ public:
                            gpu_nic_assignment_group_by);
     }
 
-    std::string init_skip_filter() const override
+    std::vector<std::string> init_skip_filters() const override
     {
-        return no_assignable_devices_error();
+        return init_skip_errors();
     }
 
     void init() override

@@ -856,14 +856,16 @@ void ucp_test_base::entity::set_ep(ucp_ep_h ep, int worker_index, int ep_index)
 std::vector<std::string>::iterator
 ucp_test_base::entity::find_filtered_init_error(size_t first_error) const
 {
-    const std::string filter = m_test->init_skip_filter();
-    if (filter.empty()) {
-        return m_errors.end();
-    }
+    const std::vector<std::string> filters = m_test->init_skip_filters();
 
     return std::find_if(m_errors.begin() + first_error, m_errors.end(),
-                        [&filter](const std::string &error) {
-                            return error.find(filter) != std::string::npos;
+                        [&filters](const std::string &error) {
+                            return std::any_of(
+                                    filters.begin(), filters.end(),
+                                    [&error](const std::string &filter) {
+                                        return error.find(filter) !=
+                                               std::string::npos;
+                                    });
                         });
 }
 
