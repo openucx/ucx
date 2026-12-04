@@ -36,12 +36,10 @@
 ucs_sys_device_t
 uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
 {
-#if HAVE_DECL_MLX5DV_GET_DATA_DIRECT_SYSFS_PATH && \
-    HAVE_DECL_MLX5DV_REG_DMABUF_MR
+#if HAVE_DECL_MLX5DV_GET_DATA_DIRECT_SYSFS_PATH
     struct ibv_context *ctx     = dev->ibv_context;
     ucs_sys_device_t sys_dev_ib = dev->sys_dev;
     ucs_typeof(mlx5dv_get_data_direct_sysfs_path) *get_sysfs_path;
-    ucs_typeof(mlx5dv_reg_dmabuf_mr) *reg_dmabuf_mr;
     char sys_path[PATH_MAX];
     char dev_name[64];
     int ret;
@@ -62,13 +60,7 @@ uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
 
     get_sysfs_path = UCS_SYS_LIB_FUNC("libmlx5.so.1",
                                       mlx5dv_get_data_direct_sysfs_path);
-    reg_dmabuf_mr  = UCS_SYS_LIB_FUNC("libmlx5.so.1", mlx5dv_reg_dmabuf_mr);
-    if ((get_sysfs_path == NULL) || (reg_dmabuf_mr == NULL)) {
-        ucs_debug("%s: mlx5dv_get_data_direct_sysfs_path() %s, "
-                  "mlx5dv_reg_dmabuf_mr() %s",
-                  uct_ib_device_name(dev),
-                  (get_sysfs_path != NULL) ? "found" : "missing",
-                  (reg_dmabuf_mr != NULL) ? "found" : "missing");
+    if (get_sysfs_path == NULL) {
         goto out_not_supported;
     }
 
@@ -98,8 +90,7 @@ out_not_supported:
 out:
 #else
     ucs_debug("%s: direct NIC is disabled because declaration of "
-              "mlx5dv_get_data_direct_sysfs_path or mlx5dv_reg_dmabuf_mr was "
-              "not found",
+              "mlx5dv_get_data_direct_sysfs_path was not found",
               uct_ib_device_name(dev));
 #endif
     return UCS_SYS_DEVICE_ID_UNKNOWN;
@@ -810,9 +801,10 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
         return NULL;
     }
 
-    /* Direct NIC is detected only if the function is defined */
     reg_dmabuf_mr = UCS_SYS_LIB_FUNC("libmlx5.so.1", mlx5dv_reg_dmabuf_mr);
-    ucs_assert(reg_dmabuf_mr != NULL);
+    if (reg_dmabuf_mr == NULL) {
+        return NULL;
+    }
 
     dmabuf_fd = UCS_PARAM_VALUE(UCT_MD_MEM_REG_FIELD, params, dmabuf_fd,
                                 DMABUF_FD, UCT_DMABUF_FD_INVALID);
