@@ -74,6 +74,8 @@ int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length);
 
 int uct_rocm_base_vmm_registry_is_active(void);
 
+ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr);
+
 /* Export a dmabuf fd for the VMM allocation at @a base. */
 ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p);
 
