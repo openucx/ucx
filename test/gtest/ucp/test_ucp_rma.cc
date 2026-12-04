@@ -1583,44 +1583,86 @@ protected:
         std::vector<size_t>                  remote_lengths;
         std::vector<ucp_mem_h>               memhs;
         std::vector<ucp_rkey_h>              rkeys;
+        std::vector<size_t>                  counts;
+        std::vector<size_t>                  strides;
+        std::vector<std::vector<uint8_t>>    remote_data;
         uint64_t                             null_local_arrays  = 0;
         uint64_t                             null_remote_arrays = 0;
     };
 
-    void init_sgl_ctx(sgl_ctx &ctx, const std::vector<size_t> &elem_sizes) {
-        size_t num = elem_sizes.size();
+    static void
+    copy_to_buffer(mapped_buffer &buffer, const std::vector<uint8_t> &data) {
+        mem_buffer::copy_to(buffer.ptr(), data.data(), data.size(),
+                            buffer.mem_type());
+    }
+
+    static size_t strided_span(size_t length, size_t count, size_t stride) {
+        return ((count > 1) && (length != 0)) ?
+                       (((count - 1) * stride) + length) :
+                       (length * count);
+    }
+
+    static std::vector<uint8_t> sgl_local_data(const sgl_ctx &ctx, size_t i) {
+        std::vector<uint8_t> data(ctx.src[i].size(),
+                                  static_cast<uint8_t>(SGL_GAP_SENTINEL));
+
+        for (size_t k = 0; (ctx.lengths[i] != 0) && (k < ctx.counts[i]); k++) {
+            std::copy_n(ctx.remote_data[i].begin() + (k * ctx.lengths[i]),
+                        ctx.lengths[i], data.begin() + (k * ctx.strides[i]));
+        }
+        return data;
+    }
+
+    void init_sgl_ctx(sgl_ctx &ctx, const std::vector<size_t> &lengths,
+                      const std::vector<size_t> &counts               = {},
+                      const std::vector<size_t> &strides              = {},
+                      const std::vector<ucs_memory_type_t> &mem_types = {}) {
+        size_t num = lengths.size();
 
         ctx.rkey_handles.resize(num);
         ctx.buffers.resize(num);
         ctx.remote_addrs.resize(num);
-        ctx.lengths.resize(num);
+        ctx.lengths = lengths;
+        ctx.remote_lengths.resize(num);
         ctx.memhs.resize(num);
         ctx.rkeys.resize(num);
         ctx.src.reserve(num);
         ctx.dst.reserve(num);
+        ctx.counts  = counts.empty() ? std::vector<size_t>(num, 1) : counts;
+        ctx.strides = strides.empty() ? lengths : strides;
+        ctx.remote_data.resize(num);
 
         /* A zero-length element still needs a buffer, to have a valid rkey */
         for (size_t i = 0; i < num; i++) {
-            size_t alloc_size = std::max<size_t>(elem_sizes[i], 1);
-            ctx.src.emplace_back(alloc_size, sender(), 0, src_mem_type());
-            ctx.dst.emplace_back(alloc_size, receiver(), 0, dst_mem_type());
-        }
+            size_t length = lengths[i] * ctx.counts[i];
+            size_t span   = strided_span(lengths[i], ctx.counts[i],
+                                         ctx.strides[i]);
 
-        for (size_t i = 0; i < num; i++) {
-            uint8_t pattern = static_cast<uint8_t>(i + 1);
-
-            data_src(ctx, i).memset(pattern);
-            data_dst(ctx, i).memset(0);
+            ctx.src.emplace_back(std::max<size_t>(span, 1), sender(), 0,
+                                 mem_types.empty() ? src_mem_type() :
+                                                     mem_types[i]);
+            ctx.dst.emplace_back(std::max<size_t>(length, 1), receiver(), 0,
+                                 mem_types.empty() ? dst_mem_type() :
+                                                     mem_types[i]);
             ctx.dst[i].rkey(sender(), ctx.rkey_handles[i]);
 
             ctx.buffers[i]      = ctx.src[i].ptr();
             ctx.memhs[i]        = ctx.src[i].memh();
             ctx.remote_addrs[i] = reinterpret_cast<uint64_t>(ctx.dst[i].ptr());
-            ctx.lengths[i]      = elem_sizes[i];
             ctx.rkeys[i]        = ctx.rkey_handles[i];
-        }
 
-        ctx.remote_lengths = ctx.lengths;
+            ctx.remote_lengths[i] = length;
+            ctx.remote_data[i].resize(ctx.dst[i].size());
+            mem_buffer::pattern_fill(ctx.remote_data[i].data(), length,
+                                     ucs::rand());
+            if (op() == SGL_OP_PUT) {
+                copy_to_buffer(ctx.src[i], sgl_local_data(ctx, i));
+                ctx.dst[i].memset(0);
+            } else {
+                ctx.src[i].memset(SGL_GAP_SENTINEL);
+                copy_to_buffer(ctx.dst[i], ctx.remote_data[i]);
+            }
+        }
     }
 
     void init_sgl_ctx(sgl_ctx &ctx, size_t num_elems, size_t buf_size) {
@@ -1628,38 +1670,27 @@ protected:
     }
 
     void init_sgl_ctx_mixed_mem_types(sgl_ctx &ctx) {
-        static constexpr size_t buf_size = 64;
-        static constexpr size_t num      = 2;
-        const ucs_memory_type_t types[]  = {UCS_MEMORY_TYPE_HOST,
-                                            UCS_MEMORY_TYPE_CUDA};
+        init_sgl_ctx(ctx, {64, 64}, {}, {},
+                     {UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_CUDA});
+    }
 
-        ctx.rkey_handles.resize(num);
-        ctx.buffers.resize(num);
-        ctx.remote_addrs.resize(num);
-        ctx.lengths.resize(num);
-        ctx.memhs.resize(num);
-        ctx.rkeys.resize(num);
-        ctx.src.reserve(num);
-        ctx.dst.reserve(num);
+    void check_sgl_data(const sgl_ctx &ctx) const {
+        const bool put = (op() == SGL_OP_PUT);
 
-        for (size_t i = 0; i < num; i++) {
-            ctx.src.emplace_back(buf_size, sender(), 0, types[i]);
-            ctx.dst.emplace_back(buf_size, receiver(), 0, types[i]);
+        for (size_t i = 0; i < ctx.lengths.size(); i++) {
+            const mapped_buffer &result   = put ? ctx.dst[i] : ctx.src[i];
+            std::vector<uint8_t> expected = put ? ctx.remote_data[i] :
+                                                  sgl_local_data(ctx, i);
+            std::vector<uint8_t> data(result.size());
+
+            mem_buffer::copy_from(data.data(), result.ptr(), data.size(),
+                                  result.mem_type());
+            auto diff = std::mismatch(data.begin(), data.end(),
+                                      expected.begin());
+            EXPECT_TRUE(diff.first == data.end())
+                    << "element " << i << ": mismatch at offset "
+                    << (diff.first - data.begin());
         }
-
-        for (size_t i = 0; i < num; i++) {
-            ctx.src[i].memset(static_cast<uint8_t>(i + 1));
-            ctx.dst[i].memset(0);
-            ctx.dst[i].rkey(sender(), ctx.rkey_handles[i]);
-
-            ctx.buffers[i]      = ctx.src[i].ptr();
-            ctx.memhs[i]        = ctx.src[i].memh();
-            ctx.remote_addrs[i] = reinterpret_cast<uint64_t>(ctx.dst[i].ptr());
-            ctx.lengths[i]      = buf_size;
-            ctx.rkeys[i]        = ctx.rkey_handles[i];
-        }
-
-        ctx.remote_lengths = ctx.lengths;
     }
 
     template<typename T>
@@ -1679,6 +1710,12 @@ protected:
         if (field_mask & UCP_DT_LOCAL_SGL_FIELD_MEMHS) {
             sgl.memhs = sgl_array(ctx.memhs, ctx.null_local_arrays,
                                   UCP_DT_LOCAL_SGL_FIELD_MEMHS);
+        }
+        if (field_mask & UCP_DT_LOCAL_SGL_FIELD_COUNTS) {
+            sgl.counts = ctx.counts.data();
+        }
+        if (field_mask & UCP_DT_LOCAL_SGL_FIELD_STRIDES) {
+            sgl.strides = ctx.strides.data();
         }
         return sgl;
     }
@@ -1726,9 +1763,12 @@ protected:
                            param);
     }
 
-    void test_sgl(const std::vector<size_t> &elem_sizes, bool use_memhs = true,
-                  bool use_callback = false, bool set_remote_count = true,
-                  bool expect_immediate_completion = false) {
+    void test_sgl_strided(const std::vector<size_t> &lengths,
+                          const std::vector<size_t> &counts,
+                          const std::vector<size_t> &strides,
+                          bool use_memhs = true, bool use_callback = false,
+                          bool set_remote_count            = true,
+                          bool expect_immediate_completion = false) {
         ASSERT_FALSE(expect_immediate_completion && use_callback);
 
         uint64_t zcopy_cap = (op() == SGL_OP_PUT) ? UCT_IFACE_FLAG_PUT_ZCOPY :
@@ -1738,14 +1778,17 @@ protected:
         }
 
         sgl_ctx ctx;
-        init_sgl_ctx(ctx, elem_sizes);
+        init_sgl_ctx(ctx, lengths, counts, strides);
 
         uint64_t local_mask = LOCAL_MASK_DEFAULT;
         if (use_memhs) {
             local_mask |= UCP_DT_LOCAL_SGL_FIELD_MEMHS;
         }
+        if (!counts.empty()) {
+            local_mask |= LOCAL_MASK_STRIDED;
+        }
 
-        size_t num = elem_sizes.size();
+        size_t num = lengths.size();
         ucp_dt_local_sgl_t local   = make_local_sgl(ctx, local_mask);
         ucp_dt_remote_sgl_t remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
         ucp_request_param_t param  = make_sgl_param(&remote, num);
@@ -1782,20 +1825,6 @@ protected:
             return;
         }
 
-        auto verify_sgl_buffers = [&]() {
-            for (size_t i = 0; i < num; i++) {
-                uint8_t expected            = static_cast<uint8_t>(i + 1);
-                const mapped_buffer &result = data_dst(ctx, i);
-                std::vector<uint8_t> host_buf(ctx.lengths[i]);
-                mem_buffer::copy_from(host_buf.data(), result.ptr(),
-                                      ctx.lengths[i], result.mem_type());
-                for (size_t j = 0; j < ctx.lengths[i]; j++) {
-                    ASSERT_EQ(expected, host_buf[j])
-                        << "Mismatch at element " << i << " byte " << j;
-                }
-            }
-        };
-
         if (!UCS_PTR_IS_PTR(sptr)) {
             ASSERT_UCS_OK(UCS_PTR_STATUS(sptr));
         } else {
@@ -1816,7 +1845,14 @@ protected:
         }
 
         flush_ep(sender());
-        verify_sgl_buffers();
+        check_sgl_data(ctx);
+    }
+
+    void test_sgl(const std::vector<size_t> &elem_sizes, bool use_memhs = true,
+                  bool use_callback = false, bool set_remote_count = true,
+                  bool expect_immediate_completion = false) {
+        test_sgl_strided(elem_sizes, {}, {}, use_memhs, use_callback,
+                         set_remote_count, expect_immediate_completion);
     }
 
     void test_sgl(size_t num_elems, size_t buf_size, bool use_memhs = true,
@@ -1839,14 +1875,6 @@ protected:
                                              "get/sgl/offload") != nullptr;
     }
 
-    mapped_buffer &data_src(sgl_ctx &ctx, size_t i) const {
-        return (op() == SGL_OP_PUT) ? ctx.src[i] : ctx.dst[i];
-    }
-
-    mapped_buffer &data_dst(sgl_ctx &ctx, size_t i) const {
-        return (op() == SGL_OP_PUT) ? ctx.dst[i] : ctx.src[i];
-    }
-
     /* Post one SGL with the given element count and size, and expect the
        selected protocol to split it between all its lanes */
     void test_sgl_split(size_t num_elems, size_t buf_size) {
@@ -1856,15 +1884,6 @@ protected:
 
         sgl_ctx ctx;
         init_sgl_ctx(ctx, num_elems, buf_size);
-
-        /* init_sgl_ctx() fills every element with one repeated byte, so it
-           cannot detect a fragment which is written to a wrong offset inside
-           its element. Use a pattern which depends on the position instead. */
-        std::vector<uint64_t> seeds(num_elems);
-        for (size_t i = 0; i < num_elems; ++i) {
-            seeds[i] = ucs::rand();
-            data_src(ctx, i).pattern_fill(seeds[i]);
-        }
 
         ucp_dt_local_sgl_t local   = make_local_sgl(
                 ctx, LOCAL_MASK_DEFAULT | UCP_DT_LOCAL_SGL_FIELD_MEMHS);
@@ -1887,14 +1906,17 @@ protected:
 
         request_wait(sptr);
         flush_ep(sender());
-
-        for (size_t i = 0; i < num_elems; ++i) {
-            data_dst(ctx, i).pattern_check(seeds[i]);
-        }
+        check_sgl_data(ctx);
     }
+
+    static constexpr uint8_t SGL_GAP_SENTINEL = 0xab;
 
     static constexpr uint64_t LOCAL_MASK_DEFAULT =
             UCP_DT_LOCAL_SGL_FIELD_BUFFERS | UCP_DT_LOCAL_SGL_FIELD_LENGTHS;
+
+    static constexpr uint64_t LOCAL_MASK_STRIDED =
+            LOCAL_MASK_DEFAULT | UCP_DT_LOCAL_SGL_FIELD_COUNTS |
+            UCP_DT_LOCAL_SGL_FIELD_STRIDES;
 
     static constexpr uint64_t REMOTE_MASK_DEFAULT =
             UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS |
@@ -2153,6 +2175,52 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, short_fragments,
     test_sgl({65, 66, 67, 68, 69, 70});
 }
 
+UCS_TEST_P(test_ucp_rma_sgl_data, strided) {
+    test_sgl_strided({256}, {8}, {512});
+    test_sgl_strided({128, 256, 64}, {4, 8, 16}, {256, 512, 128});
+    test_sgl_strided({256, 256, 256, 256}, {1, 2, 16, 64}, {0, 512, 512, 512});
+    test_sgl_strided({1, 64, UCS_KBYTE}, {4, 4, 4}, {2, 128, 2 * UCS_KBYTE});
+    test_sgl_strided({256}, {8}, {256});
+    test_sgl_strided({128, 2 * UCS_KBYTE, 64}, {4, 1, 8}, {256, 0, 512});
+    test_sgl_strided({256}, {4}, {512}, false);
+    test_sgl_strided({256}, {8}, {512}, true, true);
+}
+
+UCS_TEST_P(test_ucp_rma_sgl_data, strided_empty) {
+    test_sgl_strided({0, 64, 128, 256}, {1, 0, 4, 1}, {0, 128, 256, 0});
+    test_sgl_strided({64, 128, 0}, {0, 4, 1}, {64, 512, 0});
+    test_sgl_strided({0, 64}, {1, 4}, {0, 128}, false);
+    test_sgl_strided({0, 64}, {4, 4}, {UCS_GBYTE, 128});
+    test_sgl_strided({0, 64}, {4, 4}, {UCS_GBYTE, 128}, false);
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, strided_large,
+                     RUNNING_ON_VALGRIND) {
+    test_sgl_strided({64}, {4}, {128 * UCS_KBYTE});
+    test_sgl_strided({128 * UCS_KBYTE}, {2}, {256 * UCS_KBYTE});
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, strided_fragmented,
+                     RUNNING_ON_VALGRIND) {
+    cleanup();
+    modify_config("RMA_ZCOPY_MAX_SEG_SIZE", "256");
+    test_ucp_rma::init();
+    test_sgl_strided({1024, 64, 512, 300}, {1, 4, 3, 1}, {0, 192, 1024, 0});
+    test_sgl_strided({300, 257}, {4, 3}, {512, 300});
+}
+
+UCS_TEST_P(test_ucp_rma_sgl_data, strided_emulation, UCP_SGL_EMULATION_PROTOS) {
+    use_emulation();
+    test_sgl_strided({128, 256, 64}, {4, 8, 16}, {256, 512, 128});
+    test_sgl_strided({0, 64, 128}, {1, 4, 1}, {0, 128, 0});
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, strided_emulation_fragmented,
+                     RUNNING_ON_VALGRIND, UCP_SGL_EMULATION_PROTOS) {
+    use_emulation();
+    test_sgl_strided({64 * UCS_KBYTE}, {4}, {128 * UCS_KBYTE});
+}
+
 UCS_TEST_P(test_ucp_rma_sgl, force_imm_cmpl) {
     static constexpr size_t NUM_ELEMS = 4;
 
@@ -2360,6 +2428,34 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, null_remote_arrays,
     }
 }
 
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_counts_without_strides,
+                     !ENABLE_PARAMS_CHECK) {
+    sgl_ctx ctx;
+    init_sgl_ctx(ctx, {64}, {4}, {128});
+    expect_sgl_invalid_param_ctx(
+            ctx, LOCAL_MASK_DEFAULT | UCP_DT_LOCAL_SGL_FIELD_COUNTS,
+            REMOTE_MASK_DEFAULT, 1);
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_remote_length_mismatch,
+                     !ENABLE_PARAMS_CHECK) {
+    sgl_ctx ctx;
+    init_sgl_ctx(ctx, {64}, {4}, {128});
+    ctx.remote_lengths[0] = 64;
+    expect_sgl_invalid_param_ctx(ctx, LOCAL_MASK_STRIDED, REMOTE_MASK_DEFAULT,
+                                 1);
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_memh_out_of_range,
+                     !ENABLE_PARAMS_CHECK) {
+    sgl_ctx ctx;
+    init_sgl_ctx(ctx, {64}, {4}, {128});
+    ctx.strides[0] = UCS_GBYTE;
+    expect_sgl_invalid_param_ctx(
+            ctx, LOCAL_MASK_STRIDED | UCP_DT_LOCAL_SGL_FIELD_MEMHS,
+            REMOTE_MASK_DEFAULT, 1);
+}
+
 UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, remote_lengths_mismatch,
                      !ENABLE_PARAMS_CHECK) {
     sgl_ctx ctx;
@@ -2429,6 +2525,11 @@ UCS_TEST_P(test_ucp_rma_sgl_contig, various_sizes) {
 
 UCS_TEST_P(test_ucp_rma_sgl_contig, with_callback) {
     test_sgl(10, UCS_KBYTE, true, true);
+}
+
+UCS_TEST_P(test_ucp_rma_sgl_contig, strided) {
+    test_sgl_strided({128, 256, 0, 64}, {4, 1, 1, 8}, {256, 0, 0, 128});
+    test_sgl_strided({128, 256, 0, 64}, {4, 1, 1, 8}, {256, 0, 0, 128}, false);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl, all, "all")

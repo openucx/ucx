@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -449,9 +449,9 @@ ucp_proto_rma_sgl_offload_send_frags(
     }
 
     frag_count = ucp_datatype_iter_next_sgl_frags(
-            dt_iter, req->send.rma.sgl.remote_addrs, max_frag_count,
-            ucp_proto_rma_sgl_max_payload(req, lpriv), min_frag, next_iter,
-            buffers, lengths, remote_addrs, elem_indices);
+            dt_iter, req->send.rma.sgl.remote_addrs, &req->send.rma.sgl.blocks,
+            max_frag_count, ucp_proto_rma_sgl_max_payload(req, lpriv),
+            min_frag, next_iter, buffers, lengths, remote_addrs, elem_indices);
     if (frag_count == 0) {
         return UCS_OK;
     }
@@ -505,8 +505,10 @@ ucp_proto_rma_sgl_offload_send_func(
     next_iter->offset               = start_index;
     next_iter->type.sgl.frag_offset = dt_iter->type.sgl.frag_offset;
 
-    /* The first element must be posted as a whole, otherwise it is fragmented */
-    if (ucs_unlikely((dt_iter->type.sgl.frag_offset != 0) ||
+    /* The first element must be posted as a whole, otherwise it is fragmented.
+     * Strided elements are always fragmented, since 'lengths' are per block */
+    if (ucs_unlikely((req->send.rma.sgl.blocks.counts != NULL) ||
+                     (dt_iter->type.sgl.frag_offset != 0) ||
                      (lengths[start_index] == 0) ||
                      (lengths[start_index] > max_payload))) {
         return ucp_proto_rma_sgl_offload_send_frags(req, lpriv, max_frag_count,

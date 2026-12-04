@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2015-2017. ALL RIGHTS RESERVED.
  * Copyright (C) Los Alamos National Security, LLC. 2019 ALL RIGHTS RESERVED.
  *
@@ -275,6 +275,7 @@ struct ucp_request {
                         size_t           length; /* Total length in bytes */
                         size_t           min_elem_length; /* Shortest non-zero
                                                              element length */
+                        ucp_dt_sgl_blocks_t blocks;
                     } sgl;
                 } rma;
 
