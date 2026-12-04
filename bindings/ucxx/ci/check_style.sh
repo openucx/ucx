@@ -19,11 +19,13 @@ rapids-dependency-file-generator \
 rapids-mamba-retry env create --yes -f env.yaml -n checks
 conda activate checks
 
-RAPIDS_BRANCH="$(cat "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../RAPIDS_BRANCH)"
+# The rapids-cmake commit that cmake/rapids_config.cmake builds with.
+RAPIDS_CMAKE_SHA="$(sed -n 's/.*set(rapids-cmake-sha "\(.*\)").*/\1/p' \
+  "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../cmake/rapids_config.cmake)"
 
 export RAPIDS_CMAKE_FORMAT_FILE=/tmp/rapids_cmake_ci/cmake-format-rapids-cmake.json
 mkdir -p "$(dirname "${RAPIDS_CMAKE_FORMAT_FILE}")"
-rapids-github-fetch rapidsai/rapids-cmake cmake-format-rapids-cmake.json "${RAPIDS_BRANCH}" > "${RAPIDS_CMAKE_FORMAT_FILE}"
+rapids-github-fetch rapidsai/rapids-cmake cmake-format-rapids-cmake.json "${RAPIDS_CMAKE_SHA:?}" > "${RAPIDS_CMAKE_FORMAT_FILE}"
 
 # Run pre-commit checks
 pre-commit run --all-files --show-diff-on-failure
