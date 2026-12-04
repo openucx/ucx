@@ -756,11 +756,13 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
-   " 'auto' : derive the id from the requesting device's ordinal among the\n"
-   "          devices of its class (e.g. the local GPU index). Devices with no\n"
-   "          such ordinal (e.g. host memory) fall back to 0.\n"
-   " <N>    : use the given id for all selections, overrides the value passed \n"
-   "          through ucp_params_t.node_local_id\n",
+   "Multi-lane protocols use the ID to choose a starting lane from the\n"
+   "closest selected network devices when the first lane is flexible.\n"
+   " 'auto' : use the application's ID when available. Otherwise, keep the\n"
+   "          default lane order. Single-device selection uses\n"
+   "          the requesting device's class ordinal (e.g. local GPU index)\n"
+   "          or 0 when unavailable.\n"
+   " <N>    : override ucp_params_t.node_local_id with the given ID.",
    ucs_offsetof(ucp_context_config_t, node_local_id), UCS_CONFIG_TYPE_ULUNITS},
 
   {"PRINT_TRANSPORT_TABLES", "auto",
