@@ -21,6 +21,7 @@
 
 typedef struct {
     uct_ib_mlx5_cq_t   cq;
+    uct_ib_mlx5_cq_t   rx_cq;
     uct_ib_mlx5_txwq_t qp;
 } uct_rc_gdaki_channel_t;
 
