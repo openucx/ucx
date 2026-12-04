@@ -3,6 +3,7 @@
 # Copyright (c) UT-Battelle, LLC. 2017. ALL RIGHTS RESERVED.
 # Copyright (C) ARM Ltd. 2016-2020.  ALL RIGHTS RESERVED.
 # Copyright (C) NextSilicon Ltd. 2021.  ALL RIGHTS RESERVED.
+# Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
 #
 
@@ -146,14 +147,17 @@ AC_ARG_ENABLE(optimizations,
 # Check if compiler supports a given CPU optimization flag, and if yes - add it
 # to BASE_CFLAGS substitution, and OPT_CFLAGS C define.
 #
-# Usage: COMPILER_CPU_OPTIMIZATION([name], [doc], [flag], [program])
+# Usage: COMPILER_CPU_OPTIMIZATION([name], [doc], [flag], [program],
+#                                  [default], [action-if-found])
+#
+# The default is $enable_optimizations unless [default] is given.
 #
 AC_DEFUN([COMPILER_CPU_OPTIMIZATION],
 [
     AC_ARG_WITH([$1],
                 [AS_HELP_STRING([--with-$1], [Use $2 compiler option.])],
                 [],
-                [with_$1=$enable_optimizations])
+                [with_$1=m4_default([$5], [$enable_optimizations])])
 
     AS_IF([test "x$with_$1" != "xno"],
           [SAVE_CFLAGS="$CFLAGS"
@@ -166,7 +170,8 @@ AC_DEFUN([COMPILER_CPU_OPTIMIZATION],
                              # library.
                              BASE_CFLAGS="$BASE_CFLAGS $3"
                              AS_IF([test "x$1" != "xmcpu" -a "x$1" != "xmarch"],
-                                   [OPT_CFLAGS="$OPT_CFLAGS|$1"])],
+                                   [OPT_CFLAGS="$OPT_CFLAGS|$1"])
+                             $6],
                             [AC_MSG_RESULT([no])])
            CFLAGS="$SAVE_CFLAGS"])
 ])
@@ -380,6 +385,21 @@ AS_IF([test "x$with_avx" != xyes],
                                   int main(int argc, char** argv) { return _mm_popcnt_u32(0x101) - 2;
                                   }])
       ])
+
+
+#
+# AVX512BW non-temporal buffer-transfer kernels. Opt-in only: -march in CFLAGS
+# alone keeps the AVX2 kernels, and so does a failed probe.
+#
+COMPILER_CPU_OPTIMIZATION([avx512bw], [AVX512BW], [-mavx512bw],
+                          [#include <immintrin.h>
+                           int main(int argc, char** argv) {
+                               return _mm512_cmpeq_epi8_mask(_mm512_set1_epi8(1), _mm512_set1_epi8(3));
+                           }
+                          ],
+                          [no],
+                          [AC_DEFINE([HAVE_NT_AVX512BW], [1],
+                                     [Use AVX512BW NT buffer-transfer kernels])])
 
 
 DETECT_UARCH()
