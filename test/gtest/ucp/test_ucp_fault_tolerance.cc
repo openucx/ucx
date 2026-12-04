@@ -131,8 +131,17 @@ protected:
     static constexpr size_t RMA_IOV_COUNT   = 8;
 
     void init() override {
-        if (get_variant_value() & TEST_OP_ALL_LANES_FAILED) {
-            modify_config("RECOVERY_RETRIES", "1");
+        const ::testing::TestInfo *test_info =
+                ::testing::UnitTest::GetInstance()->current_test_info();
+        const std::string test_name = (test_info == NULL) ? "" :
+                                       test_info->name();
+        /* This test passes a finite retry count. Keep it. */
+        const bool exhaustion_test  =
+                test_name.find("recovery_retries_exhausted_live_lanes") == 0;
+
+        if ((get_variant_value() & TEST_OP_ALL_LANES_FAILED) &&
+            !exhaustion_test) {
+            modify_config("RECOVERY_RETRIES", "inf");
             modify_config("KEEPALIVE_INTERVAL", std::to_string(3) + "s");
         }
 
