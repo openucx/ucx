@@ -424,14 +424,30 @@ int uct_rocm_base_is_dmabuf_supported()
 
 static void uct_rocm_base_dmabuf_export(const void *addr, const size_t length,
                                         ucs_memory_type_t mem_type,
-                                        int *dmabuf_fd, size_t *dmabuf_offset)
+                                        int UCS_V_UNUSED is_vmm, int *dmabuf_fd,
+                                        size_t *dmabuf_offset)
 {
     int fd          = UCT_DMABUF_FD_INVALID;
     uint64_t offset = 0;
-#if HAVE_HSA_AMD_PORTABLE_EXPORT_DMABUF
-    hsa_status_t status;
 
-    if (mem_type == UCS_MEMORY_TYPE_ROCM) {
+    if (mem_type != UCS_MEMORY_TYPE_ROCM) {
+        goto out;
+    }
+
+#ifdef HAVE_ROCM_VMM_TYPE
+    if (is_vmm) {
+        /* portable_export_dmabuf rejects VMM pointers; use the vmem path. */
+        if (uct_rocm_base_vmm_export_fd((void*)addr, &fd) != UCS_OK) {
+            fd = UCT_DMABUF_FD_INVALID;
+        }
+        goto out;
+    }
+#endif
+
+#if HAVE_HSA_AMD_PORTABLE_EXPORT_DMABUF
+    {
+        hsa_status_t status;
+
         status = hsa_amd_portable_export_dmabuf(addr, length, &fd, &offset);
         if (status != HSA_STATUS_SUCCESS) {
             fd     = UCT_DMABUF_FD_INVALID;
@@ -444,6 +460,8 @@ static void uct_rocm_base_dmabuf_export(const void *addr, const size_t length,
                   addr, length, fd, offset);
     }
 #endif
+
+out:
     *dmabuf_fd     = fd;
     *dmabuf_offset = (size_t)offset;
 }
@@ -456,6 +474,7 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
     ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST;
     ucs_sys_device_t sys_dev   = UCS_SYS_DEVICE_ID_UNKNOWN;
     int dmabuf_fd              = UCT_DMABUF_FD_INVALID;
+    int is_vmm                 = 0;
     hsa_status_t status;
     hsa_device_type_t dev_type;
     hsa_amd_pointer_type_t hsa_mem_type;
@@ -491,6 +510,7 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
                                               NULL) == UCS_OK) {
                 base_addr = vmm_base;
                 base_size = vmm_size;
+                is_vmm    = 1;
             }
         }
     } else {
@@ -517,7 +537,7 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
     if ((mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) ||
         (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET)) {
         if (have_dmabuf) {
-            uct_rocm_base_dmabuf_export(base_addr, base_size, mem_type,
+            uct_rocm_base_dmabuf_export(base_addr, base_size, mem_type, is_vmm,
                                         &dmabuf_fd, &dmabuf_offset);
         }
 
