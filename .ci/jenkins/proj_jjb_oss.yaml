@@ -48,6 +48,7 @@
       scm:
         - git:
             url: "https://github.com/openucx/ucx.git"
+            credentials-id: "svc-ucx-github-read-only-token"
             branches: [ 'master' ]
             shallow-clone: true
             depth: 100
@@ -102,12 +103,16 @@
       scm:
         - git:
             url: "https://github.com/openucx/ucx.git"
+            credentials-id: "svc-ucx-github-read-only-token"
             branches: [ '$sha1' ]
             shallow-clone: true
             depth: 100
             refspec: "+refs/heads/*:refs/remotes/origin/* +refs/pull/*:refs/remotes/origin/pr/*"
             browser: githubweb
             browser-url: "https://github.com/openucx/ucx"
+            # The checkout brings the submodules, so autogen.sh does not clone them
+            submodule:
+              parent-credentials: true
       script-path: ".ci/jenkins/Jenkinsfile.github"
 
 - project:
