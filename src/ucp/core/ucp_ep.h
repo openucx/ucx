@@ -600,6 +600,13 @@ typedef struct ucp_ep_ext {
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
+    /* Put and get requests which were added to a lane pending queue, and the
+     * flush requests submitted after them which wait for their completion, in
+     * the order they were added. Such a request may still send fragments on
+     * lanes which a later flush has already flushed, also after a restart
+     * selects a multi-lane protocol. The last put or get request before a
+     * waiting flush resumes it, and an endpoint purge completes it */
+    ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
     ucs_time_t                    ka_last_round; /* Time of last KA round done */
 #endif
@@ -835,6 +842,10 @@ ucs_status_ptr_t ucp_ep_flush_internal(ucp_ep_h ep, unsigned req_flags,
  * @a lane_mask are initially flushed. If the endpoint topology changes while
  * the flush is active, current live lanes are added conservatively.
  *
+ * Unlike @ref ucp_ep_flush_internal, it does not wait for the pending RMA
+ * requests of the endpoint, only for the operations which were already posted
+ * on the lanes, also when a lane failure restarts the flush.
+ *
  * Device visibility state is shared by all lanes of the endpoint. A partial
  * flush can clear this state while an excluded lane still has writes in
  * flight, causing a later flush to skip the visibility work for those writes.
@@ -863,7 +874,14 @@ void ucp_destroyed_ep_pending_purge(uct_pending_req_t *self, void *arg);
 
 void ucp_ep_disconnected(ucp_ep_h ep, int force);
 
+void ucp_ep_close_force(ucp_ep_h ep);
+
 void ucp_ep_destroy_internal(ucp_ep_h ep);
+
+int ucp_ep_failover_in_wireup(ucp_ep_h ucp_ep, ucp_lane_index_t lane);
+
+ucs_status_t ucp_ep_set_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
+                               ucs_status_t status);
 
 void ucp_ep_set_lanes_failed(ucp_ep_h ucp_ep, ucp_lane_map_t lanes,
                              ucs_status_t status);
@@ -968,6 +986,15 @@ void ucp_ep_flush_completion(uct_completion_t *self);
 void ucp_ep_flush_mem_completion(uct_completion_t *self);
 
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
+
+void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
+
+void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
+
+int ucp_ep_pending_rma_reqs_resume_filter(const ucs_callbackq_elem_t *elem,
+                                          void *arg);
+
+void ucp_ep_pending_rma_reqs_purge(ucp_ep_h ep, ucs_status_t status);
 
 void
 ucp_ep_purge_lanes(ucp_ep_h ep, uct_pending_purge_callback_t purge_cb,

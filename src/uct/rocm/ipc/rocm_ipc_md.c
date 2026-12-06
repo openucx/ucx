@@ -89,7 +89,6 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
     key->pid_ns  = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
 
     /* One IPC signal per allocation. Every importer of this key watches it. */
-    memset(&key->ipc_signal, 0, sizeof(key->ipc_signal));
     status = uct_rocm_ipc_export_add(key->address, key->length,
                                      &key->ipc_signal);
     if (status != UCS_OK) {
@@ -107,7 +106,8 @@ uct_rocm_ipc_mem_reg(uct_md_h md, void *address, size_t length,
     uct_rocm_ipc_key_t *key;
     ucs_status_t status;
 
-    key = ucs_malloc(sizeof(*key), "uct_rocm_ipc_key_t");
+    /* The key is packed as is, so its padding must be defined as well */
+    key = ucs_calloc(1, sizeof(*key), "uct_rocm_ipc_key_t");
     if (NULL == key) {
         ucs_error("Failed to allocate memory for uct_rocm_ipc_key_t");
         return UCS_ERR_NO_MEMORY;
