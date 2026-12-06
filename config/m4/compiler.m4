@@ -393,8 +393,14 @@ AS_IF([test "x$with_avx" != xyes],
 #
 COMPILER_CPU_OPTIMIZATION([avx512bw], [AVX512BW], [-mavx512bw],
                           [#include <immintrin.h>
-                           int main(int argc, char** argv) {
-                               return _mm512_cmpeq_epi8_mask(_mm512_set1_epi8(1), _mm512_set1_epi8(3));
+                           int main(int argc, char **argv)
+                           {
+                               char out = 0;
+                               __mmask64 mask = (__mmask64)(argc > 0);
+                               __m512i v = _mm512_maskz_loadu_epi8(mask, *argv);
+
+                               _mm512_mask_storeu_epi8(&out, mask, v);
+                               return out != **argv;
                            }
                           ],
                           [no],
