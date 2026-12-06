@@ -74,6 +74,11 @@
       # No pipeline state save on every log chunk; a build is not resumed after a controller crash
       - speed-durability:
           hint: performance-optimized
+      # Builds running at once, 0 for no limit; the rest wait in the queue, which holds no pods
+      - throttle:
+          option: project
+          max-total: "{jjb_max_runs}"
+    jjb_max_runs: 0
     description: "{jjb_description}"
     concurrent: true
     sandbox: false
@@ -145,6 +150,8 @@
     jjb_proj: "ucx-build-oss"
     jjb_conf_file: ".ci/pipeline/build_matrix.yaml"
     jjb_description: "UCX Build job (GitHub Blossom). Do NOT edit via Web GUI!"
+    # Large job, limited to fit the namespace quota
+    jjb_max_runs: 3
     jobs:
       - "{jjb_proj}"
 
@@ -161,6 +168,8 @@
     jjb_proj: "ucx-test-oss"
     jjb_conf_file: ".ci/pipeline/test_matrix.yaml"
     jjb_description: "UCX GTest (GitHub Blossom). Do NOT edit via Web GUI!"
+    # Large job, limited to fit the namespace quota
+    jjb_max_runs: 3
     jobs:
       - "{jjb_proj}"
 
