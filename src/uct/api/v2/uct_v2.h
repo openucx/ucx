@@ -2005,7 +2005,7 @@ typedef struct uct_ep_op_info {
             const uct_iov_t  *iov;          /**< One IOV per SGL element. */
             const uint64_t   *remote_addrs; /**< Remote addresses. */
             const uct_rkey_t *rkeys;        /**< Remote keys. */
-            size_t           count;        /**< Number of SGL elements. */
+            size_t           count;         /**< Number of SGL elements. */
         } sgl;
 
         /* Atomic operation parameters. */

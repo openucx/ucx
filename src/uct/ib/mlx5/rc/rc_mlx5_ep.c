@@ -1891,9 +1891,9 @@ static void uct_rc_mlx5_op_info_fill_sgl(
         uct_rc_mlx5_op_callback_data_t *callback_data, uct_ep_op_info_t *info)
 {
     uint64_t *addrs    = buffer;
-    uct_rkey_t *rkeys  = (void*)(addrs + max_count);
-    uct_iov_t *iov     = (void*)(rkeys + max_count);
-    uct_ib_mem_t *memh = (void*)(iov + max_count);
+    uct_rkey_t *rkeys  = (uct_rkey_t*)(addrs + max_count);
+    uct_iov_t *iov     = (uct_iov_t*)(rkeys + max_count);
+    uct_ib_mem_t *memh = (uct_ib_mem_t*)(iov + max_count);
     const struct mlx5_wqe_ctrl_seg *ctrl;
     uct_ep_op_info_t element;
     ucs_status_t status;
@@ -1918,8 +1918,8 @@ static void uct_rc_mlx5_op_info_fill_sgl(
             memset(&iov[i], 0, sizeof(iov[i]));
             iov[i].count = 1;
         }
-        addrs[i] = element.rma.remote_addr;
-        rkeys[i] = element.rma.rkey;
+        addrs[i]      = element.rma.remote_addr;
+        rkeys[i]      = element.rma.rkey;
         *num_packets += uct_ib_mlx5_wqe_num_packets(&iface->super.super, txwq,
                                                      ctrl, *wqe_size);
         if (ctrl->fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE) {
@@ -1944,11 +1944,11 @@ ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
         uct_ep_h tl_ep, const uct_ep_outstanding_purge_params_t *params)
 {
     UCT_RC_MLX5_BASE_EP_DECL(tl_ep, iface, ep);
-    uct_ib_mlx5_txwq_t *txwq       = &ep->tx.wq;
+    uct_ib_mlx5_txwq_t *txwq = &ep->tx.wq;
     size_t max_sgl_count = uct_rc_mlx5_base_sgl_zcopy_max_count(iface);
-    size_t scratch_size = max_sgl_count *
-                          (sizeof(uct_iov_t) + sizeof(uct_ib_mem_t) +
-                           sizeof(uint64_t) + sizeof(uct_rkey_t));
+    size_t scratch_size  = max_sgl_count *
+                           (sizeof(uct_iov_t) + sizeof(uct_ib_mem_t) +
+                            sizeof(uint64_t) + sizeof(uct_rkey_t));
     uct_rc_iface_send_op_t *op;
     uct_completion_t *comp;
     const uct_rc_mlx5_rx_token_t *rx_token;
@@ -2035,9 +2035,9 @@ ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
                                                   ctrl, wqe_size);
 
         cancel_on_purge = uct_rc_mlx5_ep_is_cancel_on_purge_wqe(ep, pi);
-        op = cancel_on_purge ? NULL :
-             uct_rc_mlx5_ep_outstanding_peek_send_op(ep, pi);
-        is_sgl = (op != NULL) && uct_rc_mlx5_send_op_is_sgl_zcopy(op);
+        op              = cancel_on_purge ? NULL :
+                          uct_rc_mlx5_ep_outstanding_peek_send_op(ep, pi);
+        is_sgl          = (op != NULL) && uct_rc_mlx5_send_op_is_sgl_zcopy(op);
         if (is_sgl) {
             uct_rc_mlx5_op_info_fill_sgl(iface, txwq, op, &pi, end_pi, &wqe_size,
                                           &num_packets, callback_data.scratch,
