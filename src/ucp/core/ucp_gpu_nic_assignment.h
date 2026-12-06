@@ -94,12 +94,8 @@ ucp_gpu_nic_assignment_lookup(const ucp_gpu_nic_assignment_t *assignment,
 
 
 /**
- * Return the backup tiers for a GPU, ordered from nearest to farthest.
- *
- * @param [in] assignment     GPU-to-NIC assignment.
- * @param [in] assigned_nics  Bitmap returned by a successful assignment lookup.
- *
- * @return Array of UCP_GPU_NIC_TIER_LAST bitmaps, or NULL if disabled.
+ * Return tiers from nearest to farthest for a bitmap from
+ * @ref ucp_gpu_nic_assignment_lookup, or NULL when backups are disabled.
  */
 const ucs_sys_device_bitmap_t *
 ucp_gpu_nic_assignment_get_tiers(const ucp_gpu_nic_assignment_t *assignment,

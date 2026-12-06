@@ -225,6 +225,7 @@ typedef struct ucp_context_config {
     ucp_failover_mode_t                    failover_mode;
     /** Backup NIC policy for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
     ucp_lanes_backup_mode_t                lanes_backup;
+    unsigned                               lanes_backup_max_proximity;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;
     /** Number of usage tracker rounds performed for each progress operation */
@@ -876,6 +877,10 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
 
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context);
+
+/* MDs used only by unassigned NICs beyond the EAGER limit. */
+ucp_md_map_t ucp_context_backup_excluded_mds(ucp_context_h context,
+                                             ucs_sys_device_t gpu);
 
 
 ucs_status_t

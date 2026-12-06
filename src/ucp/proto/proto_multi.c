@@ -685,9 +685,11 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         ucp_proto_multi_backup_t *backup)
 {
     const ucp_ep_config_key_t *key      = params->ep_config_key;
+    ucp_context_h context              = params->worker->context;
+    unsigned max_proximity             =
+            context->config.ext.lanes_backup_max_proximity;
     ucp_lane_map_t failed_lanes         = ucp_ep_config_get_failed_lanes(key);
     ucs_sys_device_bitmap_t failed_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    ucp_lane_map_t tier_lanes[UCP_GPU_NIC_TIER_LAST] = {0};
     const ucs_sys_device_bitmap_t *tiers;
     ucs_sys_device_bitmap_t assigned;
     ucp_lane_index_t lane;
@@ -721,8 +723,8 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         return;
     }
 
-    tiers = ucp_gpu_nic_assignment_get_tiers(
-            params->worker->context->gpu_nic_assignment, assigned_nics);
+    tiers = ucp_gpu_nic_assignment_get_tiers(context->gpu_nic_assignment,
+                                             assigned_nics);
     if (tiers == NULL) {
         return;
     }
@@ -737,22 +739,17 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         --assigned_tier;
     }
 
-    ucs_for_each_bit(lane, spare_lanes) {
-        nic = ucp_proto_common_get_sys_dev(params, lane);
-        for (tier = 0; tier < UCP_GPU_NIC_TIER_LAST; ++tier) {
+    if (assigned_lanes != 0) {
+        max_proximity = ucs_min(max_proximity, assigned_tier + 1);
+    }
+    for (tier = 0; tier < max_proximity; ++tier) {
+        ucs_for_each_bit(lane, spare_lanes) {
+            nic = ucp_proto_common_get_sys_dev(params, lane);
             if (ucp_gpu_nic_bitmap_get(&tiers[tier], nic)) {
-                tier_lanes[tier] |= UCS_BIT(lane);
-                break;
+                backup->lanes |= UCS_BIT(lane);
             }
         }
-    }
-
-    for (tier = 0; tier < UCP_GPU_NIC_TIER_LAST; ++tier) {
-        if ((assigned_lanes != 0) && (tier > assigned_tier)) {
-            break;
-        }
-        if (tier_lanes[tier] != 0) {
-            backup->lanes    = tier_lanes[tier];
+        if (backup->lanes != 0) {
             backup->max_nics = (tier <= assigned_tier) ? replacements : 0;
             break;
         }
