@@ -123,6 +123,14 @@ static const char *ucp_lanes_backup_modes[] = {
     [UCP_LANES_BACKUP_LAST]  = NULL
 };
 
+static const char *ucp_lanes_backup_max_tiers[] = {
+    [0]                          = "none",
+    [UCP_GPU_NIC_TIER_BRIDGE + 1] = "bridge",
+    [UCP_GPU_NIC_TIER_NUMA + 1]   = "numa",
+    [UCP_GPU_NIC_TIER_SYSTEM + 1] = "system",
+    [UCP_GPU_NIC_TIER_LAST + 1]   = NULL
+};
+
 static const char *ucp_gpu_nic_assignment_modes[] = {
     [UCP_GPU_NIC_ASSIGNMENT_MODE_AUTO]        = "auto",
     [UCP_GPU_NIC_ASSIGNMENT_MODE_OFF]         = "off",
@@ -770,12 +778,12 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, lanes_backup),
    UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_modes)},
 
-  {"LANES_BACKUP_MAX_TIER", "2",
+  {"LANES_BACKUP_MAX_TIER", "numa",
    "Farthest tier to register and use for EAGER GPU RMA backups.\n"
-   "1: shared PCIe bridge, 2: same NUMA node, 3: same system.\n"
-   "Includes closer tiers. Assigned NICs retain their registrations.",
+   "Use none for assigned NICs only, bridge for a shared PCIe bridge,\n"
+   "numa for the same NUMA node, or system for any eligible NIC.",
    ucs_offsetof(ucp_context_config_t, lanes_backup_max_tier),
-   UCS_CONFIG_TYPE_UINT},
+   UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_max_tiers)},
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
@@ -1726,13 +1734,6 @@ static void ucp_free_resources(ucp_context_t *context)
 
 static ucs_status_t ucp_check_resource_config(const ucp_config_t *config)
 {
-    if ((config->ctx.lanes_backup_max_tier < 1) ||
-        (config->ctx.lanes_backup_max_tier > UCP_GPU_NIC_TIER_LAST)) {
-        ucs_error("UCX_LANES_BACKUP_MAX_TIER must be between 1 and %d",
-                  UCP_GPU_NIC_TIER_LAST);
-        return UCS_ERR_INVALID_PARAM;
-    }
-
     if ((config->ctx.lanes_backup == UCP_LANES_BACKUP_EAGER) &&
         (ucp_reg_devices_mode(config->ctx.max_hca_per_gpu) !=
          UCP_REG_DEVICES_ALL)) {

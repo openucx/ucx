@@ -675,7 +675,6 @@ typedef struct {
     unsigned       max_nics; /* Zero for an uncapped farther tier. */
 } ucp_proto_multi_backup_t;
 
-
 /* Tier choice precedes bandwidth filtering so a farther NIC cannot displace a
  * nearer one. The spare quota is applied only to lanes that pass the filter. */
 static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
@@ -696,7 +695,7 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
     ucs_sys_device_t nic;
     unsigned replacements, assigned_tier, tier;
 
-    if (failed_lanes == 0) {
+    if ((max_tier == 0) || (failed_lanes == 0)) {
         return;
     }
 

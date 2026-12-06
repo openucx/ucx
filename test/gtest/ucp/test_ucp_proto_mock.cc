@@ -3597,8 +3597,9 @@ static const struct {
          {UCP_OP_ID_PUT, UCP_DATATYPE_SGL, 0, "put/sgl/offload_sw"}};
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling,
-           "LANES_BACKUP=off")
+           "LANES_BACKUP=eager", "LANES_BACKUP_MAX_TIER=none")
 {
+    EXPECT_EQ(0u, sender().worker()->context->config.ext.lanes_backup_max_tier);
     /* Filtering after the slow-lane check would drop both assigned NICs */
     set_nic_bandwidth(1, 100e9);
     install_assignment(mapped_gpu(), {nic(0), nic(2)});
@@ -3812,7 +3813,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers, "LANES_BACKUP=eager",
-           "LANES_BACKUP_MAX_TIER=3")
+           "LANES_BACKUP_MAX_TIER=system")
 {
     const auto a = nic(0), b = nic(1), c = nic(2);
     install_backup_assignment({a}, {UCP_GPU_NIC_TIER_BRIDGE,
