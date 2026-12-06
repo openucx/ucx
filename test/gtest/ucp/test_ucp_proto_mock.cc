@@ -3141,7 +3141,18 @@ protected:
                 ucs_malloc(sizeof(*assignment), "mock gpu-nic assignment"));
         ASSERT_NE(nullptr, assignment);
 
-        status = ucp_gpu_nic_assignment_build(&groups, mode, assignment);
+        ucs_sys_device_bitmap_t backup_nics =
+                UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+        const auto &config = sender().worker()->context->config.ext;
+        const bool eager   = config.lanes_backup == UCP_LANES_BACKUP_EAGER;
+        if (eager) {
+            for (auto nic_sys_dev : endpoint_nics()) {
+                UCS_STATIC_BITMAP_SET(&backup_nics, nic_sys_dev);
+            }
+        }
+        status = ucp_gpu_nic_assignment_build(&groups, mode,
+                                              eager ? &backup_nics : nullptr,
+                                              assignment);
         if (status != UCS_OK) {
             ucs_free(assignment);
         }
@@ -3466,7 +3477,8 @@ private:
 
     const ucp_proto_select_elem_t *
     select_direct(const ucp_proto_select_param_t &select_param,
-                  ucp_worker_cfg_index_t ep_cfg_index = UCP_WORKER_CFG_INDEX_NULL)
+                  ucp_worker_cfg_index_t ep_cfg_index =
+                          UCP_WORKER_CFG_INDEX_NULL)
     {
         const ucp_operation_id_t op_id = ucp_proto_select_op_id(&select_param);
         ucp_worker_h worker            = sender().worker();
@@ -3762,7 +3774,7 @@ class test_ucp_proto_mock_rcx_gpu_nic_backup :
     public test_ucp_proto_mock_rcx_gpu_nic {
 public:
     test_ucp_proto_mock_rcx_gpu_nic_backup() :
-        test_ucp_proto_mock_rcx_gpu_nic(4)
+        test_ucp_proto_mock_rcx_gpu_nic(5)
     {
         modify_config("CONNECT_ALL_TO_ALL", "n");
         modify_config("FAILOVER_MODE", "sw");
@@ -3783,7 +3795,8 @@ public:
 protected:
     ucp_ep_params_t get_ep_params() override
     {
-        ucp_ep_params_t params = test_ucp_proto_mock_rcx_gpu_nic::get_ep_params();
+        ucp_ep_params_t params =
+                test_ucp_proto_mock_rcx_gpu_nic::get_ep_params();
 
         params.field_mask    |= UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE |
                                 UCP_EP_PARAM_FIELD_ERR_HANDLER;
@@ -3797,12 +3810,13 @@ protected:
     void post_ucp_init() override
     {
         test_ucp_proto_mock_rcx_gpu_nic::post_ucp_init();
-        install_assignment(mapped_gpu(), {nic(0), nic(1)});
         set_numa_node(mapped_gpu(), 0);
         set_numa_node(nic(0), 0);
         set_numa_node(nic(1), 0);
         set_numa_node(nic(2), 0);
         set_numa_node(nic(3), 1);
+        set_numa_node(nic(4), 0);
+        install_assignment(mapped_gpu(), {nic(0), nic(1)});
     }
 
     void expect_rma_lanes(const sys_dev_set_t &failed,
@@ -3833,7 +3847,8 @@ protected:
 private:
     void set_numa_node(ucs_sys_device_t sys_dev, ucs_numa_node_t node)
     {
-        m_orig_numa.emplace(sys_dev, ucs_topo_sys_device_get_numa_node(sys_dev));
+        m_orig_numa.emplace(sys_dev,
+                            ucs_topo_sys_device_get_numa_node(sys_dev));
         ASSERT_UCS_OK(ucs_topo_sys_device_set_numa_node(sys_dev, node));
     }
 
@@ -3846,16 +3861,38 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_backup, tiers, "LANES_BACKUP=eager")
     const auto b = nic(1);
     const auto c = nic(2);
     const auto d = nic(3);
+    const auto e = nic(4);
 
     expect_rma_lanes({}, {a, b});
-    expect_rma_lanes({c, d}, {a, b});
-    expect_rma_lanes({a}, {b, c});
-    expect_rma_lanes({a, c}, {b});
-    expect_rma_lanes({a, b}, {c});
-    expect_rma_lanes({a, b, c}, {d});
-    expect_rma_lanes({a, b}, {c});    /* C recovers */
-    expect_rma_lanes({b}, {a, c});    /* A recovers */
-    expect_rma_lanes({}, {a, b});     /* B recovers */
+    expect_rma_lanes({c, d, e}, {a, b});
+    expect_rma_lanes({a, e}, {b, c});
+    expect_rma_lanes({a, c, e}, {b});
+    expect_rma_lanes({a, b, e}, {c});
+    expect_rma_lanes({a, b, c, e}, {d});
+    expect_rma_lanes({a, b, e}, {c});  /* C recovers */
+    expect_rma_lanes({b, e}, {a, c});  /* A recovers */
+    expect_rma_lanes({}, {a, b});      /* B recovers */
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_backup, bridge_before_numa,
+           "LANES_BACKUP=eager")
+{
+    auto *gpu_nic_assignment = assignment();
+    auto &tiers = gpu_nic_assignment->backup_tiers[
+            gpu_nic_assignment->bitmap_idx_by_gpu_sys_dev[mapped_gpu()]];
+
+    /* The mock devices have no sysfs path. Model a bridge-local spare. */
+    UCS_STATIC_BITMAP_RESET(&tiers[UCP_GPU_NIC_TIER_NUMA], nic(4));
+    UCS_STATIC_BITMAP_SET(&tiers[UCP_GPU_NIC_TIER_BRIDGE], nic(4));
+    expect_rma_lanes({nic(0), nic(1)}, {nic(4)});
+    expect_rma_lanes({nic(0), nic(1), nic(4)}, {nic(2)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_backup, skips_slow_spare,
+           "LANES_BACKUP=eager", "MULTI_LANE_MAX_RATIO=4")
+{
+    set_nic_bandwidth(2, 1e9);
+    expect_rma_lanes({nic(0)}, {nic(1), nic(4)});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_backup, disabled, "LANES_BACKUP=off")
@@ -3868,7 +3905,8 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_backup, peer, "LANES_BACKUP=eager")
     expect_rma_lanes({nic(0)}, {nic(1)}, UCP_ERR_HANDLING_MODE_PEER);
 }
 
-UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_backup, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_backup, rcx,
+                              "rc_x")
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
     public test_ucp_proto_mock_rcx_gpu_nic {

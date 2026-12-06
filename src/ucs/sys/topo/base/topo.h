@@ -582,16 +582,6 @@ ucs_numa_node_t ucs_topo_sys_device_get_numa_node(ucs_sys_device_t sys_dev);
 
 
 /**
- * Check whether two distinct system devices share a PCI bridge.
- *
- * @return Nonzero if the devices share a PCI bridge. An unknown device or
- *         a device without a sysfs path is treated as having no shared bridge.
- */
-int ucs_topo_sys_devices_share_pci_bridge(ucs_sys_device_t sys_dev1,
-                                            ucs_sys_device_t sys_dev2);
-
-
-/**
  * Get the PCI identifier of a given system device.
  *
  * @param [in] sys_dev System device index.

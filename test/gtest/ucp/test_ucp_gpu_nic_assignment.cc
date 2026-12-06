@@ -123,7 +123,8 @@ protected:
         ucs_status_t status;
 
         ucp_gpu_nic_assignment_release(&m_assignment);
-        status = ucp_gpu_nic_assignment_build(&m_groups, mode, &m_assignment);
+        status = ucp_gpu_nic_assignment_build(&m_groups, mode, nullptr,
+                                              &m_assignment);
         ASSERT_UCS_OK(status);
 
         /* Unknown device lookup */

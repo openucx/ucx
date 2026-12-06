@@ -1415,22 +1415,6 @@ static int ucs_topo_is_pci_bridge_nolock(ucs_sys_device_t sys_dev1,
     return result;
 }
 
-int ucs_topo_sys_devices_share_pci_bridge(ucs_sys_device_t sys_dev1,
-                                            ucs_sys_device_t sys_dev2)
-{
-    int result;
-
-    if ((sys_dev1 == UCS_SYS_DEVICE_ID_UNKNOWN) ||
-        (sys_dev2 == UCS_SYS_DEVICE_ID_UNKNOWN)) {
-        return 0;
-    }
-
-    ucs_spin_lock(&ucs_topo_global_ctx.lock);
-    result = ucs_topo_is_pci_bridge_nolock(sys_dev1, sys_dev2);
-    ucs_spin_unlock(&ucs_topo_global_ctx.lock);
-    return result;
-}
-
 static unsigned
 ucs_topo_get_common_pci_bridge_depth_nolock(ucs_sys_device_t sys_dev1,
                                             ucs_sys_device_t sys_dev2)
