@@ -3144,16 +3144,16 @@ protected:
 
         ucs_sys_device_bitmap_t backup_nics =
                 UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-        const auto &config = sender().worker()->context->config.ext;
-        const bool eager = config.lanes_backup_max_tier > UCP_GPU_NIC_TIER_NONE;
-        if (eager) {
+        const auto max_tier = sender().ucph()->config.ext.lanes_backup_max_tier;
+        const bool use_backups = max_tier > UCP_GPU_NIC_TIER_NONE;
+        if (use_backups) {
             for (auto nic_sys_dev : endpoint_nics()) {
                 UCS_STATIC_BITMAP_SET(&backup_nics, nic_sys_dev);
             }
         }
-        status = ucp_gpu_nic_assignment_build(&groups, mode,
-                                              eager ? &backup_nics : nullptr,
-                                              assignment);
+        status = ucp_gpu_nic_assignment_build(
+                &groups, mode, use_backups ? &backup_nics : nullptr,
+                assignment);
         if (status != UCS_OK) {
             ucs_free(assignment);
         }

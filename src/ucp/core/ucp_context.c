@@ -761,11 +761,11 @@ static ucs_config_field_t ucp_context_config_table[] = {
    UCS_CONFIG_TYPE_ULUNITS},
 
   {"LANES_BACKUP_MAX_TIER", "none",
-   "Enable EAGER backup tiers for GPU RMA on explicit failover endpoints.\n"
+   "Farthest backup NIC tier for GPU RMA on explicit failover endpoints.\n"
    "Use none to disable backups, bridge for a shared PCIe bridge,\n"
    "numa for the same NUMA node, or system for any eligible NIC.\n"
-   "For GPUs with an assignment, EAGER registration follows this tier limit\n"
-   "and overrides UCX_MAX_HCA_PER_GPU.",
+   "With backups enabled, this tier controls upfront registration for GPUs\n"
+   "with a NIC assignment and overrides UCX_MAX_HCA_PER_GPU.",
    ucs_offsetof(ucp_context_config_t, lanes_backup_max_tier),
    UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_max_tiers)},
 
@@ -2057,10 +2057,10 @@ static ucp_md_map_t ucp_fill_fallback_reg_nonblock_mds(ucp_context_h context)
     return (md_map == 0) ? ~md_map : md_map;
 }
 
-/* Return whether EAGER applies and report the MDs it excludes. */
+/* Report whether the backup policy applies and which MDs it excludes. */
 static int
-ucp_context_eager_reg_exclusions(ucp_context_h context, ucs_sys_device_t gpu,
-                                ucp_md_map_t *excluded_mds_p)
+ucp_context_backup_reg_exclusions(ucp_context_h context, ucs_sys_device_t gpu,
+                                  ucp_md_map_t *excluded_mds_p)
 {
     const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
     unsigned tier = context->config.ext.lanes_backup_max_tier;
@@ -2140,8 +2140,8 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
     ucp_rsc_index_t tl_idx;
     int reachable;
 
-    if (ucp_context_eager_reg_exclusions(context, mem_sys_dev,
-                                         excluded_backup_mds_p)) {
+    if (ucp_context_backup_reg_exclusions(context, mem_sys_dev,
+                                          excluded_backup_mds_p)) {
         return md_map & ~*excluded_backup_mds_p;
     }
 

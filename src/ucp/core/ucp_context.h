@@ -216,7 +216,7 @@ typedef struct ucp_context_config {
     unsigned                               recovery_retries;
     /** Failover method for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
     ucp_failover_mode_t                    failover_mode;
-    /** Farthest EAGER backup NIC tier or UCP_GPU_NIC_TIER_NONE */
+    /** Farthest backup NIC tier or UCP_GPU_NIC_TIER_NONE */
     unsigned                               lanes_backup_max_tier;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;
@@ -863,7 +863,7 @@ void ucp_tl_bitmap_validate(const ucp_tl_bitmap_t *tl_bitmap,
 const char* ucp_context_cm_name(ucp_context_h context, ucp_rsc_index_t cm_idx);
 
 
-/* Select network registration MDs for a GPU and report EAGER exclusions. */
+/* Select network registration MDs for a GPU and report backup exclusions. */
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
                                         ucs_sys_device_t mem_sys_dev,
