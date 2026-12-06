@@ -15,6 +15,8 @@ kubernetes:
   requests: "{memory: 12Gi, cpu: 4000m}"
   jnlp_requests: "{memory: 512Mi, cpu: 100m}"
   jnlp_limits: "{memory: 1Gi}"
+  # strace in the UCS library-loading test needs ptrace
+  caps_add: "[ SYS_PTRACE ]"
 
 runs_on_dockers:
   - { name: "ubuntu2404-doca2.9", url: "harbor.mellanox.com/hpcx/x86_64/ubuntu24.04/builder:doca-2.9.0", arch: x86_64 }
