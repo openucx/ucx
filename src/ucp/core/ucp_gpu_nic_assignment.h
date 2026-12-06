@@ -22,6 +22,7 @@ BEGIN_C_DECLS
 
 
 typedef enum {
+    UCP_GPU_NIC_TIER_NONE,
     UCP_GPU_NIC_TIER_BRIDGE,
     UCP_GPU_NIC_TIER_NUMA,
     UCP_GPU_NIC_TIER_SYSTEM,
@@ -29,7 +30,9 @@ typedef enum {
 } ucp_gpu_nic_tier_t;
 
 
-typedef ucs_sys_device_bitmap_t ucp_gpu_nic_tiers_t[UCP_GPU_NIC_TIER_LAST];
+#define UCP_GPU_NIC_TIER_IDX(_tier) ((_tier) - UCP_GPU_NIC_TIER_BRIDGE)
+typedef ucs_sys_device_bitmap_t ucp_gpu_nic_tiers_t[
+        UCP_GPU_NIC_TIER_IDX(UCP_GPU_NIC_TIER_LAST)];
 
 
 struct ucp_gpu_nic_assignment {

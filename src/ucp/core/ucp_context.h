@@ -216,7 +216,7 @@ typedef struct ucp_context_config {
     unsigned                               recovery_retries;
     /** Failover method for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
     ucp_failover_mode_t                    failover_mode;
-    /** Farthest EAGER backup NIC tier, or zero to disable backups */
+    /** Farthest EAGER backup NIC tier or UCP_GPU_NIC_TIER_NONE */
     unsigned                               lanes_backup_max_tier;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;

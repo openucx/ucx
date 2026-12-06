@@ -347,7 +347,7 @@ static void ucp_gpu_nic_assignment_init_tiers(
             tier = UCP_GPU_NIC_TIER_SYSTEM;
         }
 
-        UCS_STATIC_BITMAP_SET(&tiers[tier], nic);
+        UCS_STATIC_BITMAP_SET(&tiers[UCP_GPU_NIC_TIER_IDX(tier)], nic);
     }
 }
 

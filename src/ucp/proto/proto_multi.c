@@ -733,18 +733,19 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
     assigned      = *assigned_nics;
     assigned_tier = UCP_GPU_NIC_TIER_SYSTEM;
     while ((assigned_tier > UCP_GPU_NIC_TIER_BRIDGE) &&
-           UCS_STATIC_BITMAP_IS_ZERO(
-                   UCS_STATIC_BITMAP_AND(assigned, tiers[assigned_tier]))) {
+           UCS_STATIC_BITMAP_IS_ZERO(UCS_STATIC_BITMAP_AND(
+                   assigned, tiers[UCP_GPU_NIC_TIER_IDX(assigned_tier)]))) {
         --assigned_tier;
     }
 
     if (assigned_lanes != 0) {
-        max_tier = ucs_min(max_tier, assigned_tier + 1);
+        max_tier = ucs_min(max_tier, assigned_tier);
     }
-    for (tier = 0; tier < max_tier; ++tier) {
+    for (tier = UCP_GPU_NIC_TIER_BRIDGE; tier <= max_tier; ++tier) {
         ucs_for_each_bit(lane, spare_lanes) {
             nic = ucp_proto_common_get_sys_dev(params, lane);
-            if (ucp_gpu_nic_bitmap_get(&tiers[tier], nic)) {
+            if (ucp_gpu_nic_bitmap_get(&tiers[UCP_GPU_NIC_TIER_IDX(tier)],
+                                       nic)) {
                 backup->lanes |= UCS_BIT(lane);
             }
         }
@@ -872,7 +873,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     if ((spare_lanes != 0) &&
-        (context->config.ext.lanes_backup_max_tier != 0) &&
+        (context->config.ext.lanes_backup_max_tier != UCP_GPU_NIC_TIER_NONE) &&
         (init_params->ep_config_key->err_mode ==
          UCP_ERR_HANDLING_MODE_FAILOVER) &&
         (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&

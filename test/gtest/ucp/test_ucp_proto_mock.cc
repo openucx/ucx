@@ -3145,7 +3145,7 @@ protected:
         ucs_sys_device_bitmap_t backup_nics =
                 UCS_STATIC_BITMAP_ZERO_INITIALIZER;
         const auto &config = sender().worker()->context->config.ext;
-        const bool eager   = config.lanes_backup_max_tier != 0;
+        const bool eager = config.lanes_backup_max_tier > UCP_GPU_NIC_TIER_NONE;
         if (eager) {
             for (auto nic_sys_dev : endpoint_nics()) {
                 UCS_STATIC_BITMAP_SET(&backup_nics, nic_sys_dev);
@@ -3397,10 +3397,10 @@ protected:
         auto *config = assignment();
         ASSERT_TRUE((config != nullptr) && (config->backup_tiers != nullptr));
         auto &tiers = config->backup_tiers[0];
-        std::fill_n(tiers, UCP_GPU_NIC_TIER_LAST, ucs_sys_device_bitmap_t{});
+        memset(tiers, 0, sizeof(tiers));
         unsigned i = 0;
         for (auto tier : layout) {
-            UCS_STATIC_BITMAP_SET(&tiers[tier], nic(i++));
+            UCS_STATIC_BITMAP_SET(&tiers[UCP_GPU_NIC_TIER_IDX(tier)], nic(i++));
         }
     }
 
@@ -3830,7 +3830,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers,
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
            "LANES_BACKUP_MAX_TIER=numa", "MAX_HCA_PER_GPU=1")
 {
-    const auto a = nic(0), b = nic(1), c = nic(2);
+    const auto a = nic(0), b = nic(1);
     install_backup_assignment({a}, {UCP_GPU_NIC_TIER_SYSTEM,
                                     UCP_GPU_NIC_TIER_BRIDGE,
                                     UCP_GPU_NIC_TIER_SYSTEM});
@@ -3863,11 +3863,11 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
     EXPECT_EQ(1u, ucs_popcount(select_mds(unmapped_gpu())));
     EXPECT_EQ(0, excluded);
 
-    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_LAST;
+    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_SYSTEM;
     EXPECT_EQ(UCS_MASK(3), select_mds(mapped_gpu()));
     EXPECT_EQ(0, excluded);
 
-    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_NUMA + 1;
+    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_NUMA;
     resources[2].md_index = 0; /* A distant NIC shares the assigned NIC's MD. */
     EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
 }
