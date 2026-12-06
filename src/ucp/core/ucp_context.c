@@ -117,12 +117,6 @@ static const char *ucp_failover_modes[] = {
     [UCP_FAILOVER_MODE_LAST]  = NULL
 };
 
-static const char *ucp_lanes_backup_modes[] = {
-    [UCP_LANES_BACKUP_OFF]   = "off",
-    [UCP_LANES_BACKUP_EAGER] = "eager",
-    [UCP_LANES_BACKUP_LAST]  = NULL
-};
-
 static const char *ucp_lanes_backup_max_tiers[] = {
     [0]                          = "none",
     [UCP_GPU_NIC_TIER_BRIDGE + 1] = "bridge",
@@ -768,20 +762,12 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, max_hca_per_gpu),
    UCS_CONFIG_TYPE_ULUNITS},
 
-  {"LANES_BACKUP", "off",
-   "Backup NIC selection for CPU-initiated GPU RMA on failover endpoints\n"
-   "with an active GPU-NIC assignment.\n"
-   " - off   : restrict GPU RMA to the assigned NICs (default).\n"
-   " - eager : allow already connected backup NICs, preferring the same PCIe\n"
-   "           bridge, then the same NUMA node, then the rest of the system.\n"
-   "           Requires UCX_MAX_HCA_PER_GPU=inf.",
-   ucs_offsetof(ucp_context_config_t, lanes_backup),
-   UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_modes)},
-
-  {"LANES_BACKUP_MAX_TIER", "numa",
-   "Farthest tier to register and use for EAGER GPU RMA backups.\n"
-   "Use none for assigned NICs only, bridge for a shared PCIe bridge,\n"
-   "numa for the same NUMA node, or system for any eligible NIC.",
+  {"LANES_BACKUP_MAX_TIER", "none",
+   "Enable EAGER GPU RMA backups through the specified tier.\n"
+   "Use none to disable backups, bridge for a shared PCIe bridge,\n"
+   "numa for the same NUMA node, or system for any eligible NIC.\n"
+   "EAGER uses already connected lanes on endpoints with explicit failover.\n"
+   "It requires GPU-NIC assignment and UCX_MAX_HCA_PER_GPU=inf.",
    ucs_offsetof(ucp_context_config_t, lanes_backup_max_tier),
    UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_max_tiers)},
 
@@ -1734,10 +1720,11 @@ static void ucp_free_resources(ucp_context_t *context)
 
 static ucs_status_t ucp_check_resource_config(const ucp_config_t *config)
 {
-    if ((config->ctx.lanes_backup == UCP_LANES_BACKUP_EAGER) &&
+    if ((config->ctx.lanes_backup_max_tier != 0) &&
         (ucp_reg_devices_mode(config->ctx.max_hca_per_gpu) !=
          UCP_REG_DEVICES_ALL)) {
-        ucs_error("UCX_LANES_BACKUP=eager requires UCX_MAX_HCA_PER_GPU=inf");
+        ucs_error("EAGER backups enabled by UCX_LANES_BACKUP_MAX_TIER "
+                  "require UCX_MAX_HCA_PER_GPU=inf");
         return UCS_ERR_INVALID_PARAM;
     }
 
@@ -2228,8 +2215,8 @@ ucp_context_backup_excluded_mds(ucp_context_h context, ucs_sys_device_t gpu)
     ucs_sys_device_bitmap_t distant;
     const ucp_tl_resource_desc_t *rsc;
 
-    if ((assignment == NULL) || (assignment->backup_tiers == NULL) ||
-        (tier == UCP_GPU_NIC_TIER_LAST)) {
+    if ((tier == 0) || (tier == UCP_GPU_NIC_TIER_LAST) ||
+        (assignment == NULL) || (assignment->backup_tiers == NULL)) {
         return 0;
     }
 
@@ -3249,7 +3236,7 @@ static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
 
     status = ucp_gpu_nic_assignment_build(
             &groups, mode,
-            (context->config.ext.lanes_backup == UCP_LANES_BACKUP_EAGER) ?
+            (context->config.ext.lanes_backup_max_tier != 0) ?
                     &net_device_filter : NULL,
             assignment);
     if (status != UCS_OK) {

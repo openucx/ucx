@@ -3145,7 +3145,7 @@ protected:
         ucs_sys_device_bitmap_t backup_nics =
                 UCS_STATIC_BITMAP_ZERO_INITIALIZER;
         const auto &config = sender().worker()->context->config.ext;
-        const bool eager   = config.lanes_backup == UCP_LANES_BACKUP_EAGER;
+        const bool eager   = config.lanes_backup_max_tier != 0;
         if (eager) {
             for (auto nic_sys_dev : endpoint_nics()) {
                 UCS_STATIC_BITMAP_SET(&backup_nics, nic_sys_dev);
@@ -3596,14 +3596,15 @@ static const struct {
          {UCP_OP_ID_GET, UCP_DATATYPE_IOV, 2, "get/zcopy"},
          {UCP_OP_ID_PUT, UCP_DATATYPE_SGL, 0, "put/sgl/offload_sw"}};
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling,
-           "LANES_BACKUP=eager", "LANES_BACKUP_MAX_TIER=none")
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling)
 {
-    EXPECT_EQ(0u, sender().worker()->context->config.ext.lanes_backup_max_tier);
+    const auto context = sender().worker()->context;
+    EXPECT_EQ(0u, context->config.ext.lanes_backup_max_tier);
     /* Filtering after the slow-lane check would drop both assigned NICs */
     set_nic_bandwidth(1, 100e9);
     install_assignment(mapped_gpu(), {nic(0), nic(2)});
 
+    EXPECT_EQ(0, ucp_context_backup_excluded_mds(context, mapped_gpu()));
     expect_direct_candidates(mapped_gpu(), {nic(0), nic(2)});
     expect_rma_lanes({nic(0)}, {nic(2)});
 }
@@ -3812,7 +3813,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers, "LANES_BACKUP=eager",
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers,
            "LANES_BACKUP_MAX_TIER=system")
 {
     const auto a = nic(0), b = nic(1), c = nic(2);
@@ -3828,8 +3829,8 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers, "LANES_BACKUP=eager",
     expect_rma_lanes({a}, {}, UCP_ERR_HANDLING_MODE_PEER);
 }
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_default_max_tier,
-           "LANES_BACKUP=eager")
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
+           "LANES_BACKUP_MAX_TIER=numa")
 {
     const auto a = nic(0), b = nic(1), c = nic(2);
     install_backup_assignment({a}, {UCP_GPU_NIC_TIER_SYSTEM,
@@ -3860,7 +3861,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_default_max_tier,
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_skips_slow_spare,
-           "LANES_BACKUP=eager", "MULTI_LANE_MAX_RATIO=4")
+           "LANES_BACKUP_MAX_TIER=numa", "MULTI_LANE_MAX_RATIO=4")
 {
     set_nic_bandwidth(1, 1e9);
     install_backup_assignment({nic(0)}, {UCP_GPU_NIC_TIER_NUMA,
@@ -3870,11 +3871,11 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_skips_slow_spare,
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_replaces_one_nic,
-           "LANES_BACKUP=eager")
+           "LANES_BACKUP_MAX_TIER=bridge")
 {
-    install_backup_assignment({nic(0), nic(1)}, {UCP_GPU_NIC_TIER_NUMA,
-                                                 UCP_GPU_NIC_TIER_NUMA,
-                                                 UCP_GPU_NIC_TIER_NUMA});
+    install_backup_assignment({nic(0), nic(1)}, {UCP_GPU_NIC_TIER_BRIDGE,
+                                                 UCP_GPU_NIC_TIER_BRIDGE,
+                                                 UCP_GPU_NIC_TIER_BRIDGE});
     expect_rma_lanes({nic(0)}, {nic(1), nic(2)});
 }
 

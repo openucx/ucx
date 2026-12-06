@@ -695,7 +695,7 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
     ucs_sys_device_t nic;
     unsigned replacements, assigned_tier, tier;
 
-    if ((max_tier == 0) || (failed_lanes == 0)) {
+    if (failed_lanes == 0) {
         return;
     }
 
@@ -872,7 +872,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     if ((spare_lanes != 0) &&
-        (context->config.ext.lanes_backup == UCP_LANES_BACKUP_EAGER) &&
+        (context->config.ext.lanes_backup_max_tier != 0) &&
         (init_params->ep_config_key->err_mode ==
          UCP_ERR_HANDLING_MODE_FAILOVER) &&
         (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
