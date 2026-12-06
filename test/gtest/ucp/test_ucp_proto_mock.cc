@@ -3812,7 +3812,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers, "LANES_BACKUP=eager",
-           "LANES_BACKUP_MAX_PROXIMITY=3")
+           "LANES_BACKUP_MAX_TIER=3")
 {
     const auto a = nic(0), b = nic(1), c = nic(2);
     install_backup_assignment({a}, {UCP_GPU_NIC_TIER_BRIDGE,
@@ -3827,7 +3827,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers, "LANES_BACKUP=eager",
     expect_rma_lanes({a}, {}, UCP_ERR_HANDLING_MODE_PEER);
 }
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_default_proximity,
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_default_max_tier,
            "LANES_BACKUP=eager")
 {
     const auto a = nic(0), b = nic(1), c = nic(2);
@@ -3838,14 +3838,14 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_default_proximity,
     expect_rma_lanes({a, b}, {});
 
     const auto &config = sender().worker()->context->config.ext;
-    EXPECT_EQ(2u, config.lanes_backup_max_proximity);
+    EXPECT_EQ(2u, config.lanes_backup_max_tier);
     auto context = std::unique_ptr<ucp_context_t>(new ucp_context_t{});
     ucp_tl_resource_desc_t resources[2] = {};
     context->tl_rscs                     = resources;
     context->num_tls                     = ucs_static_array_size(resources);
     context->gpu_nic_assignment          = assignment();
-    context->config.ext.lanes_backup_max_proximity =
-            config.lanes_backup_max_proximity;
+    context->config.ext.lanes_backup_max_tier =
+            config.lanes_backup_max_tier;
     for (auto &resource : resources) {
         resource.tl_rsc.dev_type = UCT_DEVICE_TYPE_NET;
     }

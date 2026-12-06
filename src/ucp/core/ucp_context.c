@@ -770,11 +770,11 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, lanes_backup),
    UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_modes)},
 
-  {"LANES_BACKUP_MAX_PROXIMITY", "2",
-   "Farthest proximity tier to register and use for EAGER GPU RMA backups.\n"
+  {"LANES_BACKUP_MAX_TIER", "2",
+   "Farthest tier to register and use for EAGER GPU RMA backups.\n"
    "1: shared PCIe bridge, 2: same NUMA node, 3: same system.\n"
    "Includes closer tiers. Assigned NICs retain their registrations.",
-   ucs_offsetof(ucp_context_config_t, lanes_backup_max_proximity),
+   ucs_offsetof(ucp_context_config_t, lanes_backup_max_tier),
    UCS_CONFIG_TYPE_UINT},
 
   {"NODE_LOCAL_ID", "auto",
@@ -1726,9 +1726,9 @@ static void ucp_free_resources(ucp_context_t *context)
 
 static ucs_status_t ucp_check_resource_config(const ucp_config_t *config)
 {
-    if ((config->ctx.lanes_backup_max_proximity < 1) ||
-        (config->ctx.lanes_backup_max_proximity > UCP_GPU_NIC_TIER_LAST)) {
-        ucs_error("UCX_LANES_BACKUP_MAX_PROXIMITY must be between 1 and %d",
+    if ((config->ctx.lanes_backup_max_tier < 1) ||
+        (config->ctx.lanes_backup_max_tier > UCP_GPU_NIC_TIER_LAST)) {
+        ucs_error("UCX_LANES_BACKUP_MAX_TIER must be between 1 and %d",
                   UCP_GPU_NIC_TIER_LAST);
         return UCS_ERR_INVALID_PARAM;
     }
@@ -2221,7 +2221,7 @@ ucp_md_map_t
 ucp_context_backup_excluded_mds(ucp_context_h context, ucs_sys_device_t gpu)
 {
     const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
-    unsigned tier = context->config.ext.lanes_backup_max_proximity;
+    unsigned tier = context->config.ext.lanes_backup_max_tier;
     ucp_md_map_t excluded = 0, retained = 0;
     const ucs_sys_device_bitmap_t *assigned, *tiers;
     ucs_sys_device_bitmap_t distant;

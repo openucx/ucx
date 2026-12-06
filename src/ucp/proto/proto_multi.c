@@ -686,8 +686,8 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
 {
     const ucp_ep_config_key_t *key      = params->ep_config_key;
     ucp_context_h context              = params->worker->context;
-    unsigned max_proximity             =
-            context->config.ext.lanes_backup_max_proximity;
+    unsigned max_tier                  =
+            context->config.ext.lanes_backup_max_tier;
     ucp_lane_map_t failed_lanes         = ucp_ep_config_get_failed_lanes(key);
     ucs_sys_device_bitmap_t failed_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
     const ucs_sys_device_bitmap_t *tiers;
@@ -740,9 +740,9 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
     }
 
     if (assigned_lanes != 0) {
-        max_proximity = ucs_min(max_proximity, assigned_tier + 1);
+        max_tier = ucs_min(max_tier, assigned_tier + 1);
     }
-    for (tier = 0; tier < max_proximity; ++tier) {
+    for (tier = 0; tier < max_tier; ++tier) {
         ucs_for_each_bit(lane, spare_lanes) {
             nic = ucp_proto_common_get_sys_dev(params, lane);
             if (ucp_gpu_nic_bitmap_get(&tiers[tier], nic)) {

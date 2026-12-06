@@ -225,7 +225,7 @@ typedef struct ucp_context_config {
     ucp_failover_mode_t                    failover_mode;
     /** Backup NIC policy for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
     ucp_lanes_backup_mode_t                lanes_backup;
-    unsigned                               lanes_backup_max_proximity;
+    unsigned                               lanes_backup_max_tier;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;
     /** Number of usage tracker rounds performed for each progress operation */
