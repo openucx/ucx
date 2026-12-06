@@ -3838,13 +3838,13 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
     expect_rma_lanes({a, b}, {});
 
     auto context = std::unique_ptr<ucp_context_t>(new ucp_context_t{});
-    ucp_tl_resource_desc_t resources[3] = {};
-    ucp_tl_md_t mds[3]                 = {};
-    ucp_md_map_t excluded = 0;
+    ucp_tl_resource_desc_t resources[4] = {};
+    ucp_tl_md_t mds[4]                 = {};
+    ucp_md_map_t allowed_mds = 0;
     auto select_mds = [&](ucs_sys_device_t gpu) {
         const auto md_map = ucp_context_get_net_md_map(context.get());
         return ucp_context_select_reg_mds(context.get(), md_map, gpu,
-                                           &excluded);
+                                           &allowed_mds);
     };
 
     context->config.ext         = sender().worker()->context->config.ext;
@@ -3852,20 +3852,23 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
     context->num_tls            = ucs_static_array_size(resources);
     context->tl_mds             = mds;
     context->gpu_nic_assignment = assignment();
-    for (unsigned i = 0; i < context->num_tls; ++i) {
+    for (unsigned i = 0; i + 1 < context->num_tls; ++i) {
         resources[i].tl_rsc.dev_type   = UCT_DEVICE_TYPE_NET;
         resources[i].tl_rsc.sys_device = nic(i);
         resources[i].md_index          = i;
     }
 
+    resources[3].tl_rsc.dev_type = UCT_DEVICE_TYPE_ACC;
+    resources[3].md_index        = 3;
+
     EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
-    EXPECT_EQ(UCS_BIT(2), excluded);
+    EXPECT_EQ(UCS_MASK(2) | UCS_BIT(3), allowed_mds);
     EXPECT_EQ(1u, ucs_popcount(select_mds(unmapped_gpu())));
-    EXPECT_EQ(0, excluded);
+    EXPECT_EQ(UINT64_MAX, allowed_mds);
 
     context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_SYSTEM;
     EXPECT_EQ(UCS_MASK(3), select_mds(mapped_gpu()));
-    EXPECT_EQ(0, excluded);
+    EXPECT_EQ(UINT64_MAX, allowed_mds);
 
     context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_NUMA;
     resources[2].md_index = 0; /* A distant NIC shares the assigned NIC's MD. */

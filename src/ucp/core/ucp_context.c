@@ -2057,19 +2057,19 @@ static ucp_md_map_t ucp_fill_fallback_reg_nonblock_mds(ucp_context_h context)
     return (md_map == 0) ? ~md_map : md_map;
 }
 
-/* Report whether the backup policy applies and which MDs it excludes. */
+/* Report whether the backup policy applies and which MDs it allows. */
 static int
-ucp_context_backup_reg_exclusions(ucp_context_h context, ucs_sys_device_t gpu,
-                                  ucp_md_map_t *excluded_mds_p)
+ucp_context_select_backup_reg_mds(ucp_context_h context, ucs_sys_device_t gpu,
+                                  ucp_md_map_t *allowed_mds_p)
 {
     const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
     unsigned tier = context->config.ext.lanes_backup_max_tier;
-    ucp_md_map_t excluded = 0, retained = 0;
+    ucp_md_map_t allowed_mds = 0;
     const ucs_sys_device_bitmap_t *assigned, *tiers;
     ucs_sys_device_bitmap_t distant;
     const ucp_tl_resource_desc_t *rsc;
 
-    *excluded_mds_p = 0;
+    *allowed_mds_p = UINT64_MAX;
     if ((tier == UCP_GPU_NIC_TIER_NONE) || (assignment == NULL) ||
         (assignment->backup_tiers == NULL)) {
         return 0;
@@ -2087,18 +2087,16 @@ ucp_context_backup_reg_exclusions(ucp_context_h context, ucs_sys_device_t gpu,
                                      tiers[UCP_GPU_NIC_TIER_IDX(tier)]);
     }
 
-    /* Retain an MD if any of its resources still needs it. */
+    /* Include an MD if any of its resources is eligible. */
     ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
-        if ((rsc->tl_rsc.dev_type == UCT_DEVICE_TYPE_NET) &&
-            ucp_gpu_nic_bitmap_get(&distant, rsc->tl_rsc.sys_device) &&
-            !ucp_gpu_nic_bitmap_get(assigned, rsc->tl_rsc.sys_device)) {
-            excluded |= UCS_BIT(rsc->md_index);
-        } else {
-            retained |= UCS_BIT(rsc->md_index);
+        if ((rsc->tl_rsc.dev_type != UCT_DEVICE_TYPE_NET) ||
+            !ucp_gpu_nic_bitmap_get(&distant, rsc->tl_rsc.sys_device) ||
+            ucp_gpu_nic_bitmap_get(assigned, rsc->tl_rsc.sys_device)) {
+            allowed_mds |= UCS_BIT(rsc->md_index);
         }
     }
 
-    *excluded_mds_p = excluded & ~retained;
+    *allowed_mds_p = allowed_mds;
     return 1;
 }
 
@@ -2126,7 +2124,7 @@ ucp_reg_select_md_cmp(const void *pa, const void *pb, void *UCS_V_UNUSED arg)
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
                                         ucs_sys_device_t mem_sys_dev,
-                                        ucp_md_map_t *excluded_backup_mds_p)
+                                        ucp_md_map_t *allowed_mds_p)
 {
     const ucp_context_config_t *config = &context->config.ext;
     ucp_md_map_t result                = 0;
@@ -2140,9 +2138,9 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
     ucp_rsc_index_t tl_idx;
     int reachable;
 
-    if (ucp_context_backup_reg_exclusions(context, mem_sys_dev,
-                                          excluded_backup_mds_p)) {
-        return md_map & ~*excluded_backup_mds_p;
+    if (ucp_context_select_backup_reg_mds(context, mem_sys_dev,
+                                          allowed_mds_p)) {
+        return md_map & *allowed_mds_p;
     }
 
     if (ucp_reg_devices_mode(config->max_hca_per_gpu) == UCP_REG_DEVICES_ALL) {
