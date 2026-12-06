@@ -14,12 +14,12 @@
 #include <uct/api/v2/uct_v2.h>
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
+#include <ucs/sys/pidfd_def.h>
 #include <ucs/sys/sys.h>
 #include <ucs/type/class.h>
 
 #include <fcntl.h>
 #include <string.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -283,7 +283,7 @@ uct_ze_ipc_md_open(uct_component_h component, const char *md_name,
 
     md->super.ops       = &md_ops;
     md->super.component = &uct_ze_ipc_component;
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+#if UCS_SYS_HAVE_PIDFD
     /* Peers import the exported dma-buf file descriptors with pidfd_getfd(),
      * which requires them to pass the ptrace access check against this
      * process */

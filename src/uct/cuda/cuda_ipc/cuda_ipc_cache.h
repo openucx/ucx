@@ -12,6 +12,7 @@
 #include <ucs/datastruct/interval_map.h>
 #include <ucs/datastruct/list.h>
 #include <ucs/datastruct/pgtable.h>
+#include <ucs/sys/pidfd_def.h>
 #include <ucs/type/init_once.h>
 #include <ucs/type/spinlock.h>
 
@@ -72,7 +73,7 @@ ucs_status_t uct_cuda_ipc_create_cache(uct_cuda_ipc_cache_t **cache,
 void uct_cuda_ipc_destroy_cache(uct_cuda_ipc_cache_t *cache, int close_handles);
 
 
-#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || UCS_SYS_HAVE_PIDFD
 /**
  * @brief Import a VMM allocation from a shareable handle and map it locally
  *
