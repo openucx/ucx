@@ -3598,13 +3598,11 @@ static const struct {
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling)
 {
-    const auto context = sender().worker()->context;
-    EXPECT_EQ(0u, context->config.ext.lanes_backup_max_tier);
     /* Filtering after the slow-lane check would drop both assigned NICs */
     set_nic_bandwidth(1, 100e9);
     install_assignment(mapped_gpu(), {nic(0), nic(2)});
 
-    EXPECT_EQ(0, ucp_context_backup_excluded_mds(context, mapped_gpu()));
+    EXPECT_EQ(nullptr, assignment()->backup_tiers);
     expect_direct_candidates(mapped_gpu(), {nic(0), nic(2)});
     expect_rma_lanes({nic(0)}, {nic(2)});
 }
@@ -3830,7 +3828,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers,
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
-           "LANES_BACKUP_MAX_TIER=numa")
+           "LANES_BACKUP_MAX_TIER=numa", "MAX_HCA_PER_GPU=1")
 {
     const auto a = nic(0), b = nic(1), c = nic(2);
     install_backup_assignment({a}, {UCP_GPU_NIC_TIER_SYSTEM,
@@ -3839,25 +3837,39 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
     expect_rma_lanes({a}, {b});
     expect_rma_lanes({a, b}, {});
 
-    const auto &config = sender().worker()->context->config.ext;
-    EXPECT_EQ(2u, config.lanes_backup_max_tier);
     auto context = std::unique_ptr<ucp_context_t>(new ucp_context_t{});
-    ucp_tl_resource_desc_t resources[2] = {};
-    context->tl_rscs                     = resources;
-    context->num_tls                     = ucs_static_array_size(resources);
-    context->gpu_nic_assignment          = assignment();
-    context->config.ext.lanes_backup_max_tier =
-            config.lanes_backup_max_tier;
-    for (auto &resource : resources) {
-        resource.tl_rsc.dev_type = UCT_DEVICE_TYPE_NET;
+    ucp_tl_resource_desc_t resources[3] = {};
+    ucp_tl_md_t mds[3]                 = {};
+    ucp_md_map_t excluded = 0;
+    auto select_mds = [&](ucs_sys_device_t gpu) {
+        const auto md_map = ucp_context_get_net_md_map(context.get());
+        return ucp_context_select_reg_mds(context.get(), md_map, gpu,
+                                           &excluded);
+    };
+
+    context->config.ext         = sender().worker()->context->config.ext;
+    context->tl_rscs            = resources;
+    context->num_tls            = ucs_static_array_size(resources);
+    context->tl_mds             = mds;
+    context->gpu_nic_assignment = assignment();
+    for (unsigned i = 0; i < context->num_tls; ++i) {
+        resources[i].tl_rsc.dev_type   = UCT_DEVICE_TYPE_NET;
+        resources[i].tl_rsc.sys_device = nic(i);
+        resources[i].md_index          = i;
     }
-    resources[0].tl_rsc.sys_device = a;
-    resources[1].tl_rsc.sys_device = c;
-    resources[1].md_index         = 1;
-    EXPECT_EQ(UCS_BIT(1), ucp_context_backup_excluded_mds(context.get(),
-                                                        mapped_gpu()));
-    resources[0].md_index = 1; /* An assigned port shares the MD. */
-    EXPECT_EQ(0, ucp_context_backup_excluded_mds(context.get(), mapped_gpu()));
+
+    EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
+    EXPECT_EQ(UCS_BIT(2), excluded);
+    EXPECT_EQ(1u, ucs_popcount(select_mds(unmapped_gpu())));
+    EXPECT_EQ(0, excluded);
+
+    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_LAST;
+    EXPECT_EQ(UCS_MASK(3), select_mds(mapped_gpu()));
+    EXPECT_EQ(0, excluded);
+
+    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_NUMA + 1;
+    resources[2].md_index = 0; /* A distant NIC shares the assigned NIC's MD. */
+    EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_skips_slow_spare,

@@ -942,7 +942,7 @@ ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
                           ucp_md_map_t reg_md_map,
                           ucp_md_map_t *excluded_backup_mds_p)
 {
-    ucp_md_map_t net_md_map, policy_md_map, selected;
+    ucp_md_map_t net_md_map, selected;
     ucp_md_index_t md_index;
 
     if ((memh->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) ||
@@ -950,12 +950,10 @@ ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
         return reg_md_map;
     }
 
-    *excluded_backup_mds_p = ucp_context_backup_excluded_mds(context,
-                                                             memh->sys_dev);
-    net_md_map    = ucp_context_get_net_md_map(context);
-    policy_md_map = reg_md_map & net_md_map & ~*excluded_backup_mds_p;
-    selected      = ucp_context_select_reg_mds(context, policy_md_map,
-                                               memh->sys_dev);
+    net_md_map = ucp_context_get_net_md_map(context);
+    selected   = ucp_context_select_reg_mds(context, reg_md_map & net_md_map,
+                                            memh->sys_dev,
+                                            excluded_backup_mds_p);
 
     if (ucs_log_is_enabled(UCS_LOG_LEVEL_TRACE)) {
         UCS_STRING_BUFFER_ONSTACK(strb, 256);

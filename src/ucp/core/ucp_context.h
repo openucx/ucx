@@ -863,16 +863,14 @@ void ucp_tl_bitmap_validate(const ucp_tl_bitmap_t *tl_bitmap,
 const char* ucp_context_cm_name(ucp_context_h context, ucp_rsc_index_t cm_idx);
 
 
+/* Select network registration MDs for a GPU and report EAGER exclusions. */
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
-                                        ucs_sys_device_t mem_sys_dev);
+                                        ucs_sys_device_t mem_sys_dev,
+                                        ucp_md_map_t *excluded_backup_mds_p);
 
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context);
-
-/* MDs used only by unassigned NICs beyond the EAGER limit. */
-ucp_md_map_t ucp_context_backup_excluded_mds(ucp_context_h context,
-                                             ucs_sys_device_t gpu);
 
 
 ucs_status_t

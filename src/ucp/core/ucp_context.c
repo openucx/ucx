@@ -710,8 +710,6 @@ static ucs_config_field_t ucp_context_config_table[] = {
   {"GPU_NIC_ASSIGNMENT_MODE", "auto",
    "Assign NICs to GPUs within each topology group, and restrict the lanes\n"
    "for a GPU's memory to the NICs assigned to that GPU.\n"
-   "Only protocol lanes are restricted, not the NICs the memory is\n"
-   "registered on, which UCX_MAX_HCA_PER_GPU controls independently.\n"
    "The first Active Message lane is not restricted.\n"
    "UCX_SINGLE_NET_DEVICE=y is not supported while an assignment is active.\n"
    "All ports of a NIC are assigned together, and all GPUs with the same PCI\n"
@@ -763,11 +761,11 @@ static ucs_config_field_t ucp_context_config_table[] = {
    UCS_CONFIG_TYPE_ULUNITS},
 
   {"LANES_BACKUP_MAX_TIER", "none",
-   "Enable EAGER GPU RMA backups through the specified tier.\n"
+   "Enable EAGER backup tiers for GPU RMA on explicit failover endpoints.\n"
    "Use none to disable backups, bridge for a shared PCIe bridge,\n"
    "numa for the same NUMA node, or system for any eligible NIC.\n"
-   "EAGER uses already connected lanes on endpoints with explicit failover.\n"
-   "It requires GPU-NIC assignment and UCX_MAX_HCA_PER_GPU=inf.",
+   "For GPUs with an assignment, EAGER registration follows this tier limit\n"
+   "and overrides UCX_MAX_HCA_PER_GPU.",
    ucs_offsetof(ucp_context_config_t, lanes_backup_max_tier),
    UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_max_tiers)},
 
@@ -1720,14 +1718,6 @@ static void ucp_free_resources(ucp_context_t *context)
 
 static ucs_status_t ucp_check_resource_config(const ucp_config_t *config)
 {
-    if ((config->ctx.lanes_backup_max_tier != 0) &&
-        (ucp_reg_devices_mode(config->ctx.max_hca_per_gpu) !=
-         UCP_REG_DEVICES_ALL)) {
-        ucs_error("EAGER backups enabled by UCX_LANES_BACKUP_MAX_TIER "
-                  "require UCX_MAX_HCA_PER_GPU=inf");
-        return UCS_ERR_INVALID_PARAM;
-    }
-
     if (ucs_config_are_all_allow_lists_empty(config->devices,
                                              UCT_DEVICE_TYPE_LAST)) {
         ucs_error(
@@ -2067,6 +2057,54 @@ static ucp_md_map_t ucp_fill_fallback_reg_nonblock_mds(ucp_context_h context)
     return (md_map == 0) ? ~md_map : md_map;
 }
 
+/* Return whether EAGER applies and report the MDs it excludes. */
+static int
+ucp_context_eager_reg_exclusions(ucp_context_h context, ucs_sys_device_t gpu,
+                                ucp_md_map_t *excluded_mds_p)
+{
+    const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
+    unsigned tier = context->config.ext.lanes_backup_max_tier;
+    ucp_md_map_t excluded = 0, retained = 0;
+    const ucs_sys_device_bitmap_t *assigned, *tiers;
+    ucs_sys_device_bitmap_t distant;
+    const ucp_tl_resource_desc_t *rsc;
+
+    if ((tier == 0) || (assignment == NULL) ||
+        (assignment->backup_tiers == NULL)) {
+        return 0;
+    }
+
+    assigned = ucp_gpu_nic_assignment_lookup(assignment, gpu);
+    if (assigned == NULL) {
+        return 0;
+    }
+
+    if (tier == UCP_GPU_NIC_TIER_LAST) {
+        *excluded_mds_p = 0;
+        return 1;
+    }
+
+    tiers   = ucp_gpu_nic_assignment_get_tiers(assignment, assigned);
+    distant = tiers[tier++];
+    for (; tier < UCP_GPU_NIC_TIER_LAST; ++tier) {
+        UCS_STATIC_BITMAP_OR_INPLACE(&distant, tiers[tier]);
+    }
+
+    /* Retain an MD if any of its resources still needs it. */
+    ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
+        if ((rsc->tl_rsc.dev_type == UCT_DEVICE_TYPE_NET) &&
+            ucp_gpu_nic_bitmap_get(&distant, rsc->tl_rsc.sys_device) &&
+            !ucp_gpu_nic_bitmap_get(assigned, rsc->tl_rsc.sys_device)) {
+            excluded |= UCS_BIT(rsc->md_index);
+        } else {
+            retained |= UCS_BIT(rsc->md_index);
+        }
+    }
+
+    *excluded_mds_p = excluded & ~retained;
+    return 1;
+}
+
 typedef struct ucp_reg_select_md {
     ucp_md_index_t         md_index;
     const char             *name;
@@ -2090,7 +2128,8 @@ ucp_reg_select_md_cmp(const void *pa, const void *pb, void *UCS_V_UNUSED arg)
 
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
-                                        ucs_sys_device_t mem_sys_dev)
+                                        ucs_sys_device_t mem_sys_dev,
+                                        ucp_md_map_t *excluded_backup_mds_p)
 {
     const ucp_context_config_t *config = &context->config.ext;
     ucp_md_map_t result                = 0;
@@ -2104,6 +2143,12 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
     ucp_rsc_index_t tl_idx;
     int reachable;
 
+    if (ucp_context_eager_reg_exclusions(context, mem_sys_dev,
+                                         excluded_backup_mds_p)) {
+        return md_map & ~*excluded_backup_mds_p;
+    }
+
+    *excluded_backup_mds_p = 0;
     if (ucp_reg_devices_mode(config->max_hca_per_gpu) == UCP_REG_DEVICES_ALL) {
         return md_map;
     }
@@ -2203,46 +2248,6 @@ ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context)
     }
 
     return net_md_map;
-}
-
-ucp_md_map_t
-ucp_context_backup_excluded_mds(ucp_context_h context, ucs_sys_device_t gpu)
-{
-    const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
-    unsigned tier = context->config.ext.lanes_backup_max_tier;
-    ucp_md_map_t excluded = 0, retained = 0;
-    const ucs_sys_device_bitmap_t *assigned, *tiers;
-    ucs_sys_device_bitmap_t distant;
-    const ucp_tl_resource_desc_t *rsc;
-
-    if ((tier == 0) || (tier == UCP_GPU_NIC_TIER_LAST) ||
-        (assignment == NULL) || (assignment->backup_tiers == NULL)) {
-        return 0;
-    }
-
-    assigned = ucp_gpu_nic_assignment_lookup(assignment, gpu);
-    if (assigned == NULL) {
-        return 0;
-    }
-
-    tiers   = ucp_gpu_nic_assignment_get_tiers(assignment, assigned);
-    distant = tiers[tier++];
-    for (; tier < UCP_GPU_NIC_TIER_LAST; ++tier) {
-        UCS_STATIC_BITMAP_OR_INPLACE(&distant, tiers[tier]);
-    }
-
-    /* Retain an MD if any of its resources still needs it. */
-    ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
-        if ((rsc->tl_rsc.dev_type == UCT_DEVICE_TYPE_NET) &&
-            ucp_gpu_nic_bitmap_get(&distant, rsc->tl_rsc.sys_device) &&
-            !ucp_gpu_nic_bitmap_get(assigned, rsc->tl_rsc.sys_device)) {
-            excluded |= UCS_BIT(rsc->md_index);
-        } else {
-            retained |= UCS_BIT(rsc->md_index);
-        }
-    }
-
-    return excluded & ~retained;
 }
 
 static void ucp_fill_resources_reg_md_map_update(ucp_context_h context)
