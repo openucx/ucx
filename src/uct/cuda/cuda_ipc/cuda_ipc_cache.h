@@ -59,6 +59,7 @@ struct uct_cuda_ipc_cache {
 typedef struct {
     pid_t                       pid;           /**< Remote process ID */
     ucs_sys_ns_t                pid_ns;        /**< Remote PID namespace */
+    CUuuid                      uuid;          /**< Remote GPU device UUID */
     uintptr_t                   d_bptr;        /**< Remote allocation base */
     const void                  *mapped_addr;  /**< Local mapped address */
     uct_cuda_ipc_cache_region_t *cache_region; /**< Multi-chunk view, or NULL */

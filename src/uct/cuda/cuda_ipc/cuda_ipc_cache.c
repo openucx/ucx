@@ -23,10 +23,17 @@
 #include <ucs/sys/uid.h>
 #include <ucs/type/rwlock.h>
 #include <uct/cuda/base/cuda_ctx.inl>
+
+/*
+ * pid and pid_ns identify an exporter only within one host. Over MNNVL two live
+ * exporters on different hosts can share both, so the UUID of the GPU holding
+ * the exported memory is part of the key as well.
+ */
 typedef struct uct_cuda_ipc_cache_hash_key {
     pid_t        pid;
     ucs_sys_ns_t pid_ns;
     CUdevice     cu_device;
+    CUuuid       uuid;
 } uct_cuda_ipc_cache_hash_key_t;
 
 static UCS_F_ALWAYS_INLINE int
@@ -34,7 +41,9 @@ uct_cuda_ipc_cache_hash_equal(uct_cuda_ipc_cache_hash_key_t key1,
                               uct_cuda_ipc_cache_hash_key_t key2)
 {
     return (key1.pid == key2.pid) && (key1.cu_device == key2.cu_device) &&
-           (key1.pid_ns == key2.pid_ns);
+           (key1.pid_ns == key2.pid_ns) &&
+           (memcmp(key1.uuid.bytes, key2.uuid.bytes,
+                   sizeof(key1.uuid.bytes)) == 0);
 }
 
 static UCS_F_ALWAYS_INLINE khint32_t
@@ -42,7 +51,12 @@ uct_cuda_ipc_cache_hash_func(uct_cuda_ipc_cache_hash_key_t key)
 {
     uint64_t value = key.pid ^ ((uint64_t)key.pid_ns << 32) ^
                      ((uint32_t)key.cu_device << 24);
-    return kh_int64_hash_func(value);
+    uint64_t uuid_low, uuid_high;
+
+    /* uuid is not 8-byte aligned inside the key */
+    memcpy(&uuid_low, key.uuid.bytes, sizeof(uuid_low));
+    memcpy(&uuid_high, key.uuid.bytes + sizeof(uuid_low), sizeof(uuid_high));
+    return kh_int64_hash_func(value ^ uuid_low ^ uuid_high);
 }
 
 KHASH_INIT(cuda_ipc_rem_cache, uct_cuda_ipc_cache_hash_key_t,
@@ -865,7 +879,7 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
                                   CUdevice cu_dev, int cache_enabled)
 {
     const uct_cuda_ipc_cache_hash_key_t key = {mapping->pid, mapping->pid_ns,
-                                               cu_dev};
+                                               cu_dev, mapping->uuid};
     uct_cuda_ipc_cache_t *cache;
 
     /* checking if the mapped address is the same as the d_bptr
@@ -905,7 +919,7 @@ void uct_cuda_ipc_unmap_unused_view(const uct_cuda_ipc_extended_rkey_t *ext_key,
 {
     const uct_cuda_ipc_rkey_t *key               = &ext_key->super;
     const uct_cuda_ipc_cache_hash_key_t hash_key = {key->pid, ext_key->pid_ns,
-                                                    cu_dev};
+                                                    cu_dev, key->uuid};
     uct_cuda_ipc_cache_view_t *view, *tmp;
     ucs_list_link_t view_list;
     uct_cuda_ipc_cache_t *cache;
@@ -1166,7 +1180,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_map_memhandle,
 {
     uct_cuda_ipc_rkey_t *key                     = &ext_key->super;
     const uct_cuda_ipc_cache_hash_key_t hash_key = {key->pid, ext_key->pid_ns,
-                                                    cu_dev};
+                                                    cu_dev, key->uuid};
     uct_cuda_ipc_cache_t *cache;
     ucs_status_t status;
     CUuuid uuid;
