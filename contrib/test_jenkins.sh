@@ -634,6 +634,13 @@ run_ucx_perftest() {
 			"$ucx_perftest" -t ucp_put_lat -a -m host -l
 		expect_failure "option requires an argument" \
 			"$ucx_perftest" -t tag_lat -l -e
+
+		# A failed test fails the batch, also when later tests pass
+		printf '%s\n' "bad_dev -d no_such_dev" "good_dev -d lo" \
+			> $ucx_inst_ptest/devices_fail_first
+		expect_failure "Cannot use tcp/no_such_dev" \
+			"$ucx_perftest" -b $ucx_inst_ptest/devices_fail_first \
+			-b $ucx_inst_ptest/msg_pow2_short -t am_lat -D bcopy -x tcp -l
 	fi
 
 	# IP ifaces
