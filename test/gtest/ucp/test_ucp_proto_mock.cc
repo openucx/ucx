@@ -3144,8 +3144,9 @@ protected:
 
         ucs_sys_device_bitmap_t backup_nics =
                 UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-        const auto max_tier = sender().ucph()->config.ext.lanes_backup_max_tier;
-        const bool use_backups = max_tier > UCP_GPU_NIC_TIER_NONE;
+        const auto max_tier                 =
+                sender().ucph()->config.ext.lanes_backup_max_tier;
+        const bool use_backups              = max_tier > UCP_GPU_NIC_TIER_NONE;
         if (use_backups) {
             for (auto nic_sys_dev : endpoint_nics()) {
                 UCS_STATIC_BITMAP_SET(&backup_nics, nic_sys_dev);
@@ -3394,9 +3395,17 @@ protected:
             std::initializer_list<ucp_gpu_nic_tier_t> layout)
     {
         install_assignment(mapped_gpu(), assigned);
+        set_backup_tiers(layout);
+    }
+
+    void set_backup_tiers(std::initializer_list<ucp_gpu_nic_tier_t> layout)
+    {
         auto *config = assignment();
         ASSERT_TRUE((config != nullptr) && (config->backup_tiers != nullptr));
-        auto &tiers = config->backup_tiers[0];
+        const size_t gpu_index =
+                config->bitmap_idx_by_gpu_sys_dev[mapped_gpu()];
+        ASSERT_LT(gpu_index, config->num_bitmaps);
+        auto &tiers = config->backup_tiers[gpu_index];
         memset(tiers, 0, sizeof(tiers));
         unsigned i = 0;
         for (auto tier : layout) {
@@ -3409,9 +3418,9 @@ protected:
                           ucp_err_handling_mode_t mode =
                                   UCP_ERR_HANDLING_MODE_FAILOVER)
     {
-        auto ep                 = sender().ep();
-        auto key                = ucp_ep_config(ep)->key;
-        const unsigned flags    = ucp_ep_err_mode_init_flags(mode);
+        auto ep              = sender().ep();
+        auto key             = ucp_ep_config(ep)->key;
+        const unsigned flags = ucp_ep_err_mode_init_flags(mode);
 
         ucp_ep_config_key_set_err_mode(&key, flags);
         for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
@@ -3525,11 +3534,11 @@ private:
         ucp_proto_select_t *proto_select;
         ucp_ep_config_t *ep_config;
         ucp_rkey_config_t *rkey_config;
-        const auto ep_cfg_index       = test_cfg_index();
+        const auto ep_cfg_index = test_cfg_index();
 
         /* Send operations without a remote key use the endpoint table */
         if ((op_id == UCP_OP_ID_TAG_SEND) || (op_id == UCP_OP_ID_AM_SEND)) {
-            ep_config = ucp_worker_ep_config(worker, ep_cfg_index);
+            ep_config      = ucp_worker_ep_config(worker, ep_cfg_index);
             rkey_cfg_index = UCP_WORKER_CFG_INDEX_NULL;
             proto_select   = &ep_config->proto_select;
         } else {
@@ -3838,13 +3847,14 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
     expect_rma_lanes({a, b}, {});
 
     auto context = std::unique_ptr<ucp_context_t>(new ucp_context_t{});
+
     ucp_tl_resource_desc_t resources[4] = {};
-    ucp_tl_md_t mds[4]                 = {};
-    ucp_md_map_t allowed_mds = 0;
-    auto select_mds = [&](ucs_sys_device_t gpu) {
+    ucp_tl_md_t mds[4]                  = {};
+    ucp_md_map_t allowed_mds            = 0;
+    auto select_mds                     = [&](ucs_sys_device_t gpu) {
         const auto md_map = ucp_context_get_net_md_map(context.get());
         return ucp_context_select_reg_mds(context.get(), md_map, gpu,
-                                           &allowed_mds);
+                                          &allowed_mds);
     };
 
     context->config.ext         = sender().worker()->context->config.ext;
@@ -3871,6 +3881,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
     EXPECT_EQ(UINT64_MAX, allowed_mds);
 
     context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_NUMA;
+
     resources[2].md_index = 0; /* A distant NIC shares the assigned NIC's MD. */
     EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
 }
@@ -3883,6 +3894,42 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_skips_slow_spare,
                                          UCP_GPU_NIC_TIER_NUMA,
                                          UCP_GPU_NIC_TIER_NUMA});
     expect_rma_lanes({nic(0)}, {nic(2)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_prefers_unassigned,
+           "LANES_BACKUP_MAX_TIER=bridge")
+{
+    const auto a                    = nic(0), b = nic(1), c = nic(2);
+    const auto ep                   = sender().ep();
+    const auto &key                 = ucp_ep_config(ep)->key;
+    ucs_sys_device_t assigned_spare = UCS_SYS_DEVICE_ID_UNKNOWN;
+
+    /* Give the earlier spare to the other GPU to exercise the tie-break. */
+    for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
+        if (!(key.lanes[lane].lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW))) {
+            continue;
+        }
+
+        const auto sys_dev = ucp_ep_get_tl_rsc(ep, lane)->sys_device;
+        if ((sys_dev == b) || (sys_dev == c)) {
+            assigned_spare = sys_dev;
+            break;
+        }
+    }
+    ASSERT_NE(UCS_SYS_DEVICE_ID_UNKNOWN, assigned_spare);
+
+    const auto unassigned_spare = (assigned_spare == b) ? c : b;
+    std::vector<ucs_sys_device_t> gpus{mapped_gpu(), unmapped_gpu()};
+    if (assigned_spare < a) {
+        std::swap(gpus[0], gpus[1]);
+    }
+    install_assignment(gpus, {a, assigned_spare},
+                       UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN);
+    set_backup_tiers({UCP_GPU_NIC_TIER_BRIDGE, UCP_GPU_NIC_TIER_BRIDGE,
+                      UCP_GPU_NIC_TIER_BRIDGE});
+
+    expect_rma_lanes({a}, {unassigned_spare});
+    expect_rma_lanes({a, unassigned_spare}, {assigned_spare});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_replaces_one_nic,

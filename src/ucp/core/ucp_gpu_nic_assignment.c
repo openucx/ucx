@@ -313,7 +313,7 @@ ucp_gpu_nic_assignment_allocate_bitmaps(
     }
 
     assignment->nic_sys_dev_bitmaps = ucs_calloc(num_bitmaps, bitmap_size,
-                                               "gpu_nic_sys_dev_bitmaps");
+                                                 "gpu_nic_sys_dev_bitmaps");
     if (assignment->nic_sys_dev_bitmaps == NULL) {
         ucs_error("failed to allocate gpu-nic sys_dev bitmaps");
         return UCS_ERR_NO_MEMORY;
@@ -398,7 +398,7 @@ ucp_gpu_nic_assignment_init(ucp_gpu_nic_assignment_t *assignment,
            sizeof(assignment->bitmap_idx_by_gpu_sys_dev));
 
     status = ucp_gpu_nic_assignment_allocate_bitmaps(assignment, groups,
-                                                      backup_nics);
+                                                     backup_nics);
     if (status != UCS_OK) {
         return status;
     }

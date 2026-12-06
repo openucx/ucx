@@ -684,8 +684,8 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         ucp_proto_multi_backup_t *backup)
 {
     const ucp_ep_config_key_t *key      = params->ep_config_key;
-    ucp_context_h context              = params->worker->context;
-    unsigned max_tier                  =
+    ucp_context_h context               = params->worker->context;
+    unsigned max_tier                   =
             context->config.ext.lanes_backup_max_tier;
     ucp_lane_map_t failed_lanes         = ucp_ep_config_get_failed_lanes(key);
     ucs_sys_device_bitmap_t failed_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
@@ -761,11 +761,36 @@ static UCS_F_NOINLINE ucp_lane_index_t ucp_proto_multi_limit_backups(
         const ucp_proto_multi_backup_t *backup, ucp_lane_index_t *lanes,
         ucp_lane_index_t num_lanes)
 {
+    const ucp_gpu_nic_assignment_t *assignment =
+            params->worker->context->gpu_nic_assignment;
+
+    ucs_sys_device_bitmap_t assigned_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
     ucs_sys_device_bitmap_t selected_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    unsigned remaining                  = backup->max_nics;
-    ucp_lane_index_t count               = 0;
+    unsigned remaining                    = backup->max_nics;
+    ucp_lane_index_t count                = 0;
+    const ucs_sys_device_bitmap_t *gpu_nics;
     ucp_lane_index_t i, lane;
     ucs_sys_device_t nic;
+
+    ucs_carray_for_each(gpu_nics, assignment->nic_sys_dev_bitmaps,
+                        assignment->num_bitmaps) {
+        UCS_STATIC_BITMAP_OR_INPLACE(&assigned_nics, *gpu_nics);
+    }
+
+    /* Reserve quota for unassigned NICs that passed bandwidth filtering. */
+    for (i = 0; (i < num_lanes) && (remaining != 0); ++i) {
+        lane = lanes[i];
+        if (!(backup->lanes & UCS_BIT(lane))) {
+            continue;
+        }
+
+        nic = ucp_proto_common_get_sys_dev(params, lane);
+        if (!UCS_STATIC_BITMAP_GET(assigned_nics, nic) &&
+            !UCS_STATIC_BITMAP_GET(selected_nics, nic)) {
+            UCS_STATIC_BITMAP_SET(&selected_nics, nic);
+            --remaining;
+        }
+    }
 
     for (i = 0; i < num_lanes; ++i) {
         lane = lanes[i];
@@ -798,8 +823,8 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     ucp_lane_index_t num_lanes                 = *num_lanes_p;
     ucp_lane_index_t num_filtered_lanes        = 0;
     ucp_lane_index_t num_bulk_lanes_kept       = 0;
-    ucp_lane_map_t assigned_lanes             = 0;
-    ucp_lane_map_t spare_lanes                = 0;
+    ucp_lane_map_t assigned_lanes              = 0;
+    ucp_lane_map_t spare_lanes                 = 0;
     const ucs_sys_device_bitmap_t *assigned_nic_bitmap;
     ucp_lane_index_t i, lane, num_removed_lanes;
     ucs_memory_type_t mem_type;

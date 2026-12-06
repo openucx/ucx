@@ -40,7 +40,7 @@ struct ucp_gpu_nic_assignment {
     ucs_sys_device_bitmap_t      *nic_sys_dev_bitmaps;
 
     /* Optional per-GPU tiers in the same allocation as nic_sys_dev_bitmaps. */
-    ucp_gpu_nic_tiers_t           *backup_tiers;
+    ucp_gpu_nic_tiers_t          *backup_tiers;
 
     /* Number of entries in nic_sys_dev_bitmaps. */
     size_t                       num_bitmaps;

@@ -2063,7 +2063,8 @@ ucp_context_select_backup_reg_mds(ucp_context_h context, ucs_sys_device_t gpu,
                                   ucp_md_map_t *allowed_mds_p)
 {
     const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
-    unsigned tier = context->config.ext.lanes_backup_max_tier;
+
+    unsigned tier            = context->config.ext.lanes_backup_max_tier;
     ucp_md_map_t allowed_mds = 0;
     const ucs_sys_device_bitmap_t *assigned, *tiers;
     ucs_sys_device_bitmap_t distant;

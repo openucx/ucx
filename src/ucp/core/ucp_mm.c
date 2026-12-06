@@ -980,7 +980,7 @@ ucp_memh_init_uct_reg(ucp_context_h context, ucp_mem_h memh, unsigned uct_flags,
     ucp_md_map_t reg_md_map    = context->reg_md_map[mem_type];
     void *address              = ucp_memh_address(memh);
     size_t length              = ucp_memh_length(memh);
-    ucp_md_map_t allowed_mds = UINT64_MAX;
+    ucp_md_map_t allowed_mds   = UINT64_MAX;
     ucp_md_map_t cache_md_map;
     ucs_status_t status;
 
