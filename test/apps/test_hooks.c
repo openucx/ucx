@@ -111,6 +111,9 @@ static void fault_handler(int signo, siginfo_t *info, void *context)
     p = append_str(p, "\n");
     nwrite = write(STDERR_FILENO, msg, p - msg);
 
+    /* The disposition is shared by all threads, so reset it only after the
+     * report, to let other threads which crash meanwhile report too */
+    signal(signo, SIG_DFL);
     raise(signo);
 }
 
@@ -122,7 +125,7 @@ static void install_fault_handlers(void)
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = fault_handler;
-    sa.sa_flags     = SA_SIGINFO | SA_RESETHAND;
+    sa.sa_flags     = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
 
     for (i = 0; i < (sizeof(signals) / sizeof(signals[0])); ++i) {
