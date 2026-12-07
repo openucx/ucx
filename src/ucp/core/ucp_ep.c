@@ -290,6 +290,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
     memset(&ep->ext->ep_match, 0, sizeof(ep->ext->ep_match));
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
+    ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
 #if ENABLE_DEBUG_DATA
@@ -534,7 +535,8 @@ static int ucp_ep_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
         ucp_ep_set_failed_remove_filter(elem, arg) ||
         ucp_ep_wireup_eps_progress_filter(elem, arg) ||
         ucp_proto_rndv_mtype_fc_reschedule_filter(elem, arg) ||
-        ucp_ep_tf_purge_remove_filter(elem, arg)) {
+        ucp_ep_tf_purge_remove_filter(elem, arg) ||
+        ucp_ep_pending_rma_reqs_resume_filter(elem, arg)) {
         return 1;
     }
 
@@ -552,6 +554,7 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucp_ep_refcount_assert(ep, discard, ==, 0);
     ucp_ep_refcount_assert(ep, probe, ==, 0);
     ucs_assert(ucs_hlist_is_empty(&ep->ext->proto_reqs));
+    ucs_assert(ucs_hlist_is_empty(&ep->ext->pending_rma_reqs));
 
     if (!(ep->flags & UCP_EP_FLAG_INTERNAL)) {
         ucs_assert(worker->num_all_eps > 0);
@@ -5670,6 +5673,8 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
             ucp_ep_rma_remote_request_completed(ucp_ep);
         }
     }
+
+    ucp_ep_pending_rma_reqs_purge(ucp_ep, status);
 }
 
 static ucs_status_t ucp_ep_query_transport(ucp_ep_h ep, ucp_ep_attr_t *attr)

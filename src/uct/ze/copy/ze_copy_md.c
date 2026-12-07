@@ -554,10 +554,10 @@ uct_ze_copy_md_query_attributes(uct_md_h md, const void *addr, size_t length,
         .fd    = UCT_DMABUF_FD_INVALID
     };
     ze_memory_allocation_properties_t props  = {
-        .stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES,
-        .pNext = dmabuf_fd ? &export_fd : NULL
+        .stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES
     };
     ze_device_handle_t ze_device             = NULL;
+    ucs_memory_type_t mem_type;
     ze_result_t ret;
     void *base_address;
     size_t alloc_length;
@@ -574,12 +574,26 @@ uct_ze_copy_md_query_attributes(uct_md_h md, const void *addr, size_t length,
     }
 
     if (props.type == ZE_MEMORY_TYPE_HOST) {
-        mem_info->type = UCS_MEMORY_TYPE_ZE_HOST;
+        mem_type = UCS_MEMORY_TYPE_ZE_HOST;
     } else if (props.type == ZE_MEMORY_TYPE_DEVICE) {
-        mem_info->type = UCS_MEMORY_TYPE_ZE_DEVICE;
+        mem_type = UCS_MEMORY_TYPE_ZE_DEVICE;
     } else {
-        mem_info->type = UCS_MEMORY_TYPE_ZE_MANAGED;
+        mem_type = UCS_MEMORY_TYPE_ZE_MANAGED;
     }
+
+    /* Request export only for 'dmabuf_mem_types', so that the query of other
+     * types cannot fail because of it and never returns a DMA-BUF the MD does
+     * not advertise */
+    if ((dmabuf_fd != NULL) &&
+        (UCS_BIT(mem_type) & UCT_ZE_COPY_MD_DMABUF_MEM_TYPES)) {
+        props.pNext = &export_fd;
+        ret = zeMemGetAllocProperties(ze_md->ze_context, addr, &props, NULL);
+        if (ret != ZE_RESULT_SUCCESS) {
+            return UCS_ERR_INVALID_ADDR;
+        }
+    }
+
+    mem_info->type         = mem_type;
     mem_info->base_address = base_address;
     mem_info->alloc_length = alloc_length;
     mem_info->sys_dev      = uct_ze_base_get_sys_dev_from_handle(ze_device);

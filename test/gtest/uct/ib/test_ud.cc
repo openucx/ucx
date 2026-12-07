@@ -1123,6 +1123,30 @@ UCS_TEST_SKIP_COND_P(test_ud, ep_check_simultaneous_creq_destroy,
     EXPECT_EQ(UCS_ERR_CANCELED, ep_check_status);
 }
 
+/* Destroy a connected endpoint with a check in flight, which the peer does not
+ * acknowledge. The flush(CANCEL) of the destroy sends an ACK request, which is
+ * outstanding when the endpoint is purged.
+ * Check: the check completes once, as canceled */
+UCS_TEST_SKIP_COND_P(test_ud, ep_check_destroy_ack_req_outstanding,
+                     !check_caps(UCT_IFACE_FLAG_EP_CHECK)) {
+    disable_async(m_e1);
+    disable_async(m_e2);
+    ep_check_comp.func   = ep_check_done;
+    ep_check_comp.count  = 1;
+    ep_check_comp.status = UCS_OK;
+    ep_check_count       = 0;
+    ep_check_status      = UCS_OK;
+
+    connect();
+    iface(m_e2)->rx.hook = drop_all;
+    ASSERT_EQ(UCS_INPROGRESS, uct_ep_check(m_e1->ep(0), 0, &ep_check_comp));
+
+    m_e1->destroy_ep(0);
+    iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
+    EXPECT_EQ(1u, ep_check_count) << "ep check lost on endpoint destroy";
+    EXPECT_EQ(UCS_ERR_CANCELED, ep_check_status);
+}
+
 /* Cancel a check waiting for an unsent CREP, without a peer ACK. Restoring TX
  * credits without progress keeps the CREP pending when flush(CANCEL) runs. */
 UCS_TEST_SKIP_COND_P(test_ud, ep_check_simultaneous_creq_cancel,

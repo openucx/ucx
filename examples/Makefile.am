@@ -1,5 +1,5 @@
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 #
 # Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
@@ -12,6 +12,11 @@ dist_examples_DATA =   \
 	uct_hello_world.c  \
 	ucp_client_server.c \
 	ucp_util.h
+
+EXTRA_DIST = \
+	cmake/CMakeLists.txt \
+	cmake/test_ucp.c \
+	cmake/test_uct.c
 
 if HAVE_CUDA
 EXAMPLE_CUDA_LD_FLAGS = $(CUDA_LDFLAGS)

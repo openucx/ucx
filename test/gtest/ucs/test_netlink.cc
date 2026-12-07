@@ -835,6 +835,31 @@ UCS_TEST_F(test_netlink, send_request) {
     EXPECT_EQ(0, count);
 }
 
+UCS_TEST_F(test_netlink, send_request_timeout) {
+    struct ifinfomsg ifi = {};
+    int count            = 0;
+
+    modify_config("NETLINK_TIMEOUT", "10ms");
+
+    /* The kernel queues each reply datagram before it is waited for, so a
+     * short timeout does not fail a request */
+    ASSERT_UCS_OK_OR_BUSY(
+            ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETLINK, NLM_F_DUMP,
+                                     &ifi, sizeof(ifi), count_msg_cb, &count,
+                                     UCS_LOG_LEVEL_ERROR));
+    EXPECT_GE(count, 1);
+
+    /* The kernel does not reply to a control message without NLM_F_ACK */
+    scoped_log_handler slh(hide_errors_logger);
+    count = 0;
+    EXPECT_EQ(UCS_ERR_NO_RESOURCE,
+              ucs_netlink_send_request(NETLINK_ROUTE, NLMSG_NOOP, 0, NULL, 0,
+                                       count_msg_cb, &count,
+                                       UCS_LOG_LEVEL_ERROR));
+    EXPECT_EQ(0, count);
+    EXPECT_EQ(1u, m_errors.size());
+}
+
 UCS_TEST_F(test_netlink, non_unicast_default_route) {
     /* Interface indexes which no network device uses */
     const int dropped_index         = INT_MAX;
