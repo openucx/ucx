@@ -2774,8 +2774,11 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_data, tcp, "tcp")
 
 class test_ucp_rma_split : public test_ucp_rma {
 public:
-    test_ucp_rma_split() : m_num_checked(0)
+    test_ucp_rma_split() :
+        m_num_checked(0), m_start_lanes(0), m_num_lanes(0), m_ring_chunks(0)
     {
+        /* Set before the configuration of a test, which can override it */
+        modify_config("MAX_RMA_RAILS", "4");
     }
 
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
@@ -2786,7 +2789,6 @@ public:
 
     virtual void init() override
     {
-        modify_config("MAX_RMA_RAILS", "4");
         modify_config("MIN_RMA_CHUNK_SIZE", "32k");
         modify_config("ZCOPY_THRESH", "0");
         test_ucp_rma::init();
@@ -2830,13 +2832,14 @@ protected:
 
     /* A request of 'size' bytes must start on the lane which owns
      * 'lane_offset' in the lane ring, post one fragment on each of the next
-     * 'num_frags' lanes, and move the endpoint's offset by its size */
+     * 'num_frags' lanes, and move the endpoint's offset by the smallest minimal
+     * chunk per fragment if it is shorter than the ring, or else by its size */
     void check_split(ucs_status_ptr_t sptr, size_t size, size_t lane_offset)
     {
         const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
         const char *proto_name   = is_get() ? "get/zcopy" : "put/offload/zcopy";
         const ucp_proto_multi_priv_t *mpriv;
-        size_t ring_length, offset, num_frags;
+        size_t ring_length, offset, num_frags, advance;
         ucp_lane_index_t start, lane;
 
         if ((strcmp(req->send.proto_config->proto->name, proto_name) != 0) ||
@@ -2854,10 +2857,12 @@ protected:
         ring_length = mpriv->lanes[mpriv->num_lanes - 1].min_end_offset;
         if (size >= ring_length) {
             num_frags = mpriv->num_lanes;
+            advance   = size;
         } else {
             num_frags = std::max<size_t>(
                     1, std::min<size_t>(mpriv->num_lanes - 1,
                                         size / mpriv->min_chunk));
+            advance   = num_frags * mpriv->min_chunk;
         }
 
         for (lane = 0; lane < mpriv->num_lanes; ++lane) {
@@ -2876,13 +2881,19 @@ protected:
         EXPECT_EQ((start + num_frags - 1) % mpriv->num_lanes,
                   static_cast<size_t>(req->send.multi_lane_idx))
                 << "size " << size << " lanes " << (int)mpriv->num_lanes;
-        EXPECT_EQ((offset + std::max(size, mpriv->min_chunk)) % ring_length,
+        EXPECT_EQ((offset + advance) % ring_length,
                   sender().ep()->ext->rma_lane_offset)
                 << "size " << size << " lanes " << (int)mpriv->num_lanes;
         ++m_num_checked;
+        m_start_lanes |= UCS_BIT(start);
+        m_num_lanes    = mpriv->num_lanes;
+        m_ring_chunks  = ucs_div_round_up(ring_length, mpriv->min_chunk);
     }
 
-    size_t m_num_checked;
+    size_t           m_num_checked;
+    ucp_lane_map_t   m_start_lanes;
+    ucp_lane_index_t m_num_lanes;
+    size_t           m_ring_chunks;
 };
 
 UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
@@ -2911,6 +2922,26 @@ UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
     }
 
     UCS_TEST_MESSAGE << m_num_checked << " requests checked";
+}
+
+/* Requests of one and a half minimal chunks are posted in one fragment each,
+ * and must still start on every lane in turn, also on three equal lanes */
+UCS_TEST_P(test_ucp_rma_split, fixed_size_every_lane, "MAX_RMA_RAILS=3")
+{
+    ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
+                                     UCS_MEMORY_TYPE_HOST};
+
+    test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::split_xfer),
+              48 * UCS_KBYTE, 12, 1, UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST,
+              0, is_ep_flush(), false, mem_types);
+
+    if ((m_num_checked == 0) || (m_num_checked < m_ring_chunks)) {
+        UCS_TEST_SKIP_R("not enough multi-lane zcopy requests");
+    }
+
+    EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_MASK(m_num_lanes)), m_start_lanes)
+            << m_num_checked << " requests on " << (int)m_num_lanes
+            << " lanes";
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_split, rcx, "rc_x")

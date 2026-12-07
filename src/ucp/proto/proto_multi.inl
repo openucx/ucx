@@ -414,20 +414,27 @@ ucp_proto_rma_ring_length(const ucp_proto_multi_priv_t *mpriv)
 }
 
 /* A message shorter than the ring is split into equal fragments of at least
- * the smallest minimal chunk, on fewer lanes than there are; a longer message
- * is split on all lanes by their weights */
+ * the smallest minimal chunk, on fewer lanes than there are */
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_num_frags(const ucp_proto_multi_priv_t *mpriv, size_t length)
+{
+    return ucs_max(ucs_min((size_t)mpriv->num_lanes - 1,
+                           length / mpriv->min_chunk),
+                   1);
+}
+
+/* A longer message is split on all lanes by their weights */
 static UCS_F_ALWAYS_INLINE size_t
 ucp_proto_rma_frag_size(const ucp_proto_multi_priv_t *mpriv,
                         const ucp_proto_multi_lane_priv_t *lpriv, size_t length)
 {
-    size_t num_frags, frag_size;
+    size_t frag_size;
 
     if (length >= ucp_proto_rma_ring_length(mpriv)) {
         frag_size = ucp_proto_multi_scaled_length(lpriv->weight, length);
     } else {
-        num_frags = ucs_min((size_t)mpriv->num_lanes - 1,
-                            length / mpriv->min_chunk);
-        frag_size = ucs_div_round_up(length, ucs_max(num_frags, 1));
+        frag_size = ucs_div_round_up(length,
+                                     ucp_proto_rma_num_frags(mpriv, length));
     }
 
     return ucs_min(ucs_max(frag_size, 1), lpriv->max_frag);
@@ -446,9 +453,11 @@ ucp_proto_rma_max_payload(ucp_request_t *req,
                                    req->send.state.dt_iter.length);
 }
 
-/* Start on the lane which owns the endpoint's offset in the lane ring, and
- * move the offset by the message length, so that the lanes take requests in
- * turn, in proportion to their minimal chunks */
+/* Start on the lane which owns the endpoint's offset in the lane ring, so that
+ * the lanes take requests in turn, in proportion to their minimal chunks. A
+ * message shorter than the ring moves the offset by the smallest minimal chunk
+ * per fragment rather than by its length, since a fragment longer than that
+ * chunk still occupies one lane, and moving further would skip the next one. */
 static UCS_F_ALWAYS_INLINE void
 ucp_proto_rma_start_lane(ucp_request_t *req,
                          const ucp_proto_multi_priv_t *mpriv)
@@ -456,16 +465,22 @@ ucp_proto_rma_start_lane(ucp_request_t *req,
     ucp_ep_ext_t *ep_ext      = req->send.ep->ext;
     size_t ring_length        = ucp_proto_rma_ring_length(mpriv);
     size_t offset             = ep_ext->rma_lane_offset % ring_length;
+    size_t length             = ucp_proto_rma_length(req);
     ucp_lane_index_t lane_idx = 0;
+    size_t advance;
 
     while (offset >= mpriv->lanes[lane_idx].min_end_offset) {
         ++lane_idx;
     }
 
+    if (length < ring_length) {
+        advance = ucp_proto_rma_num_frags(mpriv, length) * mpriv->min_chunk;
+    } else {
+        advance = length;
+    }
+
     req->send.multi_lane_idx = lane_idx;
-    ep_ext->rma_lane_offset  = (offset + ucs_max(ucp_proto_rma_length(req),
-                                                 mpriv->min_chunk)) %
-                               ring_length;
+    ep_ext->rma_lane_offset  = (offset + advance) % ring_length;
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
