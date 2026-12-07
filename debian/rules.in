@@ -24,7 +24,7 @@ override_dh_auto_configure:
 	./contrib/configure-release-mt --prefix=/usr \
 		--with-rdmacm --with-verbs --with-mlx5 --enable-cma \
 		--enable-examples --without-java --without-go --without-gda \
-		$(CUDA_OPT) $(XPMEM_OPT)
+		--without-musa $(CUDA_OPT) $(XPMEM_OPT)
 	chmod +x debian/rules
 
 # We may have a single package or two packages. We can't tell in advance.

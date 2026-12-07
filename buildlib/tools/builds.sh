@@ -499,11 +499,14 @@ build_musa() {
 	grep -q 'name="sys_device/0"' test/gtest/musa.xml
 
 	make_clean distclean
-	echo "==== Check MUSA autodetection and disable paths ===="
-	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
-		--with-musa=guess
-	grep -q '^#define HAVE_MUSA 1$' config.h
-	make_clean distclean
+	if [ "${musa_root}" = /usr/local/musa ]; then
+		echo "==== Check MUSA autodetection ===="
+		"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst
+		grep -q '^#define HAVE_MUSA 1$' config.h
+		make_clean distclean
+	fi
+
+	echo "==== Build without MUSA ===="
 	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
 		"${compile_only_config_args[@]}" --without-musa
 	grep -Fxq '/* #undef HAVE_MUSA */' config.h
