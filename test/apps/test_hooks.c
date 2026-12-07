@@ -40,12 +40,15 @@ typedef struct {
 /* Address of the patched function called by the threads */
 static uintptr_t mmap_addr;
 
-static uintptr_t get_pc(const ucontext_t *uc)
+/* Return 0 if the faulting PC is not available on this architecture */
+static int get_pc(const ucontext_t *uc, uintptr_t *pc_p)
 {
 #if defined(__x86_64__)
-    return uc->uc_mcontext.gregs[REG_RIP];
+    *pc_p = uc->uc_mcontext.gregs[REG_RIP];
+    return 1;
 #elif defined(__aarch64__)
-    return uc->uc_mcontext.pc;
+    *pc_p = uc->uc_mcontext.pc;
+    return 1;
 #else
     return 0;
 #endif
@@ -85,19 +88,25 @@ static char *append_num(char *p, uintptr_t value, unsigned base)
  */
 static void fault_handler(int signo, siginfo_t *info, void *context)
 {
-    uintptr_t pc = get_pc(context);
     ssize_t UCS_V_UNUSED nwrite;
     char msg[128];
+    uintptr_t pc;
     char *p;
 
     p = append_str(msg, "caught signal ");
     p = append_num(p, signo, 10);
-    p = append_str(p, " at pc 0x");
-    p = append_num(p, pc, 16);
-    p = append_str(p, (pc < mmap_addr) ? " (mmap-" : " (mmap+");
-    p = append_num(p, (pc < mmap_addr) ? (mmap_addr - pc) : (pc - mmap_addr),
-                   10);
-    p = append_str(p, "), address 0x");
+    if (get_pc(context, &pc)) {
+        p = append_str(p, " at pc 0x");
+        p = append_num(p, pc, 16);
+        p = append_str(p, (pc < mmap_addr) ? " (mmap-" : " (mmap+");
+        p = append_num(p,
+                       (pc < mmap_addr) ? (mmap_addr - pc) : (pc - mmap_addr),
+                       10);
+        p = append_str(p, ")");
+    } else {
+        p = append_str(p, " at unknown pc");
+    }
+    p = append_str(p, ", address 0x");
     p = append_num(p, (uintptr_t)info->si_addr, 16);
     p = append_str(p, "\n");
     nwrite = write(STDERR_FILENO, msg, p - msg);
