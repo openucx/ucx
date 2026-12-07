@@ -51,22 +51,56 @@ static uintptr_t get_pc(const ucontext_t *uc)
 #endif
 }
 
+static char *append_str(char *p, const char *str)
+{
+    while (*str != '\0') {
+        *(p++) = *(str++);
+    }
+
+    return p;
+}
+
+static char *append_num(char *p, uintptr_t value, unsigned base)
+{
+    char digits[64];
+    int count = 0;
+
+    do {
+        digits[count++] = "0123456789abcdef"[value % base];
+        value          /= base;
+    } while (value != 0);
+
+    while (count > 0) {
+        *(p++) = digits[--count];
+    }
+
+    return p;
+}
+
 /*
  * The hooks are installed before libucs sets its own signal handlers, so this
- * is the only report of a thread crashing while a function is patched. Use
- * write() rather than stdio streams or dladdr(), the main thread may hold
- * their locks while loading the library.
+ * is the only report of a thread crashing while a function is patched. Format
+ * by hand and use write(), since stdio and dladdr() are not async-signal-safe
+ * and the main thread may hold their locks while loading the library.
  */
 static void fault_handler(int signo, siginfo_t *info, void *context)
 {
     uintptr_t pc = get_pc(context);
     ssize_t UCS_V_UNUSED nwrite;
     char msg[128];
+    char *p;
 
-    snprintf(msg, sizeof(msg),
-             "caught signal %d at pc 0x%lx (mmap%+ld), address %p\n", signo,
-             pc, (long)(pc - mmap_addr), info->si_addr);
-    nwrite = write(STDERR_FILENO, msg, strlen(msg));
+    p = append_str(msg, "caught signal ");
+    p = append_num(p, signo, 10);
+    p = append_str(p, " at pc 0x");
+    p = append_num(p, pc, 16);
+    p = append_str(p, (pc < mmap_addr) ? " (mmap-" : " (mmap+");
+    p = append_num(p, (pc < mmap_addr) ? (mmap_addr - pc) : (pc - mmap_addr),
+                   10);
+    p = append_str(p, "), address 0x");
+    p = append_num(p, (uintptr_t)info->si_addr, 16);
+    p = append_str(p, "\n");
+    nwrite = write(STDERR_FILENO, msg, p - msg);
 
     raise(signo);
 }

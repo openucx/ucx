@@ -1145,7 +1145,8 @@ test_ucm_hooks() {
     # Leave a CPU to the patching thread: with more threads than CPUs, a thread
     # preempted inside the patched code may not run again before the bistro
     # grace period ends
-    max_threads=$((NPROC > 1 ? NPROC - 1 : 1))
+    num_cpus=$((NPROC < $(nproc) ? NPROC : $(nproc)))
+    max_threads=$((num_cpus > 1 ? num_cpus - 1 : 1))
     echo "==== Running UCM Bistro hook test ===="
     for i in $(seq 1 $total); do
         threads=$(((RANDOM % max_threads) + 1))
