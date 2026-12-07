@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -1098,6 +1098,13 @@ protected:
         return m_total_err_count;
     }
 
+    void set_token_failover_config()
+    {
+        modify_config("FAILOVER_MODE", "token");
+        /* IB MD key; set UCX_IB_INDIRECT_ATOMIC so token mode stays selected */
+        modify_config("IB_INDIRECT_ATOMIC", "n", SETENV_IF_NOT_EXIST);
+    }
+
     static uct_completion_t *m_held_probe_comp;
     static ucs::mock        *m_probe_mock;
     static unsigned          m_probe_count;
@@ -1124,9 +1131,7 @@ unsigned test_ucp_fault_tolerance::m_probe_count              = 0;
 class test_ucp_fault_tolerance_tf : public test_ucp_fault_tolerance {
 public:
     test_ucp_fault_tolerance_tf() {
-        modify_config("FAILOVER_MODE", "token");
-        /* IB MD key; set UCX_IB_INDIRECT_ATOMIC so token mode stays selected. */
-        modify_config("IB_INDIRECT_ATOMIC", "n", SETENV_IF_NOT_EXIST);
+        set_token_failover_config();
     }
 };
 
@@ -1534,6 +1539,152 @@ UCS_TEST_P(test_ucp_fault_tolerance_iov, initiator_failure, "MAX_RMA_LANES=8")
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_iov, rcx, "rc_x")
+
+/* A flush must complete after a put or get posted before it, also when a lane
+ * failure makes the request send data again on the live lanes */
+class test_ucp_fault_tolerance_flush : public test_ucp_fault_tolerance {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA, TEST_OP_PUT, "put");
+        add_variant_with_value(variants, UCP_FEATURE_RMA, TEST_OP_GET, "get");
+    }
+
+protected:
+    /* The request sends a fragment on each lane without waiting in a pending
+     * queue. The lane fails before the flush starts, so the flush does not
+     * fail, and the request sends the data of the failed lane again on the
+     * live lanes after the flush has flushed them. */
+    void test_resend_after_flush()
+    {
+        const size_t size = ucs::limit_buffer_size(
+                MSG_SIZE / ucs::test_time_multiplier());
+        const bool is_put = get_variant_value() & TEST_OP_PUT;
+        mapped_buffer lbuf(size, sender());
+        mapped_buffer rbuf(size, receiver());
+        ucs::handle<ucp_rkey_h> rkey;
+        ucp_proto_query_attr_t proto_attr;
+        ucp_worker_cfg_index_t cfg_index;
+        ucp_request_param_t param;
+        void *flush_req;
+        ucs_status_t status;
+        ucp_ep_h ep;
+
+        flush_workers();
+        ep = sender().ep(0, INJECTED_EP_INDEX);
+        rbuf.rkey(sender(), rkey);
+
+        if (is_put) {
+            lbuf.pattern_fill(SEED);
+            rbuf.memset(0);
+        } else {
+            rbuf.pattern_fill(SEED);
+            lbuf.memset(0);
+        }
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH;
+        param.memh         = lbuf.memh();
+        m_rma_req          = is_put ?
+                ucp_put_nbx(ep, lbuf.ptr(), size, (uintptr_t)rbuf.ptr(),
+                            rkey, &param) :
+                ucp_get_nbx(ep, lbuf.ptr(), size, (uintptr_t)rbuf.ptr(),
+                            rkey, &param);
+        ASSERT_TRUE(UCS_PTR_IS_PTR(m_rma_req));
+
+        ucp_proto_config_query(sender().worker(),
+                               (static_cast<ucp_request_t*>(m_rma_req) - 1)
+                                       ->send.proto_config,
+                               size, &proto_attr);
+        if (ucs_popcount(proto_attr.lane_map) < 2) {
+            ASSERT_UCS_OK(request_wait(m_rma_req));
+            UCS_TEST_SKIP_R("the request does not use several lanes");
+        }
+
+        cfg_index = ep->cfg_index;
+        status    = uct_ep_invalidate(
+                ucp_ep_get_lane(ep, ucs_ffs64(proto_attr.lane_map)), 0);
+        if (status == UCS_ERR_UNSUPPORTED) {
+            ASSERT_UCS_OK(request_wait(m_rma_req));
+            UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+        }
+
+        ASSERT_UCS_OK(status);
+        while ((ep->cfg_index == cfg_index) &&
+               (ucp_request_check_status(m_rma_req) == UCS_INPROGRESS)) {
+            progress();
+        }
+
+        if (ucp_request_check_status(m_rma_req) != UCS_INPROGRESS) {
+            ASSERT_UCS_OK(request_wait(m_rma_req));
+            UCS_TEST_SKIP_R("the request completed before the lane failure");
+        }
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
+                             UCP_OP_ATTR_FIELD_USER_DATA;
+        param.cb.send      = flushed_cb;
+        param.user_data    = this;
+        flush_req          = ucp_ep_flush_nbx(ep, &param);
+        ASSERT_TRUE(UCS_PTR_IS_PTR(flush_req));
+        EXPECT_UCS_OK(request_wait(flush_req));
+        EXPECT_TRUE(m_flushed);
+        EXPECT_FALSE(m_rma_inprogress_at_flush)
+                << "the flush completed before the request";
+        ASSERT_UCS_OK(request_wait(m_rma_req));
+
+        if (is_put) {
+            rbuf.pattern_check(SEED);
+        } else {
+            lbuf.pattern_check(SEED);
+        }
+
+        EXPECT_EQ(0, total_err_count());
+    }
+
+private:
+    static constexpr size_t MSG_SIZE = 256 * UCS_MBYTE;
+    static constexpr uint64_t SEED   = 0x5eed;
+
+    static void flushed_cb(void *request, ucs_status_t status, void *user_data)
+    {
+        test_ucp_fault_tolerance_flush *self =
+                static_cast<test_ucp_fault_tolerance_flush*>(user_data);
+
+        self->m_rma_inprogress_at_flush =
+                (ucp_request_check_status(self->m_rma_req) == UCS_INPROGRESS);
+        self->m_flushed = true;
+    }
+
+    void *m_rma_req                = nullptr;
+    bool m_flushed                 = false;
+    bool m_rma_inprogress_at_flush = false;
+};
+
+UCS_TEST_P(test_ucp_fault_tolerance_flush, resend_after_flush,
+           "MAX_RMA_LANES=2")
+{
+    test_resend_after_flush();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_flush, rcx, "rc_x")
+
+/* The failed lane is held until the peer reports which operations it received,
+ * and the operations it did not receive are posted again on a live lane */
+class test_ucp_fault_tolerance_flush_tf :
+        public test_ucp_fault_tolerance_flush {
+public:
+    test_ucp_fault_tolerance_flush_tf()
+    {
+        set_token_failover_config();
+    }
+};
+
+UCS_TEST_P(test_ucp_fault_tolerance_flush_tf, resend_after_flush,
+           "MAX_RMA_LANES=2")
+{
+    test_resend_after_flush();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_flush_tf, rcx, "rc_x")
 
 /* A send on a FAILOVER endpoint is canceled locally when the user closes the
  * endpoint or destroys the worker while the send is still pending or in flight.
