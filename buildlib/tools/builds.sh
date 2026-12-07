@@ -167,6 +167,34 @@ build_release_pkg() {
 	cd -
 }
 
+#
+# Build tests and examples from the release tarball. The tarball is created by
+# a build without them, so that files distributed only conditionally are caught.
+#
+build_distcheck() {
+	local dist_config_args=(--enable-gtest --enable-examples --enable-test-apps)
+	local mpi_home
+
+	if az_module_load $CUDA_MODULE
+	then
+		dist_config_args+=(--with-cuda)
+	fi
+
+	for mpi_home in /usr/mpi/gcc/openmpi-*
+	do
+		if [ -x "${mpi_home}/bin/mpicc" ]
+		then
+			dist_config_args+=(--with-mpi=${mpi_home})
+			break
+		fi
+	done
+
+	echo "==== Build tests and examples from the release tarball ===="
+	${WORKSPACE}/contrib/configure-release
+	$MAKEP distcheck DISTCHECK_CONFIGURE_FLAGS="${dist_config_args[*]}"
+	az_module_unload $CUDA_MODULE
+}
+
 build_icc_check() {
 	cc=$1
 	cxx=$2
@@ -636,6 +664,7 @@ long)
 			'build_ugni' \
 			'check_config_h' \
 			'check_inst_headers' \
+			'build_distcheck' \
 			'build_gcc' \
 			'build_no_devx' \
             'build_no_gga' \
