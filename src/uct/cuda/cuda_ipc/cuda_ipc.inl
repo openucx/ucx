@@ -82,7 +82,7 @@ uct_cuda_ipc_check_and_pop_ctx(int is_ctx_pushed)
     }
 }
 
-#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || UCT_CUDA_IPC_HAVE_POSIX_FD
 static UCS_F_ALWAYS_INLINE void
 uct_cuda_ipc_init_access_desc(CUmemAccessDesc *access_desc, CUdevice cu_dev)
 {

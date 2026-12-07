@@ -16,10 +16,10 @@
 #include <uct/base/uct_iov.inl>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/sys/math.h>
+#include <ucs/sys/pidfd_def.h>
 #include <ucs/type/class.h>
 #include <ucs/profile/profile.h>
 
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -34,7 +34,7 @@
  */
 int uct_ze_ipc_dup_fd_from_pid(pid_t remote_pid, int remote_fd)
 {
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+#if UCS_SYS_HAVE_PIDFD
     int pidfd, local_fd;
 
     /* Skip if same process */
@@ -43,14 +43,14 @@ int uct_ze_ipc_dup_fd_from_pid(pid_t remote_pid, int remote_fd)
     }
 
     /* Open pidfd for the remote process */
-    pidfd = syscall(SYS_pidfd_open, remote_pid, 0);
+    pidfd = syscall(UCS_SYS_PIDFD_OPEN, remote_pid, 0);
     if (pidfd < 0) {
         ucs_error("ze_ipc: pidfd_open(%d) failed: %m", remote_pid);
         return -1;
     }
 
     /* Duplicate the fd from remote process */
-    local_fd = syscall(SYS_pidfd_getfd, pidfd, remote_fd, 0);
+    local_fd = syscall(UCS_SYS_PIDFD_GETFD, pidfd, remote_fd, 0);
     if (local_fd < 0) {
         ucs_error("ze_ipc: pidfd_getfd(pidfd=%d, remote_fd=%d) failed: %m",
                   pidfd, remote_fd);

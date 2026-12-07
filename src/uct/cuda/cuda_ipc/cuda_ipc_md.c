@@ -267,7 +267,7 @@ uct_cuda_ipc_md_query(uct_md_h md, uct_md_attr_v2_t *md_attr)
     return UCS_OK;
 }
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
 static ucs_status_t
 uct_cuda_ipc_mem_export_posix_fd(void *addr, uct_cuda_ipc_lkey_t *key)
 {
@@ -367,7 +367,7 @@ uct_cuda_ipc_mem_add_reg(void *addr, uct_cuda_ipc_memh_t *memh,
     ucs_status_t status;
     int is_ctx_pushed;
     CUdevice cuda_device;
-#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || UCT_CUDA_IPC_HAVE_POSIX_FD
 #define UCT_CUDA_IPC_QUERY_NUM_ATTRS 3
     CUmemoryPool mempool;
     CUpointer_attribute attr_type[UCT_CUDA_IPC_QUERY_NUM_ATTRS];
@@ -400,7 +400,7 @@ uct_cuda_ipc_mem_add_reg(void *addr, uct_cuda_ipc_memh_t *memh,
         goto out_pop_ctx;
     }
 
-#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || UCT_CUDA_IPC_HAVE_POSIX_FD
     /* cuda_ipc can handle VMM, mallocasync, and legacy pinned device so need to
      * pack appropriate handle */
 
@@ -434,18 +434,18 @@ uct_cuda_ipc_mem_add_reg(void *addr, uct_cuda_ipc_memh_t *memh,
     }
 #endif /* HAVE_CUDA_FABRIC */
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
     if (allowed_handle_types & CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
         status = uct_cuda_ipc_mem_export_posix_fd(addr, key);
         if (status == UCS_OK) {
             goto common_path;
         }
     }
-#endif /* HAVE_DECL_SYS_PIDFD_GETFD */
+#endif /* UCT_CUDA_IPC_HAVE_POSIX_FD */
 
     key->ph.handle_type = UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC;
     goto common_path;
-#endif /* HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD */
+#endif /* HAVE_CUDA_FABRIC || UCT_CUDA_IPC_HAVE_POSIX_FD */
 legacy_path:
     key->ph.handle_type = UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY;
     status              = UCT_CUDADRV_FUNC_LOG_ERR(
@@ -1188,7 +1188,7 @@ uct_cuda_ipc_md_open(uct_component_t *component, const char *md_name,
         }
     }
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
     /* Peers import POSIX FD handles with pidfd_getfd(), which requires them to
      * pass the ptrace access check against this process. Export the handles
      * even if peers are not allowed: the same process, its descendants and

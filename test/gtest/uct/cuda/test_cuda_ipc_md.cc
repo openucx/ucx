@@ -10,6 +10,7 @@
 
 #include "cuda_vmm_mem_buffer.h"
 
+#include <cerrno>
 #include <cuda_runtime.h>
 #include <thread>
 #include <unistd.h>
@@ -317,7 +318,7 @@ protected:
         uuid64[1]       = value1;
     }
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
     ucs_status_t pack_posix_fd_key(cuda_posix_fd_mem_buffer &buf, size_t size,
                                    uct_mem_h *memh, uct_cuda_ipc_rkey_t *rkey)
     {
@@ -440,7 +441,7 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_mempool)
  */
 UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 {
-#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_FABRIC || UCT_CUDA_IPC_HAVE_POSIX_FD
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
     uct_rkey_unpack_params_t unpack_params = {0};
     uct_cuda_ipc_extended_rkey_t rkey;
@@ -471,13 +472,13 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 
     mem_dereg(memh);
 #else
-    UCS_TEST_SKIP_R("built without fabric or pidfd support");
+    UCS_TEST_SKIP_R("built without CUDA fabric or POSIX FD IPC support");
 #endif
 }
 
 UCS_TEST_P(test_cuda_ipc_md, mkey_pack_posix_fd)
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_mem_h memh;
     uct_cuda_ipc_rkey_t rkey = {};
@@ -491,13 +492,13 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_posix_fd)
     dereg_params.memh       = memh;
     EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
 #else
-    UCS_TEST_SKIP_R("built without pidfd support");
+    UCS_TEST_SKIP_R("built without CUDA POSIX FD IPC support");
 #endif
 }
 
 UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_mem_h memh;
     uct_cuda_ipc_rkey_t rkey = {};
@@ -521,7 +522,7 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
     dereg_params.memh       = memh;
     EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
 #else
-    UCS_TEST_SKIP_R("built without pidfd support");
+    UCS_TEST_SKIP_R("built without CUDA POSIX FD IPC support");
 #endif
 }
 
@@ -1326,7 +1327,23 @@ UCS_TEST_P(test_cuda_ipc_md, nvml_peer_unresolved)
 
 UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if UCT_CUDA_IPC_HAVE_POSIX_FD
+    int pidfd = syscall(UCS_SYS_PIDFD_OPEN, getpid(), 0);
+    if ((pidfd < 0) && ((errno == ENOSYS) || (errno == EPERM))) {
+        UCS_TEST_SKIP_R("pidfd_open is unavailable");
+    }
+    ASSERT_GE(pidfd, 0) << "pidfd_open errno: " << errno;
+
+    /* Duplicate the pidfd itself to probe without assuming another FD is open. */
+    int local_fd = syscall(UCS_SYS_PIDFD_GETFD, pidfd, pidfd, 0);
+    int error    = errno;
+    close(pidfd);
+    if ((local_fd < 0) && ((error == ENOSYS) || (error == EPERM))) {
+        UCS_TEST_SKIP_R("pidfd_getfd is unavailable");
+    }
+    ASSERT_GE(local_fd, 0) << "pidfd_getfd errno: " << error;
+    close(local_fd);
+
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     size_t size = buf.size();
     uct_mem_h memh;
@@ -1396,7 +1413,7 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
     dereg_params.memh       = memh;
     EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
 #else
-    UCS_TEST_SKIP_R("built without pidfd support");
+    UCS_TEST_SKIP_R("built without CUDA POSIX FD IPC support");
 #endif
 }
 
