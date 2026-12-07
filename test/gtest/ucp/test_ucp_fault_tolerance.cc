@@ -1554,7 +1554,9 @@ protected:
     /* The request sends a fragment on each lane without waiting in a pending
      * queue. The lane fails before the flush starts, so the flush does not
      * fail, and the request sends the data of the failed lane again on the
-     * live lanes after the flush has flushed them. */
+     * live lanes after the flush has flushed them. The request restarts or
+     * completes only with the completions of the surviving lane, which are
+     * held until the flush has started. */
     void test_resend_after_flush()
     {
         const size_t size = ucs::limit_buffer_size(
@@ -1563,16 +1565,27 @@ protected:
         mapped_buffer lbuf(size, sender());
         mapped_buffer rbuf(size, receiver());
         ucs::handle<ucp_rkey_h> rkey;
-        ucp_proto_query_attr_t proto_attr;
         ucp_worker_cfg_index_t cfg_index;
         ucp_request_param_t param;
+        ucp_lane_map_t lane_map;
+        uct_ep_h failed_uct_ep;
         void *flush_req;
         ucs_status_t status;
         ucp_ep_h ep;
+        ucs::mock mock;
 
         flush_workers();
         ep = sender().ep(0, INJECTED_EP_INDEX);
         rbuf.rkey(sender(), rkey);
+
+        /* A first request of the same size finds the lanes of the protocol */
+        m_rma_req = post_rma(ep, lbuf, rbuf, rkey, size);
+        ASSERT_TRUE(UCS_PTR_IS_PTR(m_rma_req));
+        lane_map = request_lane_map(m_rma_req, size);
+        ASSERT_UCS_OK(request_wait(m_rma_req));
+        if (ucs_popcount(lane_map) < 2) {
+            UCS_TEST_SKIP_R("the request does not use several lanes");
+        }
 
         if (is_put) {
             lbuf.pattern_fill(SEED);
@@ -1582,49 +1595,44 @@ protected:
             lbuf.memset(0);
         }
 
-        param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH;
-        param.memh         = lbuf.memh();
-        m_rma_req          = is_put ?
-                ucp_put_nbx(ep, lbuf.ptr(), size, (uintptr_t)rbuf.ptr(),
-                            rkey, &param) :
-                ucp_get_nbx(ep, lbuf.ptr(), size, (uintptr_t)rbuf.ptr(),
-                            rkey, &param);
-        ASSERT_TRUE(UCS_PTR_IS_PTR(m_rma_req));
+        failed_uct_ep = ucp_ep_get_lane(ep, ucs_ffs64(lane_map));
+        hold_zcopy_completions(mock, ucp_ep_get_lane(ep, ucs_ilog2(lane_map)),
+                               is_put);
+        held_zcopy_guard guard(*this);
 
-        ucp_proto_config_query(sender().worker(),
-                               (static_cast<ucp_request_t*>(m_rma_req) - 1)
-                                       ->send.proto_config,
-                               size, &proto_attr);
-        if (ucs_popcount(proto_attr.lane_map) < 2) {
-            ASSERT_UCS_OK(request_wait(m_rma_req));
-            UCS_TEST_SKIP_R("the request does not use several lanes");
-        }
+        m_rma_req = post_rma(ep, lbuf, rbuf, rkey, size);
+        ASSERT_TRUE(UCS_PTR_IS_PTR(m_rma_req));
+        ASSERT_EQ(lane_map, request_lane_map(m_rma_req, size));
 
         cfg_index = ep->cfg_index;
-        status    = uct_ep_invalidate(
-                ucp_ep_get_lane(ep, ucs_ffs64(proto_attr.lane_map)), 0);
+        status    = uct_ep_invalidate(failed_uct_ep, 0);
         if (status == UCS_ERR_UNSUPPORTED) {
+            release_zcopy_completions();
             ASSERT_UCS_OK(request_wait(m_rma_req));
             UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
         }
 
         ASSERT_UCS_OK(status);
-        while ((ep->cfg_index == cfg_index) &&
-               (ucp_request_check_status(m_rma_req) == UCS_INPROGRESS)) {
-            progress();
-        }
-
-        if (ucp_request_check_status(m_rma_req) != UCS_INPROGRESS) {
-            ASSERT_UCS_OK(request_wait(m_rma_req));
-            UCS_TEST_SKIP_R("the request completed before the lane failure");
-        }
+        wait_for_cond([ep, cfg_index]() {
+            return (ep->cfg_index != cfg_index) && (m_hw_comp.count == 0);
+        }, [this]() { progress(); });
+        ASSERT_NE(cfg_index, ep->cfg_index);
+        ASSERT_EQ(0, m_hw_comp.count);
+        ASSERT_EQ(UCS_INPROGRESS, ucp_request_check_status(m_rma_req));
 
         param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
                              UCP_OP_ATTR_FIELD_USER_DATA;
         param.cb.send      = flushed_cb;
         param.user_data    = this;
         flush_req          = ucp_ep_flush_nbx(ep, &param);
-        ASSERT_TRUE(UCS_PTR_IS_PTR(flush_req));
+        if (!UCS_PTR_IS_PTR(flush_req)) {
+            /* Completed immediately, without calling back */
+            flushed_cb(NULL, UCS_PTR_STATUS(flush_req), this);
+        }
+
+        short_progress_loop();
+        release_zcopy_completions();
+
         EXPECT_UCS_OK(request_wait(flush_req));
         EXPECT_TRUE(m_flushed);
         EXPECT_FALSE(m_rma_inprogress_at_flush)
@@ -1644,6 +1652,126 @@ private:
     static constexpr size_t MSG_SIZE = 256 * UCS_MBYTE;
     static constexpr uint64_t SEED   = 0x5eed;
 
+    void *post_rma(ucp_ep_h ep, mapped_buffer &lbuf, mapped_buffer &rbuf,
+                   ucp_rkey_h rkey, size_t size)
+    {
+        ucp_request_param_t param;
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH;
+        param.memh         = lbuf.memh();
+        if (get_variant_value() & TEST_OP_PUT) {
+            return ucp_put_nbx(ep, lbuf.ptr(), size, (uintptr_t)rbuf.ptr(),
+                               rkey, &param);
+        }
+
+        return ucp_get_nbx(ep, lbuf.ptr(), size, (uintptr_t)rbuf.ptr(), rkey,
+                           &param);
+    }
+
+    ucp_lane_map_t request_lane_map(void *request, size_t size)
+    {
+        ucp_proto_query_attr_t proto_attr;
+
+        ucp_proto_config_query(sender().worker(),
+                               (static_cast<ucp_request_t*>(request) - 1)
+                                       ->send.proto_config,
+                               size, &proto_attr);
+        return proto_attr.lane_map;
+    }
+
+    class held_zcopy_guard {
+    public:
+        held_zcopy_guard(test_ucp_fault_tolerance_flush &test) : m_test(test)
+        {
+        }
+
+        ~held_zcopy_guard()
+        {
+            m_test.release_zcopy_completions();
+        }
+
+    private:
+        test_ucp_fault_tolerance_flush &m_test;
+    };
+
+    /* Post the operation with a completion of the test, and keep the
+     * completion of the request until release_zcopy_completions() */
+    template<typename Fn>
+    static ucs_status_t
+    hold_zcopy(Fn *orig_ptr, uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
+               uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
+    {
+        ucs_status_t status;
+
+        if ((ep != m_held_uct_ep) || (comp == NULL)) {
+            return m_zcopy_mock->orig_func(orig_ptr, ep, iov, iovcnt,
+                                           remote_addr, rkey, comp);
+        }
+
+        ++m_hw_comp.count;
+        status = m_zcopy_mock->orig_func(orig_ptr, ep, iov, iovcnt,
+                                         remote_addr, rkey, &m_hw_comp);
+        if (status == UCS_INPROGRESS) {
+            m_held_comps.push_back(comp);
+        } else {
+            --m_hw_comp.count;
+        }
+
+        return status;
+    }
+
+    static ucs_status_t
+    hold_put_zcopy(uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
+                   uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
+    {
+        return hold_zcopy(&ep->iface->ops.ep_put_zcopy, ep, iov, iovcnt,
+                          remote_addr, rkey, comp);
+    }
+
+    static ucs_status_t
+    hold_get_zcopy(uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
+                   uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
+    {
+        return hold_zcopy(&ep->iface->ops.ep_get_zcopy, ep, iov, iovcnt,
+                          remote_addr, rkey, comp);
+    }
+
+    static void hw_comp_cb(uct_completion_t *self)
+    {
+    }
+
+    void hold_zcopy_completions(ucs::mock &mock, uct_ep_h uct_ep, bool is_put)
+    {
+        m_zcopy_mock     = &mock;
+        m_held_uct_ep    = uct_ep;
+        m_hw_comp.func   = hw_comp_cb;
+        m_hw_comp.count  = 0;
+        m_hw_comp.status = UCS_OK;
+        if (is_put) {
+            mock.setup(&uct_ep->iface->ops.ep_put_zcopy, hold_put_zcopy);
+        } else {
+            mock.setup(&uct_ep->iface->ops.ep_get_zcopy, hold_get_zcopy);
+        }
+    }
+
+    /* Complete the held operations to the request once they are done */
+    void release_zcopy_completions()
+    {
+        ucp_worker_h worker = sender().worker();
+
+        m_held_uct_ep = NULL;
+        while (m_hw_comp.count > 0) {
+            progress();
+        }
+
+        UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(worker);
+        for (uct_completion_t *comp : m_held_comps) {
+            uct_invoke_completion(comp, m_hw_comp.status);
+        }
+        UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(worker);
+        m_held_comps.clear();
+    }
+
     static void flushed_cb(void *request, ucs_status_t status, void *user_data)
     {
         test_ucp_fault_tolerance_flush *self =
@@ -1654,10 +1782,20 @@ private:
         self->m_flushed = true;
     }
 
+    static ucs::mock *m_zcopy_mock;
+    static uct_ep_h m_held_uct_ep;
+    static std::vector<uct_completion_t*> m_held_comps;
+    static uct_completion_t m_hw_comp;
+
     void *m_rma_req                = nullptr;
     bool m_flushed                 = false;
     bool m_rma_inprogress_at_flush = false;
 };
+
+ucs::mock *test_ucp_fault_tolerance_flush::m_zcopy_mock = NULL;
+uct_ep_h test_ucp_fault_tolerance_flush::m_held_uct_ep  = NULL;
+std::vector<uct_completion_t*> test_ucp_fault_tolerance_flush::m_held_comps;
+uct_completion_t test_ucp_fault_tolerance_flush::m_hw_comp;
 
 UCS_TEST_P(test_ucp_fault_tolerance_flush, resend_after_flush,
            "MAX_RMA_LANES=2")
