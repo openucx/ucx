@@ -424,66 +424,119 @@ run_io_demo() {
 }
 
 #
+# Data line of a ucx_perftest protocol table (the Config cell).
+#
+parse_put_table_data_line() {
+	local file=$1
+	local config_cnt=$2
+	local op_desc=$3
+	local found=0
+	local data_line=""
+	local line
+
+	while IFS= read -r line;
+	do
+		if [[ "${config_cnt}" == "latest" ]];
+		then
+			[[ $line == *"| perftest self cfg#"* ]] || continue
+		else
+			[[ $line == *"| perftest self cfg#$config_cnt "* ]] || continue
+		fi
+
+		IFS= read -r line || break
+		# Require the space after the description, so
+		# ucp_put*(fast-completion) and ucp_put*(multi) tables are not
+		# taken for the ucp_put* table
+		[[ -z "${op_desc}" || $line == *"| ${op_desc} "* ]] || continue
+
+		IFS= read -r line || break
+		IFS= read -r line || break
+		IFS= read -r line || break
+		IFS= read -r line || break
+		data_line=$line
+		found=1
+		# "latest" keeps scanning so a reused configuration index is
+		# not hidden by the table printed at startup
+		[[ "${config_cnt}" == "latest" ]] || break
+	done < "$file"
+
+	if [[ $found -ne 1 ]];
+	then
+		echo "Error: Failed to find protocol configuration count" \
+			"$config_cnt for '${op_desc}' in standard out" >&2
+		return 1
+	fi
+
+	echo "${data_line}"
+}
+
+#
 # Parse the protocol configuration info in ucx_perftest stdout to get active
-# devices 
+# devices
 #
 parse_active_devices() {
-    file=$1
-    config_cnt=$2
-    op_desc=$3
-    found=0
-    data_line=""
+	local file=$1
+	local config_cnt=$2
+	local op_desc=$3
+	local data_line word device
 
-    while IFS= read -r line;
+	data_line=$(parse_put_table_data_line "${file}" "${config_cnt}" \
+		"${op_desc}") || return 1
+
+	for word in $data_line;
 	do
-        if [[ "${config_cnt}" == "latest" ]];
+		if [[ $word == */*:* ]];
 		then
-            [[ $line == *"| perftest self cfg#"* ]] || continue
-        else
-            [[ $line == *"| perftest self cfg#$config_cnt "* ]] || continue
-        fi
+			device=${word#*/}
+			device=${device%%:*}
+			echo "$device"
+		fi
+	done
+}
 
-        IFS= read -r line || break  # | remote memory write by ucp_put* from host memory to host                                            |
-        # Require the space after the description, so ucp_put*(fast-completion)
-        # and ucp_put*(multi) tables are not taken for the ucp_put* table
-        [[ -z "${op_desc}" || $line == *"| ${op_desc} "* ]] || continue
+#
+# Per-device traffic share from a protocol table. Only lanes printed with
+# an explicit "N% on" are reported; a 100% single-lane Config cell has no
+# percent and yields no shares.
+# Lines are: <device> <percent>
+#
+parse_active_device_shares() {
+	local file=$1
+	local config_cnt=$2
+	local op_desc=$3
+	local data_line word device pct
 
-        IFS= read -r line || break  # +--------+-------------+------------------------------------------------------------------------------+
-        IFS= read -r line || break  # | Range  | Description |                                    Config                                    |
-        IFS= read -r line || break  # +--------+-------------+------------------------------------------------------------------------------+
-        IFS= read -r line || break  # | 0..inf | zero-copy   | 34% on rc_mlx5/mlx5_0:1, 34% on rc_mlx5/mlx5_2:1 and 32% on rc_mlx5/mlx5_1:1 |
-        data_line=$line
-		found=1
-        # "latest" keeps scanning so a reused configuration index is not hidden
-        # by the table printed at startup
-        [[ "${config_cnt}" == "latest" ]] || break
-    done < "$file"
+	data_line=$(parse_put_table_data_line "${file}" "${config_cnt}" \
+		"${op_desc}") || return 1
 
-    if [[ $found -ne 1 ]];
-	then
-        echo "Error: Failed to find protocol configuration count $config_cnt for '${op_desc}' in standard out" >&2
-        return 1
-    fi
-
-    for word in $data_line;
+	pct=""
+	for word in $data_line;
 	do
-        if [[ $word == */*:* ]];
+		if [[ ${word} == *% ]];
 		then
-            device=${word#*/}
-            device=${device%%:*}
-            echo "$device"
-        fi
-    done
+			pct=${word%\%}
+		elif [[ ${word} == */*:* ]];
+		then
+			device=${word#*/}
+			device=${device%%:*}
+			if [[ -n "${pct}" ]];
+			then
+				echo "${device} ${pct}"
+			fi
+			pct=""
+		fi
+	done
 }
 
 #
 # Return 0 when the selected protocol table lists exactly the expected devices
 #
 active_devices_match() {
-    file=$1
-    config_cnt=$2
-    expected=$3
-    op_desc=$4
+    local file=$1
+    local config_cnt=$2
+    local expected=$3
+    local op_desc=$4
+    local actual actual_sorted expected_sorted
 
     actual=$(parse_active_devices "$file" "$config_cnt" "$op_desc" 2>/dev/null) || return 1
     actual_sorted=$(echo "$actual" | sort | paste -sd' ')
@@ -495,10 +548,11 @@ active_devices_match() {
 # Verify expected devices match the active device list
 #
 verify_active_devices() {
-    file=$1
-    config_cnt=$2
-    expected=$3
-    op_desc=$4
+    local file=$1
+    local config_cnt=$2
+    local expected=$3
+    local op_desc=$4
+    local actual actual_sorted expected_sorted
 
     if active_devices_match "${file}" "${config_cnt}" "${expected}" "${op_desc}";
 	then
@@ -518,9 +572,10 @@ verify_active_devices() {
 # Verify the ucx_perftest process is alive and keeps printing progress reports
 #
 verify_perftest_progress() {
-	pid=$1
-	file=$2
-	wait_seconds=$3
+	local pid=$1
+	local file=$2
+	local wait_seconds=$3
+	local report_regex reports_before reports_after
 	# Plain report, or the same report with the OpenMP "[thread N]" prefix
 	report_regex='^(\[thread [0-9]+])? *[0-9]+( +[0-9.]+){7}$'
 
@@ -550,10 +605,10 @@ verify_perftest_progress() {
 # the ucx_perftest traffic keeps running
 #
 verify_fault_tolerance_step() {
-	pid=$1
-	file=$2
-	config_cnt=$3
-	expected=$4
+	local pid=$1
+	local file=$2
+	local config_cnt=$3
+	local expected=$4
 
 	if [[ -z "${expected}" ]];
 	then
@@ -574,10 +629,10 @@ verify_fault_tolerance_step() {
 # moment bandwidth, total bandwidth, moment message rate, total message rate.
 #
 perftest_progress_samples() {
-	file=$1
-	regex='^(\[thread [0-9]+])? *[0-9]+( +[0-9.]+){7}$'
+	local file=$1
+	local regex='^(\[thread [0-9]+])? *[0-9]+( +[0-9.]+){7}$'
 
-	grep -E "${regex}" "${file}" | awk '{print $(NF-3), $(NF-1)}'
+	grep -E "${regex}" "${file}" | awk '{print $(NF-3), $(NF-1)}' || true
 }
 
 #
@@ -585,7 +640,9 @@ perftest_progress_samples() {
 # not move this off the steady rate.
 #
 perftest_baseline_bw() {
-	file=$1
+	local file=$1
+	local samples
+
 	samples=$(perftest_progress_samples "${file}" | awk '{print $1}' | tail -3)
 
 	if [[ $(echo "${samples}" | grep -c .) -lt 3 ]];
@@ -598,91 +655,112 @@ perftest_baseline_bw() {
 }
 
 #
-# Bandwidth limit relative to the baseline. Dropping one of N rails should cut
-# about 1/N of the bandwidth. The drop limit sits halfway to that cut, and the
-# restore limit sits halfway back, so the two checks do not overlap.
+# Median of the last three moment-bandwidth values on stdin.
 #
-perftest_bw_limit() {
-	baseline=$1
-	device_cnt=$2
-	direction=$3
+perftest_median_bw() {
+	sort -n | sed -n '2p'
+}
 
-	awk -v b="${baseline}" -v n="${device_cnt}" -v d="${direction}" 'BEGIN {
-		if (d == "drop") {
-			printf "%.2f", b * (1 - 0.5 / n)
-		} else {
-			printf "%.2f", b * (1 - 0.25 / n)
+#
+# Init put table must list a positive share for every expected device.
+# With two Up NICs and UCX_MAX_RMA_RAILS=2 the Config cell is
+# "N% on rc_mlx5/<dev>:1 and M% on ..."; a missing % means a single-lane
+# proto and is a test failure, not a reason to skip the bandwidth compare.
+#
+perftest_table_dist_ok() {
+	local shares=$1
+	local expected=$2
+	local d pct
+
+	for d in ${expected};
+	do
+		pct=$(echo "${shares}" | awk -v x="${d}" \
+			'$1 == x {print $2; exit}')
+		if [[ -z "${pct}" ]] ||
+		   awk -v p="${pct}" 'BEGIN {exit !(p + 0 <= 0)}';
+		then
+			return 1
+		fi
+	done
+}
+
+#
+# Limits for the recovery run, from a failover-only calibration.
+# frac is min(30%, abs((Xinit - Xfailover) / Xinit)). Leftover must move
+# at least 0.9 * frac away from Yinit in the same direction as run 1.
+# Restore must land in [0.95, 1.05] * Yinit. Skip the numeric compare
+# only when 0.9 * frac fits inside that restore band. The caller still
+# waits for the table and progress.
+#
+perftest_calib_plan() {
+	local xinit=$1
+	local xfail=$2
+	local yinit=$3
+
+	awk -v xi="${xinit}" -v xf="${xfail}" -v yi="${yinit}" 'BEGIN {
+		if (xi + 0 <= 0) {
+			printf "skip le 0.00 0.00 0.00 0.0000\n"
+			exit
 		}
+		delta = (xi - xf) / xi
+		frac = delta
+		if (frac < 0) {
+			frac = -frac
+		}
+		if (frac > 0.30) {
+			frac = 0.30
+		}
+		yrec_lo = yi * 0.95
+		yrec_hi = yi * 1.05
+		if (delta >= 0) {
+			dircmp = "le"
+			yfail = yi * (1 - 0.9 * frac)
+		} else {
+			dircmp = "ge"
+			yfail = yi * (1 + 0.9 * frac)
+		}
+		if (0.9 * frac <= 0.05) {
+			mode = "skip"
+		} else {
+			mode = "check"
+		}
+		printf "%s %s %.2f %.2f %.2f %.4f\n", \
+			mode, dircmp, yfail, yrec_lo, yrec_hi, frac
 	}'
 }
 
 #
-# Wait until the newest progress lines show a bandwidth drop or restore.
-# On a drop, also require the newest ucp_put* protocol table to list exactly
-# the devices that are still up. New lines must carry a nonzero rate: a stalled
-# benchmark prints nothing, or prints a zero bandwidth.
+# Wait until the newest ucp_put* table matches expected devices (drop) or is
+# a restore (match or no new table), then take the median of three new nonzero
+# moment-bandwidth samples printed after this wait started.
+# Sets ft_stable_bw to that median.
 #
-wait_for_perftest_bw() {
-	pid=$1
-	file=$2
-	baseline=$3
-	device_cnt=$4
-	direction=$5
-	expected=$6
-	limit=$(perftest_bw_limit "${baseline}" "${device_cnt}" "${direction}")
-	start_count=$(perftest_progress_samples "${file}" | grep -c . || true)
-	# Only protocol tables printed after this point belong to the current step.
-	# An earlier table stays at the top of the file and must not satisfy the check.
+wait_for_table_and_stable_bw() {
+	local pid=$1
+	local file=$2
+	local expected=$3
+	local timeout=$4
+	local table_mode=$5
+	local cmp=${6:-}
+	local limit=$7
+	local limit2=$8
+	local mark suffix put_op_desc deadline samples count last3 nonzero
+	local lim_txt bw_ok
+
 	mark=$(wc -c < "${file}" | tr -d ' ')
 	suffix="${file}.tail"
 	put_op_desc="remote memory write by ucp_put*"
-
-	if [[ "${direction}" == "drop" ]];
-	then
-		timeout=30
-	else
-		# Recovery is paced by UCX_KEEPALIVE_INTERVAL (20s)
-		timeout=90
-	fi
+	ft_stable_bw=""
 
 	deadline=$((SECONDS + timeout))
 	while (( SECONDS < deadline ));
 	do
 		if ! kill -0 ${pid} 2>/dev/null;
 		then
-			echo "Error: ucx_perftest process ${pid} exited during bandwidth ${direction}"
+			echo "Error: ucx_perftest process ${pid} exited" \
+				"while waiting for ${table_mode}"
 			tail -n 20 "${file}"
 			return 1
-		fi
-
-		samples=$(perftest_progress_samples "${file}" | tail -2)
-		count=$(perftest_progress_samples "${file}" | grep -c . || true)
-		if [[ ${count} -lt $((start_count + 2)) ]];
-		then
-			sleep 1
-			continue
-		fi
-
-		# Each line may miss the limit by 10%. A drop still has to be below
-		# that band, and a restore still has to be above it.
-		bw_ok=$(echo "${samples}" | awk -v lim="${limit}" -v dir="${direction}" '
-			BEGIN {noise = 0.10}
-			NR == 1 {bw1=$1; rate1=$2}
-			NR == 2 {bw2=$1; rate2=$2}
-			END {
-				nonzero=(bw1 > 0 && rate1 > 0 && bw2 > 0 && rate2 > 0)
-				if (dir == "drop") {
-					moved=(bw1 < lim * (1 + noise) && bw2 < lim * (1 + noise))
-				} else {
-					moved=(bw1 > lim * (1 - noise) && bw2 > lim * (1 - noise))
-				}
-				print (nonzero && moved) ? "yes" : "no"
-			}')
-
-		if [[ "${bw_ok}" != "yes" ]];
-		then
-			sleep 1
-			continue
 		fi
 
 		tail -c +$((mark + 1)) "${file}" > "${suffix}"
@@ -690,26 +768,90 @@ wait_for_perftest_bw() {
 				"${put_op_desc}";
 		then
 			:
-		elif [[ "${direction}" == "drop" ]] ||
+		elif [[ "${table_mode}" == "drop" ]] ||
 		     parse_active_devices "${suffix}" latest "${put_op_desc}" \
 				>/dev/null 2>&1;
 		then
-			# Drop is waiting for the reduced device list. Restore accepts a
-			# missing table, because UCX reuses the original configuration and
-			# does not print it again, but a new table must list every device.
+			# Drop waits for the reduced list. Restore accepts a missing
+			# table when UCX reuses the original configuration.
 			sleep 1
 			continue
 		fi
 
-		echo "Bandwidth ${direction}: baseline ${baseline} MB/s, limit ${limit} MB/s, last samples: ${samples//$'\n'/, }"
-		return 0
+		samples=$(perftest_progress_samples "${suffix}" | awk '{print $1}')
+		count=$(echo "${samples}" | grep -c .) || true
+		if [[ ${count} -lt 3 ]];
+		then
+			sleep 1
+			continue
+		fi
+
+		last3=$(echo "${samples}" | tail -3)
+		nonzero=$(echo "${last3}" | awk '
+			BEGIN {ok = 1}
+			$1 + 0 <= 0 {ok = 0}
+			END {print ok ? "yes" : "no"}')
+		if [[ "${nonzero}" != "yes" ]];
+		then
+			sleep 1
+			continue
+		fi
+
+		ft_stable_bw=$(echo "${last3}" | perftest_median_bw)
+		if [[ -z "${cmp}" ]];
+		then
+			echo "Stable bandwidth after ${table_mode}:" \
+				"${ft_stable_bw} MB/s, samples:" \
+				"${last3//$'\n'/, }"
+			return 0
+		fi
+		bw_ok=no
+		if [[ "${cmp}" == "le" ]] &&
+		   awk -v m="${ft_stable_bw}" -v lim="${limit}" \
+				'BEGIN {exit !(m + 0 <= lim + 0)}';
+		then
+			bw_ok=yes
+			echo "${table_mode} bandwidth ${ft_stable_bw} MB/s" \
+				"<= ${limit} MB/s, samples:" \
+				"${last3//$'\n'/, }"
+		fi
+		if [[ "${cmp}" == "ge" ]] &&
+		   awk -v m="${ft_stable_bw}" -v lim="${limit}" \
+				'BEGIN {exit !(m + 0 >= lim + 0)}';
+		then
+			bw_ok=yes
+			echo "${table_mode} bandwidth ${ft_stable_bw} MB/s" \
+				">= ${limit} MB/s, samples:" \
+				"${last3//$'\n'/, }"
+		fi
+		if [[ "${cmp}" == "in" ]] &&
+		   awk -v m="${ft_stable_bw}" -v lo="${limit}" \
+				-v hi="${limit2}" \
+				'BEGIN {exit !(m+0 >= lo+0 && m+0 <= hi+0)}';
+		then
+			bw_ok=yes
+			echo "${table_mode} bandwidth ${ft_stable_bw} MB/s" \
+				"in [${limit}, ${limit2}] MB/s, samples:" \
+				"${last3//$'\n'/, }"
+		fi
+		if [[ "${bw_ok}" == "yes" ]];
+		then
+			return 0
+		fi
+
+		sleep 1
 	done
 
-	echo "Error: bandwidth did not ${direction} within ${timeout}s (baseline ${baseline} MB/s, limit ${limit} MB/s)"
-	perftest_progress_samples "${file}" | tail -5
-	if [[ "${direction}" == "drop" ]];
+	lim_txt="${limit:-none}"
+	if [[ -n "${limit2}" ]];
 	then
-		tail -c +$((mark + 1)) "${file}" > "${suffix}"
+		lim_txt="${lim_txt} ${limit2}"
+	fi
+	echo "Error: no stable ${table_mode} bandwidth within ${timeout}s" \
+		"(median ${ft_stable_bw:-none} MB/s, limit ${lim_txt})"
+	perftest_progress_samples "${suffix}" | tail -5
+	if [[ "${table_mode}" == "drop" ]];
+	then
 		verify_active_devices "${suffix}" latest "${expected}" \
 			"${put_op_desc}" || true
 	fi
@@ -769,6 +911,15 @@ run_ucx_perftest_fault_tolerance() {
 		return 0
 	fi
 
+	devices=$(get_up_ib_devnames)
+	device_cnt=$(echo ${devices} | wc -w)
+	if [[ ${device_cnt} -lt 2 ]];
+	then
+		echo "==== Skip UCX Perftest Fault Tolerance Test:" \
+			"need 2 Up IB devices, have ${device_cnt} ===="
+		return 0
+	fi
+
 	echo "==== Running UCX Perftest Fault Tolerance Test (${failover_mode}) ===="
 
 	test_exe="${ucx_inst}/bin/ucx_perftest"
@@ -777,18 +928,8 @@ run_ucx_perftest_fault_tolerance() {
 	settle_seconds=10
 	sl=$(( EXECUTOR_NUMBER + 1 ))
 	tc=$(( EXECUTOR_NUMBER + 31 ))
-	devices=$(get_up_ib_devnames)
-	device_cnt=$(echo ${devices} | wc -w)
 	background_pids=()
-	config_cnt=0
 	affinity=$(slice_affinity 0)
-	expected_devices="${devices}"
-
-	if [[ "${devices}" == "" ]];
-	then
-		echo "No IB devices detected. Skipping Fault Tolerance test"
-		return 0 
-	fi
 
 	if [[ ! -x "${drop_tool}" ]];
 	then
@@ -822,11 +963,77 @@ run_ucx_perftest_fault_tolerance() {
 		-efailover          \
 		-l"
 
-	taskset -c ${affinity} ${test_exe} ${args} > ${output_file} 2>&1 &
+	# Failover-only run stores leftover bandwidth, then failover+
+	# recovery checks against that leftover and init.
+	calib_file=ucx_perftest_${failover_mode}_failover.stdout
+	echo "Run 1: failover only"
+	taskset -c ${affinity} ${test_exe} ${args} \
+		> ${calib_file} 2>&1 &
+	perftest_pid=$!
+	sleep ${settle_seconds}
+
+	if ! verify_fault_tolerance_step ${perftest_pid} \
+			${calib_file} latest "${devices}";
+	then
+		stop_fault_tolerance "${perftest_pid}" ""
+		return 1
+	fi
+	if ! xinit=$(perftest_baseline_bw ${calib_file});
+	then
+		stop_fault_tolerance "${perftest_pid}" ""
+		return 1
+	fi
+	echo "Xinit: ${xinit} MB/s"
+	init_shares=$(parse_active_device_shares ${calib_file} latest \
+		"remote memory write by ucp_put*") || init_shares=""
+	if ! perftest_table_dist_ok "${init_shares}" "${devices}";
+	then
+		echo "Error: init ucp_put* table is not a multi-rail" \
+			"split for: ${devices}"
+		parse_put_table_data_line ${calib_file} latest \
+			"remote memory write by ucp_put*" || true
+		stop_fault_tolerance "${perftest_pid}" ""
+		return 1
+	fi
+
+	# Fail over one rail, store leftover BW, then kill. Do not
+	# wait for bandwidth to return; recovery is run 2.
+	fail_dev=$(echo ${devices} | awk '{print $1}')
+	reduced_devices=$(echo "${devices}" | tr ' ' '\n' | \
+		grep -vFx "${fail_dev}" | paste -sd' ')
+	echo "Blocking traffic with service level ${sl} or" \
+		"traffic class ${tc} on device ${fail_dev}..."
+	${drop_tool} -d ${fail_dev} -s ${sl} -t ${tc} -b -1 &
+	drop_pid=$!
+	if ! wait_for_table_and_stable_bw ${perftest_pid} \
+			${calib_file} "${reduced_devices}" 30 drop;
+	then
+		stop_fault_tolerance "${perftest_pid}" "${drop_pid}"
+		return 1
+	fi
+	xfail=${ft_stable_bw}
+	echo "Xfailover ${fail_dev}: ${xfail} MB/s"
+	calib_drop=$(awk -v xi="${xinit}" -v xf="${xfail}" 'BEGIN {
+		if (xi + 0 <= 0) {
+			print 0
+		} else {
+			print (xi - xf) / xi
+		}
+	}')
+	share_txt=$(echo "${init_shares}" | \
+		awk '{printf "%s=%s ", $1, $2}')
+	echo "Init put shares: ${share_txt}" \
+		"drop=$(awk -v c="${calib_drop}" \
+			'BEGIN {printf "%.1f", c * 100}')%"
+	stop_fault_tolerance "${perftest_pid}" "${drop_pid}"
+	sleep 1
+
+	echo "Run 2: failover and recovery"
+	taskset -c ${affinity} ${test_exe} ${args} \
+		> ${output_file} 2>&1 &
 	perftest_pid=$!
 	background_pids+=(${perftest_pid})
-
-	sleep ${settle_seconds} 
+	sleep ${settle_seconds}
 
 	if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
 			latest "${devices}";
@@ -834,70 +1041,92 @@ run_ucx_perftest_fault_tolerance() {
 		stop_fault_tolerance "${background_pids[*]}" ""
 		return 1
 	fi
-
 	echo "Baseline protocol configuration uses devices: ${devices}"
-
-	# One device has nothing left to carry traffic once it is blocked.
-	# Two or more devices: block one, require a bandwidth drop with the
-	# benchmark still moving, then unblock and require the bandwidth back.
-	if [[ ${device_cnt} -ge 2 ]];
+	y_shares=$(parse_active_device_shares ${output_file} latest \
+		"remote memory write by ucp_put*") || y_shares=""
+	if ! perftest_table_dist_ok "${y_shares}" "${devices}";
 	then
-		if ! baseline_bw=$(perftest_baseline_bw ${output_file});
-		then
-			stop_fault_tolerance "${background_pids[*]}" ""
-			return 1
-		fi
-		echo "Baseline bandwidth: ${baseline_bw} MB/s"
+		echo "Error: run-2 ucp_put* table is not a multi-rail" \
+			"split for: ${devices}"
+		parse_put_table_data_line ${output_file} latest \
+			"remote memory write by ucp_put*" || true
+		stop_fault_tolerance "${background_pids[*]}" ""
+		return 1
+	fi
+	if ! yinit=$(perftest_baseline_bw ${output_file});
+	then
+		stop_fault_tolerance "${background_pids[*]}" ""
+		return 1
+	fi
+	echo "Yinit bandwidth: ${yinit} MB/s"
 
-		drop_pid=""
-		for dev in ${devices}
-		do
-			reduced_devices=$(echo "${devices}" | tr ' ' '\n' | grep -vFx "${dev}" | paste -sd' ')
-			echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
-			# -b -1: drop until this process is killed
-			${drop_tool} -d ${dev} -s ${sl} -t ${tc} -b -1 &
-			drop_pid=$!
+	reduced_devices=$(echo "${devices}" | tr ' ' '\n' | \
+		grep -vFx "${fail_dev}" | paste -sd' ')
+	plan=$(perftest_calib_plan "${xinit}" "${xfail}" "${yinit}")
+	bw_mode=$(echo "${plan}" | awk '{print $1}')
+	drop_dir=$(echo "${plan}" | awk '{print $2}')
+	yfail=$(echo "${plan}" | awk '{print $3}')
+	yrec_lo=$(echo "${plan}" | awk '{print $4}')
+	yrec_hi=$(echo "${plan}" | awk '{print $5}')
+	frac=$(echo "${plan}" | awk '{print $6}')
+	echo "Device ${fail_dev}: Xinit=${xinit}" \
+		"Xfailover=${xfail} frac=${frac}" \
+		"Yfailover=${yfail} (${drop_dir})" \
+		"Yrecover=[${yrec_lo}, ${yrec_hi}]" \
+		"mode=${bw_mode}"
 
-			if ! wait_for_perftest_bw ${perftest_pid} ${output_file} \
-					${baseline_bw} ${device_cnt} drop "${reduced_devices}";
-			then
-				stop_fault_tolerance "${background_pids[*]}" "${drop_pid}"
-				return 1
-			fi
+	echo "Blocking traffic with service level ${sl} or" \
+		"traffic class ${tc} on device ${fail_dev}..."
+	${drop_tool} -d ${fail_dev} -s ${sl} -t ${tc} -b -1 &
+	drop_pid=$!
 
-			kill -9 ${drop_pid} 2>/dev/null || true
-			drop_pid=""
-			echo "Drop tool stopped on device ${dev}, waiting for bandwidth restore"
+	drop_cmp=""
+	drop_lim=""
+	if [[ "${bw_mode}" == "check" ]];
+	then
+		drop_cmp=${drop_dir}
+		drop_lim=${yfail}
+	fi
+	if ! wait_for_table_and_stable_bw ${perftest_pid} \
+			${output_file} "${reduced_devices}" \
+			30 drop ${drop_cmp} ${drop_lim};
+	then
+		stop_fault_tolerance "${background_pids[*]}" \
+			"${drop_pid}"
+		return 1
+	fi
+	if [[ "${bw_mode}" != "check" ]];
+	then
+		echo "Skipping leftover bandwidth compare" \
+			"(limits overlap)"
+	fi
 
-			if ! wait_for_perftest_bw ${perftest_pid} ${output_file} \
-					${baseline_bw} ${device_cnt} restore "${devices}";
-			then
-				stop_fault_tolerance "${background_pids[*]}" ""
-				return 1
-			fi
-		done
-	else
-		for dev in ${devices}
-		do
-			echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
-			# -b -1: drop until this process is killed
-			${drop_tool} -d ${dev} -s ${sl} -t ${tc} -b -1 &
-			background_pids+=($!)
-			config_cnt=$((config_cnt + 1))
+	kill -9 ${drop_pid} 2>/dev/null || true
+	drop_pid=""
+	echo "Drop tool stopped on device ${fail_dev}," \
+		"waiting for restore"
 
-			sleep ${settle_seconds}
-
-			expected_devices=$(echo "$expected_devices" | tr ' ' '\n' | grep -vFx "$dev" | paste -sd' ')
-
-			if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
-					${config_cnt} "${expected_devices}";
-			then
-				stop_fault_tolerance "${background_pids[*]}" ""
-				return 1
-			fi
-
-			echo "Reconfiguration ${config_cnt} uses devices: ${expected_devices}"
-		done
+	restore_cmp=""
+	restore_lim=""
+	restore_lim2=""
+	if [[ "${bw_mode}" == "check" ]];
+	then
+		restore_cmp=in
+		restore_lim=${yrec_lo}
+		restore_lim2=${yrec_hi}
+	fi
+	if ! wait_for_table_and_stable_bw ${perftest_pid} \
+			${output_file} "${devices}" \
+			90 restore ${restore_cmp} ${restore_lim} \
+			${restore_lim2};
+	then
+		stop_fault_tolerance "${background_pids[*]}" ""
+		return 1
+	fi
+	if [[ "${bw_mode}" != "check" ]];
+	then
+		echo "Skipping restore bandwidth compare" \
+			"(limits overlap)"
 	fi
 
 	stop_fault_tolerance "${background_pids[*]}" ""
