@@ -730,9 +730,18 @@ perftest_calib_plan() {
 }
 
 #
+# Current size of a perftest stdout file. Take this before starting or
+# stopping the drop tool so a table printed in that gap is still visible.
+#
+perftest_stdout_mark() {
+	wc -c < "$1" | tr -d ' '
+}
+
+#
 # Wait until the newest ucp_put* table matches expected devices (drop) or is
-# a restore (match or no new table), then take the median of three new nonzero
-# moment-bandwidth samples printed after this wait started.
+# a restore (match or no new table). Bandwidth is the median of three nonzero
+# moment-bandwidth samples printed after that table, or after mark when
+# restore reprints nothing. mark is the stdout size from before the step.
 # Sets ft_stable_bw to that median.
 #
 wait_for_table_and_stable_bw() {
@@ -741,16 +750,17 @@ wait_for_table_and_stable_bw() {
 	local expected=$3
 	local timeout=$4
 	local table_mode=$5
-	local cmp=${6:-}
-	local limit=$7
-	local limit2=$8
-	local mark suffix put_op_desc deadline samples count last3 nonzero
-	local lim_txt bw_ok
+	local mark=$6
+	local cmp=${7:-}
+	local limit=$8
+	local limit2=$9
+	local suffix put_op_desc deadline samples count last3 nonzero
+	local lim_txt bw_ok bw_mark matched
 
-	mark=$(wc -c < "${file}" | tr -d ' ')
 	suffix="${file}.tail"
 	put_op_desc="remote memory write by ucp_put*"
 	ft_stable_bw=""
+	bw_mark=""
 
 	deadline=$((SECONDS + timeout))
 	while (( SECONDS < deadline ));
@@ -764,10 +774,11 @@ wait_for_table_and_stable_bw() {
 		fi
 
 		tail -c +$((mark + 1)) "${file}" > "${suffix}"
+		matched=no
 		if active_devices_match "${suffix}" latest "${expected}" \
 				"${put_op_desc}";
 		then
-			:
+			matched=yes
 		elif [[ "${table_mode}" == "drop" ]] ||
 		     parse_active_devices "${suffix}" latest "${put_op_desc}" \
 				>/dev/null 2>&1;
@@ -778,7 +789,20 @@ wait_for_table_and_stable_bw() {
 			continue
 		fi
 
-		samples=$(perftest_progress_samples "${suffix}" | awk '{print $1}')
+		# Samples after the matching table, so leftover/restore is not
+		# taken from progress printed before reconfiguration.
+		if [[ -z "${bw_mark}" ]];
+		then
+			if [[ "${matched}" == "yes" ]];
+			then
+				bw_mark=$(perftest_stdout_mark "${file}")
+			else
+				bw_mark=${mark}
+			fi
+		fi
+		tail -c +$((bw_mark + 1)) "${file}" > "${suffix}.bw"
+		samples=$(perftest_progress_samples "${suffix}.bw" |
+			awk '{print $1}')
 		count=$(echo "${samples}" | grep -c .) || true
 		if [[ ${count} -lt 3 ]];
 		then
@@ -1003,10 +1027,11 @@ run_ucx_perftest_fault_tolerance() {
 		grep -vFx "${fail_dev}" | paste -sd' ')
 	echo "Blocking traffic with service level ${sl} or" \
 		"traffic class ${tc} on device ${fail_dev}..."
+	mark=$(perftest_stdout_mark ${calib_file})
 	${drop_tool} -d ${fail_dev} -s ${sl} -t ${tc} -b -1 &
 	drop_pid=$!
 	if ! wait_for_table_and_stable_bw ${perftest_pid} \
-			${calib_file} "${reduced_devices}" 30 drop;
+			${calib_file} "${reduced_devices}" 30 drop ${mark};
 	then
 		stop_fault_tolerance "${perftest_pid}" "${drop_pid}"
 		return 1
@@ -1077,6 +1102,7 @@ run_ucx_perftest_fault_tolerance() {
 
 	echo "Blocking traffic with service level ${sl} or" \
 		"traffic class ${tc} on device ${fail_dev}..."
+	mark=$(perftest_stdout_mark ${output_file})
 	${drop_tool} -d ${fail_dev} -s ${sl} -t ${tc} -b -1 &
 	drop_pid=$!
 
@@ -1089,7 +1115,7 @@ run_ucx_perftest_fault_tolerance() {
 	fi
 	if ! wait_for_table_and_stable_bw ${perftest_pid} \
 			${output_file} "${reduced_devices}" \
-			30 drop ${drop_cmp} ${drop_lim};
+			30 drop ${mark} ${drop_cmp} ${drop_lim};
 	then
 		stop_fault_tolerance "${background_pids[*]}" \
 			"${drop_pid}"
@@ -1101,6 +1127,7 @@ run_ucx_perftest_fault_tolerance() {
 			"(limits overlap)"
 	fi
 
+	mark=$(perftest_stdout_mark ${output_file})
 	kill -9 ${drop_pid} 2>/dev/null || true
 	drop_pid=""
 	echo "Drop tool stopped on device ${fail_dev}," \
@@ -1117,8 +1144,8 @@ run_ucx_perftest_fault_tolerance() {
 	fi
 	if ! wait_for_table_and_stable_bw ${perftest_pid} \
 			${output_file} "${devices}" \
-			90 restore ${restore_cmp} ${restore_lim} \
-			${restore_lim2};
+			90 restore ${mark} ${restore_cmp} \
+			${restore_lim} ${restore_lim2};
 	then
 		stop_fault_tolerance "${background_pids[*]}" ""
 		return 1
