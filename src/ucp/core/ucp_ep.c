@@ -820,10 +820,11 @@ err_cleanup_eps:
     return status;
 }
 
-ucp_ep_h ucp_worker_cuda_async_ep_for_short(ucp_worker_h worker,
-                                            const ucp_memory_info_t *mem_info,
-                                            uct_ep_operation_t operation,
-                                            ucp_lane_index_t *lane_p)
+ucp_ep_h ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                                ucs_memory_type_t mem_type,
+                                                const uint8_t *mem_flags,
+                                                uct_ep_operation_t operation,
+                                                ucp_lane_index_t *lane_p)
 {
     ucp_ep_h ep = worker->mem_type_ep[UCS_MEMORY_TYPE_CUDA];
     const ucp_ep_config_key_t *key;
@@ -833,15 +834,13 @@ ucp_ep_h ucp_worker_cuda_async_ep_for_short(ucp_worker_h worker,
     unsigned i;
 
     *lane_p = UCP_NULL_LANE;
-    if ((ep == NULL) || ((operation != UCT_EP_OP_GET_SHORT) &&
-                         (operation != UCT_EP_OP_PUT_SHORT))) {
+    if ((ep == NULL) || ((unsigned)mem_type >= UCS_MEMORY_TYPE_LAST) ||
+        ((operation != UCT_EP_OP_GET_SHORT) &&
+         (operation != UCT_EP_OP_PUT_SHORT))) {
         return NULL;
     }
 
-    if ((mem_info != NULL) &&
-        (!(mem_info->flags & UCS_MEM_FLAG_STREAM_ORDERED) ||
-         ((mem_info->type != UCS_MEMORY_TYPE_CUDA) &&
-          (mem_info->type != UCS_MEMORY_TYPE_CUDA_MANAGED)))) {
+    if ((mem_flags != NULL) && !(*mem_flags & UCS_MEM_FLAG_STREAM_ORDERED)) {
         return NULL;
     }
 
@@ -851,15 +850,13 @@ ucp_ep_h ucp_worker_cuda_async_ep_for_short(ucp_worker_h worker,
     for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
         lane    = key->rma_lanes[i];
         md_attr = ucp_ep_md_attr(ep, lane);
-        /* The async route registers both CUDA types as CUDA. */
-        if (!(md_attr->stream_ordered_mem_types &
-              UCS_BIT(UCS_MEMORY_TYPE_CUDA)) ||
+        if (!(md_attr->stream_ordered_mem_types & UCS_BIT(mem_type)) ||
             !(ucp_ep_get_iface_attr(ep, lane)->cap.flags & iface_flag)) {
             continue;
         }
 
-        if ((mem_info == NULL) ||
-            ucp_cuda_async_mem_flags_match(md_attr, mem_info->flags)) {
+        if ((mem_flags == NULL) ||
+            ucp_cuda_async_mem_flags_match(md_attr, *mem_flags)) {
             *lane_p = lane;
             return ep;
         }

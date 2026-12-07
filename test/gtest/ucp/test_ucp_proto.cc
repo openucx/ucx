@@ -879,7 +879,7 @@ protected:
         ~scoped_md_copy_attrs()
         {
             m_md_attr->stream_ordered_mem_types = m_orig_mem_types;
-            m_md_attr->required_mem_flags = m_orig_required_flags;
+            m_md_attr->required_mem_flags       = m_orig_required_flags;
         }
 
         void set_required_flags(uint8_t flags)
@@ -1115,46 +1115,48 @@ test_ucp_proto_cuda_async_short::scoped_copy_perf_counter
                 nullptr;
 
 UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_route) {
-    auto select = ucp_worker_cuda_async_ep_for_short;
     ucp_ep_h cuda_ep, managed_ep;
     ucp_lane_index_t cuda_lane, managed_lane, lane;
-    ucp_memory_info_t info = {UCS_MEMORY_TYPE_CUDA_MANAGED,
-                              UCS_SYS_DEVICE_ID_UNKNOWN,
-                              UCS_MEM_FLAG_STREAM_ORDERED};
+    ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_CUDA_MANAGED;
+    uint8_t mem_flags          = UCS_MEM_FLAG_STREAM_ORDERED;
     get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
     auto *attr = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
     scoped_md_copy_attrs attrs(attr, 0);
+    auto select = [&](const uint8_t *flags, uct_ep_operation_t op) {
+        return ucp_worker_stream_ordered_ep_for_short(worker(), mem_type, flags,
+                                                      op, &lane);
+    };
     const uint64_t unsupported_types[] = {0, UCS_BIT(UCS_MEMORY_TYPE_ROCM),
-                                          UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED)};
+                                          UCS_BIT(UCS_MEMORY_TYPE_CUDA)};
     for (auto mem_types : unsupported_types) {
         attr->stream_ordered_mem_types = mem_types;
         for (auto op : {UCT_EP_OP_GET_SHORT, UCT_EP_OP_PUT_SHORT}) {
-            EXPECT_EQ(nullptr, select(worker(), &info, op, &lane));
-            EXPECT_EQ(nullptr, select(worker(), nullptr, op, &lane));
+            EXPECT_EQ(nullptr, select(&mem_flags, op));
+            EXPECT_EQ(nullptr, select(nullptr, op));
         }
     }
-    attr->stream_ordered_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
-                                     UCS_BIT(UCS_MEMORY_TYPE_ROCM);
+    attr->stream_ordered_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
     for (auto op : {UCT_EP_OP_GET_SHORT, UCT_EP_OP_PUT_SHORT}) {
-        EXPECT_EQ(cuda_ep, select(worker(), &info, op, &lane));
+        EXPECT_EQ(cuda_ep, select(&mem_flags, op));
         EXPECT_EQ(cuda_lane, lane);
     }
     attrs.set_required_flags(UCS_MEM_FLAG_GDR_CAPABLE |
                              UCS_MEM_FLAG_REGISTRABLE);
     for (auto op : {UCT_EP_OP_GET_SHORT, UCT_EP_OP_PUT_SHORT}) {
-        EXPECT_EQ(cuda_ep, select(worker(), nullptr, op, &lane));
+        EXPECT_EQ(cuda_ep, select(nullptr, op));
         EXPECT_EQ(cuda_lane, lane);
     }
-    EXPECT_EQ(nullptr, select(worker(), &info, UCT_EP_OP_GET_SHORT, &lane));
-    info.flags |= UCS_MEM_FLAG_REGISTRABLE;
-    EXPECT_EQ(cuda_ep, select(worker(), &info, UCT_EP_OP_GET_SHORT, &lane));
-    info.flags = 0;
-    EXPECT_EQ(nullptr, select(worker(), &info, UCT_EP_OP_GET_SHORT, &lane));
-    info.flags = UCS_MEM_FLAG_STREAM_ORDERED;
-    info.type  = UCS_MEMORY_TYPE_HOST;
-    EXPECT_EQ(nullptr, select(worker(), &info, UCT_EP_OP_GET_SHORT, &lane));
-    info.type = UCS_MEMORY_TYPE_CUDA;
-    EXPECT_EQ(nullptr, select(worker(), &info, UCT_EP_OP_GET_ZCOPY, &lane));
+    EXPECT_EQ(nullptr, select(&mem_flags, UCT_EP_OP_GET_SHORT));
+    mem_flags |= UCS_MEM_FLAG_REGISTRABLE;
+    EXPECT_EQ(cuda_ep, select(&mem_flags, UCT_EP_OP_GET_SHORT));
+    mem_flags = 0;
+    EXPECT_EQ(nullptr, select(&mem_flags, UCT_EP_OP_GET_SHORT));
+    mem_flags = UCS_MEM_FLAG_STREAM_ORDERED;
+    mem_type  = UCS_MEMORY_TYPE_HOST;
+    EXPECT_EQ(nullptr, select(&mem_flags, UCT_EP_OP_GET_SHORT));
+    mem_type                        = UCS_MEMORY_TYPE_CUDA;
+    attr->stream_ordered_mem_types |= UCS_BIT(UCS_MEMORY_TYPE_CUDA);
+    EXPECT_EQ(nullptr, select(&mem_flags, UCT_EP_OP_GET_ZCOPY));
     attrs.set_required_flags(UCS_MEM_FLAG_GDR_CAPABLE);
     auto *iface_attr = ucp_ep_get_iface_attr(cuda_ep, cuda_lane);
     auto orig_caps   = iface_attr->cap.flags;
@@ -1165,11 +1167,11 @@ UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_route) {
             },
             &orig_caps);
     iface_attr->cap.flags &= ~UCT_IFACE_FLAG_GET_SHORT;
-    EXPECT_EQ(nullptr, select(worker(), &info, UCT_EP_OP_GET_SHORT, &lane));
-    EXPECT_EQ(cuda_ep, select(worker(), &info, UCT_EP_OP_PUT_SHORT, &lane));
-    EXPECT_EQ(nullptr, select(worker(), nullptr, UCT_EP_OP_GET_SHORT, &lane));
-    EXPECT_EQ(cuda_ep, select(worker(), nullptr, UCT_EP_OP_PUT_SHORT, &lane));
-    EXPECT_EQ(nullptr, select(worker(), nullptr, UCT_EP_OP_GET_ZCOPY, &lane));
+    EXPECT_EQ(nullptr, select(&mem_flags, UCT_EP_OP_GET_SHORT));
+    EXPECT_EQ(cuda_ep, select(&mem_flags, UCT_EP_OP_PUT_SHORT));
+    EXPECT_EQ(nullptr, select(nullptr, UCT_EP_OP_GET_SHORT));
+    EXPECT_EQ(cuda_ep, select(nullptr, UCT_EP_OP_PUT_SHORT));
+    EXPECT_EQ(nullptr, select(nullptr, UCT_EP_OP_GET_ZCOPY));
 }
 
 UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_short_unaligned_registration,
@@ -1213,7 +1215,7 @@ UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_probe_required_flags,
     ucp_lane_index_t cuda_lane, managed_lane;
     get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
     auto *attr = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
-    scoped_md_copy_attrs attrs(attr, UCS_BIT(UCS_MEMORY_TYPE_CUDA));
+    scoped_md_copy_attrs attrs(attr, UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
     attrs.set_required_flags(UCS_MEM_FLAG_GDR_CAPABLE |
                              UCS_MEM_FLAG_REGISTRABLE);
     test_unknown_short_copy(cuda_ep, cuda_lane,
@@ -1230,9 +1232,10 @@ UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_probe_reselect,
     auto copy_md = ucp_ep_md_index(managed_ep, managed_lane);
     auto *gdr_md = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
     auto *copy_md_attr = &context()->tl_mds[copy_md].attr;
-    scoped_md_copy_attrs gdr_attrs(gdr_md, UCS_BIT(UCS_MEMORY_TYPE_CUDA));
+    scoped_md_copy_attrs gdr_attrs(gdr_md,
+                                   UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
     scoped_md_copy_attrs copy_attrs(copy_md_attr,
-                                    UCS_BIT(UCS_MEMORY_TYPE_CUDA));
+                                    UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
     copy_attrs.set_required_flags(UCS_MEM_FLAG_REGISTRABLE);
     unsigned i;
     for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
@@ -1262,7 +1265,7 @@ UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_perf) {
     ucp_lane_index_t cuda_lane, managed_lane;
     get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
     auto *attr = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
-    scoped_md_copy_attrs attrs(attr, 0);
+    scoped_md_copy_attrs attrs(attr, UCS_BIT(UCS_MEMORY_TYPE_CUDA));
     ucp_memory_info_t info = {UCS_MEMORY_TYPE_CUDA, UCS_SYS_DEVICE_ID_UNKNOWN,
                               0};
     // Retain the baseline first-lane estimate, even without GDR_CAPABLE.
@@ -1270,7 +1273,7 @@ UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_perf) {
     info.type  = UCS_MEMORY_TYPE_CUDA_MANAGED;
     info.flags = UCS_MEM_FLAG_STREAM_ORDERED;
     test_short_copy_perf(info, 0, 1);
-    attr->stream_ordered_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA);
+    attr->stream_ordered_mem_types |= UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
     test_short_copy_perf(info, 1, 0);
     info.flags = 0;
     test_short_copy_perf(info, 0, 1);

@@ -161,12 +161,8 @@ ucp_mem_type_cuda_async_reg(ucp_worker_h worker, void *address, size_t length,
     ucs_status_t status;
 
     if (mem_info == NULL) {
-        if ((mem_type != UCS_MEMORY_TYPE_CUDA) &&
-            (mem_type != UCS_MEMORY_TYPE_CUDA_MANAGED)) {
-            return UCS_ERR_UNSUPPORTED;
-        }
-
-        ep = ucp_worker_cuda_async_ep_for_short(worker, NULL, operation, &lane);
+        ep = ucp_worker_stream_ordered_ep_for_short(worker, mem_type, NULL,
+                                                    operation, &lane);
         if (ep == NULL) {
             return UCS_ERR_UNSUPPORTED;
         }
@@ -190,25 +186,21 @@ ucp_mem_type_cuda_async_reg(ucp_worker_h worker, void *address, size_t length,
     if ((ep == NULL) ||
         !ucp_cuda_async_mem_flags_match(ucp_ep_md_attr(ep, lane),
                                         mem_info->flags)) {
-        ep = ucp_worker_cuda_async_ep_for_short(worker, mem_info, operation,
-                                                &lane);
+        ep = ucp_worker_stream_ordered_ep_for_short(worker, mem_info->type,
+                                                    &mem_info->flags, operation,
+                                                    &lane);
         if (ep == NULL) {
             return UCS_ERR_UNSUPPORTED;
         }
     }
 
     md_index = ucp_ep_md_index(ep, lane);
-    /*
-     * GDRCopy registers CUDA memory even when the buffer is classified as
-     * CUDA_MANAGED. Its cache_mem_types == 0 keeps this local type override out
-     * of UCP's shared registration cache, avoiding conflicting cached types.
-     */
-    ucs_assertv(!(worker->context->cache_md_map[UCS_MEMORY_TYPE_CUDA] &
+    /* The optional short-copy route uses direct registration. */
+    ucs_assertv(!(worker->context->cache_md_map[mem_info->type] &
                   UCS_BIT(md_index)),
                 "async MD %d uses shared registration cache", md_index);
-    status = ucp_mem_type_reg_buffers(worker, address, length,
-                                      UCS_MEMORY_TYPE_CUDA, md_index,
-                                      UCT_MD_MEM_FLAG_HIDE_ERRORS,
+    status = ucp_mem_type_reg_buffers(worker, address, length, mem_info->type,
+                                      md_index, UCT_MD_MEM_FLAG_HIDE_ERRORS,
                                       pack_context);
     if (status != UCS_OK) {
         *failed_md_index_p = md_index;
