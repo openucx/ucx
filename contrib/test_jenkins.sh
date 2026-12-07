@@ -1193,9 +1193,13 @@ test_unused_env_var() {
 	../test/apps/test_fuzzy_match.py --ucx_info ./src/tools/info/ucx_info
 }
 
+ucx_build_has() {
+	./src/tools/info/ucx_info -b | grep -qP "^#define $1 +1\$"
+}
+
 test_env_var_aliases() {
 	echo "==== Running MLX5 env var aliases test ===="
-	if [[ `./src/tools/info/ucx_info -b | grep -P 'HW_TM *1$'` ]]
+	if ucx_build_has IBV_HW_TM
 	then
 		vars=( "TM_ENABLE" "TM_LIST_SIZE" "TX_MAX_BB" )
 		for var in "${vars[@]}"
@@ -1533,10 +1537,36 @@ run_release_mode_tests() {
 #
 # Run nt_buffer_transfer tests
 #
+run_nt_buffer_transfer_build() {
+	expected=$1
+	shift
+
+	build release --enable-gtest --enable-optimizations "$@"
+	actual=no
+	if ucx_build_has HAVE_NT_AVX512BW
+	then
+		actual=yes
+	fi
+
+	if [ "$actual" != "$expected" ]
+	then
+		azure_log_error "HAVE_NT_AVX512BW is $actual, expected $expected ($*)"
+		exit 1
+	fi
+
+	echo "==== Running test_arch tests ($*) ===="
+	./test/gtest/gtest --gtest_filter="test_arch.*"
+}
+
 run_nt_buffer_transfer_tests() {
-    build release --enable-gtest --enable-optimizations
-    echo "==== Running test_arch tests with optimizations ===="
-    ./test/gtest/gtest --gtest_filter="test_arch.*"
+	host_avx512bw=no
+	if grep -qw avx512bw /proc/cpuinfo
+	then
+		host_avx512bw=yes
+	fi
+
+	run_nt_buffer_transfer_build no
+	run_nt_buffer_transfer_build $host_avx512bw --with-avx512bw
 }
 
 set_ucx_common_test_env() {
