@@ -35,10 +35,6 @@ typedef struct {
 } uct_rc_gdaki_channel_block_mem_t;
 
 
-void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
-                                     size_t *dev_ep_size_p,
-                                     uint64_t *pgsz_bitmap_p);
-
 ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                     uint64_t pgsz_bitmap, size_t mem_size,
                                     uct_rc_gdaki_channel_block_mem_t *mem);

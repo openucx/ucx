@@ -19,8 +19,6 @@
 #include <uct/ib/base/ib_verbs.h>
 #include <uct/ib/mlx5/ib_mlx5.h>
 
-#define UCT_GDAKI_CQ_PAGE_OFFSET_SHIFT 6
-
 static ucs_status_t uct_rc_gdaki_alloc(size_t size, size_t align,
                                        size_t *granularity_p,
                                        uct_cuda_mem_t *cuda_mem, void **buf_p)
@@ -52,24 +50,6 @@ static ucs_status_t uct_rc_gdaki_alloc(size_t size, size_t align,
 err:
     uct_cuda_mem_free(cuda_mem);
     return status;
-}
-
-void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
-                                     size_t *dev_ep_size_p,
-                                     uint64_t *pgsz_bitmap_p)
-{
-    uint64_t max_page_size;
-    size_t wq_umem_offset;
-
-    UCS_STATIC_ASSERT(sizeof(uct_rc_gdaki_dev_ep_t) == UCT_GDAKI_DEV_EP_SIZE);
-    UCS_STATIC_ASSERT(sizeof(uct_rc_gdaki_dev_qp_t) == UCT_GDAKI_DEV_QP_SIZE);
-
-    wq_umem_offset = UCT_GDAKI_DEV_EP_SIZE +
-                     (UCT_GDAKI_DEV_QP_SIZE * num_channels);
-    *dev_ep_size_p = wq_umem_offset + wq_len * num_channels;
-    max_page_size  = ucs_min(UCT_GDAKI_DEV_EP_SIZE, UCT_GDAKI_DEV_QP_SIZE)
-                     << UCT_GDAKI_CQ_PAGE_OFFSET_SHIFT;
-    *pgsz_bitmap_p = (max_page_size << 1) - 1;
 }
 
 static struct mlx5dv_devx_umem *

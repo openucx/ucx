@@ -18,6 +18,11 @@ typedef struct {
 } uct_rc_gdaki_ep_t;
 
 
+void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
+                                     size_t *dev_ep_size_p,
+                                     uint64_t *pgsz_bitmap_p);
+
+
 UCS_CLASS_DECLARE_NEW_FUNC(uct_rc_gdaki_ep_t, uct_ep_t, const uct_ep_params_t*);
 
 
