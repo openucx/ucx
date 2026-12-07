@@ -1757,18 +1757,16 @@ private:
     /* Complete the held operations to the request once they are done */
     void release_zcopy_completions()
     {
-        ucp_worker_h worker = sender().worker();
-
         m_held_uct_ep = NULL;
         while (m_hw_comp.count > 0) {
             progress();
         }
 
-        UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(worker);
+        UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(sender().worker());
         for (uct_completion_t *comp : m_held_comps) {
             uct_invoke_completion(comp, m_hw_comp.status);
         }
-        UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(worker);
+        UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(sender().worker());
         m_held_comps.clear();
     }
 
