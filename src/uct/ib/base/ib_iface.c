@@ -1563,15 +1563,6 @@ void uct_ib_verbs_destroy_cq(uct_ib_iface_t *iface, uct_ib_dir_t dir)
     uct_ib_destroy_cq(iface->cq[dir], (dir == UCT_IB_DIR_RX) ? "RX" : "TX");
 }
 
-static unsigned uct_ib_iface_roce_lag_level(uct_ib_iface_t *iface)
-{
-    uct_ib_device_t *dev = uct_ib_iface_device(iface);
-
-    return (dev->lag_level != 0) ? dev->lag_level :
-           uct_ib_device_get_roce_lag_level(dev, iface->config.port_num,
-                                            iface->gid_info.gid_index);
-}
-
 static double
 uct_ib_iface_query_port_speed_gbps(uct_ib_iface_t *iface)
 {
