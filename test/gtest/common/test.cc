@@ -25,7 +25,6 @@ std::vector<std::string> test_base::m_errors;
 std::vector<std::string> test_base::m_warnings;
 std::vector<std::string> test_base::m_first_warns_and_errors;
 std::set<int> test_base::m_prev_open_fds;
-int test_base::m_prev_cuda_ctx_count   = 0;
 size_t test_base::m_total_fd_increases = 0;
 
 test_base::test_base() :
@@ -94,34 +93,42 @@ bool test_base::is_cuda_ctx_file(const std::string &path) const
 /* Compare open file descriptors against the previous test's post-cleanup
  * state via set-difference. New fds whose targets match the whitelist
  * (e.g. from external libraries) are logged but not counted as leaks, as
- * well as new eventfds and pipes when the test activated a CUDA primary
- * context. Other new fds increment a total-increase counter and trigger a
- * failure once TOTAL_FD_INCREASE_THRESHOLD is reached. */
+ * well as new eventfds and pipes when the test also opened new /dev/nvidia*
+ * fds, as the CUDA driver does when it creates a context. Other new fds
+ * increment a total-increase counter and trigger a failure once
+ * TOTAL_FD_INCREASE_THRESHOLD is reached. */
 void test_base::check_fd_leaks()
 {
     std::set<int> open_fds = get_open_fds();
-    int cuda_ctx_count     = mem_buffer::get_active_primary_ctx_count();
-    bool new_cuda_ctx      = cuda_ctx_count > m_prev_cuda_ctx_count;
 
     if (!m_prev_open_fds.empty()) {
+        std::vector<std::pair<int, std::string>> new_fds;
         std::stringstream ss;
         size_t num_leaked      = 0;
         size_t num_whitelisted = 0;
+        bool new_cuda_ctx      = false;
         const std::string padding(13, ' ');
 
         for (const int fd : open_fds) {
             if (m_prev_open_fds.find(fd) == m_prev_open_fds.end()) {
-                const std::string target = readlink_proc_fd(fd);
-                ss << "\n" << padding << "  fd " << fd << " -> " << target;
-                if (is_open_file_whitelisted(target)) {
-                    ss << " (whitelisted)";
-                    ++num_whitelisted;
-                } else if (new_cuda_ctx && is_cuda_ctx_file(target)) {
-                    ss << " (new CUDA context)";
-                    ++num_whitelisted;
-                } else {
-                    ++num_leaked;
+                new_fds.emplace_back(fd, readlink_proc_fd(fd));
+                if (is_path_matched(new_fds.back().second, {"/dev/nvidia*"})) {
+                    new_cuda_ctx = true;
                 }
+            }
+        }
+
+        for (const auto &new_fd : new_fds) {
+            ss << "\n" << padding << "  fd " << new_fd.first << " -> "
+               << new_fd.second;
+            if (is_open_file_whitelisted(new_fd.second)) {
+                ss << " (whitelisted)";
+                ++num_whitelisted;
+            } else if (new_cuda_ctx && is_cuda_ctx_file(new_fd.second)) {
+                ss << " (new CUDA context)";
+                ++num_whitelisted;
+            } else {
+                ++num_leaked;
             }
         }
 
@@ -145,8 +152,7 @@ void test_base::check_fd_leaks()
         }
     }
 
-    m_prev_open_fds       = std::move(open_fds);
-    m_prev_cuda_ctx_count = cuda_ctx_count;
+    m_prev_open_fds = std::move(open_fds);
 }
 
 void test_base::set_num_threads(unsigned num_threads) {
