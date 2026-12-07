@@ -21,26 +21,12 @@ BEGIN_C_DECLS
 #define UCP_GPU_NIC_BITMAP_INDEX_INVALID UCS_SYS_DEVICE_ID_COUNT
 
 
-typedef enum {
-    UCP_GPU_NIC_TIER_NONE,
-    UCP_GPU_NIC_TIER_BRIDGE,
-    UCP_GPU_NIC_TIER_NUMA,
-    UCP_GPU_NIC_TIER_SYSTEM,
-    UCP_GPU_NIC_TIER_LAST
-} ucp_gpu_nic_tier_t;
-
-
-#define UCP_GPU_NIC_TIER_IDX(_tier) ((_tier) - UCP_GPU_NIC_TIER_BRIDGE)
-typedef ucs_sys_device_bitmap_t ucp_gpu_nic_tiers_t[
-        UCP_GPU_NIC_TIER_IDX(UCP_GPU_NIC_TIER_LAST)];
-
-
 struct ucp_gpu_nic_assignment {
     /* NIC sys_dev bitmaps referenced by bitmap_idx_by_gpu_sys_dev. */
     ucs_sys_device_bitmap_t      *nic_sys_dev_bitmaps;
 
-    /* Optional per-GPU tiers in the same allocation as nic_sys_dev_bitmaps. */
-    ucp_gpu_nic_tiers_t          *backup_tiers;
+    /* Optional backup bitmap per GPU, followed by the grouped NIC bitmap. */
+    ucs_sys_device_bitmap_t      *backup_nics;
 
     /* Number of entries in nic_sys_dev_bitmaps. */
     size_t                       num_bitmaps;
@@ -67,8 +53,9 @@ int ucp_gpu_nic_assignment_is_vera_rubin(void);
  *
  * @param [in]  groups        Topology groups to build assignments from.
  * @param [in]  mode          Assignment mode: flip, round-robin or shared.
- * @param [in]  backup_nics   All eligible NICs to classify, or NULL for
- *                            assignment without backup tiers.
+ * @param [in]  backup_count  Maximum replacement NICs per assigned NIC.
+ * @param [in]  backup_nics   NIC devices that can register GPU memory. NULL
+ *                            allows every NIC in the topology groups.
  * @param [out] assignment_p  Completed assignment. Updated only on success.
  *
  * @return UCS_OK on success, or an error status if assignment construction
@@ -77,6 +64,7 @@ int ucp_gpu_nic_assignment_is_vera_rubin(void);
 ucs_status_t
 ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
                              ucp_gpu_nic_assignment_mode_t mode,
+                             unsigned backup_count,
                              const ucs_sys_device_bitmap_t *backup_nics,
                              ucp_gpu_nic_assignment_t *assignment_p);
 
@@ -96,13 +84,10 @@ ucp_gpu_nic_assignment_lookup(const ucp_gpu_nic_assignment_t *assignment,
                               ucs_sys_device_t gpu_sys_dev);
 
 
-/**
- * Return tiers from nearest to farthest for a bitmap from
- * @ref ucp_gpu_nic_assignment_lookup, or NULL when backups are disabled.
- */
-const ucs_sys_device_bitmap_t *
-ucp_gpu_nic_assignment_get_tiers(const ucp_gpu_nic_assignment_t *assignment,
-                                 const ucs_sys_device_bitmap_t *assigned_nics);
+/* Backups for a bitmap returned by ucp_gpu_nic_assignment_lookup(). */
+const ucs_sys_device_bitmap_t *ucp_gpu_nic_assignment_get_backups(
+        const ucp_gpu_nic_assignment_t *assignment,
+        const ucs_sys_device_bitmap_t *assigned);
 
 
 /**

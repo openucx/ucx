@@ -672,11 +672,9 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
 
 typedef struct {
     ucp_lane_map_t lanes;
-    unsigned       max_nics; /* Zero for an uncapped farther tier. */
+    unsigned       max_nics;
 } ucp_proto_multi_backup_t;
 
-/* Tier choice precedes bandwidth filtering so a farther NIC cannot displace a
- * nearer one. The spare quota is applied only to lanes that pass the filter. */
 static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         const ucp_proto_init_params_t *params,
         const ucs_sys_device_bitmap_t *assigned_nics,
@@ -684,18 +682,19 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         ucp_proto_multi_backup_t *backup)
 {
     const ucp_ep_config_key_t *key      = params->ep_config_key;
-    ucp_context_h context               = params->worker->context;
-    unsigned max_tier                   =
-            context->config.ext.lanes_backup_max_tier;
     ucp_lane_map_t failed_lanes         = ucp_ep_config_get_failed_lanes(key);
     ucs_sys_device_bitmap_t failed_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    const ucs_sys_device_bitmap_t *tiers;
-    ucs_sys_device_bitmap_t assigned;
+    const ucs_sys_device_bitmap_t *spares;
     ucp_lane_index_t lane;
     ucs_sys_device_t nic;
-    unsigned replacements, assigned_tier, tier;
 
     if (failed_lanes == 0) {
+        return;
+    }
+
+    spares = ucp_gpu_nic_assignment_get_backups(
+            params->worker->context->gpu_nic_assignment, assigned_nics);
+    if (spares == NULL) {
         return;
     }
 
@@ -711,102 +710,53 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         }
     }
 
-    /* Losing a single path on a NIC with a usable path needs no spare. */
+    /* Keep using a NIC while any of its paths is usable. */
     ucs_for_each_bit(lane, assigned_lanes) {
-        nic = ucp_proto_common_get_sys_dev(params, lane);
-        UCS_STATIC_BITMAP_RESET(&failed_nics, nic);
+        UCS_STATIC_BITMAP_RESET(&failed_nics,
+                                 ucp_proto_common_get_sys_dev(params, lane));
     }
 
-    replacements = UCS_STATIC_BITMAP_POPCOUNT(failed_nics);
-    if (replacements == 0) {
+    backup->max_nics = UCS_STATIC_BITMAP_POPCOUNT(failed_nics);
+    if (backup->max_nics == 0) {
         return;
     }
 
-    tiers = ucp_gpu_nic_assignment_get_tiers(context->gpu_nic_assignment,
-                                             assigned_nics);
-    if (tiers == NULL) {
-        return;
-    }
-
-    /* Assignments may span root ports. Keep their farthest tier as the upper
-     * bound for replacements while an assigned lane is still usable. */
-    assigned      = *assigned_nics;
-    assigned_tier = UCP_GPU_NIC_TIER_SYSTEM;
-    while ((assigned_tier > UCP_GPU_NIC_TIER_BRIDGE) &&
-           UCS_STATIC_BITMAP_IS_ZERO(UCS_STATIC_BITMAP_AND(
-                   assigned, tiers[UCP_GPU_NIC_TIER_IDX(assigned_tier)]))) {
-        --assigned_tier;
-    }
-
-    if (assigned_lanes != 0) {
-        max_tier = ucs_min(max_tier, assigned_tier);
-    }
-    for (tier = UCP_GPU_NIC_TIER_BRIDGE; tier <= max_tier; ++tier) {
-        ucs_for_each_bit(lane, spare_lanes) {
-            nic = ucp_proto_common_get_sys_dev(params, lane);
-            if (ucp_gpu_nic_bitmap_get(&tiers[UCP_GPU_NIC_TIER_IDX(tier)],
-                                       nic)) {
-                backup->lanes |= UCS_BIT(lane);
-            }
-        }
-        if (backup->lanes != 0) {
-            backup->max_nics = (tier <= assigned_tier) ? replacements : 0;
-            break;
+    ucs_for_each_bit(lane, spare_lanes) {
+        if (ucp_gpu_nic_bitmap_get(spares,
+                                   ucp_proto_common_get_sys_dev(params, lane))) {
+            backup->lanes |= UCS_BIT(lane);
         }
     }
 }
 
+/* Apply the replacement quota to the surviving lanes after bandwidth filtering. */
 static UCS_F_NOINLINE ucp_lane_index_t ucp_proto_multi_limit_backups(
         const ucp_proto_init_params_t *params,
         const ucp_proto_multi_backup_t *backup, ucp_lane_index_t *lanes,
         ucp_lane_index_t num_lanes)
 {
-    const ucp_gpu_nic_assignment_t *assignment =
-            params->worker->context->gpu_nic_assignment;
-
-    ucs_sys_device_bitmap_t assigned_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    ucs_sys_device_bitmap_t selected_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    unsigned remaining                    = backup->max_nics;
-    ucp_lane_index_t count                = 0;
-    const ucs_sys_device_bitmap_t *gpu_nics;
+    ucs_sys_device_bitmap_t selected = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+    unsigned remaining              = backup->max_nics;
+    ucp_lane_index_t count           = 0;
     ucp_lane_index_t i, lane;
     ucs_sys_device_t nic;
 
-    ucs_carray_for_each(gpu_nics, assignment->nic_sys_dev_bitmaps,
-                        assignment->num_bitmaps) {
-        UCS_STATIC_BITMAP_OR_INPLACE(&assigned_nics, *gpu_nics);
-    }
-
-    /* Reserve quota for unassigned NICs that passed bandwidth filtering. */
-    for (i = 0; (i < num_lanes) && (remaining != 0); ++i) {
-        lane = lanes[i];
-        if (!(backup->lanes & UCS_BIT(lane))) {
-            continue;
-        }
-
-        nic = ucp_proto_common_get_sys_dev(params, lane);
-        if (!UCS_STATIC_BITMAP_GET(assigned_nics, nic) &&
-            !UCS_STATIC_BITMAP_GET(selected_nics, nic)) {
-            UCS_STATIC_BITMAP_SET(&selected_nics, nic);
-            --remaining;
-        }
-    }
-
     for (i = 0; i < num_lanes; ++i) {
         lane = lanes[i];
-        if (backup->lanes & UCS_BIT(lane)) {
-            nic = ucp_proto_common_get_sys_dev(params, lane);
-            if (!UCS_STATIC_BITMAP_GET(selected_nics, nic)) {
-                if (remaining == 0) {
-                    continue;
-                }
-                UCS_STATIC_BITMAP_SET(&selected_nics, nic);
-                --remaining;
+        nic  = ucp_proto_common_get_sys_dev(params, lane);
+        if ((backup->lanes & UCS_BIT(lane)) &&
+            !UCS_STATIC_BITMAP_GET(selected, nic)) {
+            if (remaining == 0) {
+                continue;
             }
+
+            UCS_STATIC_BITMAP_SET(&selected, nic);
+            --remaining;
         }
 
         lanes[count++] = lane;
     }
+
     return count;
 }
 
@@ -898,7 +848,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     if ((spare_lanes != 0) &&
-        (context->config.ext.lanes_backup_max_tier != UCP_GPU_NIC_TIER_NONE) &&
+        (context->config.ext.lanes_backup_count != 0) &&
         (init_params->ep_config_key->err_mode ==
          UCP_ERR_HANDLING_MODE_FAILOVER) &&
         (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
@@ -1282,7 +1232,7 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     ucp_proto_common_tl_perf_t perf;
     ucp_lane_index_t lanes[UCP_PROTO_MAX_LANES];
     ucp_proto_lane_selection_t selection;
-    ucp_proto_multi_backup_t backup = {};
+    ucp_proto_multi_backup_t backup;
     double max_bandwidth, max_frag_ratio, min_bandwidth;
     ucp_lane_index_t num_lanes, max_lanes;
     ucp_md_map_t reg_md_map;
@@ -1300,6 +1250,7 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
         return status;
     }
 
+    backup.lanes = 0;
     status = ucp_proto_multi_filter_gpu_nic_lanes(params, owner_sys_dev, lanes,
                                                   &backup, &num_lanes,
                                                   &max_lanes);
@@ -1319,7 +1270,7 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                                          fixed_first_lane, num_lanes,
                                                          lanes);
 
-    if (backup.max_nics != 0) {
+    if (backup.lanes != 0) {
         num_lanes = ucp_proto_multi_limit_backups(init_params, &backup, lanes,
                                                   num_lanes);
     }

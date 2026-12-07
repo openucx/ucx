@@ -12,6 +12,7 @@
 
 #include "ucp_context.h"
 #include "ucp_gpu_nic_assignment.h"
+#include "ucp_mm.h"
 #include "ucp_request.h"
 #include "ucp_tl_info.h"
 
@@ -115,14 +116,6 @@ static const char *ucp_failover_modes[] = {
     [UCP_FAILOVER_MODE_SW]    = "sw",
     [UCP_FAILOVER_MODE_TOKEN] = "token",
     [UCP_FAILOVER_MODE_LAST]  = NULL
-};
-
-static const char *ucp_lanes_backup_max_tiers[] = {
-    [UCP_GPU_NIC_TIER_NONE]   = "none",
-    [UCP_GPU_NIC_TIER_BRIDGE] = "bridge",
-    [UCP_GPU_NIC_TIER_NUMA]   = "numa",
-    [UCP_GPU_NIC_TIER_SYSTEM] = "system",
-    [UCP_GPU_NIC_TIER_LAST]   = NULL
 };
 
 static const char *ucp_gpu_nic_assignment_modes[] = {
@@ -760,14 +753,14 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, max_hca_per_gpu),
    UCS_CONFIG_TYPE_ULUNITS},
 
-  {"LANES_BACKUP_MAX_TIER", "none",
-   "Farthest backup NIC tier for GPU RMA on explicit failover endpoints.\n"
-   "Use none to disable backups, bridge for a shared PCIe bridge,\n"
-   "numa for the same NUMA node, or system for any eligible NIC.\n"
-   "With backups enabled, this tier controls upfront registration for GPUs\n"
-   "with a NIC assignment and overrides UCX_MAX_HCA_PER_GPU.",
-   ucs_offsetof(ucp_context_config_t, lanes_backup_max_tier),
-   UCS_CONFIG_TYPE_ENUM(ucp_lanes_backup_max_tiers)},
+  {"LANES_BACKUP_COUNT", "0",
+   "Maximum number of replacement NICs per assigned NIC for GPU RMA on\n"
+   "explicit failover endpoints. Zero disables backups. Backup NICs are\n"
+   "ranked by estimated GPU-to-NIC bandwidth. Requires GPU-NIC assignment.\n"
+   "Registering memory on a GPU with backups includes the GPU's assigned\n"
+   "and backup NICs and overrides UCX_MAX_HCA_PER_GPU for that GPU.",
+   ucs_offsetof(ucp_context_config_t, lanes_backup_count),
+   UCS_CONFIG_TYPE_UINT},
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
@@ -2063,36 +2056,28 @@ ucp_context_select_backup_reg_mds(ucp_context_h context, ucs_sys_device_t gpu,
                                   ucp_md_map_t *allowed_mds_p)
 {
     const ucp_gpu_nic_assignment_t *assignment = context->gpu_nic_assignment;
-
-    unsigned tier            = context->config.ext.lanes_backup_max_tier;
+    const ucs_sys_device_bitmap_t *assigned, *backups, *all_nics;
     ucp_md_map_t allowed_mds = 0;
-    const ucs_sys_device_bitmap_t *assigned, *tiers;
-    ucs_sys_device_bitmap_t distant;
     const ucp_tl_resource_desc_t *rsc;
+    ucs_sys_device_t sys_dev;
 
-    *allowed_mds_p = UINT64_MAX;
-    if ((tier == UCP_GPU_NIC_TIER_NONE) || (assignment == NULL) ||
-        (assignment->backup_tiers == NULL)) {
+    if (assignment == NULL) {
         return 0;
     }
 
     assigned = ucp_gpu_nic_assignment_lookup(assignment, gpu);
-    if ((assigned == NULL) || (tier == UCP_GPU_NIC_TIER_SYSTEM)) {
-        return assigned != NULL;
+    backups  = ucp_gpu_nic_assignment_get_backups(assignment, assigned);
+    if ((backups == NULL) || UCS_STATIC_BITMAP_IS_ZERO(*backups)) {
+        return 0;
     }
 
-    tiers   = ucp_gpu_nic_assignment_get_tiers(assignment, assigned);
-    distant = tiers[UCP_GPU_NIC_TIER_IDX(++tier)];
-    while (++tier < UCP_GPU_NIC_TIER_LAST) {
-        UCS_STATIC_BITMAP_OR_INPLACE(&distant,
-                                     tiers[UCP_GPU_NIC_TIER_IDX(tier)]);
-    }
-
-    /* Include an MD if any of its resources is eligible. */
+    all_nics = assignment->backup_nics + assignment->num_bitmaps;
     ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
+        sys_dev = rsc->tl_rsc.sys_device;
         if ((rsc->tl_rsc.dev_type != UCT_DEVICE_TYPE_NET) ||
-            !ucp_gpu_nic_bitmap_get(&distant, rsc->tl_rsc.sys_device) ||
-            ucp_gpu_nic_bitmap_get(assigned, rsc->tl_rsc.sys_device)) {
+            !ucp_gpu_nic_bitmap_get(all_nics, sys_dev) ||
+            ucp_gpu_nic_bitmap_get(assigned, sys_dev) ||
+            ucp_gpu_nic_bitmap_get(backups, sys_dev)) {
             allowed_mds |= UCS_BIT(rsc->md_index);
         }
     }
@@ -2139,7 +2124,9 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
     ucp_rsc_index_t tl_idx;
     int reachable;
 
-    if (ucp_context_select_backup_reg_mds(context, mem_sys_dev,
+    *allowed_mds_p = UINT64_MAX;
+    if ((config->lanes_backup_count != 0) &&
+        ucp_context_select_backup_reg_mds(context, mem_sys_dev,
                                           allowed_mds_p)) {
         return md_map & *allowed_mds_p;
     }
@@ -3119,13 +3106,30 @@ ucp_context_is_net_device_assignable(ucp_context_h context,
 }
 
 static void ucp_context_gpu_nic_assignment_net_device_filter_init(
-        ucp_context_h context, ucs_sys_device_bitmap_t *net_device_filter)
+        ucp_context_h context, ucs_sys_device_bitmap_t *net_device_filter,
+        ucs_sys_device_bitmap_t *backup_nics)
 {
+    ucp_md_map_t gpu_mds = 0;
     const ucp_tl_resource_desc_t *rsc;
+    ucs_memory_type_t mem_type;
+
+    if (context->config.ext.lanes_backup_count != 0) {
+        ucs_memory_type_for_each(mem_type) {
+            if (UCP_MEM_IS_GPU(mem_type)) {
+                gpu_mds |= context->reg_md_map[mem_type] |
+                           context->reg_block_md_map[mem_type];
+            }
+        }
+    }
 
     ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
-        if (ucp_context_is_net_device_assignable(context, rsc)) {
-            UCS_STATIC_BITMAP_SET(net_device_filter, rsc->tl_rsc.sys_device);
+        if (!ucp_context_is_net_device_assignable(context, rsc)) {
+            continue;
+        }
+
+        UCS_STATIC_BITMAP_SET(net_device_filter, rsc->tl_rsc.sys_device);
+        if (UCS_BIT_GET(gpu_mds, rsc->md_index)) {
+            UCS_STATIC_BITMAP_SET(backup_nics, rsc->tl_rsc.sys_device);
         }
     }
 }
@@ -3175,6 +3179,8 @@ static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
             context->config.ext.gpu_nic_assignment_mode;
     ucs_sys_device_bitmap_t net_device_filter =
             UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+    ucs_sys_device_bitmap_t backup_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
+    unsigned backup_count              = context->config.ext.lanes_backup_count;
     ucp_gpu_nic_assignment_t *assignment;
     ucs_topo_groups_t groups;
     ucs_status_t status;
@@ -3201,8 +3207,8 @@ static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
                 context, mode, "incomplete gpu discovery");
     }
 
-    ucp_context_gpu_nic_assignment_net_device_filter_init(context,
-                                                          &net_device_filter);
+    ucp_context_gpu_nic_assignment_net_device_filter_init(
+            context, &net_device_filter, &backup_nics);
     if (UCS_STATIC_BITMAP_IS_ZERO(net_device_filter)) {
         return ucp_context_gpu_nic_assignment_unavailable(
                 context, mode, "no assignable network devices");
@@ -3234,11 +3240,8 @@ static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
         goto out_release_groups;
     }
 
-    status = ucp_gpu_nic_assignment_build(
-            &groups, mode,
-            context->config.ext.lanes_backup_max_tier == UCP_GPU_NIC_TIER_NONE ?
-                    NULL : &net_device_filter,
-            assignment);
+    status = ucp_gpu_nic_assignment_build(&groups, mode, backup_count,
+                                           &backup_nics, assignment);
     if (status != UCS_OK) {
         ucs_free(assignment);
         goto out_release_groups;

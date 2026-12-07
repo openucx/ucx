@@ -3142,19 +3142,28 @@ protected:
                 ucs_malloc(sizeof(*assignment), "mock gpu-nic assignment"));
         ASSERT_NE(nullptr, assignment);
 
-        ucs_sys_device_bitmap_t backup_nics =
-                UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-        const auto max_tier                 =
-                sender().ucph()->config.ext.lanes_backup_max_tier;
-        const bool use_backups              = max_tier > UCP_GPU_NIC_TIER_NONE;
-        if (use_backups) {
+        const auto backup_count =
+                sender().ucph()->config.ext.lanes_backup_count;
+        if (backup_count != 0) {
+            /* NICs without an assigned GPU remain candidates for backups. */
+            group = ucs_array_append(
+                    &groups, FAIL() << "failed to append spare NIC group");
+            ucs_topo_init_group(group);
             for (auto nic_sys_dev : endpoint_nics()) {
-                UCS_STATIC_BITMAP_SET(&backup_nics, nic_sys_dev);
+                if (nics.count(nic_sys_dev) != 0) {
+                    continue;
+                }
+
+                nic = ucs_array_append(
+                        &group->nics, FAIL() << "failed to append spare NIC");
+                memset(nic, 0, sizeof(*nic));
+                nic->sys_devs[0]  = nic_sys_dev;
+                nic->num_sys_devs = 1;
             }
         }
-        status = ucp_gpu_nic_assignment_build(
-                &groups, mode, use_backups ? &backup_nics : nullptr,
-                assignment);
+
+        status = ucp_gpu_nic_assignment_build(&groups, mode, backup_count,
+                                               nullptr, assignment);
         if (status != UCS_OK) {
             ucs_free(assignment);
         }
@@ -3390,29 +3399,6 @@ protected:
         return m_assignment;
     }
 
-    void install_backup_assignment(
-            const sys_dev_set_t &assigned,
-            std::initializer_list<ucp_gpu_nic_tier_t> layout)
-    {
-        install_assignment(mapped_gpu(), assigned);
-        set_backup_tiers(layout);
-    }
-
-    void set_backup_tiers(std::initializer_list<ucp_gpu_nic_tier_t> layout)
-    {
-        auto *config = assignment();
-        ASSERT_TRUE((config != nullptr) && (config->backup_tiers != nullptr));
-        const size_t gpu_index =
-                config->bitmap_idx_by_gpu_sys_dev[mapped_gpu()];
-        ASSERT_LT(gpu_index, config->num_bitmaps);
-        auto &tiers = config->backup_tiers[gpu_index];
-        memset(tiers, 0, sizeof(tiers));
-        unsigned i = 0;
-        for (auto tier : layout) {
-            UCS_STATIC_BITMAP_SET(&tiers[UCP_GPU_NIC_TIER_IDX(tier)], nic(i++));
-        }
-    }
-
     void expect_rma_lanes(const sys_dev_set_t &failed,
                           const sys_dev_set_t &expected,
                           ucp_err_handling_mode_t mode =
@@ -3611,7 +3597,6 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling)
     set_nic_bandwidth(1, 100e9);
     install_assignment(mapped_gpu(), {nic(0), nic(2)});
 
-    EXPECT_EQ(nullptr, assignment()->backup_tiers);
     expect_direct_candidates(mapped_gpu(), {nic(0), nic(2)});
     expect_rma_lanes({nic(0)}, {nic(2)});
 }
@@ -3820,125 +3805,33 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_tiers,
-           "LANES_BACKUP_MAX_TIER=system")
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_count,
+           "LANES_BACKUP_COUNT=1")
 {
-    const auto a = nic(0), b = nic(1), c = nic(2);
-    install_backup_assignment({a}, {UCP_GPU_NIC_TIER_BRIDGE,
-                                    UCP_GPU_NIC_TIER_NUMA,
-                                    UCP_GPU_NIC_TIER_SYSTEM});
+    const auto primary = nic(0);
+    install_assignment(mapped_gpu(), {primary});
 
-    expect_rma_lanes({}, {a});
-    expect_rma_lanes({a}, {b});
-    expect_rma_lanes({a, b}, {c});
-    expect_rma_lanes({a}, {b});
-    expect_rma_lanes({}, {a});
-    expect_rma_lanes({a}, {}, UCP_ERR_HANDLING_MODE_PEER);
-}
+    const auto *assigned = ucp_gpu_nic_assignment_lookup(assignment(),
+                                                          mapped_gpu());
+    const auto *backups =
+            ucp_gpu_nic_assignment_get_backups(assignment(), assigned);
+    ASSERT_NE(nullptr, backups);
+    ASSERT_EQ(1u, UCS_STATIC_BITMAP_POPCOUNT(*backups));
+    const auto backup = static_cast<ucs_sys_device_t>(
+            UCS_STATIC_BITMAP_FFS(*backups));
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_numa_tier,
-           "LANES_BACKUP_MAX_TIER=numa", "MAX_HCA_PER_GPU=1")
-{
-    const auto a = nic(0), b = nic(1);
-    install_backup_assignment({a}, {UCP_GPU_NIC_TIER_SYSTEM,
-                                    UCP_GPU_NIC_TIER_BRIDGE,
-                                    UCP_GPU_NIC_TIER_SYSTEM});
-    expect_rma_lanes({a}, {b});
-    expect_rma_lanes({a, b}, {});
-
-    auto context = std::unique_ptr<ucp_context_t>(new ucp_context_t{});
-
-    ucp_tl_resource_desc_t resources[4] = {};
-    ucp_tl_md_t mds[4]                  = {};
-    ucp_md_map_t allowed_mds            = 0;
-    auto select_mds                     = [&](ucs_sys_device_t gpu) {
-        const auto md_map = ucp_context_get_net_md_map(context.get());
-        return ucp_context_select_reg_mds(context.get(), md_map, gpu,
-                                          &allowed_mds);
-    };
-
-    context->config.ext         = sender().worker()->context->config.ext;
-    context->tl_rscs            = resources;
-    context->num_tls            = ucs_static_array_size(resources);
-    context->tl_mds             = mds;
-    context->gpu_nic_assignment = assignment();
-    for (unsigned i = 0; i + 1 < context->num_tls; ++i) {
-        resources[i].tl_rsc.dev_type   = UCT_DEVICE_TYPE_NET;
-        resources[i].tl_rsc.sys_device = nic(i);
-        resources[i].md_index          = i;
-    }
-
-    resources[3].tl_rsc.dev_type = UCT_DEVICE_TYPE_ACC;
-    resources[3].md_index        = 3;
-
-    EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
-    EXPECT_EQ(UCS_MASK(2) | UCS_BIT(3), allowed_mds);
-    EXPECT_EQ(1u, ucs_popcount(select_mds(unmapped_gpu())));
-    EXPECT_EQ(UINT64_MAX, allowed_mds);
-
-    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_SYSTEM;
-    EXPECT_EQ(UCS_MASK(3), select_mds(mapped_gpu()));
-    EXPECT_EQ(UINT64_MAX, allowed_mds);
-
-    context->config.ext.lanes_backup_max_tier = UCP_GPU_NIC_TIER_NUMA;
-
-    resources[2].md_index = 0; /* A distant NIC shares the assigned NIC's MD. */
-    EXPECT_EQ(UCS_MASK(2), select_mds(mapped_gpu()));
+    expect_rma_lanes({}, {primary});
+    expect_rma_lanes({primary}, {backup});
+    expect_rma_lanes({primary, backup}, {});
+    expect_rma_lanes({primary}, {}, UCP_ERR_HANDLING_MODE_PEER);
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_skips_slow_spare,
-           "LANES_BACKUP_MAX_TIER=numa", "MULTI_LANE_MAX_RATIO=4")
+           "LANES_BACKUP_COUNT=2", "MULTI_LANE_MAX_RATIO=4")
 {
     set_nic_bandwidth(1, 1e9);
-    install_backup_assignment({nic(0)}, {UCP_GPU_NIC_TIER_NUMA,
-                                         UCP_GPU_NIC_TIER_NUMA,
-                                         UCP_GPU_NIC_TIER_NUMA});
+    install_assignment(mapped_gpu(), {nic(0)});
     expect_rma_lanes({nic(0)}, {nic(2)});
-}
-
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_prefers_unassigned,
-           "LANES_BACKUP_MAX_TIER=bridge")
-{
-    const auto a                    = nic(0), b = nic(1), c = nic(2);
-    const auto ep                   = sender().ep();
-    const auto &key                 = ucp_ep_config(ep)->key;
-    ucs_sys_device_t assigned_spare = UCS_SYS_DEVICE_ID_UNKNOWN;
-
-    /* Give the earlier spare to the other GPU to exercise the tie-break. */
-    for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
-        if (!(key.lanes[lane].lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW))) {
-            continue;
-        }
-
-        const auto sys_dev = ucp_ep_get_tl_rsc(ep, lane)->sys_device;
-        if ((sys_dev == b) || (sys_dev == c)) {
-            assigned_spare = sys_dev;
-            break;
-        }
-    }
-    ASSERT_NE(UCS_SYS_DEVICE_ID_UNKNOWN, assigned_spare);
-
-    const auto unassigned_spare = (assigned_spare == b) ? c : b;
-    std::vector<ucs_sys_device_t> gpus{mapped_gpu(), unmapped_gpu()};
-    if (assigned_spare < a) {
-        std::swap(gpus[0], gpus[1]);
-    }
-    install_assignment(gpus, {a, assigned_spare},
-                       UCP_GPU_NIC_ASSIGNMENT_MODE_ROUND_ROBIN);
-    set_backup_tiers({UCP_GPU_NIC_TIER_BRIDGE, UCP_GPU_NIC_TIER_BRIDGE,
-                      UCP_GPU_NIC_TIER_BRIDGE});
-
-    expect_rma_lanes({a}, {unassigned_spare});
-    expect_rma_lanes({a, unassigned_spare}, {assigned_spare});
-}
-
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_replaces_one_nic,
-           "LANES_BACKUP_MAX_TIER=bridge")
-{
-    install_backup_assignment({nic(0), nic(1)}, {UCP_GPU_NIC_TIER_BRIDGE,
-                                                 UCP_GPU_NIC_TIER_BRIDGE,
-                                                 UCP_GPU_NIC_TIER_BRIDGE});
-    expect_rma_lanes({nic(0)}, {nic(1), nic(2)});
 }
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
