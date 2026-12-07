@@ -281,10 +281,8 @@ uct_rocm_ipc_md_open(uct_component_h component, const char *md_name,
     };
 
     uct_rocm_ipc_export_init();
-#if HAVE_DECL_SYS_PIDFD_GETFD
     /* pidfd_getfd() import requires passing the peer's ptrace check. */
-    ucs_sys_ptrace_enable_peers();
-#endif
+    ucs_sys_pidfd_enable_peers();
     *md_p = &md;
     return UCS_OK;
 }

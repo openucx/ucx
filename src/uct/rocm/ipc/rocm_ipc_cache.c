@@ -11,7 +11,6 @@
 
 #include "rocm_ipc_cache.h"
 #include "rocm_ipc_iface.h"
-#include "../base/rocm_base.h"
 
 #include <ucm/api/ucm.h>
 #include <ucs/arch/atomic.h>
@@ -26,6 +25,7 @@
 #include <ucs/type/init_once.h>
 #include <ucs/type/rwlock.h>
 #include <ucs/type/spinlock.h>
+#include <uct/rocm/base/rocm_base.h>
 
 #include <stdbool.h>
 
@@ -323,13 +323,12 @@ uct_rocm_ipc_cache_region_collect_callback(const ucs_pgtable_t *pgtable,
     ucs_list_add_tail(list, &region->list);
 }
 
-#if HAVE_DECL_SYS_PIDFD_GETFD
-/* Duplicate the sender's dmabuf fd into this process via pidfd_open/
- * pidfd_getfd. Returns a local fd on success, or -1 if the peer is in a
- * different pid namespace or the syscalls fail. */
+/* Duplicate the sender's dmabuf fd into this process via pidfd. Returns a
+ * local fd on success, or -1 if the peer is in a different pid namespace or
+ * the import fails (including when built without pidfd support). */
 static int uct_rocm_ipc_dup_peer_fd(const uct_rocm_ipc_key_t *key)
 {
-    int pidfd, local_fd;
+    int local_fd;
 
     /* key->pid is meaningful only in the sender's PID namespace; a peer in a
      * different namespace would resolve to an unrelated local process. */
@@ -340,26 +339,13 @@ static int uct_rocm_ipc_dup_peer_fd(const uct_rocm_ipc_key_t *key)
         return -1;
     }
 
-    pidfd    = syscall(SYS_pidfd_open, key->pid, 0);
-    local_fd = (pidfd >= 0) ?
-               syscall(SYS_pidfd_getfd, pidfd, key->vmm.fd, 0) : -1;
-    if (local_fd < 0) {
-        /* Log before close(pidfd) so errno still reflects the failed dup. */
-        ucs_debug("failed to dup vmm dmabuf fd from pid %d fd %d: %m",
-                  key->pid, key->vmm.fd);
+    if (ucs_sys_pidfd_getfd(key->pid, key->vmm.fd, UCS_LOG_LEVEL_DEBUG,
+                            &local_fd) != UCS_OK) {
+        return -1;
     }
-    if (pidfd >= 0) {
-        close(pidfd);
-    }
+
     return local_fd;
 }
-#else
-static int uct_rocm_ipc_dup_peer_fd(const uct_rocm_ipc_key_t *key)
-{
-    ucs_debug("cannot import vmm dmabuf fd: SYS_pidfd_getfd is not available");
-    return -1;
-}
-#endif
 
 /* Import a cross-process VMM handle into the local address space: duplicate the
  * sender's dmabuf fd via pidfd, then map it through the base layer. */
