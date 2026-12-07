@@ -475,6 +475,7 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
     ucs_sys_device_t sys_dev   = UCS_SYS_DEVICE_ID_UNKNOWN;
     int dmabuf_fd              = UCT_DMABUF_FD_INVALID;
     int is_vmm                 = 0;
+    int vmm_mem                = 0;
     hsa_status_t status;
     hsa_device_type_t dev_type;
     hsa_amd_pointer_type_t hsa_mem_type;
@@ -502,6 +503,7 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
             void *vmm_base;
             size_t vmm_size;
 
+            vmm_mem = 1;
             /* agentBaseAddress is the queried pointer for VMEM, not the mapping
              * base; use the true base/size from the vmm registry so the
              * reported base_address and the memtype cache update below are not
@@ -510,7 +512,32 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
                                               NULL) == UCS_OK) {
                 base_addr = vmm_base;
                 base_size = vmm_size;
-                is_vmm    = 1;
+                /* A single exported vmem handle can only describe a standalone
+                 * mapping that fully contains the buffer. Pooled (adjacent
+                 * chunk, e.g. hipMallocAsync) or straddling allocations must
+                 * stage, matching the rocm_ipc path: withholding the dmabuf
+                 * makes UCP fall back instead of registering past the handle. */
+                if ((UCS_PTR_BYTE_OFFSET(addr, length) <=
+                     UCS_PTR_BYTE_OFFSET(vmm_base, vmm_size)) &&
+                    !uct_rocm_base_vmm_is_pooled(vmm_base, vmm_size)) {
+                    is_vmm = 1;
+                } else {
+                    /* Pooled/straddling VMM stages fine intra-node (rocm_ipc),
+                     * but inter-node has no stage-capable rocm transport and the
+                     * IB md cannot register it without a dmabuf, so the transfer
+                     * fails. There is no per-buffer way to steer UCP rndv to the
+                     * host-staging pipeline from here; UCX_IB_GPU_DIRECT_RDMA=no
+                     * forces staging and works. Emit the hint once. */
+                    static volatile int pooled_vmm_warned = 0;
+                    if (!pooled_vmm_warned) {
+                        pooled_vmm_warned = 1;
+                        ucs_diag("ROCm pooled/multi-chunk VMM (e.g. "
+                                 "hipMallocAsync) cannot be dmabuf-exported for "
+                                 "GPUDirect RDMA; inter-node RDMA of such buffers "
+                                 "is unsupported -- set UCX_IB_GPU_DIRECT_RDMA=no "
+                                 "to stage through host memory.");
+                    }
+                }
             }
         }
     } else {
@@ -536,7 +563,9 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
 
     if ((mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) ||
         (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET)) {
-        if (have_dmabuf) {
+        /* VMM memory can only be dmabuf-exported through the vmem handle path
+         * (is_vmm); skip export for pooled/straddling VMM so it stages. */
+        if (have_dmabuf && (!vmm_mem || is_vmm)) {
             uct_rocm_base_dmabuf_export(base_addr, base_size, mem_type, is_vmm,
                                         &dmabuf_fd, &dmabuf_offset);
         }
