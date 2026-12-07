@@ -966,6 +966,45 @@ UCS_TEST_P(test_cuda_ipc_md, vmm_multi_view_cache)
 #endif
 }
 
+UCS_TEST_P(test_cuda_ipc_md, single_region_replacement_in_use)
+{
+#if HAVE_CUDA_FABRIC
+    cuda_fabric_mem_buffer alloc(1, UCS_MEMORY_TYPE_CUDA, 2);
+    uct_cuda_ipc_cache_region_t *old_region, *new_region;
+    uct_cuda_ipc_extended_rkey_t old_key, new_key;
+    void *old_addr, *new_addr;
+    uct_mem_h memh;
+    CUdevice cu_dev;
+
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxGetDevice(&cu_dev));
+    ASSERT_UCS_OK(md()->ops->mem_reg(md(), alloc.ptr(), alloc.size(), NULL,
+                                     &memh));
+    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, alloc.ptr(),
+                                       alloc.chunk_size(), NULL, &old_key));
+    ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM, old_key.super.ph.handle_type);
+    old_key = vmm_multi_remote_key(old_key.super);
+    new_key = old_key;
+    ++new_key.super.ph.buffer_id;
+
+    ASSERT_NO_FATAL_FAILURE(vmm_multi_map(&old_key, cu_dev, &old_addr,
+                                           &old_region));
+    ASSERT_NO_FATAL_FAILURE(vmm_multi_map(&new_key, cu_dev, &new_addr,
+                                           &new_region));
+    ASSERT_NE(old_region, new_region);
+    EXPECT_TRUE(vmm_is_mapped(old_addr));
+    EXPECT_TRUE(vmm_is_mapped(new_addr));
+
+    vmm_multi_unmap(&old_key, cu_dev, old_addr, old_region, 1);
+    EXPECT_FALSE(vmm_is_mapped(old_addr));
+    EXPECT_TRUE(vmm_is_mapped(new_addr));
+    vmm_multi_unmap(&new_key, cu_dev, new_addr, new_region, 0);
+    EXPECT_FALSE(vmm_is_mapped(new_addr));
+    mem_dereg(memh);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
+#endif
+}
+
 UCS_TEST_P(test_cuda_ipc_md, vmm_multi_view_overlap)
 {
 #if HAVE_CUDA_FABRIC
@@ -1255,7 +1294,7 @@ UCS_TEST_P(test_cuda_ipc_md, vmm_multi_rkey_release_frees_view)
     ASSERT_UCS_OK(uct_cuda_ipc_map_memhandle(&single_rkey, cu_dev,
                                              &single_mapped, &single_region,
                                              UCS_LOG_LEVEL_ERROR));
-    EXPECT_TRUE(single_region == NULL);
+    EXPECT_NE(nullptr, single_region);
     vmm_multi_unmap(&single_rkey, cu_dev, single_mapped, single_region, 1);
 
     /* Releasing the key unmaps its unused view, and only its view */

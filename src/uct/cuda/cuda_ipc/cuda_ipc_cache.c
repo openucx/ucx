@@ -227,13 +227,20 @@ uct_cuda_ipc_cache_region_remove(uct_cuda_ipc_cache_t *cache,
 {
     ucs_status_t status;
 
-    status = ucs_pgtable_remove(&cache->pgtable, &region->super);
-    if (status != UCS_OK) {
-        ucs_warn("failed to remove address:%p from cache (%s)",
-                  (void *)region->key.d_bptr, ucs_status_string(status));
+    if (region->in_pgtable) {
+        status = ucs_pgtable_remove(&cache->pgtable, &region->super);
+        if (status != UCS_OK) {
+            ucs_warn("failed to remove address:%p from cache (%s)",
+                     (void*)region->key.d_bptr, ucs_status_string(status));
+            return;
+        }
+
+        region->in_pgtable = 0;
     }
 
-    uct_cuda_ipc_cache_lru_remove(cache, region);
+    if (region->refcount == 0) {
+        uct_cuda_ipc_cache_lru_remove(cache, region);
+    }
 }
 
 #if HAVE_CUDA_FABRIC
@@ -318,6 +325,9 @@ uct_cuda_ipc_cache_region_destroy(uct_cuda_ipc_cache_t *cache,
 #endif
 
     uct_cuda_ipc_cache_region_remove(cache, region);
+    if (region->refcount != 0) {
+        return;
+    }
 
     ucs_trace("%s: destroy region " UCS_PGT_REGION_FMT " size:%lu",
               cache->name, UCS_PGT_REGION_ARG(&region->super),
@@ -358,8 +368,12 @@ static void uct_cuda_ipc_cache_purge(uct_cuda_ipc_cache_t *cache,
     ucs_pgtable_purge(&cache->pgtable, uct_cuda_ipc_cache_region_collect_callback,
                       &region_list);
     ucs_list_for_each_safe(region, tmp, &region_list, list) {
-        uct_cuda_ipc_cache_lru_remove(cache, region);
+        region->in_pgtable = 0;
+        if ((region->refcount != 0) && close_handles) {
+            continue;
+        }
 
+        uct_cuda_ipc_cache_lru_remove(cache, region);
         if (close_handles) {
             uct_cuda_ipc_close_memhandle(region);
         }
@@ -716,7 +730,6 @@ static void uct_cuda_ipc_cache_invalidate_regions(uct_cuda_ipc_cache_t *cache,
                                                   void *from, void *to)
 {
     ucs_list_link_t region_list;
-    ucs_status_t status;
     uct_cuda_ipc_cache_region_t *region, *tmp;
 
     ucs_list_head_init(&region_list);
@@ -725,18 +738,9 @@ static void uct_cuda_ipc_cache_invalidate_regions(uct_cuda_ipc_cache_t *cache,
                              uct_cuda_ipc_cache_region_collect_callback,
                              &region_list);
     ucs_list_for_each_safe(region, tmp, &region_list, list) {
-        uct_cuda_ipc_cache_region_remove(cache, region);
-
-        status = uct_cuda_ipc_close_memhandle(region);
-        if (status != UCS_OK) {
-            ucs_error("failed to close memhandle for base addr:%p type:%d (%s)",
-                      (void*)region->key.d_bptr, region->key.ph.handle_type,
-                      ucs_status_string(status));
-        }
-
-        ucs_free(region);
+        uct_cuda_ipc_cache_region_destroy(cache, region);
     }
-    ucs_trace("%s: closed memhandles in the range [%p..%p]",
+    ucs_trace("%s: invalidated memhandles in the range [%p..%p]",
               cache->name, from, to);
 }
 
@@ -830,13 +834,19 @@ uct_cuda_ipc_multi_view_release(uct_cuda_ipc_cache_t *cache,
 
 static void
 uct_cuda_ipc_cache_destroy_region(uct_cuda_ipc_cache_t *cache, uintptr_t d_bptr,
-                                  const void *mapped_addr, int cache_enabled)
+                                  const void *mapped_addr, int cache_enabled,
+                                  uct_cuda_ipc_cache_region_t *held_region)
 {
     ucs_pgt_region_t *pgt_region;
     uct_cuda_ipc_cache_region_t *region;
 
     /* use write lock because cache maybe modified */
     pthread_rwlock_wrlock(&cache->lock);
+    if (held_region != NULL) {
+        region = held_region;
+        goto release;
+    }
+
     pgt_region = UCS_PROFILE_CALL(ucs_pgtable_lookup, &cache->pgtable, d_bptr);
     if (pgt_region == NULL) {
         ucs_assert(mapped_addr == NULL);
@@ -845,12 +855,13 @@ uct_cuda_ipc_cache_destroy_region(uct_cuda_ipc_cache_t *cache, uintptr_t d_bptr,
     }
 
     region = ucs_derived_of(pgt_region, uct_cuda_ipc_cache_region_t);
+release:
     if (mapped_addr != NULL) {
         ucs_assert(region->refcount >= 1);
         region->refcount--;
     }
 
-    if (!region->refcount && !cache_enabled) {
+    if (!region->refcount && (!cache_enabled || !region->in_pgtable)) {
         if (mapped_addr != NULL) {
             ucs_assert(region->mapped_addr == mapped_addr);
         }
@@ -885,7 +896,9 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
     }
 
 #if HAVE_CUDA_FABRIC
-    if (mapping->cache_region != NULL) {
+    if ((mapping->cache_region != NULL) &&
+        (mapping->cache_region->key.ph.handle_type ==
+         UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI)) {
         uct_cuda_ipc_multi_view_release(cache, mapping->cache_region,
                                         mapping->mapped_addr, cache_enabled);
         goto out;
@@ -893,7 +906,8 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
 #endif
 
     uct_cuda_ipc_cache_destroy_region(cache, mapping->d_bptr,
-                                      mapping->mapped_addr, cache_enabled);
+                                      mapping->mapped_addr, cache_enabled,
+                                      mapping->cache_region);
 
 out:
     ucs_rw_spinlock_read_unlock(&uct_cuda_ipc_remote_cache.lock);
@@ -1052,6 +1066,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
             ucs_list_add_tail(&cache->lru_list, &region->lru_list);
 
             *mapped_addr = region->mapped_addr;
+            *region_p    = region;
             ucs_assert(region->refcount < UINT64_MAX);
             region->refcount++;
             pthread_rwlock_unlock(&cache->lock);
@@ -1085,14 +1100,16 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
                             ext_key, cu_dev, (CUdeviceptr*)mapped_addr,
                             log_level);
                     if (status != UCS_OK) {
-                        ucs_fatal("%s: failed to open ipc mem handle. addr:%p "
+                        ucs_debug("%s: failed to open ipc mem handle. addr:%p "
                                   "len:%lu (%s)", cache->name,
-                                  (void *)key->d_bptr, key->b_len,
+                                  (void*)key->d_bptr, key->b_len,
                                   ucs_status_string(status));
+                        goto err;
                     }
                 } else {
-                    ucs_fatal("%s: failed to open ipc mem handle. addr:%p len:%lu",
-                              cache->name, (void *)key->d_bptr, key->b_len);
+                    ucs_debug("%s: failed to open ipc mem handle. addr:%p len:%lu",
+                              cache->name, (void*)key->d_bptr, key->b_len);
+                    goto err;
                 }
             }
         } else {
@@ -1121,6 +1138,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
     region->mapped_addr = *mapped_addr;
     region->refcount    = 1;
     region->cu_dev      = cu_dev;
+    region->in_pgtable  = 0;
 
     status = UCS_PROFILE_CALL(ucs_pgtable_insert,
                               &cache->pgtable, &region->super);
@@ -1141,6 +1159,8 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
         goto err;
     }
 
+    region->in_pgtable = 1;
+    *region_p          = region;
     uct_cuda_ipc_cache_lru_add(cache, region);
 
     uct_cuda_ipc_cache_evict_lru(cache);
@@ -1255,26 +1275,18 @@ err:
 
 void uct_cuda_ipc_destroy_cache(uct_cuda_ipc_cache_t *cache, int close_handles)
 {
-#if HAVE_CUDA_FABRIC
     uct_cuda_ipc_cache_region_t *region, *tmp;
-#endif
+    ucs_list_link_t region_list;
 
-    uct_cuda_ipc_cache_purge(cache, close_handles);
-
-#if HAVE_CUDA_FABRIC
-    /* Only multi-chunk views are left on the LRU list */
+    ucs_list_head_init(&region_list);
+    ucs_pgtable_purge(&cache->pgtable, uct_cuda_ipc_cache_region_collect_callback,
+                      &region_list);
     ucs_list_for_each_safe(region, tmp, &cache->lru_list, lru_list) {
-        ucs_assertv(region->key.ph.handle_type ==
-                            UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI,
-                    "%s: handle_type=%u", cache->name,
-                    region->key.ph.handle_type);
         if (close_handles) {
             uct_cuda_ipc_close_memhandle(region);
         }
-
-        ucs_free(ucs_derived_of(region, uct_cuda_ipc_cache_view_t));
+        ucs_free(region);
     }
-#endif
 
     ucs_pgtable_cleanup(&cache->pgtable);
     pthread_rwlock_destroy(&cache->lock);

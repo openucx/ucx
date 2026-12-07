@@ -31,6 +31,7 @@ struct uct_cuda_ipc_cache_region {
     void                    *mapped_addr; /**< Local mapped address */
     uint64_t                refcount;     /**< Track in-flight ops before unmapping*/
     CUdevice                cu_dev;       /**< CUDA device */
+    uint8_t                 in_pgtable;  /**< Region is available for lookup */
 };
 
 
@@ -61,7 +62,7 @@ typedef struct {
     ucs_sys_ns_t                pid_ns;        /**< Remote PID namespace */
     uintptr_t                   d_bptr;        /**< Remote allocation base */
     const void                  *mapped_addr;  /**< Local mapped address */
-    uct_cuda_ipc_cache_region_t *cache_region; /**< Multi-chunk view, or NULL */
+    uct_cuda_ipc_cache_region_t *cache_region; /**< Referenced region, or NULL */
 } uct_cuda_ipc_mapping_t;
 
 
@@ -127,10 +128,9 @@ uct_cuda_ipc_open_memhandle_vmm_multi(const uct_cuda_ipc_rkey_t *key,
  *                     the memory handle and other metadata needed for mapping
  * @param cu_dev       CUDA device handle where the memory should be mapped
  * @param mapped_addr  Pointer to store the local address of the key base
- * @param region_p     Filled with the referenced multi-chunk view, which must
- *                     be passed to @ref uct_cuda_ipc_unmap_memhandle, or NULL
- *                     for any other mapping. The view may be wider than the
- *                     key.
+ * @param region_p     Filled with the referenced cache region, which must be
+ *                     passed to @ref uct_cuda_ipc_unmap_memhandle, or NULL
+ *                     for a local mapping. The region may be wider than the key.
  * @param log_level    Log level for reporting failures during mapping operation
  * 
  * @return UCS_OK on success, or error status on failure
