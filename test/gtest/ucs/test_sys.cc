@@ -353,6 +353,25 @@ UCS_TEST_F(test_sys, lib_dlsym_not_in_library) {
     EXPECT_EQ(nullptr, ucs_sys_lib_dlsym(&on_stack, "ucs_sys_get_lib_path"));
 }
 
+UCS_TEST_F(test_sys, soname_dlsym) {
+    const char *symbol = "ucs_sys_get_lib_path";
+    const char *soname;
+
+    skip_if_libucs_static();
+
+    /* The dynamic loader opens libucs by its soname */
+    soname = ucs_basename(ucs_sys_get_lib_path());
+
+    void *sym = ucs_sys_lib_dlsym(libucs_base(), symbol);
+
+    ASSERT_NE(nullptr, sym);
+    EXPECT_EQ(sym, ucs_sys_soname_dlsym(soname, symbol)) << soname;
+    EXPECT_EQ(sym, ucs_sys_soname_dlsym(ucs_sys_get_lib_path(), symbol));
+    EXPECT_EQ(nullptr,
+              ucs_sys_soname_dlsym(soname, "ucs_sys_soname_dlsym_missing"));
+    EXPECT_EQ(nullptr, ucs_sys_soname_dlsym("libucs_not_loaded.so.0", symbol));
+}
+
 UCS_TEST_F(test_sys, dirname) {
     char path[] = "/sys/devices/pci0000:00/0000:00:00.0";
     test_dirname(path, 3, "/sys");
