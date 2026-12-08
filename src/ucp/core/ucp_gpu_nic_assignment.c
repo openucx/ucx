@@ -10,7 +10,6 @@
 
 #include "ucp_gpu_nic_assignment.h"
 
-#include <ucs/algorithm/qsort_r.h>
 #include <ucs/arch/cpu.h>
 #include <ucs/datastruct/string_buffer.h>
 #include <ucs/debug/assert.h>
@@ -274,9 +273,8 @@ ucp_gpu_nic_assignment_log(const ucp_gpu_nic_assignment_t *assignment,
 }
 
 static ucs_status_t
-ucp_gpu_nic_assignment_allocate_bitmaps(
-        ucp_gpu_nic_assignment_t *assignment, const ucs_topo_groups_t *groups,
-        int enable_backups)
+ucp_gpu_nic_assignment_allocate_bitmaps(ucp_gpu_nic_assignment_t *assignment,
+                                        const ucs_topo_groups_t *groups)
 {
     size_t num_bitmaps = 0;
     const ucs_topo_group_t *group;
@@ -295,16 +293,12 @@ ucp_gpu_nic_assignment_allocate_bitmaps(
         return UCS_ERR_EXCEEDS_LIMIT;
     }
 
-    assignment->nic_sys_dev_bitmaps = ucs_calloc(
-            enable_backups ? 2 * num_bitmaps + 1 : num_bitmaps,
-            sizeof(*assignment->nic_sys_dev_bitmaps), "gpu_nic_sys_dev_bitmaps");
+    assignment->nic_sys_dev_bitmaps =
+            ucs_calloc(num_bitmaps, sizeof(*assignment->nic_sys_dev_bitmaps),
+                       "gpu_nic_sys_dev_bitmaps");
     if (assignment->nic_sys_dev_bitmaps == NULL) {
         ucs_error("failed to allocate gpu-nic sys_dev bitmaps");
         return UCS_ERR_NO_MEMORY;
-    }
-
-    if (enable_backups) {
-        assignment->backup_nics = assignment->nic_sys_dev_bitmaps + num_bitmaps;
     }
 
     assignment->num_bitmaps = num_bitmaps;
@@ -340,7 +334,7 @@ static void ucp_gpu_nic_assignment_map_gpu(ucp_gpu_nic_assignment_t *assignment,
 
 static ucs_status_t
 ucp_gpu_nic_assignment_init(ucp_gpu_nic_assignment_t *assignment,
-                            const ucs_topo_groups_t *groups, int enable_backups)
+                            const ucs_topo_groups_t *groups)
 {
     size_t bitmap_idx = 0;
     const ucs_topo_group_t *group;
@@ -350,14 +344,12 @@ ucp_gpu_nic_assignment_init(ucp_gpu_nic_assignment_t *assignment,
     UCS_STATIC_ASSERT(UCP_GPU_NIC_BITMAP_INDEX_INVALID <= UINT8_MAX);
 
     assignment->nic_sys_dev_bitmaps = NULL;
-    assignment->backup_nics        = NULL;
     assignment->num_bitmaps         = 0;
     memset(assignment->bitmap_idx_by_gpu_sys_dev,
            UCP_GPU_NIC_BITMAP_INDEX_INVALID,
            sizeof(assignment->bitmap_idx_by_gpu_sys_dev));
 
-    status = ucp_gpu_nic_assignment_allocate_bitmaps(assignment, groups,
-                                                     enable_backups);
+    status = ucp_gpu_nic_assignment_allocate_bitmaps(assignment, groups);
     if (status != UCS_OK) {
         return status;
     }
@@ -365,8 +357,7 @@ ucp_gpu_nic_assignment_init(ucp_gpu_nic_assignment_t *assignment,
     /* Map every GPU to a bitmap */
     ucs_array_for_each(group, groups) {
         ucs_array_for_each(gpu, &group->gpus) {
-            ucp_gpu_nic_assignment_map_gpu(assignment, gpu, bitmap_idx);
-            ++bitmap_idx;
+            ucp_gpu_nic_assignment_map_gpu(assignment, gpu, bitmap_idx++);
         }
     }
 
@@ -419,97 +410,13 @@ ucp_gpu_nic_assignment_add_group(ucp_gpu_nic_assignment_t *assignment,
     }
 }
 
-typedef struct {
-    const ucs_topo_group_element_t *nic;
-    double                         bandwidth;
-} ucp_gpu_nic_candidate_t;
-
-
-const ucs_sys_device_bitmap_t *ucp_gpu_nic_assignment_get_backups(
-        const ucp_gpu_nic_assignment_t *assignment,
-        const ucs_sys_device_bitmap_t *assigned)
-{
-    if ((assigned == NULL) || (assignment->backup_nics == NULL)) {
-        return NULL;
-    }
-
-    return assignment->backup_nics +
-           (assigned - assignment->nic_sys_dev_bitmaps);
-}
-
-static int ucp_gpu_nic_bw_cmp(const void *pa, const void *pb,
-                              void *UCS_V_UNUSED arg)
-{
-    const ucp_gpu_nic_candidate_t *a = pa;
-    const ucp_gpu_nic_candidate_t *b = pb;
-
-    return (b->bandwidth > a->bandwidth) - (b->bandwidth < a->bandwidth);
-}
-
-static void ucp_gpu_nic_select_backups(
-        ucp_gpu_nic_assignment_t *assignment, const ucs_topo_groups_t *groups,
-        ucs_sys_device_t gpu, unsigned count,
-        const ucs_sys_device_bitmap_t *eligible)
-{
-    const ucs_sys_device_bitmap_t *assigned =
-            ucp_gpu_nic_assignment_lookup(assignment, gpu);
-    ucs_sys_device_bitmap_t *backups;
-    ucp_gpu_nic_candidate_t candidates[UCS_SYS_DEVICE_ID_COUNT];
-    unsigned num_candidates = 0;
-    const ucs_topo_group_t *group;
-    const ucs_topo_group_element_t *nic;
-    const ucs_sys_device_t *dev;
-    ucs_sys_dev_distance_t distance;
-    double bandwidth;
-    unsigned i;
-
-    if (UCS_STATIC_BITMAP_IS_ZERO(*assigned)) {
-        return;
-    }
-
-    ucs_array_for_each(group, groups) {
-        ucs_array_for_each(nic, &group->nics) {
-            if (ucp_gpu_nic_bitmap_get(assigned, nic->sys_devs[0])) {
-                continue;
-            }
-
-            bandwidth = 0;
-            ucs_carray_for_each(dev, nic->sys_devs, nic->num_sys_devs) {
-                if (((eligible == NULL) ||
-                     ucp_gpu_nic_bitmap_get(eligible, *dev)) &&
-                    ucs_topo_is_reachable(*dev, gpu) &&
-                    (ucs_topo_get_distance(gpu, *dev, &distance) == UCS_OK)) {
-                    bandwidth = ucs_max(bandwidth, distance.bandwidth);
-                }
-            }
-
-            if (bandwidth > 0) {
-                candidates[num_candidates++] =
-                        (ucp_gpu_nic_candidate_t){nic, bandwidth};
-            }
-        }
-    }
-
-    ucs_qsort_r(candidates, num_candidates, sizeof(candidates[0]),
-                ucp_gpu_nic_bw_cmp, NULL);
-    backups = assignment->backup_nics +
-              (assigned - assignment->nic_sys_dev_bitmaps);
-    for (i = 0; i < ucs_min(count, num_candidates); ++i) {
-        ucp_gpu_nic_bitmap_add_nic(backups, candidates[i].nic);
-    }
-}
-
 ucs_status_t
 ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
                              ucp_gpu_nic_assignment_mode_t mode,
-                             unsigned backup_count,
-                             const ucs_sys_device_bitmap_t *backup_nics,
                              ucp_gpu_nic_assignment_t *assignment_p)
 {
     ucp_gpu_nic_assignment_t assignment;
     const ucs_topo_group_t *group;
-    const ucs_topo_group_element_t *gpu, *nic;
-    ucs_sys_device_bitmap_t *all_nics;
     ucs_status_t status;
 
     ucs_assert(groups != NULL);
@@ -518,8 +425,7 @@ ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
                         (mode == UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED),
                 "invalid gpu-nic assignment mode %d", (int)mode);
 
-    status = ucp_gpu_nic_assignment_init(&assignment, groups,
-                                          backup_count != 0);
+    status = ucp_gpu_nic_assignment_init(&assignment, groups);
     if (status != UCS_OK) {
         return status;
     }
@@ -530,19 +436,6 @@ ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
         }
 
         ucp_gpu_nic_assignment_add_group(&assignment, group, mode);
-    }
-
-    if (assignment.backup_nics != NULL) {
-        all_nics = assignment.backup_nics + assignment.num_bitmaps;
-        ucs_array_for_each(group, groups) {
-            ucs_array_for_each(nic, &group->nics) {
-                ucp_gpu_nic_bitmap_add_nic(all_nics, nic);
-            }
-            ucs_array_for_each(gpu, &group->gpus) {
-                ucp_gpu_nic_select_backups(&assignment, groups, gpu->sys_devs[0],
-                                            backup_count, backup_nics);
-            }
-        }
     }
 
     ucp_gpu_nic_assignment_log(&assignment, groups);
@@ -570,7 +463,6 @@ void ucp_gpu_nic_assignment_release(ucp_gpu_nic_assignment_t *assignment)
     ucs_assert(assignment != NULL);
     ucs_free(assignment->nic_sys_dev_bitmaps);
     assignment->nic_sys_dev_bitmaps = NULL;
-    assignment->backup_nics        = NULL;
     assignment->num_bitmaps         = 0;
     memset(assignment->bitmap_idx_by_gpu_sys_dev,
            UCP_GPU_NIC_BITMAP_INDEX_INVALID,

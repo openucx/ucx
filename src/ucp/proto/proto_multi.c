@@ -677,24 +677,20 @@ typedef struct {
 
 static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         const ucp_proto_init_params_t *params,
-        const ucs_sys_device_bitmap_t *assigned_nics,
-        ucp_lane_map_t assigned_lanes, ucp_lane_map_t spare_lanes,
-        ucp_proto_multi_backup_t *backup)
+        const ucs_sys_device_bitmap_t *assigned_nics, ucs_sys_device_t gpu,
+        ucs_memory_type_t mem_type, ucp_lane_map_t assigned_lanes,
+        ucp_lane_map_t spare_lanes, ucp_proto_multi_backup_t *backup)
 {
     const ucp_ep_config_key_t *key      = params->ep_config_key;
+    ucp_context_h context              = params->worker->context;
     ucp_lane_map_t failed_lanes         = ucp_ep_config_get_failed_lanes(key);
     ucs_sys_device_bitmap_t failed_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    const ucs_sys_device_bitmap_t *spares;
+    ucp_md_map_t reg_mds;
     ucp_lane_index_t lane;
+    ucp_md_index_t md_index;
     ucs_sys_device_t nic;
 
     if (failed_lanes == 0) {
-        return;
-    }
-
-    spares = ucp_gpu_nic_assignment_get_backups(
-            params->worker->context->gpu_nic_assignment, assigned_nics);
-    if (spares == NULL) {
         return;
     }
 
@@ -721,9 +717,14 @@ static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
         return;
     }
 
+    /* The common lane selector already checked the remote key. Reuse the
+     * existing GPU registration policy for the local end of the lane. */
+    reg_mds = ucp_context_select_reg_mds(
+            context, context->reg_md_map[mem_type] &
+                     ucp_context_get_net_md_map(context), gpu);
     ucs_for_each_bit(lane, spare_lanes) {
-        if (ucp_gpu_nic_bitmap_get(spares,
-                                   ucp_proto_common_get_sys_dev(params, lane))) {
+        md_index = ucp_proto_common_get_md_index(params, lane);
+        if (UCS_BIT_GET(reg_mds, md_index)) {
             backup->lanes |= UCS_BIT(lane);
         }
     }
@@ -848,16 +849,15 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     if ((spare_lanes != 0) &&
-        (context->config.ext.lanes_backup_count != 0) &&
         (init_params->ep_config_key->err_mode ==
          UCP_ERR_HANDLING_MODE_FAILOVER) &&
         (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
         (params->middle.lane_type == UCP_LANE_TYPE_RMA_BW) &&
         ucp_proto_init_check_op(init_params, UCS_BIT(UCP_OP_ID_PUT) |
                                              UCS_BIT(UCP_OP_ID_GET))) {
-        ucp_proto_multi_gpu_nic_backup_lanes(init_params, assigned_nic_bitmap,
-                                             assigned_lanes, spare_lanes,
-                                             backup);
+        ucp_proto_multi_gpu_nic_backup_lanes(
+                init_params, assigned_nic_bitmap, gpu_sys_dev, mem_type,
+                assigned_lanes, spare_lanes, backup);
         ucs_for_each_bit(lane, backup->lanes) {
             ucs_trace("assignment admits backup lane %d for gpu sys_dev %d",
                       lane, gpu_sys_dev);

@@ -936,13 +936,14 @@ ucp_memh_init_from_parent(ucp_mem_h memh, ucp_md_map_t parent_md_map)
     }
 }
 
-/* Apply the GPU registration limits to network MDs. */
+/* Apply UCX_MAX_HCA_PER_GPU policy.
+ * The network MDs are ranked by distance (latency, then bandwidth) to the
+ * buffer's sys_dev and the closest N selected. */
 static ucp_md_map_t
 ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
-                          ucp_md_map_t reg_md_map,
-                          ucp_md_map_t *allowed_mds_p)
+                          ucp_md_map_t reg_md_map)
 {
-    ucp_md_map_t net_md_map, selected;
+    ucp_md_map_t net_md_map, policy_md_map, selected;
     ucp_md_index_t md_index;
 
     if ((memh->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) ||
@@ -950,9 +951,10 @@ ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
         return reg_md_map;
     }
 
-    net_md_map = ucp_context_get_net_md_map(context);
-    selected   = ucp_context_select_reg_mds(context, reg_md_map & net_md_map,
-                                            memh->sys_dev, allowed_mds_p);
+    net_md_map    = ucp_context_get_net_md_map(context);
+    policy_md_map = reg_md_map & net_md_map;
+    selected      = ucp_context_select_reg_mds(context, policy_md_map,
+                                               memh->sys_dev);
 
     if (ucs_log_is_enabled(UCS_LOG_LEVEL_TRACE)) {
         UCS_STRING_BUFFER_ONSTACK(strb, 256);
@@ -980,7 +982,6 @@ ucp_memh_init_uct_reg(ucp_context_h context, ucp_mem_h memh, unsigned uct_flags,
     ucp_md_map_t reg_md_map    = context->reg_md_map[mem_type];
     void *address              = ucp_memh_address(memh);
     size_t length              = ucp_memh_length(memh);
-    ucp_md_map_t allowed_mds   = UINT64_MAX;
     ucp_md_map_t cache_md_map;
     ucs_status_t status;
 
@@ -989,8 +990,7 @@ ucp_memh_init_uct_reg(ucp_context_h context, ucp_mem_h memh, unsigned uct_flags,
     }
 
     if (apply_reg_policy) {
-        reg_md_map = ucp_memh_apply_reg_policy(context, memh, reg_md_map,
-                                               &allowed_mds);
+        reg_md_map = ucp_memh_apply_reg_policy(context, memh, reg_md_map);
     }
 
     reg_md_map  &= ~memh->md_map;
@@ -1012,7 +1012,7 @@ ucp_memh_init_uct_reg(ucp_context_h context, ucp_mem_h memh, unsigned uct_flags,
             goto err;
         }
 
-        ucp_memh_init_from_parent(memh, memh->parent->md_map & allowed_mds);
+        ucp_memh_init_from_parent(memh, memh->parent->md_map);
 
         status = ucp_memh_register(context, memh, reg_md_map, uct_flags,
                                    alloc_name);

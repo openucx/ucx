@@ -29,10 +29,8 @@ extern "C" {
 #endif
 }
 
-#include <algorithm>
 #include <cmath>
 #include <limits>
-#include <memory>
 #include <set>
 
 class mock_iface {
@@ -3142,28 +3140,7 @@ protected:
                 ucs_malloc(sizeof(*assignment), "mock gpu-nic assignment"));
         ASSERT_NE(nullptr, assignment);
 
-        const auto backup_count =
-                sender().ucph()->config.ext.lanes_backup_count;
-        if (backup_count != 0) {
-            /* NICs without an assigned GPU remain candidates for backups. */
-            group = ucs_array_append(
-                    &groups, FAIL() << "failed to append spare NIC group");
-            ucs_topo_init_group(group);
-            for (auto nic_sys_dev : endpoint_nics()) {
-                if (nics.count(nic_sys_dev) != 0) {
-                    continue;
-                }
-
-                nic = ucs_array_append(
-                        &group->nics, FAIL() << "failed to append spare NIC");
-                memset(nic, 0, sizeof(*nic));
-                nic->sys_devs[0]  = nic_sys_dev;
-                nic->num_sys_devs = 1;
-            }
-        }
-
-        status = ucp_gpu_nic_assignment_build(&groups, mode, backup_count,
-                                               nullptr, assignment);
+        status = ucp_gpu_nic_assignment_build(&groups, mode, assignment);
         if (status != UCS_OK) {
             ucs_free(assignment);
         }
@@ -3598,7 +3575,6 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, filters_before_performance_modeling)
     install_assignment(mapped_gpu(), {nic(0), nic(2)});
 
     expect_direct_candidates(mapped_gpu(), {nic(0), nic(2)});
-    expect_rma_lanes({nic(0)}, {nic(2)});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, assigned_nic_filters_rma_protocols)
@@ -3805,33 +3781,27 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_count,
-           "LANES_BACKUP_COUNT=1")
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, registered_standby,
+           "MULTI_LANE_MAX_RATIO=4")
+{
+    const auto primary = nic(0);
+    const auto backup  = nic(2);
+
+    set_nic_bandwidth(1, 1e9);
+    install_assignment(mapped_gpu(), {primary});
+
+    expect_rma_lanes({}, {primary});
+    expect_rma_lanes({primary}, {backup});
+    expect_rma_lanes({primary}, {}, UCP_ERR_HANDLING_MODE_PEER);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
+           "MAX_HCA_PER_GPU=0")
 {
     const auto primary = nic(0);
     install_assignment(mapped_gpu(), {primary});
 
-    const auto *assigned = ucp_gpu_nic_assignment_lookup(assignment(),
-                                                          mapped_gpu());
-    const auto *backups =
-            ucp_gpu_nic_assignment_get_backups(assignment(), assigned);
-    ASSERT_NE(nullptr, backups);
-    ASSERT_EQ(1u, UCS_STATIC_BITMAP_POPCOUNT(*backups));
-    const auto backup = static_cast<ucs_sys_device_t>(
-            UCS_STATIC_BITMAP_FFS(*backups));
-
-    expect_rma_lanes({}, {primary});
-    expect_rma_lanes({primary}, {backup});
-    expect_rma_lanes({primary, backup}, {});
-    expect_rma_lanes({primary}, {}, UCP_ERR_HANDLING_MODE_PEER);
-}
-
-UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, backup_skips_slow_spare,
-           "LANES_BACKUP_COUNT=2", "MULTI_LANE_MAX_RATIO=4")
-{
-    set_nic_bandwidth(1, 1e9);
-    install_assignment(mapped_gpu(), {nic(0)});
-    expect_rma_lanes({nic(0)}, {nic(2)});
+    expect_rma_lanes({primary}, {});
 }
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :

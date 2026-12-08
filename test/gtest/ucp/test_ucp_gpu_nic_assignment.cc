@@ -30,7 +30,6 @@ protected:
         size_t num_nics_per_group;
         size_t num_gpu_devices;
         size_t num_nic_ports;
-        size_t sys_dev_offset;
 
         size_t num_gpus() const noexcept
         {
@@ -58,17 +57,16 @@ protected:
                                         size_t gpu_device_idx) noexcept
     {
         return static_cast<ucs_sys_device_t>(
-                config.sys_dev_offset + (gpu_idx * config.num_gpu_devices) +
-                gpu_device_idx);
+                (gpu_idx * config.num_gpu_devices) + gpu_device_idx);
     }
 
     static ucs_sys_device_t nic_port_sys_dev(const topology_shape_t &config,
                                              size_t nic_idx,
                                              size_t port_idx) noexcept
     {
-        return static_cast<ucs_sys_device_t>(
-                config.sys_dev_offset + config.first_nic_port_sys_dev() +
-                (nic_idx * config.num_nic_ports) + port_idx);
+        return static_cast<ucs_sys_device_t>(config.first_nic_port_sys_dev() +
+                                             (nic_idx * config.num_nic_ports) +
+                                             port_idx);
     }
 
     void build_groups(const topology_shape_t &config)
@@ -125,8 +123,7 @@ protected:
         ucs_status_t status;
 
         ucp_gpu_nic_assignment_release(&m_assignment);
-        status = ucp_gpu_nic_assignment_build(&m_groups, mode, 0, nullptr,
-                                              &m_assignment);
+        status = ucp_gpu_nic_assignment_build(&m_groups, mode, &m_assignment);
         ASSERT_UCS_OK(status);
 
         /* Unknown device lookup */
@@ -306,7 +303,7 @@ protected:
                           ucp_gpu_nic_assignment_mode_t mode,
                           const std::vector<size_t> &expected_owners)
     {
-        topology_shape_t config = {};
+        topology_shape_t config;
 
         config.num_groups         = num_groups;
         config.num_gpus_per_group = num_gpus_per_group;
@@ -325,52 +322,10 @@ protected:
         }
     }
 
-    void check_fastest_backup()
-    {
-        const topology_shape_t config{2, 1, 3, 1, 2, 224};
-        const auto gpu               = gpu_sys_dev(config, 0, 0);
-        static const auto fastest = nic_port_sys_dev(config, 5, 0);
-        const ucs_sys_topo_ops_t ops = {
-            .get_distance = [](ucs_sys_device_t, ucs_sys_device_t nic,
-                               ucs_sys_dev_distance_t *distance) {
-                *distance = ucs_topo_default_distance;
-                distance->bandwidth = (nic < fastest) ? 20e9 : 40e9;
-                return UCS_OK;
-            }
-        };
-
-        if (ucs_topo_num_devices() > config.sys_dev_offset) {
-            UCS_TEST_SKIP_R("mock system device IDs are in use");
-        }
-
-        build_groups(config);
-        ASSERT_UCS_OK(ucs_sys_topo_provider_push(&ops));
-        const auto status = ucp_gpu_nic_assignment_build(
-                &m_groups, UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP, 1, nullptr,
-                &m_assignment);
-        ucs_sys_topo_provider_pop();
-        ASSERT_UCS_OK(status);
-
-        const auto *assigned =
-                ucp_gpu_nic_assignment_lookup(&m_assignment, gpu);
-        const auto *backups =
-                ucp_gpu_nic_assignment_get_backups(&m_assignment, assigned);
-        ASSERT_NE(nullptr, backups);
-        ASSERT_EQ(2u, UCS_STATIC_BITMAP_POPCOUNT(*backups));
-        EXPECT_TRUE(ucp_gpu_nic_bitmap_get(backups, fastest));
-        EXPECT_TRUE(ucp_gpu_nic_bitmap_get(backups,
-                                           nic_port_sys_dev(config, 5, 1)));
-    }
-
 private:
     ucs_topo_groups_t m_groups;
     ucp_gpu_nic_assignment_t m_assignment;
 };
-
-UCS_TEST_F(test_ucp_gpu_nic_assignment, backup_bandwidth)
-{
-    check_fastest_backup();
-}
 
 UCS_TEST_F(test_ucp_gpu_nic_assignment, no_nics) {
     check_assignment(2, 3, 0, UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP, {});

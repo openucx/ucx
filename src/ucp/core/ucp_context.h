@@ -216,8 +216,6 @@ typedef struct ucp_context_config {
     unsigned                               recovery_retries;
     /** Failover method for UCP_ERR_HANDLING_MODE_FAILOVER endpoints */
     ucp_failover_mode_t                    failover_mode;
-    /** Maximum backup NICs per assigned NIC */
-    unsigned                               lanes_backup_count;
     /** Time period between dynamic transport switching rounds */
     ucs_time_t                             dynamic_tl_switch_interval;
     /** Number of usage tracker rounds performed for each progress operation */
@@ -863,11 +861,9 @@ void ucp_tl_bitmap_validate(const ucp_tl_bitmap_t *tl_bitmap,
 const char* ucp_context_cm_name(ucp_context_h context, ucp_rsc_index_t cm_idx);
 
 
-/* Select network registration MDs and report the backup policy's allow mask. */
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
-                                        ucs_sys_device_t mem_sys_dev,
-                                        ucp_md_map_t *allowed_mds_p);
+                                        ucs_sys_device_t mem_sys_dev);
 
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context);

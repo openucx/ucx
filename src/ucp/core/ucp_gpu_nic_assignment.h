@@ -25,9 +25,6 @@ struct ucp_gpu_nic_assignment {
     /* NIC sys_dev bitmaps referenced by bitmap_idx_by_gpu_sys_dev. */
     ucs_sys_device_bitmap_t      *nic_sys_dev_bitmaps;
 
-    /* Optional backup bitmap per GPU, followed by the grouped NIC bitmap. */
-    ucs_sys_device_bitmap_t      *backup_nics;
-
     /* Number of entries in nic_sys_dev_bitmaps. */
     size_t                       num_bitmaps;
 
@@ -53,9 +50,6 @@ int ucp_gpu_nic_assignment_is_vera_rubin(void);
  *
  * @param [in]  groups        Topology groups to build assignments from.
  * @param [in]  mode          Assignment mode: flip, round-robin or shared.
- * @param [in]  backup_count  Maximum replacement NICs per assigned NIC.
- * @param [in]  backup_nics   NIC devices that can register GPU memory. NULL
- *                            allows every NIC in the topology groups.
  * @param [out] assignment_p  Completed assignment. Updated only on success.
  *
  * @return UCS_OK on success, or an error status if assignment construction
@@ -64,8 +58,6 @@ int ucp_gpu_nic_assignment_is_vera_rubin(void);
 ucs_status_t
 ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
                              ucp_gpu_nic_assignment_mode_t mode,
-                             unsigned backup_count,
-                             const ucs_sys_device_bitmap_t *backup_nics,
                              ucp_gpu_nic_assignment_t *assignment_p);
 
 
@@ -82,12 +74,6 @@ ucp_gpu_nic_assignment_build(const ucs_topo_groups_t *groups,
 const ucs_sys_device_bitmap_t *
 ucp_gpu_nic_assignment_lookup(const ucp_gpu_nic_assignment_t *assignment,
                               ucs_sys_device_t gpu_sys_dev);
-
-
-/* Backups for a bitmap returned by ucp_gpu_nic_assignment_lookup(). */
-const ucs_sys_device_bitmap_t *ucp_gpu_nic_assignment_get_backups(
-        const ucp_gpu_nic_assignment_t *assignment,
-        const ucs_sys_device_bitmap_t *assigned);
 
 
 /**
