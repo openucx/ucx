@@ -2833,7 +2833,9 @@ protected:
     /* A request of 'size' bytes must start on the lane which owns
      * 'lane_offset' in the lane ring, post one fragment on each of the next
      * 'num_frags' lanes, and move the endpoint's offset by the smallest minimal
-     * chunk per fragment if it is shorter than the ring, or else by its size */
+     * chunk per fragment if it is shorter than the ring, or else by its size.
+     * A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH keeps the
+     * offset */
     void check_split(ucs_status_ptr_t sptr, size_t size, size_t lane_offset)
     {
         const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
@@ -2868,7 +2870,8 @@ protected:
             num_frags = std::max<size_t>(
                     1, std::min<size_t>(mpriv->num_lanes - 1,
                                         size / mpriv->min_chunk));
-            advance   = num_frags * mpriv->min_chunk;
+            advance   = (size < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) ?
+                        0 : (num_frags * mpriv->min_chunk);
         }
 
         for (lane = 0; lane < mpriv->num_lanes; ++lane) {
@@ -2904,10 +2907,11 @@ protected:
 
 UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
 {
-    static const size_t sizes[] = {16 * UCS_KBYTE,  32 * UCS_KBYTE,
-                                   48 * UCS_KBYTE,  64 * UCS_KBYTE,
-                                   100 * UCS_KBYTE, 128 * UCS_KBYTE,
-                                   256 * UCS_KBYTE, UCS_MBYTE};
+    static const size_t sizes[] = {4 * UCS_KBYTE,   16 * UCS_KBYTE,
+                                   32 * UCS_KBYTE,  48 * UCS_KBYTE,
+                                   64 * UCS_KBYTE,  100 * UCS_KBYTE,
+                                   128 * UCS_KBYTE, 256 * UCS_KBYTE,
+                                   UCS_MBYTE};
 
     for (ucs_memory_type_t mem_type : mem_buffer::supported_mem_types()) {
         if ((mem_type != UCS_MEMORY_TYPE_HOST) &&

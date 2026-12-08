@@ -19,6 +19,10 @@
 #define UCP_PROTO_MULTI_WEIGHT_SHIFT 16
 #define UCP_PROTO_MULTI_WEIGHT_MAX   UCS_BIT(UCP_PROTO_MULTI_WEIGHT_SHIFT)
 
+/* Shorter RMA requests are bound by the CPU rather than by the lane, so they
+ * stay on one lane, since alternating lanes costs more than it gains */
+#define UCP_PROTO_RMA_MIN_ROTATE_LENGTH (8 * UCS_KBYTE)
+
 
 /**
  * Helper macro to calculate the size of a protocol private data structure that
