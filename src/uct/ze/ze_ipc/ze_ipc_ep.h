@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Intel Corporation, 2023-2024. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2023-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -32,7 +32,5 @@ ucs_status_t uct_ze_ipc_ep_put_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov,
 
 int uct_ze_ipc_ep_is_connected(const uct_ep_h tl_ep,
                                const uct_ep_is_connected_params_t *params);
-
-int uct_ze_ipc_dup_fd_from_pid(pid_t remote_pid, int remote_fd);
 
 #endif

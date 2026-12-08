@@ -1163,6 +1163,47 @@ UCS_TEST_SKIP_COND_P(test_md, rkey_compare,
     EXPECT_UCS_OK(ucs_mmap_free(address, size));
 }
 
+UCS_TEST_SKIP_COND_P(test_md, mkey_pack_all_bytes,
+                     !check_caps(UCT_MD_FLAG_REG | UCT_MD_FLAG_NEED_RKEY))
+{
+    const size_t size                     = 4096;
+    const size_t rkey_size                = md_attr().rkey_packed_size;
+    uct_md_mkey_pack_params_t pack_params = {};
+    uct_mem_h memh;
+    void *address;
+
+    for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (!(md_attr().reg_mem_types & UCS_BIT(mem_type))) {
+            continue;
+        }
+
+        /* The buffers differ in every byte, to detect a byte which packing
+         * does not write, and have one more byte to detect a write past the
+         * packed key */
+        std::vector<uint8_t> rkey_buffer1(rkey_size + 1, 0x00);
+        std::vector<uint8_t> rkey_buffer2(rkey_size + 1, 0xff);
+
+        alloc_memory(&address, size, NULL, mem_type);
+        ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh,
+                              mem_type));
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, address, size,
+                                          &pack_params, &rkey_buffer1[0]));
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, address, size,
+                                          &pack_params, &rkey_buffer2[0]));
+
+        EXPECT_EQ(0, memcmp(&rkey_buffer1[0], &rkey_buffer2[0], rkey_size))
+                << mem_buffer::mem_type_name(mem_type);
+        EXPECT_EQ(0x00, rkey_buffer1[rkey_size]);
+        EXPECT_EQ(0xff, rkey_buffer2[rkey_size]);
+        /* A byte copied from uninitialized memory is equal in both buffers */
+        EXPECT_FALSE(VALGRIND_CHECK_MEM_IS_DEFINED(&rkey_buffer1[0],
+                                                   rkey_size));
+
+        EXPECT_UCS_OK(uct_md_mem_dereg(md(), memh));
+        free_memory(address, mem_type);
+    }
+}
+
 UCT_MD_INSTANTIATE_TEST_CASE(test_md)
 
 class test_md_fork : private ucs::clear_dontcopy_regions, public test_md {
@@ -1323,7 +1364,14 @@ UCS_TEST_P(test_md_dmabuf, mem_query_dmabuf)
 
             ucs_status_t status = uct_md_mem_query(md(), mem_buf.ptr(),
                                                    mem_buf.size(), &mem_attr);
-            if (status == UCS_OK) {
+            if (md_attr().detect_mem_types & UCS_BIT(mem_type)) {
+                /* A memory type the MD detects must be queryable even when
+                 * a dmabuf fd is requested for it */
+                ASSERT_UCS_OK(status, << " mem_type="
+                                      << ucs_memory_type_names[mem_type]);
+                EXPECT_EQ(mem_type, mem_attr.mem_type);
+                EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
+            } else if (status == UCS_OK) {
                 /* MDs may report a valid memory type without a dmabuf fd */
                 EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
             } else {

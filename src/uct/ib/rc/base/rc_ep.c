@@ -627,13 +627,13 @@ ucs_status_t uct_rc_ep_flush(uct_rc_ep_t *ep, int16_t max_available,
         return UCS_ERR_NO_RESOURCE;
     }
 
+    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
+        ep->flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
+    }
+
     if (uct_rc_txqp_available(&ep->txqp) == max_available) {
         UCT_TL_EP_STAT_FLUSH(&ep->super);
         return UCS_OK;
-    }
-
-    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
-        ep->flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
     }
 
     return UCS_INPROGRESS;
