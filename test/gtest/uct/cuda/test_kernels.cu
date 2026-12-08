@@ -100,11 +100,13 @@ static __global__ void gda_reserve_wqe_kernel(unsigned *errors_p)
                                  sizeof(uint64_t)];
     auto *ep            = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(storage);
     const uint64_t base = UCS_BIT(32);
+    const bool is_leader =
+            cooperative_groups::this_thread_block().thread_rank() == 0;
     unsigned lane_id, num_lanes;
 
     uct_dev_exec_init<level>(lane_id, num_lanes);
 
-    if (threadIdx.x == 0) {
+    if (is_leader) {
         ep->qps[0]               = {};
         ep->qps[0].sq_rsvd_index = base;
         ep->sq_wqe_num           = 2;
@@ -122,12 +124,12 @@ static __global__ void gda_reserve_wqe_kernel(unsigned *errors_p)
 
         uct_rc_mlx5_gda_reserv_wqe<level>(ep, 0, 1, lane_id, wqe_base);
         errors = __syncthreads_count(wqe_base != expected);
-        if (threadIdx.x == 0) {
+        if (is_leader) {
             *errors_p += errors;
         }
     }
 
-    if (threadIdx.x == 0) {
+    if (is_leader) {
         *errors_p += ep->qps[0].sq_rsvd_index != base + 2;
     }
 }
@@ -150,6 +152,9 @@ ucs_status_t launch_gda_reserve_wqe(ucs_device_level_t level,
     case UCS_DEVICE_LEVEL_BLOCK:
         gda_reserve_wqe_kernel<UCS_DEVICE_LEVEL_BLOCK>
                 <<<1, num_threads>>>(errors.device_ptr());
+        /* Multiple rows and planes must still share a single reservation. */
+        gda_reserve_wqe_kernel<UCS_DEVICE_LEVEL_BLOCK>
+                <<<1, dim3(num_threads, 2, 2)>>>(errors.device_ptr());
         break;
     default:
         return UCS_ERR_UNSUPPORTED;

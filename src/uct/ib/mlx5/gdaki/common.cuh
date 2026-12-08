@@ -28,8 +28,8 @@ UCS_F_DEVICE void uct_dev_exec_init(unsigned &lane_id, unsigned &num_lanes)
         num_lanes = UCS_DEVICE_NUM_THREADS_IN_WARP;
         break;
     case UCS_DEVICE_LEVEL_BLOCK:
-        lane_id   = threadIdx.x;
-        num_lanes = blockDim.x;
+        lane_id   = cooperative_groups::this_thread_block().thread_rank();
+        num_lanes = cooperative_groups::this_thread_block().size();
         break;
     case UCS_DEVICE_LEVEL_GRID:
         lane_id   = threadIdx.x + blockIdx.x * blockDim.x;
