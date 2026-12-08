@@ -13,8 +13,6 @@
 
 extern "C" {
 #include <ucs/sys/topo/base/topo.h>
-#include <ucs/config/global_opts.h>
-#include <ucm/api/ucm.h>
 #include <uct/api/uct.h>
 #include <uct/api/v2/uct_v2.h>
 #include <uct/base/uct_iface.h>
@@ -114,36 +112,6 @@ UCS_TEST_P(test_uct_query, query_perf)
            and gdr_copy transports */
         EXPECT_NE(perf_attr.bandwidth.shared, perf_attr_get.bandwidth.shared);
     }
-}
-
-UCS_TEST_P(test_uct_query, cuda_copy_explicit_map_query_cost)
-{
-    if (!has_transport("cuda_copy")) {
-        UCS_TEST_SKIP_R("Requires cuda_copy transport");
-    }
-
-    auto perf_attr = init_perf_attr();
-    perf_attr.field_mask |= UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD;
-    perf_attr.operation          = UCT_EP_OP_PUT_SHORT;
-    perf_attr.remote_memory_type = UCS_MEMORY_TYPE_CUDA;
-
-    const auto saved_cache  = ucs_global_opts.enable_memtype_cache;
-    const auto saved_events = ucm_global_opts.enable_events;
-    ucs_global_opts.enable_memtype_cache = UCS_YES;
-    ucm_global_opts.enable_events        = 1;
-    const auto event_status = iface_estimate_perf(&perf_attr);
-    const double event_overhead = perf_attr.send_pre_overhead;
-
-    ucm_global_opts.enable_events = 0;
-    const auto map_status = iface_estimate_perf(&perf_attr);
-    const double map_overhead = perf_attr.send_pre_overhead;
-
-    ucm_global_opts.enable_events        = saved_events;
-    ucs_global_opts.enable_memtype_cache = saved_cache;
-
-    ASSERT_EQ(UCS_OK, event_status);
-    ASSERT_EQ(UCS_OK, map_status);
-    EXPECT_DOUBLE_EQ(2 * event_overhead, map_overhead);
 }
 
 UCT_INSTANTIATE_TEST_CASE(test_uct_query)

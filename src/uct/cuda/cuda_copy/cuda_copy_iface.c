@@ -17,7 +17,6 @@
 #include <ucs/sys/string.h>
 #include <ucs/async/eventfd.h>
 #include <ucs/arch/cpu.h>
-#include <ucs/memory/memtype_cache.h>
 
 
 #define UCT_CUDA_COPY_IFACE_OVERHEAD 0
@@ -193,7 +192,6 @@ uct_cuda_copy_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
     int zcopy                      = uct_ep_op_is_zcopy(op);
     const double latency           = 1.8e-6;
     const double overhead          = 4.0e-6;
-    double query_overhead           = 0.0;
     /* stream synchronization factor */
     const double ss_factor         = zcopy ? 1 : 0.95;
     uct_ppn_bandwidth_t bandwidth  = {};
@@ -204,15 +202,6 @@ uct_cuda_copy_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
                   ucs_memory_type_names[src_mem_type],
                   ucs_memory_type_names[dst_mem_type]);
         return UCS_ERR_UNSUPPORTED;
-    }
-
-    if (!zcopy && ucs_memtype_map_is_enabled() &&
-        ((src_mem_type == UCS_MEMORY_TYPE_HOST) ||
-         (dst_mem_type == UCS_MEMORY_TYPE_HOST))) {
-        /* A short copy may use an unregistered host staging buffer. With the
-         * explicit map, its lookup falls back to a CUDA driver pointer query.
-         * Estimate that query with the existing CUDA copy setup overhead. */
-        query_overhead = overhead;
     }
 
     if (uct_perf_attr_has_bandwidth(perf_attr->field_mask)) {
@@ -244,7 +233,7 @@ uct_cuda_copy_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD) {
-        perf_attr->send_pre_overhead = overhead + query_overhead;
+        perf_attr->send_pre_overhead = overhead;
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_SEND_POST_OVERHEAD) {

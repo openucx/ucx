@@ -405,21 +405,39 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_zcopy,
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
-        uct_ep_h tl_ep, CUdeviceptr dst, CUdeviceptr src, unsigned length)
+        uct_ep_h tl_ep, CUdeviceptr dst, CUdeviceptr src,
+        const void *remote_addr, const void *local_addr, unsigned length)
 {
     uct_cuda_copy_iface_t *iface = ucs_derived_of(tl_ep->iface,
                                                   uct_cuda_copy_iface_t);
-    uct_cuda_copy_ep_ctx_t ctx;
+    uct_md_h md                  = iface->super.super.md;
+    ucs_memory_type_t mem_type;
+    ucs_sys_device_t sys_dev;
+    CUdeviceptr cuda_deviceptr;
+    CUdevice cuda_device;
+    CUcontext cuda_context;
+    uct_cuda_copy_ctx_rsc_t *ctx_rsc;
     ucs_status_t status;
     CUstream *stream;
 
-    status = uct_cuda_copy_ep_get_ctx(iface, (void*)src, (void*)dst, length,
-                                      &ctx);
+    /* Check remote_addr first so UCP mem-type pack/unpack (where local_addr is
+     * an unregistered host staging buffer) avoids a redundant pointer lookup. */
+    mem_type = uct_cuda_copy_get_mem_type(md, remote_addr, length, &sys_dev);
+    if (ucs_likely((sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) ||
+                   (mem_type != UCS_MEMORY_TYPE_HOST))) {
+        cuda_deviceptr = (CUdeviceptr)remote_addr;
+    } else {
+        uct_cuda_copy_get_mem_type(md, local_addr, length, &sys_dev);
+        cuda_deviceptr = (CUdeviceptr)local_addr;
+    }
+
+    status = uct_cuda_copy_ctx_rsc_get(iface, sys_dev, cuda_deviceptr,
+                                       &cuda_device, &cuda_context, &ctx_rsc);
     if (ucs_unlikely(status != UCS_OK)) {
         goto out;
     }
 
-    stream = &ctx.ctx_rsc->short_stream;
+    stream = &ctx_rsc->short_stream;
     status = uct_cuda_base_init_stream(stream);
     if (ucs_unlikely(status != UCS_OK)) {
         goto out_pop_and_release;
@@ -433,7 +451,7 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuStreamSynchronize(*stream));
 
 out_pop_and_release:
-    uct_cuda_ctx_pop_and_release(ctx.cuda_device, ctx.cuda_context);
+    uct_cuda_ctx_pop_and_release(cuda_device, cuda_context);
 out:
     return status;
 }
@@ -446,7 +464,9 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_short,
     ucs_status_t status;
 
     status = uct_cuda_copy_ep_rma_short(tl_ep, (CUdeviceptr)remote_addr,
-                                        (CUdeviceptr)buffer, length);
+                                        (CUdeviceptr)buffer,
+                                        (const void*)remote_addr, buffer,
+                                        length);
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, SHORT, length);
     ucs_trace_data("PUT_SHORT size %d from %p to %p",
@@ -462,7 +482,9 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_get_short,
     ucs_status_t status;
 
     status = uct_cuda_copy_ep_rma_short(tl_ep, (CUdeviceptr)buffer,
-                                        (CUdeviceptr)remote_addr, length);
+                                        (CUdeviceptr)remote_addr,
+                                        (const void*)remote_addr, buffer,
+                                        length);
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), GET, SHORT, length);
     ucs_trace_data("GET_SHORT size %d from %p to %p",
