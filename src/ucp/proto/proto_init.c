@@ -317,8 +317,9 @@ ucp_proto_init_add_buffer_copy_time(ucp_worker_h worker, const char *title,
 {
     ucp_proto_perf_factors_t perf_factors = UCP_PROTO_PERF_FACTORS_INITIALIZER;
     ucp_context_h context                 = worker->context;
-    ucs_memory_type_t local_mem_type      = local_mem_info->type;
-    ucs_memory_type_t remote_mem_type     = remote_mem_info->type;
+
+    const ucs_memory_type_t local_mem_type  = local_mem_info->type;
+    const ucs_memory_type_t remote_mem_type = remote_mem_info->type;
     const ucp_memory_info_t *copy_mem_info;
     ucp_ep_h async_ep;
     ucp_proto_perf_factor_id_t buffer_copy_factor_id;

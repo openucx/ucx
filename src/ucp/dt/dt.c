@@ -140,43 +140,18 @@ ucp_mem_type_lane_reg(ucp_worker_h worker, ucp_ep_h ep, void *address,
                                     ucp_ep_md_index(ep, lane), 0, pack_context);
 }
 
-/*
- * Try the optional async route before any copy. The caller owns detected so
- * resolved memory information remains available to the fallback lane walk.
- */
-static ucs_status_t
-ucp_mem_type_stream_ordered_reg(ucp_worker_h worker, void *address,
-                                size_t length, ucs_memory_type_t mem_type,
-                                uct_ep_operation_t operation,
-                                ucp_memory_info_t *detected,
-                                const ucp_memory_info_t **mem_info_p,
-                                ucp_ep_h *ep_p, ucp_lane_index_t *lane_p,
-                                ucp_md_index_t *failed_md_index_p,
-                                ucp_mtype_pack_context_t *pack_context)
+/* Try the optional stream-ordered route before any copy. */
+static ucs_status_t ucp_mem_type_stream_ordered_reg(
+        ucp_worker_h worker, void *address, size_t length,
+        const ucp_memory_info_t *mem_info, uct_ep_operation_t operation,
+        ucp_ep_h candidate_ep, ucp_lane_index_t candidate_lane, ucp_ep_h *ep_p,
+        ucp_lane_index_t *lane_p, ucp_md_index_t *failed_md_index_p,
+        ucp_mtype_pack_context_t *pack_context)
 {
-    const ucp_memory_info_t *mem_info = *mem_info_p;
-    ucp_ep_h ep                       = NULL;
-    ucp_lane_index_t lane;
+    ucp_ep_h ep           = candidate_ep;
+    ucp_lane_index_t lane = candidate_lane;
     ucp_md_index_t md_index;
     ucs_status_t status;
-
-    if (mem_info == NULL) {
-        ep = ucp_worker_probe_stream_ordered_short(worker, mem_type, operation,
-                                                   &lane);
-        if (ep == NULL) {
-            return UCS_ERR_UNSUPPORTED;
-        }
-
-        /* Discover origin only when a qualified async route is available. */
-        /* Coverity wrongly resolves the memory domain deregister function
-         * pointer to 'uct_cuda_ipc_mem_dereg' and considers 'address' as
-         * freed */
-        /* coverity[pass_freed_arg] */
-        ucp_memory_detect(worker->context, address, length, detected);
-        detected->type = mem_type;
-        mem_info       = detected;
-        *mem_info_p    = mem_info;
-    }
 
     if (!(mem_info->flags & UCS_MEM_FLAG_STREAM_ORDERED)) {
         return UCS_ERR_UNSUPPORTED;
@@ -220,15 +195,34 @@ ucp_mem_type_copy_reg(ucp_worker_h worker, void *address, size_t length,
                       ucp_lane_index_t *lane_p,
                       ucp_mtype_pack_context_t *pack_context)
 {
-    ucp_ep_h ep                    = worker->mem_type_ep[mem_type];
-    ucp_md_index_t failed_md_index = UCP_NULL_RESOURCE;
+    ucp_ep_h ep                     = worker->mem_type_ep[mem_type];
+    ucp_ep_h candidate_ep           = NULL;
+    ucp_lane_index_t candidate_lane = UCP_NULL_LANE;
+    ucp_md_index_t failed_md_index  = UCP_NULL_RESOURCE;
     ucp_memory_info_t detected;
     ucs_status_t status;
 
-    status = ucp_mem_type_stream_ordered_reg(worker, address, length, mem_type,
-                                             operation, &detected, &mem_info,
-                                             ep_p, lane_p, &failed_md_index,
-                                             pack_context);
+    if (mem_info == NULL) {
+        candidate_ep = ucp_worker_probe_stream_ordered_short(worker, mem_type,
+                                                             operation,
+                                                             &candidate_lane);
+        if (candidate_ep == NULL) {
+            goto fallback;
+        }
+
+        /* Coverity wrongly resolves the memory domain deregister function
+         * pointer to 'uct_cuda_ipc_mem_dereg' and considers 'address' as
+         * freed */
+        /* coverity[pass_freed_arg] */
+        ucp_memory_detect(worker->context, address, length, &detected);
+        detected.type = mem_type;
+        mem_info      = &detected;
+    }
+
+    status = ucp_mem_type_stream_ordered_reg(worker, address, length, mem_info,
+                                             operation, candidate_ep,
+                                             candidate_lane, ep_p, lane_p,
+                                             &failed_md_index, pack_context);
     if (status == UCS_OK) {
         return UCS_OK;
     }
@@ -237,6 +231,7 @@ ucp_mem_type_copy_reg(ucp_worker_h worker, void *address, size_t length,
         return status;
     }
 
+fallback:
     /* Preserve the original lane walk except for an already failed async MD. */
     status = ucp_mem_type_lane_reg(worker, ep, address, length, mem_type,
                                    mem_info, failed_md_index, lane_p,
