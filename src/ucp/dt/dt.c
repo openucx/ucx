@@ -145,14 +145,14 @@ ucp_mem_type_lane_reg(ucp_worker_h worker, ucp_ep_h ep, void *address,
  * resolved memory information remains available to the fallback lane walk.
  */
 static ucs_status_t
-ucp_mem_type_cuda_async_reg(ucp_worker_h worker, void *address, size_t length,
-                            ucs_memory_type_t mem_type,
-                            uct_ep_operation_t operation,
-                            ucp_memory_info_t *detected,
-                            const ucp_memory_info_t **mem_info_p,
-                            ucp_ep_h *ep_p, ucp_lane_index_t *lane_p,
-                            ucp_md_index_t *failed_md_index_p,
-                            ucp_mtype_pack_context_t *pack_context)
+ucp_mem_type_stream_ordered_reg(ucp_worker_h worker, void *address,
+                                size_t length, ucs_memory_type_t mem_type,
+                                uct_ep_operation_t operation,
+                                ucp_memory_info_t *detected,
+                                const ucp_memory_info_t **mem_info_p,
+                                ucp_ep_h *ep_p, ucp_lane_index_t *lane_p,
+                                ucp_md_index_t *failed_md_index_p,
+                                ucp_mtype_pack_context_t *pack_context)
 {
     const ucp_memory_info_t *mem_info = *mem_info_p;
     ucp_ep_h ep                       = NULL;
@@ -161,8 +161,8 @@ ucp_mem_type_cuda_async_reg(ucp_worker_h worker, void *address, size_t length,
     ucs_status_t status;
 
     if (mem_info == NULL) {
-        ep = ucp_worker_stream_ordered_ep_for_short(worker, mem_type, NULL,
-                                                    operation, &lane);
+        ep = ucp_worker_probe_stream_ordered_short(worker, mem_type, operation,
+                                                   &lane);
         if (ep == NULL) {
             return UCS_ERR_UNSUPPORTED;
         }
@@ -186,8 +186,7 @@ ucp_mem_type_cuda_async_reg(ucp_worker_h worker, void *address, size_t length,
     if ((ep == NULL) ||
         !ucp_cuda_async_mem_flags_match(ucp_ep_md_attr(ep, lane),
                                         mem_info->flags)) {
-        ep = ucp_worker_stream_ordered_ep_for_short(worker, mem_info->type,
-                                                    &mem_info->flags, operation,
+        ep = ucp_worker_stream_ordered_ep_for_short(worker, mem_info, operation,
                                                     &lane);
         if (ep == NULL) {
             return UCS_ERR_UNSUPPORTED;
@@ -226,10 +225,10 @@ ucp_mem_type_copy_reg(ucp_worker_h worker, void *address, size_t length,
     ucp_memory_info_t detected;
     ucs_status_t status;
 
-    status = ucp_mem_type_cuda_async_reg(worker, address, length, mem_type,
-                                         operation, &detected, &mem_info, ep_p,
-                                         lane_p, &failed_md_index,
-                                         pack_context);
+    status = ucp_mem_type_stream_ordered_reg(worker, address, length, mem_type,
+                                             operation, &detected, &mem_info,
+                                             ep_p, lane_p, &failed_md_index,
+                                             pack_context);
     if (status == UCS_OK) {
         return UCS_OK;
     }

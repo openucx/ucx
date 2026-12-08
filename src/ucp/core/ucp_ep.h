@@ -12,7 +12,6 @@
 
 #include <ucp/proto/lane_type.h>
 #include <ucp/proto/proto_select.h>
-#include <ucp/dt/dt.h>
 #include <ucp/wireup/ep_match.h>
 #include <ucp/api/ucp.h>
 #include <uct/api/uct.h>
@@ -938,16 +937,22 @@ size_t ucp_ep_config_get_zcopy_auto_thresh(size_t iovcnt,
 ucs_status_t ucp_worker_mem_type_eps_create(ucp_worker_h worker);
 
 /**
- * Select a stream-ordered short-copy lane for @a mem_type, or return NULL
- * if unavailable. If @a mem_flags is NULL, return the first candidate that
- * supports the memory type and operation. The caller must check the actual
- * allocation flags before using that candidate.
+ * Find the first stream-ordered short-copy candidate for @a mem_type and
+ * @a operation. The caller must validate the buffer flags before using it.
  */
-ucp_ep_h ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
-                                                ucs_memory_type_t mem_type,
-                                                const uint8_t *mem_flags,
-                                                uct_ep_operation_t operation,
-                                                ucp_lane_index_t *lane_p);
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p);
+
+/**
+ * Select a stream-ordered short-copy lane for the given buffer and operation.
+ */
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p);
 
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker);
 
