@@ -21,7 +21,7 @@ typedef struct {
 
     uint64_t                     *sq_db;
     uint32_t                     qpn_ds;
-    uint32_t                     reserved;
+    uint32_t                     cq_reuse_start;
 
     uint32_t                     rx_cq_dbrec[2];
     uint8_t                      *rx_cq_daddr;
