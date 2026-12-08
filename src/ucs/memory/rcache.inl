@@ -38,7 +38,10 @@ ucs_rcache_region_lru_get(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
     /* A used region cannot be evicted */
     if (rcache->lru.mode == UCS_RCACHE_LRU_LOCKED) {
         ucs_spin_lock(&rcache->lru.lock);
-        ucs_rcache_region_lru_get_impl(rcache, region);
+        /* Another thread may have removed it after the check above */
+        if (region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU) {
+            ucs_rcache_region_lru_get_impl(rcache, region);
+        }
         ucs_spin_unlock(&rcache->lru.lock);
     } else {
         ucs_rcache_region_lru_get_impl(rcache, region);
@@ -65,7 +68,10 @@ ucs_rcache_region_lru_put(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
     /* When we finish using a region, it's a candidate for LRU eviction */
     if (rcache->lru.mode == UCS_RCACHE_LRU_LOCKED) {
         ucs_spin_lock(&rcache->lru.lock);
-        ucs_rcache_region_lru_put_impl(rcache, region);
+        /* Another thread may have added it after the check above */
+        if (!(region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU)) {
+            ucs_rcache_region_lru_put_impl(rcache, region);
+        }
         ucs_spin_unlock(&rcache->lru.lock);
     } else {
         ucs_rcache_region_lru_put_impl(rcache, region);
