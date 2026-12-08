@@ -3247,7 +3247,8 @@ protected:
             .worker        = sender().worker(),
             .select_param  = &select_key.param,
             .ep_config_key = &ucp_worker_ep_config(sender().worker(),
-                                                   test_cfg_index())->key,
+                                                   test_cfg_index())
+                                      ->key,
             .msg_length    = UCS_MBYTE
         };
 
@@ -3376,10 +3377,9 @@ protected:
         return m_assignment;
     }
 
-    void expect_rma_lanes(const sys_dev_set_t &failed,
-                          const sys_dev_set_t &expected,
-                          ucp_err_handling_mode_t mode =
-                                  UCP_ERR_HANDLING_MODE_FAILOVER)
+    void expect_rma_lanes(
+            const sys_dev_set_t &failed, const sys_dev_set_t &expected,
+            ucp_err_handling_mode_t mode = UCP_ERR_HANDLING_MODE_FAILOVER)
     {
         auto ep              = sender().ep();
         auto key             = ucp_ep_config(ep)->key;
@@ -3404,7 +3404,8 @@ private:
     ucp_worker_cfg_index_t test_cfg_index()
     {
         return (m_test_cfg_index == UCP_WORKER_CFG_INDEX_NULL) ?
-                       ep_config_index(sender()) : m_test_cfg_index;
+                       ep_config_index(sender()) :
+                       m_test_cfg_index;
     }
 
     static std::string nic_name(unsigned index)
@@ -3505,9 +3506,9 @@ private:
             rkey_cfg_index = UCP_WORKER_CFG_INDEX_NULL;
             proto_select   = &ep_config->proto_select;
         } else {
-            if (ucp_worker_rkey_resolve_ep_config(
-                        worker, rkey_config_index(), ep_cfg_index,
-                        &rkey_cfg_index) != UCS_OK) {
+            if (ucp_worker_rkey_resolve_ep_config(worker, rkey_config_index(),
+                                                  ep_cfg_index,
+                                                  &rkey_cfg_index) != UCS_OK) {
                 ADD_FAILURE() << "failed to resolve rkey configuration";
                 return nullptr;
             }
@@ -3782,8 +3783,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, registered_standby,
-           "MULTI_LANE_MAX_RATIO=4")
-{
+           "MULTI_LANE_MAX_RATIO=4") {
     const auto primary = nic(0);
     const auto backup  = nic(2);
 
@@ -3796,8 +3796,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, registered_standby,
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
-           "MAX_HCA_PER_GPU=0")
-{
+           "MAX_HCA_PER_GPU=0") {
     const auto primary = nic(0);
     install_assignment(mapped_gpu(), {primary});
 
