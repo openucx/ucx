@@ -346,6 +346,13 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     /* Pass 2: collect unique sys_devs among the tied lanes. */
     ucs_for_each_bit(index, lane_map) {
         sys_dev = ucp_proto_common_get_sys_dev(params, lanes[index]);
+        if (sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+            /* PCI ordering requires a known system device for every lane. */
+            selected_index = first_max_bw_lane;
+            tie_break      = "first-max";
+            goto out;
+        }
+
         for (i = 0; i < num_max_bw_devs; ++i) {
             if (sys_dev == sys_devs[i]) {
                 break;
@@ -670,96 +677,32 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
     return UCS_OK;
 }
 
-typedef struct {
-    ucp_lane_map_t lanes;
-    unsigned       max_nics;
-} ucp_proto_multi_backup_t;
-
-static UCS_F_NOINLINE void ucp_proto_multi_gpu_nic_backup_lanes(
+/* Relax the assignment only after an assigned RMA lane has failed. The
+ * endpoint and remote key already constrain the live candidates. */
+static UCS_F_NOINLINE ucp_md_map_t ucp_proto_multi_failover_reg_md_map(
         const ucp_proto_init_params_t *params,
         const ucs_sys_device_bitmap_t *assigned_nics, ucs_sys_device_t gpu,
-        ucs_memory_type_t mem_type, ucp_lane_map_t assigned_lanes,
-        ucp_lane_map_t spare_lanes, ucp_proto_multi_backup_t *backup)
+        ucs_memory_type_t mem_type)
 {
-    const ucp_ep_config_key_t *key      = params->ep_config_key;
-    ucp_context_h context               = params->worker->context;
-    ucp_lane_map_t failed_lanes         = ucp_ep_config_get_failed_lanes(key);
-    ucs_sys_device_bitmap_t failed_nics = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    ucp_md_map_t reg_mds;
+    const ucp_ep_config_key_t *key = params->ep_config_key;
+    ucp_context_h context          = params->worker->context;
+    ucp_lane_map_t failed_lanes    = ucp_ep_config_get_failed_lanes(key);
     ucp_lane_index_t lane;
-    ucp_md_index_t md_index;
-    ucs_sys_device_t nic;
-
-    if (failed_lanes == 0) {
-        return;
-    }
 
     ucs_for_each_bit(lane, failed_lanes) {
-        if (!(key->lanes[lane].lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW)) ||
-            !ucp_proto_common_is_net_dev(params, lane)) {
-            continue;
-        }
-
-        nic = ucp_proto_common_get_sys_dev(params, lane);
-        if (ucp_gpu_nic_bitmap_get(assigned_nics, nic)) {
-            UCS_STATIC_BITMAP_SET(&failed_nics, nic);
-        }
-    }
-
-    /* Keep using a NIC while any of its paths is usable. */
-    ucs_for_each_bit(lane, assigned_lanes) {
-        UCS_STATIC_BITMAP_RESET(&failed_nics,
-                                ucp_proto_common_get_sys_dev(params, lane));
-    }
-
-    backup->max_nics = UCS_STATIC_BITMAP_POPCOUNT(failed_nics);
-    if (backup->max_nics == 0) {
-        return;
-    }
-
-    /* The common lane selector already checked the remote key. Reuse the
-     * existing GPU registration policy for the local end of the lane. */
-    reg_mds = ucp_context_select_reg_mds(
-            context,
-            context->reg_md_map[mem_type] & ucp_context_get_net_md_map(context),
-            gpu);
-    ucs_for_each_bit(lane, spare_lanes) {
-        md_index = ucp_proto_common_get_md_index(params, lane);
-        if (UCS_BIT_GET(reg_mds, md_index)) {
-            backup->lanes |= UCS_BIT(lane);
+        if ((key->lanes[lane].lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW)) &&
+            ucp_proto_common_is_net_dev(params, lane) &&
+            ucp_gpu_nic_bitmap_get(assigned_nics,
+                                   ucp_proto_common_get_sys_dev(params, lane))) {
+            return ucp_context_select_reg_mds(
+                    context,
+                    context->reg_md_map[mem_type] &
+                            ucp_context_get_net_md_map(context),
+                    gpu);
         }
     }
-}
 
-/* Apply the replacement quota to the surviving lanes after bandwidth filtering. */
-static UCS_F_NOINLINE ucp_lane_index_t ucp_proto_multi_limit_backups(
-        const ucp_proto_init_params_t *params,
-        const ucp_proto_multi_backup_t *backup, ucp_lane_index_t *lanes,
-        ucp_lane_index_t num_lanes)
-{
-    ucs_sys_device_bitmap_t selected = UCS_STATIC_BITMAP_ZERO_INITIALIZER;
-    unsigned remaining               = backup->max_nics;
-    ucp_lane_index_t count           = 0;
-    ucp_lane_index_t i, lane;
-    ucs_sys_device_t nic;
-
-    for (i = 0; i < num_lanes; ++i) {
-        lane = lanes[i];
-        nic  = ucp_proto_common_get_sys_dev(params, lane);
-        if ((backup->lanes & UCS_BIT(lane)) &&
-            !UCS_STATIC_BITMAP_GET(selected, nic)) {
-            if (remaining == 0) {
-                continue;
-            }
-
-            UCS_STATIC_BITMAP_SET(&selected, nic);
-            --remaining;
-        }
-
-        lanes[count++] = lane;
-    }
-
-    return count;
+    return 0;
 }
 
 /* Resolve the owner GPU's assignment and apply it to the assignable lanes.
@@ -767,16 +710,15 @@ static UCS_F_NOINLINE ucp_lane_index_t ucp_proto_multi_limit_backups(
 static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
         const ucp_proto_multi_init_params_t *params,
         ucs_sys_device_t gpu_sys_dev, ucp_lane_index_t *lanes,
-        ucp_proto_multi_backup_t *backup, ucp_lane_index_t *num_lanes_p,
-        ucp_lane_index_t *max_lanes_p)
+        ucp_lane_index_t *num_lanes_p, ucp_lane_index_t *max_lanes_p)
 {
     const ucp_proto_init_params_t *init_params = &params->super.super;
     ucp_context_h context                      = init_params->worker->context;
     ucp_lane_index_t num_lanes                 = *num_lanes_p;
     ucp_lane_index_t num_filtered_lanes        = 0;
     ucp_lane_index_t num_bulk_lanes_kept       = 0;
-    ucp_lane_map_t assigned_lanes              = 0;
-    ucp_lane_map_t spare_lanes                 = 0;
+    ucp_lane_index_t num_gpu_lanes_kept        = 0;
+    ucp_md_map_t failover_md_map               = 0;
     const ucs_sys_device_bitmap_t *assigned_nic_bitmap;
     ucp_lane_index_t i, lane, num_removed_lanes;
     ucs_memory_type_t mem_type;
@@ -793,6 +735,15 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     mem_type = ucp_proto_multi_get_owner_mem_type(params);
+    if ((init_params->ep_config_key->err_mode ==
+         UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
+        (params->middle.lane_type == UCP_LANE_TYPE_RMA_BW) &&
+        ucp_proto_init_check_op(init_params, UCS_BIT(UCP_OP_ID_PUT) |
+                                                     UCS_BIT(UCP_OP_ID_GET))) {
+        failover_md_map = ucp_proto_multi_failover_reg_md_map(
+                init_params, assigned_nic_bitmap, gpu_sys_dev, mem_type);
+    }
 
     /* Classify before compaction because index zero has the first-lane role. */
     for (i = 0; i < num_lanes; ++i) {
@@ -834,38 +785,18 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
 
         lane_sys_dev = ucp_proto_common_get_sys_dev(init_params, lane);
 
-        /* Keep only lanes whose local transport function is assigned. */
-        if (!ucp_gpu_nic_bitmap_get(assigned_nic_bitmap, lane_sys_dev)) {
+        if (!ucp_gpu_nic_bitmap_get(assigned_nic_bitmap, lane_sys_dev) &&
+            !UCS_BIT_GET(failover_md_map, md_index)) {
             ucs_trace("assignment removes lane %d on network sys_dev %d", lane,
                       lane_sys_dev);
-            spare_lanes |= UCS_BIT(lane);
             continue;
         }
 
-        ucs_trace("assignment keeps lane %d on network sys_dev %d", lane,
-                  lane_sys_dev);
+        ucs_trace("assignment keeps lane %d on network sys_dev %d",
+                  lane, lane_sys_dev);
         lanes[num_filtered_lanes++] = lane;
         ++num_bulk_lanes_kept;
-        assigned_lanes |= UCS_BIT(lane);
-    }
-
-    if ((spare_lanes != 0) &&
-        (init_params->ep_config_key->err_mode ==
-         UCP_ERR_HANDLING_MODE_FAILOVER) &&
-        (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
-        (params->middle.lane_type == UCP_LANE_TYPE_RMA_BW) &&
-        ucp_proto_init_check_op(init_params, UCS_BIT(UCP_OP_ID_PUT) |
-                                                     UCS_BIT(UCP_OP_ID_GET))) {
-        ucp_proto_multi_gpu_nic_backup_lanes(init_params, assigned_nic_bitmap,
-                                             gpu_sys_dev, mem_type,
-                                             assigned_lanes, spare_lanes,
-                                             backup);
-        ucs_for_each_bit(lane, backup->lanes) {
-            ucs_trace("assignment admits backup lane %d for gpu sys_dev %d",
-                      lane, gpu_sys_dev);
-            lanes[num_filtered_lanes++] = lane;
-            ++num_bulk_lanes_kept;
-        }
+        ++num_gpu_lanes_kept;
     }
 
     num_removed_lanes = num_lanes - num_filtered_lanes;
@@ -881,7 +812,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     *num_lanes_p = num_filtered_lanes;
-    *max_lanes_p = ((assigned_lanes | backup->lanes) != 0) ?
+    *max_lanes_p = (num_gpu_lanes_kept > 0) ?
                            params->max_rails.max_assigned_lanes :
                            params->max_rails.max_lanes;
     ucs_trace("assignment retained %u/%u lanes, max_lanes %u",
@@ -1234,7 +1165,6 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     ucp_proto_common_tl_perf_t perf;
     ucp_lane_index_t lanes[UCP_PROTO_MAX_LANES];
     ucp_proto_lane_selection_t selection;
-    ucp_proto_multi_backup_t backup;
     double max_bandwidth, max_frag_ratio, min_bandwidth;
     ucp_lane_index_t num_lanes, max_lanes;
     ucp_md_map_t reg_md_map;
@@ -1252,10 +1182,8 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
         return status;
     }
 
-    backup.lanes = 0;
     status = ucp_proto_multi_filter_gpu_nic_lanes(params, owner_sys_dev, lanes,
-                                                  &backup, &num_lanes,
-                                                  &max_lanes);
+                                                  &num_lanes, &max_lanes);
     if (status != UCS_OK) {
         return status;
     }
@@ -1271,11 +1199,6 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                                          max_bandwidth,
                                                          fixed_first_lane, num_lanes,
                                                          lanes);
-
-    if (backup.lanes != 0) {
-        num_lanes = ucp_proto_multi_limit_backups(init_params, &backup, lanes,
-                                                  num_lanes);
-    }
 
     /* Keep the device-ordinal tie-break with an active assignment too: with
      * flip or round_robin each GPU has exclusive NICs, so the tie-break is a

@@ -30,6 +30,7 @@ extern "C" {
 }
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <set>
 
@@ -3156,6 +3157,11 @@ protected:
         m_bandwidth[nic_name(index)] = bandwidth;
     }
 
+    void set_nic_sys_dev(unsigned index, ucs_sys_device_t sys_dev)
+    {
+        set_mock_sys_dev(sender().ucph(), nic_name(index), sys_dev);
+    }
+
     /* Present a mock NIC as a non-network device, e.g. shared memory */
     void set_non_net_device(unsigned index)
     {
@@ -3378,7 +3384,8 @@ protected:
     }
 
     void expect_rma_lanes(
-            const sys_dev_set_t &failed, const sys_dev_set_t &expected,
+            std::initializer_list<unsigned> failed,
+            const sys_dev_set_t &expected,
             ucp_err_handling_mode_t mode = UCP_ERR_HANDLING_MODE_FAILOVER)
     {
         auto ep              = sender().ep();
@@ -3386,9 +3393,13 @@ protected:
         const unsigned flags = ucp_ep_err_mode_init_flags(mode);
 
         ucp_ep_config_key_set_err_mode(&key, flags);
-        for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
-            if (failed.count(ucp_ep_get_tl_rsc(ep, lane)->sys_device)) {
-                key.lanes[lane].lane_types |= UCS_BIT(UCP_LANE_TYPE_FAILED);
+        for (unsigned index : failed) {
+            const auto name = nic_name(index);
+
+            for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
+                if (name == ucp_ep_get_tl_rsc(ep, lane)->dev_name) {
+                    key.lanes[lane].lane_types |= UCS_BIT(UCP_LANE_TYPE_FAILED);
+                }
             }
         }
 
@@ -3783,16 +3794,28 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, registered_standby,
-           "MULTI_LANE_MAX_RATIO=4") {
+           "MAX_RMA_RAILS=3,assigned:1", "MULTI_LANE_MAX_RATIO=4") {
     const auto primary = nic(0);
     const auto backup  = nic(2);
 
-    set_nic_bandwidth(1, 1e9);
+    /* Both standbys pass the bandwidth filter. */
+    set_nic_bandwidth(1, 10e9);
     install_assignment(mapped_gpu(), {primary});
 
     expect_rma_lanes({}, {primary});
-    expect_rma_lanes({primary}, {backup});
-    expect_rma_lanes({primary}, {}, UCP_ERR_HANDLING_MODE_PEER);
+    expect_rma_lanes({0}, {backup});
+    expect_rma_lanes({0}, {}, UCP_ERR_HANDLING_MODE_PEER);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, failover_unknown_sys_dev) {
+    const auto primary = nic(0);
+
+    install_assignment(mapped_gpu(), {primary});
+    /* Both paths use the assigned NIC. Fail only the first path. */
+    set_nic_sys_dev(1, primary);
+    set_nic_sys_dev(2, UCS_SYS_DEVICE_ID_UNKNOWN);
+
+    expect_rma_lanes({0}, {primary, UCS_SYS_DEVICE_ID_UNKNOWN});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
@@ -3800,7 +3823,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
     const auto primary = nic(0);
     install_assignment(mapped_gpu(), {primary});
 
-    expect_rma_lanes({primary}, {});
+    expect_rma_lanes({0}, {});
 }
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
