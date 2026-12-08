@@ -1684,6 +1684,7 @@ static UCS_F_ALWAYS_INLINE unsigned
 uct_rc_mlx5_iface_common_poll_rx(uct_rc_mlx5_iface_common_t *iface,
                                  int poll_flags)
 {
+    unsigned cq_ci = iface->cq[UCT_IB_DIR_RX].cq_ci;
     struct mlx5_cqe64 *cqe;
     unsigned byte_len;
     uint16_t max_batch;
@@ -1711,7 +1712,7 @@ uct_rc_mlx5_iface_common_poll_rx(uct_rc_mlx5_iface_common_t *iface,
          *   lack of RX buffers.
          * Need to post new WQEs when some RX buffers are freed by the user.
          */
-        count = 0;
+        count = uct_ib_mlx5_cq_consumed(&iface->cq[UCT_IB_DIR_RX], cq_ci);
         goto out;
     }
 
@@ -2123,15 +2124,17 @@ uct_rc_mlx5_ep_update_tx_qp_res(uct_rc_mlx5_base_ep_t *ep, uint16_t sw_ci)
 static UCS_F_ALWAYS_INLINE unsigned
 uct_rc_mlx5_iface_poll_tx(uct_rc_mlx5_iface_common_t *iface, int poll_flags)
 {
+    uct_ib_mlx5_cq_t *cq = &iface->cq[UCT_IB_DIR_TX];
+    unsigned cq_ci       = cq->cq_ci;
     struct mlx5_cqe64 *cqe;
     uct_rc_mlx5_base_ep_t *ep;
     unsigned qp_num;
     uint16_t hw_ci;
 
-    cqe = uct_ib_mlx5_poll_cq(&iface->super.super, &iface->cq[UCT_IB_DIR_TX],
-                              poll_flags, uct_ib_mlx5_check_completion);
+    cqe = uct_ib_mlx5_poll_cq(&iface->super.super, cq, poll_flags,
+                              uct_ib_mlx5_check_completion);
     if (cqe == NULL) {
-        return 0;
+        return uct_ib_mlx5_cq_consumed(cq, cq_ci);
     }
 
     UCS_STATS_UPDATE_COUNTER(iface->super.super.stats,
@@ -2153,7 +2156,7 @@ uct_rc_mlx5_iface_poll_tx(uct_rc_mlx5_iface_common_t *iface, int poll_flags)
     uct_rc_mlx5_ep_update_tx_qp_res(ep, hw_ci);
     uct_rc_mlx5_iface_update_tx_cq_res(&iface->super, ep, hw_ci);
     uct_rc_iface_arbiter_dispatch(&iface->super);
-    uct_ib_mlx5_update_db_cq_ci(&iface->cq[UCT_IB_DIR_TX]);
+    uct_ib_mlx5_update_db_cq_ci(cq);
 
     return 1;
 }
