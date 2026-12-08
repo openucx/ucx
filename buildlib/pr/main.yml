@@ -275,6 +275,9 @@ resources:
       # No IB/host-net: with IB, UCX binds rc_mlx5 and the AM/tag tests hang here.
       image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-azp-2
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
+    - container: ucxx_rapidsai_ci_conda_cuda12_gpu
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-cuda12-azp-1
+      options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
     # Wheel images are CUDA-pinned: one base per CUDA version (see rapidsai-ci-wheel.Dockerfile).
     - container: ucxx_rapidsai_ci_wheel_cuda13
       image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda13-azp-3
@@ -428,7 +431,7 @@ stages:
       conda_tests_slices:
         - { name: x86_64_cuda13_py313,  gpu: true,  conda_slice: x86_64_cuda13_py312,  demands: ucx_gpu,    rapids_cuda_version: '13.4.3', rapids_py_version: '3.13' }
         - { name: x86_64_cuda122_py312_oldest, gpu: true, conda_slice: x86_64_cuda12_py312, demands: ucx_gpu, rapids_cuda_version: '12.2.2', rapids_py_version: '3.12',
-            rapids_dependencies: oldest }
+            rapids_dependencies: oldest, container: ucxx_rapidsai_ci_conda_cuda12_gpu }
         - { name: x86_64_cuda130_py314, gpu: true,  conda_slice: x86_64_cuda13_py312,  demands: ucx_gpu,    rapids_cuda_version: '13.0.3', rapids_py_version: '3.14' }
         - { name: x86_64_cuda12_py312,  gpu: false, conda_slice: x86_64_cuda12_py312,  demands: ucx_docker, rapids_cuda_version: '12.9.2', rapids_py_version: '3.12' }
         - { name: x86_64_cuda13_py312,  gpu: false, conda_slice: x86_64_cuda13_py312,  demands: ucx_docker, rapids_cuda_version: '13.4.3', rapids_py_version: '3.12' }
