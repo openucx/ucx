@@ -317,14 +317,10 @@ run_ucp_hello() {
 run_uct_hello() {
 	mem_types_list="host "
 
-	if [ "X$have_cuda" != "Xno" ] && [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ]
+	if [ "X$have_cuda" != "Xno" ] && (lsmod | grep -q 'nv.*_peer.*mem')
 	then
-		mem_types_list+="cuda-managed "
-		if [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ]
-		then
-			# test RDMA GPUDirect
-			mem_types_list+="cuda "
-		fi
+		# cuda: test RDMA GPUDirect
+		mem_types_list+="cuda-managed cuda "
 	fi
 
 	for send_func in -i -b -z
@@ -634,6 +630,13 @@ run_ucx_perftest() {
 			"$ucx_perftest" -t ucp_put_lat -a -m host -l
 		expect_failure "option requires an argument" \
 			"$ucx_perftest" -t tag_lat -l -e
+
+		# A failed test fails the batch, also when later tests pass
+		printf '%s\n' "bad_dev -d no_such_dev" "good_dev -d lo" \
+			> $ucx_inst_ptest/devices_fail_first
+		expect_failure "Cannot use tcp/no_such_dev" \
+			"$ucx_perftest" -b $ucx_inst_ptest/devices_fail_first \
+			-b $ucx_inst_ptest/msg_pow2_short -t am_lat -D bcopy -x tcp -l
 	fi
 
 	# IP ifaces
@@ -1190,9 +1193,13 @@ test_unused_env_var() {
 	../test/apps/test_fuzzy_match.py --ucx_info ./src/tools/info/ucx_info
 }
 
+ucx_build_has() {
+	./src/tools/info/ucx_info -b | grep -qP "^#define $1 +1\$"
+}
+
 test_env_var_aliases() {
 	echo "==== Running MLX5 env var aliases test ===="
-	if [[ `./src/tools/info/ucx_info -b | grep -P 'HW_TM *1$'` ]]
+	if ucx_build_has IBV_HW_TM
 	then
 		vars=( "TM_ENABLE" "TM_LIST_SIZE" "TX_MAX_BB" )
 		for var in "${vars[@]}"
@@ -1530,10 +1537,36 @@ run_release_mode_tests() {
 #
 # Run nt_buffer_transfer tests
 #
+run_nt_buffer_transfer_build() {
+	expected=$1
+	shift
+
+	build release --enable-gtest --enable-optimizations "$@"
+	actual=no
+	if ucx_build_has HAVE_NT_AVX512BW
+	then
+		actual=yes
+	fi
+
+	if [ "$actual" != "$expected" ]
+	then
+		azure_log_error "HAVE_NT_AVX512BW is $actual, expected $expected ($*)"
+		exit 1
+	fi
+
+	echo "==== Running test_arch tests ($*) ===="
+	./test/gtest/gtest --gtest_filter="test_arch.*"
+}
+
 run_nt_buffer_transfer_tests() {
-    build release --enable-gtest --enable-optimizations
-    echo "==== Running test_arch tests with optimizations ===="
-    ./test/gtest/gtest --gtest_filter="test_arch.*"
+	host_avx512bw=no
+	if grep -qw avx512bw /proc/cpuinfo
+	then
+		host_avx512bw=yes
+	fi
+
+	run_nt_buffer_transfer_build no
+	run_nt_buffer_transfer_build $host_avx512bw --with-avx512bw
 }
 
 set_ucx_common_test_env() {

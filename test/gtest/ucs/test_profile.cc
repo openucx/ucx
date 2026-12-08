@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2012. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
@@ -102,7 +102,8 @@ protected:
 
     void test_thread_locations(const ucs_profile_thread_header_t *thread_hdr,
                                unsigned num_locations, uint64_t exp_count,
-                               unsigned exp_num_records, const void **ptr);
+                               unsigned exp_num_records, ucs_time_t start_time,
+                               ucs_time_t end_time, const void **ptr);
 
     void test_nesting(const ucs_profile_location_t *loc, int nesting,
                       const std::string &exp_name, int exp_nesting);
@@ -257,17 +258,17 @@ void test_profile::test_locations(const ucs_profile_location_t *locations,
 void test_profile::test_thread_locations(
                                const ucs_profile_thread_header_t *thread_hdr,
                                unsigned num_locations, uint64_t exp_count,
-                               unsigned exp_num_records, const void **ptr)
+                               unsigned exp_num_records, ucs_time_t start_time,
+                               ucs_time_t end_time, const void **ptr)
 {
     const ucs_profile_thread_location_t *loc;
 
     EXPECT_NE(m_tids.end(),    m_tids.find(thread_hdr->tid));
     EXPECT_EQ(exp_num_records, thread_hdr->num_records);
 
-    EXPECT_LE(thread_hdr->end_time,   ucs_get_time());
+    EXPECT_GE(thread_hdr->start_time, start_time);
     EXPECT_LE(thread_hdr->start_time, thread_hdr->end_time);
-    EXPECT_LE(thread_hdr->end_time - thread_hdr->start_time,
-              ucs_time_from_sec(1.0) * ucs::test_time_multiplier() * (1 + exp_count));
+    EXPECT_LE(thread_hdr->end_time,   end_time);
 
     for (unsigned i = 0; i < num_locations; ++i) {
         loc = &reinterpret_cast<const ucs_profile_thread_location_t*>
@@ -310,10 +311,12 @@ void test_profile::do_test(unsigned int_mode, const std::string& str_mode)
 
 
     scoped_profile p(*this, PROFILE_FILENAME, str_mode.c_str());
+    ucs_time_t start_time = ucs_get_time();
     run_profiled_code(ITER);
 
-    std::string data = p.read();
-    const void *ptr  = &data[0];
+    std::string data    = p.read();
+    ucs_time_t end_time = ucs_get_time();
+    const void *ptr     = &data[0];
 
     /* Read and test file header */
     /* coverity[tainted_data_downcast] */
@@ -347,7 +350,7 @@ void test_profile::do_test(unsigned int_mode, const std::string& str_mode)
                         reinterpret_cast<const ucs_profile_thread_header_t*>(ptr);
 
         test_thread_locations(thread_hdr, num_locations, exp_count,
-                              exp_num_records, &ptr);
+                              exp_num_records, start_time, end_time, &ptr);
 
         const ucs_profile_record_t *records =
                 reinterpret_cast<const ucs_profile_record_t*>(ptr);

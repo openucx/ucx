@@ -635,6 +635,11 @@ protected:
     {
         const char *peer_fd = getenv(PEER_FD_ENV);
 
+#if !HAVE_DECL_SYS_PIDFD_GETFD
+        /* The importer takes the exporter's fd with pidfd_getfd() */
+        UCS_TEST_SKIP_R("built without pidfd support");
+#endif
+
         if (peer_fd == NULL) {
             run_exporter(other_device, collide_fd);
         } else {

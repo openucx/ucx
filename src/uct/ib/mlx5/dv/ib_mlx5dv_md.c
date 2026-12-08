@@ -14,6 +14,7 @@
 
 #include <ucs/arch/bitops.h>
 #include <ucs/profile/profile.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/time/time.h>
 #include <ucs/type/serialize.h>
@@ -38,6 +39,7 @@ uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
 #if HAVE_DECL_MLX5DV_GET_DATA_DIRECT_SYSFS_PATH
     struct ibv_context *ctx     = dev->ibv_context;
     ucs_sys_device_t sys_dev_ib = dev->sys_dev;
+    ucs_typeof(mlx5dv_get_data_direct_sysfs_path) *get_sysfs_path;
     char sys_path[PATH_MAX];
     char dev_name[64];
     int ret;
@@ -56,7 +58,13 @@ uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
         goto out;
     }
 
-    ret = mlx5dv_get_data_direct_sysfs_path(ctx, sys_path, sizeof(sys_path));
+    get_sysfs_path = UCS_SYS_LIB_FUNC("libmlx5.so.1",
+                                      mlx5dv_get_data_direct_sysfs_path);
+    if (get_sysfs_path == NULL) {
+        goto out_not_supported;
+    }
+
+    ret = get_sysfs_path(ctx, sys_path, sizeof(sys_path));
     if (ret != 0) {
         ucs_debug("%s: mlx5dv_get_data_direct_sysfs_path() failed: ret=%d",
                   uct_ib_device_name(dev), ret);
@@ -783,12 +791,18 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
                               uint64_t access_flags)
 {
 #if HAVE_DECL_MLX5DV_REG_DMABUF_MR
+    ucs_typeof(mlx5dv_reg_dmabuf_mr) *reg_dmabuf_mr;
     int dmabuf_fd;
     size_t dmabuf_offset;
     struct ibv_mr *mr;
     ucs_time_t UCS_V_UNUSED start_time;
 
     if (md->direct_nic_sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+        return NULL;
+    }
+
+    reg_dmabuf_mr = UCS_SYS_LIB_FUNC("libmlx5.so.1", mlx5dv_reg_dmabuf_mr);
+    if (reg_dmabuf_mr == NULL) {
         return NULL;
     }
 
@@ -803,11 +817,11 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
     access_flags  = uct_ib_md_access_flags(&md->super, access_flags);
     start_time    = ucs_get_time();
 
-    mr = UCS_PROFILE_CALL_ALWAYS(mlx5dv_reg_dmabuf_mr, md->super.pd, 0,
-                                 length + dmabuf_offset,
-                                 (uintptr_t)address - dmabuf_offset, dmabuf_fd,
-                                 access_flags,
-                                 MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
+    mr = UCS_PROFILE_NAMED_CALL_ALWAYS(
+            "mlx5dv_reg_dmabuf_mr", reg_dmabuf_mr,
+            md->super.pd, 0, length + dmabuf_offset,
+            (uintptr_t)address - dmabuf_offset, dmabuf_fd, access_flags,
+            MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
     if (mr == NULL) {
         ucs_debug("mlx5dv_reg_dmabuf_mr() failed: %m");
         return NULL;
