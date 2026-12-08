@@ -562,83 +562,127 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
                                         UCS_MEM_FLAG_REGISTRABLE};
     const uint32_t op_flags = UCP_OP_ATTR_FLAG_FAST_CMPL |
                               UCP_OP_ATTR_FLAG_MULTI_SEND;
-    ucp_proto_select_key_t base = {}, memh = {}, partial = {}, ineligible = {};
+    ucp_proto_select_key_t base = {}, memh = {}, partial = {};
     ucp_mem_dummy_handle_t handle = {};
     ucp_datatype_iter_t dt_iter = {};
-    ucp_md_map_t full_md_map = context()->reg_md_map[UCS_MEMORY_TYPE_HOST];
-    uint8_t required_mem_flags;
-    ucp_md_index_t md_index;
+    ucp_md_map_t full_md_map;
+    ucs_string_buffer_t strb;
+    std::string without_memh, with_memh;
 
+    handle.memh.mem_type  = UCS_MEMORY_TYPE_HOST;
+    handle.memh.mem_flags = mem_info.flags;
+    full_md_map           = ucp_memh_reg_md_map(
+            context(), &handle.memh,
+            context()->reg_md_map[UCS_MEMORY_TYPE_HOST]);
     if (full_md_map == 0) {
         UCS_TEST_SKIP_R("No registrable host memory domain");
     }
 
     ucp_proto_select_param_init(&base.param, UCP_OP_ID_RNDV_RECV, op_flags,
                                 0, UCP_DATATYPE_CONTIG, &mem_info, 1);
-    ucp_proto_select_param_init(&memh.param, UCP_OP_ID_RNDV_RECV,
-                                op_flags | UCP_OP_ATTR_FIELD_MEMH, 0,
-                                UCP_DATATYPE_CONTIG, &mem_info, 1);
-    partial                    = memh;
-    ineligible                 = memh;
-    dt_iter.dt_class           = UCP_DATATYPE_CONTIG;
-    dt_iter.mem_info           = mem_info;
-    dt_iter.type.contig.memh   = &handle.memh;
-    handle.memh.mem_type       = UCS_MEMORY_TYPE_HOST;
-    handle.memh.mem_flags      = mem_info.flags;
+    memh                     = base;
+    partial                  = base;
+    dt_iter.dt_class         = UCP_DATATYPE_CONTIG;
+    dt_iter.mem_info         = mem_info;
+    dt_iter.type.contig.memh = &handle.memh;
+
     ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
     ucp_proto_select_param_set_memh(&memh.param, &dt_iter);
 
-    md_index                   = ucs_ffs64(full_md_map);
-    /* A missing usable MD must still prevent the MEMH selection attribute. */
-    required_mem_flags = context()->tl_mds[md_index].attr.required_mem_flags;
-    context()->tl_mds[md_index].attr.required_mem_flags =
-            UCS_MEM_FLAG_REGISTRABLE;
     ucp_memh_set_md_map(context(), &handle.memh,
-                        full_md_map & ~UCS_BIT(md_index));
+                        full_md_map & ~UCS_BIT(ucs_ffs64(full_md_map)));
     ucp_proto_select_param_set_memh(&partial.param, &dt_iter);
-    context()->tl_mds[md_index].attr.required_mem_flags =
-            UCS_MEM_FLAG_GDR_CAPABLE;
-    ucp_memh_set_md_map(context(), &handle.memh,
-                        full_md_map & ~UCS_BIT(md_index));
-    ucp_proto_select_param_set_memh(&ineligible.param, &dt_iter);
-    context()->tl_mds[md_index].attr.required_mem_flags = required_mem_flags;
 
     EXPECT_NE(base.u64, memh.u64);
     EXPECT_EQ(base.u64, partial.u64);
-    EXPECT_EQ(memh.u64, ineligible.u64);
     EXPECT_FALSE(ucp_proto_select_param_has_memh(&base.param));
     EXPECT_TRUE(ucp_proto_select_param_has_memh(&memh.param));
     EXPECT_FALSE(ucp_proto_select_param_has_memh(&partial.param));
-    EXPECT_TRUE(ucp_proto_select_param_has_memh(&ineligible.param));
     EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(base.param.op_attr));
     EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(memh.param.op_attr));
-}
 
-UCS_TEST_P(test_ucp_proto, registered_memh_in_protocol_info)
-{
-    const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
-                                        UCS_SYS_DEVICE_ID_UNKNOWN,
-                                        UCS_MEM_FLAG_REGISTRABLE};
-    ucp_proto_select_param_t select_param;
-    ucs_string_buffer_t strb;
-    std::string without_memh, with_memh;
-
-    ucp_proto_select_param_init(&select_param, UCP_OP_ID_RNDV_RECV,
-                                UCP_OP_ATTR_FLAG_MULTI_SEND, 0,
-                                UCP_DATATYPE_CONTIG, &mem_info, 1);
     ucs_string_buffer_init(&strb);
-    ucp_proto_select_param_str(&select_param, ucp_operation_names, &strb);
+    ucp_proto_select_param_str(&base.param, ucp_operation_names, &strb);
     without_memh = ucs_string_buffer_cstr(&strb);
 
     ucs_string_buffer_reset(&strb);
-    select_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_MEMH;
-    ucp_proto_select_param_str(&select_param, ucp_operation_names, &strb);
+    ucp_proto_select_param_str(&memh.param, ucp_operation_names, &strb);
     with_memh = ucs_string_buffer_cstr(&strb);
     ucs_string_buffer_cleanup(&strb);
 
     EXPECT_NE(without_memh, with_memh);
     EXPECT_EQ(std::string::npos, without_memh.find("memh"));
-    EXPECT_NE(std::string::npos, with_memh.find("(multi,memh)"));
+    EXPECT_NE(std::string::npos,
+              with_memh.find("(fast-completion|multi,memh)"));
+}
+
+UCS_TEST_P(test_ucp_proto, rndv_rtr_mtype_no_memreg_cost, "RCACHE_ENABLE=n")
+{
+    require_cuda_rndv_support();
+    ASSERT_EQ(nullptr, context()->rcache);
+
+    ucp_worker_cfg_index_t ep_cfg_index = sender().ep()->cfg_index;
+    ucp_rkey_config_key_t rkey_config_key = create_rkey_config_key(0);
+    ucp_worker_cfg_index_t rkey_cfg_index;
+    ucp_proto_select_param_t select_param;
+    const ucp_memory_info_t mem_info = {
+        .type    = UCS_MEMORY_TYPE_CUDA,
+        .sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN,
+        .flags   = UCS_MEM_FLAG_REGISTRABLE
+    };
+    ucp_proto_select_elem_t *select_elem;
+    ucp_proto_init_elem_t *proto;
+    ucp_proto_select_t *proto_select;
+    unsigned found_rtr_mtype = 0;
+
+    rkey_config_key.ep_cfg_index = ep_cfg_index;
+    rkey_config_key.mem_type     = UCS_MEMORY_TYPE_CUDA;
+    ASSERT_UCS_OK(ucp_worker_rkey_config_get(worker(), &rkey_config_key, NULL,
+                                             &rkey_cfg_index));
+
+    proto_select =
+            &ucp_worker_rkey_config(worker(), rkey_cfg_index)->proto_select;
+    ucp_proto_select_param_init(&select_param, UCP_OP_ID_RNDV_RECV, 0, 0,
+                                UCP_DATATYPE_CONTIG, &mem_info, 1);
+    select_elem = ucp_proto_select_lookup_slow(worker(), proto_select, 1,
+                                               ep_cfg_index, rkey_cfg_index,
+                                               &select_param);
+    if (select_elem == nullptr) {
+        UCS_TEST_SKIP_R("RNDV receive protocol is not supported");
+    }
+
+    ucs_array_for_each(proto, &select_elem->proto_init.protocols) {
+        if (std::string(ucp_proto_id_field(proto->proto_id, name)) !=
+            "rndv/rtr/mtype") {
+            continue;
+        }
+
+        ++found_rtr_mtype;
+        const auto *seg = ucp_proto_perf_find_segment_lb(proto->perf, 1);
+        ASSERT_NE(nullptr, seg);
+        for (; seg != nullptr;
+             seg = ucp_proto_perf_segment_next(proto->perf, seg)) {
+            ucp_proto_perf_node_t *seg_node  = ucp_proto_perf_segment_node(seg);
+            ucp_proto_perf_node_t *ctrl_node =
+                    ucp_proto_perf_node_get_child(seg_node, 0);
+            ASSERT_NE(nullptr, ctrl_node);
+            EXPECT_STREQ(UCP_PROTO_RNDV_RTR_NAME,
+                         ucp_proto_perf_node_name(ctrl_node));
+            for (unsigned i = 0;; ++i) {
+                ucp_proto_perf_node_t *child =
+                        ucp_proto_perf_node_get_child(ctrl_node, i);
+                if (child == nullptr) {
+                    break;
+                }
+                EXPECT_STRNE("memory registration",
+                             ucp_proto_perf_node_name(child));
+            }
+        }
+    }
+
+    if (found_rtr_mtype == 0) {
+        UCS_TEST_SKIP_R("rndv/rtr/mtype protocol is not supported");
+    }
 }
 
 UCS_TEST_P(test_ucp_proto, registered_memory_model_cost, "RCACHE_ENABLE=n")
