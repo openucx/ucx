@@ -21,9 +21,12 @@
 #define UCP_PROTO_SELECT_OP_ATTR_BASE   UCP_OP_ATTR_FLAG_NO_IMM_CMPL
 #define UCP_PROTO_SELECT_OP_ATTR_MASK   (UCP_OP_ATTR_FLAG_FAST_CMPL | \
                                          UCP_OP_ATTR_FLAG_MULTI_SEND)
-/* The operation buffer is already registered on every relevant memory domain.
- * Keep this in the selection key because it changes the registration cost. */
-#define UCP_PROTO_SELECT_OP_ATTR_MEMH   UCS_BIT(4)
+
+/* Internal selection attributes start bit, above the packed op_attr_mask flags */
+#define UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE UCS_BIT(4)
+
+/* The operation buffer is already registered on every relevant memory domain */
+#define UCP_PROTO_SELECT_OP_ATTR_MEMH (UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE << 0)
 
 /* Operation flags start bit. The uint8_t op_id_flags field is full; adding
  * another operation flag requires widening the field first. */

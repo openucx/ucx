@@ -49,9 +49,8 @@ ucp_proto_select_op_attr_unpack(uint8_t op_attr)
 {
     UCS_STATIC_ASSERT(
             (UCP_PROTO_SELECT_OP_ATTR_MASK / UCP_PROTO_SELECT_OP_ATTR_BASE) <
-            UCP_PROTO_SELECT_OP_FLAGS_BASE);
-    return (op_attr & (UCP_PROTO_SELECT_OP_ATTR_MASK /
-                       UCP_PROTO_SELECT_OP_ATTR_BASE)) *
+            UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE);
+    return (op_attr & (UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE - 1)) *
            UCP_PROTO_SELECT_OP_ATTR_BASE;
 }
 
