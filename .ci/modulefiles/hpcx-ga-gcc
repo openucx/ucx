@@ -17,5 +17,10 @@ foreach {pattern name} {{Ubuntu 22\..*} ubuntu22.04 {Ubuntu 24\..*} ubuntu24.04}
 
 set hpcx_dir $root_dir/hpcx-v2.24-gcc-doca_ofed-$os-cuda12-x86_64
 
+# The only aarch64 build of this HPC-X.
+if {[exec uname -m] == "aarch64"} {
+    set hpcx_dir $root_dir/hpcx-v2.24-gcc-doca_ofed-ubuntu22.04-cuda13-aarch64
+}
+
 module use  $hpcx_dir/modulefiles
 module load hpcx
