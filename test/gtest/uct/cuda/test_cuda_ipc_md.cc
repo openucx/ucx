@@ -320,7 +320,8 @@ protected:
 
 #if UCT_CUDA_IPC_HAVE_POSIX_FD
     ucs_status_t pack_posix_fd_key(cuda_posix_fd_mem_buffer &buf, size_t size,
-                                   uct_mem_h *memh, uct_cuda_ipc_rkey_t *rkey)
+                                   uct_mem_h *memh,
+                                   uct_cuda_ipc_extended_rkey_t *rkey)
     {
         uct_md_mem_reg_params_t reg_params    = {};
         uct_md_mkey_pack_params_t pack_params = {};
@@ -481,11 +482,11 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_posix_fd)
 #if UCT_CUDA_IPC_HAVE_POSIX_FD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_mem_h memh;
-    uct_cuda_ipc_rkey_t rkey = {};
+    uct_cuda_ipc_extended_rkey_t rkey = {};
 
     ASSERT_UCS_OK(pack_posix_fd_key(buf, buf.size(), &memh, &rkey));
-    EXPECT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.ph.handle_type);
-    EXPECT_EQ(ucs_get_system_id(), rkey.ph.handle.posix_fd.system_id);
+    EXPECT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.super.ph.handle_type);
+    EXPECT_EQ(ucs_get_system_id(), rkey.super.ph.handle.posix_fd.system_id);
 
     uct_md_mem_dereg_params_t dereg_params;
     dereg_params.field_mask = UCT_MD_MEM_DEREG_FIELD_MEMH;
@@ -501,17 +502,17 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
 #if UCT_CUDA_IPC_HAVE_POSIX_FD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_mem_h memh;
-    uct_cuda_ipc_rkey_t rkey = {};
+    uct_cuda_ipc_extended_rkey_t rkey = {};
 
     ASSERT_UCS_OK(pack_posix_fd_key(buf, buf.size(), &memh, &rkey));
-    EXPECT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.ph.handle_type);
-    EXPECT_EQ(ucs_get_system_id(), rkey.ph.handle.posix_fd.system_id);
+    EXPECT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.super.ph.handle_type);
+    EXPECT_EQ(ucs_get_system_id(), rkey.super.ph.handle.posix_fd.system_id);
 
     /* Tamper system_id to simulate a different machine */
-    rkey.ph.handle.posix_fd.system_id ^= 0xDEADBEEFDEADBEEFULL;
+    rkey.super.ph.handle.posix_fd.system_id ^= 0xDEADBEEFDEADBEEFULL;
 
     /* Tamper UUID to bypass same-process shortcut */
-    tamper_rkey_uuid(&rkey, 0xDEADLL, 0xBEEFLL);
+    tamper_rkey_uuid(&rkey.super, 0xDEADLL, 0xBEEFLL);
 
     uct_rkey_unpack_params_t unpack_params = {0};
     EXPECT_EQ(UCS_ERR_UNREACHABLE,
@@ -1347,17 +1348,17 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     size_t size = buf.size();
     uct_mem_h memh;
-    uct_cuda_ipc_rkey_t rkey = {};
+    uct_cuda_ipc_extended_rkey_t rkey = {};
 
     ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8((CUdeviceptr)buf.ptr(), 0xAB, size));
 
     ASSERT_UCS_OK(pack_posix_fd_key(buf, size, &memh, &rkey));
-    ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.ph.handle_type);
-    ASSERT_EQ(ucs_get_system_id(), rkey.ph.handle.posix_fd.system_id);
+    ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.super.ph.handle_type);
+    ASSERT_EQ(ucs_get_system_id(), rkey.super.ph.handle.posix_fd.system_id);
 
     /* Tamper UUID to bypass same-process shortcut and exercise the full
      * POSIX FD import path (pidfd_open/pidfd_getfd + cuMemImport) */
-    tamper_rkey_uuid(&rkey, 0x1234LL, 0x5678LL);
+    tamper_rkey_uuid(&rkey.super, 0x1234LL, 0x5678LL);
 
     uct_component_t *component = md()->component;
 
