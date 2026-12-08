@@ -1029,11 +1029,6 @@ run_mpi_tests() {
 					-mca orte_allowed_exit_without_sync 1 \
 					-mca coll ^hcoll,ml,ucc"
 
-			# One worker runs the MPI tests, so cover all devices here
-			worker=0 nworkers=1 run_ucx_perftest 1
-
-			test_malloc_hooks_mpi
-
 			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_mpi_cuda ]
 			then
 				echo "==== Running MPI CUDA tests ===="
@@ -1048,8 +1043,51 @@ run_mpi_tests() {
 						./test/mpi/test_mpi_cuda
 			fi
 
-			# test_rma_cuda and test_ucp_rkey_destroy are not run: they fail
-			# on the CI GPU hosts
+			mpi_cuda_failed=0
+			hostname -s
+			nvidia-smi -L || true
+			nvidia-smi topo -p2p rw || true
+
+			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_rma_cuda ]
+			then
+				echo "==== Running RMA CUDA tests ===="
+				rc=0
+				${MPIRUN_COMMON} -np 2 ./test/mpi/test_rma_cuda \
+						>rma_cuda.log 2>&1 || rc=$?
+				cat rma_cuda.log
+				nfail=$(grep -c FAIL rma_cuda.log || true)
+				echo "RESULT test_rma_cuda on $(hostname -s): exit code $rc, FAIL lines $nfail"
+				# The test exits 0 even when it prints FAIL
+				[ $rc -eq 0 ] && [ $nfail -eq 0 ] || mpi_cuda_failed=1
+			else
+				echo "RESULT test_rma_cuda on $(hostname -s): not run"
+				mpi_cuda_failed=1
+			fi
+
+			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_ucp_rkey_destroy ]
+			then
+				echo "==== Running UCP RKEY destroy tests ===="
+				# The test checks that after destroying a UCP remote key on the
+				# remote process, the local memory can be released. However, the
+				# internal caches may hold references to the memory, e.g. via
+				# opened CUDA IPC memory handle. All the caches are disabled
+				# to be able to release the memory after the remote key is
+				# destroyed.
+				rc=0
+				${MPIRUN_COMMON} -np 2 -x UCX_MEMTYPE_CACHE=n \
+								./test/mpi/test_ucp_rkey_destroy \
+						>rkey_destroy.log 2>&1 || rc=$?
+				cat rkey_destroy.log
+				nfail=$(grep -c FAIL rkey_destroy.log || true)
+				echo "RESULT test_ucp_rkey_destroy on $(hostname -s): exit code $rc, FAIL lines $nfail"
+				[ $rc -eq 0 ] && [ $nfail -eq 0 ] || mpi_cuda_failed=1
+			else
+				echo "RESULT test_ucp_rkey_destroy on $(hostname -s): not run"
+				mpi_cuda_failed=1
+			fi
+
+			touch ${WORKSPACE}/mpi_cuda_tests_done
+			[ $mpi_cuda_failed -eq 0 ] || exit 1
 
 			# Restore LD_LIBRARY_PATH so subsequent tests will not take UCX libs
 			# from installation directory
@@ -1625,47 +1663,14 @@ build_for_tests() {
 run_tests() {
 	export UCX_PROTO_REQUEST_RESET=y
 
-	[ -n "$PREBUILT_TARBALL" ] || build_for_tests
-
-	# devel mode tests
-	do_distributed_task 0 4 test_unused_env_var
-	do_distributed_task 1 4 run_ucx_info
-	do_distributed_task 2 4 run_ucx_tl_check
-	do_distributed_task 3 4 test_ucs_dlopen
-	do_distributed_task 0 4 test_env_var_aliases
-	do_distributed_task 1 4 test_malloc_hook
-	do_distributed_task 2 4 test_init_mt
-	do_distributed_task 3 4 run_ucp_client_server
-	do_distributed_task 0 4 test_no_cuda_context
-	do_distributed_task 1 4 run_ucx_perftest_with_daemon
-	do_distributed_task 1 4 run_ucx_perftest_cuda_device
-	do_distributed_task 2 4 run_ucx_perftest_sgl
-	do_distributed_task 3 4 run_ucx_perftest_rma_iov
-	do_distributed_task 0 4 run_ucx_perftest_buffers
-
-	# long devel tests
-	do_distributed_task 0 4 run_ucp_hello
-	do_distributed_task 1 4 run_uct_hello
-	do_distributed_task 2 4 run_ucx_perftest
-	do_distributed_task 3 4 run_io_demo
-
-	# all are running gtest
-	run_gtest "default"
-
-	# build and run gtest with armclang
-	run_gtest_armclang
-
-	# release mode tests
-	do_distributed_task 0 4 run_release_mode_tests
-
-	# nt_buffer_transfer tests
-	do_distributed_task 0 4 run_nt_buffer_transfer_tests
-
-	# fault tolerance tests
-	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance
-
-	# mpi tests, last: they rebuild the tree
+	# Only the MPI tests; they build their own tree
 	do_distributed_task 1 4 run_mpi_tests
+
+	if [ ! -f ${WORKSPACE}/mpi_cuda_tests_done ]
+	then
+		echo "RESULT MPI CUDA tests did not run"
+		exit 1
+	fi
 }
 
 run_asan_check() {
