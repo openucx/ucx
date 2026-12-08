@@ -581,7 +581,7 @@ static ucs_status_t ucp_memh_register_gva(ucp_context_h context, ucp_mem_h memh,
                               address, length, UCT_MADV_WILLNEED);
         }
 
-        memh->md_map |= UCS_BIT(md_index);
+        ucp_memh_set_md_map(context, memh, memh->md_map | UCS_BIT(md_index));
     }
 
     if (context->config.ext.gva_enable == UCS_CONFIG_AUTO) {
@@ -630,7 +630,6 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
     uct_md_mem_reg_params_t md_reg_params;
     uct_md_mem_attr_t mem_attr;
     ucp_md_index_t md_index;
-    uint8_t required_mem_flags;
     ucs_status_t status;
     void *reg_address;
     size_t reg_length;
@@ -644,19 +643,7 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
         }
     }
 
-    reg_md_map = ~memh->md_map & md_map;
-    ucs_for_each_bit(md_index, reg_md_map) {
-        required_mem_flags = context->tl_mds[md_index].attr.required_mem_flags;
-
-        if (!ucs_test_all_flags(memh->mem_flags, required_mem_flags)) {
-            ucs_trace("md[%d]=%s skipped: mem_flags=0x%x do not include "
-                      "required_mem_flags=0x%x",
-                      md_index, context->tl_mds[md_index].rsc.md_name,
-                      memh->mem_flags, required_mem_flags);
-            reg_md_map &= ~UCS_BIT(md_index);
-        }
-    }
-
+    reg_md_map = ucp_memh_reg_md_map(context, memh, md_map);
     if (reg_md_map == 0) {
         return UCS_OK;
     }
@@ -763,8 +750,8 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
         md_map_registered |= UCS_BIT(md_index);
     }
 
-    memh->md_map |= md_map_registered;
-    status        = UCS_OK;
+    ucp_memh_set_md_map(context, memh, memh->md_map | md_map_registered);
+    status = UCS_OK;
 
     ucs_trace("memh %p: registered %s address %p length %zu md_map %" PRIx64,
               memh, alloc_name, address, length, memh->md_map);
@@ -792,8 +779,9 @@ void ucp_memh_disable_gva(ucp_mem_h memh, ucp_md_map_t md_map)
     ucp_context_h context = memh->context;
     ucs_status_t UCS_V_UNUSED status;
 
-    memh->md_map &= ~context->gva_md_map[memh->mem_type];
-    memh->flags  &= ~UCP_MEMH_FLAG_HAS_AUTO_GVA;
+    ucp_memh_set_md_map(context, memh,
+                        memh->md_map & ~context->gva_md_map[memh->mem_type]);
+    memh->flags &= ~UCP_MEMH_FLAG_HAS_AUTO_GVA;
     status = ucp_memh_register_internal(context, memh, md_map, 0, "disable gva",
                                         UCS_LOG_LEVEL_DIAG, 1, 0);
     /* When allow_partial_reg == 1 registration should not fail */
@@ -805,7 +793,6 @@ static void ucp_memh_init(ucp_mem_h memh, ucp_context_h context,
                           uct_alloc_method_t method, ucs_memory_type_t mem_type,
                           ucs_sys_device_t sys_dev, uint8_t mem_flags)
 {
-    memh->md_map         = 0;
     memh->inv_md_map     = 0;
     memh->uct_flags      = UCP_MM_UCT_ACCESS_FLAGS(uct_flags);
     memh->context        = context;
@@ -815,6 +802,7 @@ static void ucp_memh_init(ucp_mem_h memh, ucp_context_h context,
     memh->mem_type       = mem_type;
     memh->sys_dev        = sys_dev;
     memh->mem_flags      = mem_flags;
+    ucp_memh_set_md_map(context, memh, 0);
 }
 
 static ucs_status_t
@@ -907,7 +895,8 @@ ucp_memh_create_from_mem(ucp_context_h context,
     memh->alloc_md_index = ucp_mem_get_md_index(context, mem->md, mem->method);
     if (memh->alloc_md_index != UCP_NULL_RESOURCE) {
         memh->uct[memh->alloc_md_index] = mem->memh;
-        memh->md_map                   |= UCS_BIT(memh->alloc_md_index);
+        ucp_memh_set_md_map(context, memh,
+                            memh->md_map | UCS_BIT(memh->alloc_md_index));
         ucs_trace("allocated address %p length %zu on md[%d]=%s %p",
                   mem->address, mem->length, memh->alloc_md_index,
                   context->tl_mds[memh->alloc_md_index].rsc.md_name,
@@ -927,9 +916,9 @@ ucp_memh_init_from_parent(ucp_mem_h memh, ucp_md_map_t parent_md_map)
                 "memh %p: md_map 0x%lx parent_md_map 0x%lx", memh,
                 memh->md_map, parent_md_map);
 
-    memh->reg_id  = memh->parent->reg_id;
-    memh->md_map |= parent_md_map;
-    memh->flags   = memh->parent->flags;
+    memh->reg_id = memh->parent->reg_id;
+    memh->flags  = memh->parent->flags;
+    ucp_memh_set_md_map(memh->context, memh, memh->md_map | parent_md_map);
 
     ucs_for_each_bit(md_index, parent_md_map) {
         memh->uct[md_index] = memh->parent->uct[md_index];
@@ -2055,7 +2044,8 @@ ucp_memh_import_attach(ucp_context_h context, ucp_mem_h memh,
             }
 
             memh->uct[md_index] = uct_memh;
-            memh->md_map       |= UCS_BIT(md_index);
+            ucp_memh_set_md_map(context, memh,
+                                memh->md_map | UCS_BIT(md_index));
 
             ucs_trace("imported address %p length %zu on md[%d]=%s: uct_memh %p",
                       ucp_memh_address(memh), ucp_memh_length(memh), md_index,

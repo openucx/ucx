@@ -583,20 +583,24 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
     dt_iter.dt_class           = UCP_DATATYPE_CONTIG;
     dt_iter.mem_info           = mem_info;
     dt_iter.type.contig.memh   = &handle.memh;
+    handle.memh.mem_type       = UCS_MEMORY_TYPE_HOST;
     handle.memh.mem_flags      = mem_info.flags;
-    handle.memh.md_map         = full_md_map;
-    ucp_proto_select_param_set_memh(&memh.param, context(), &dt_iter);
+    ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
+    ucp_proto_select_param_set_memh(&memh.param, &dt_iter);
 
     md_index                   = ucs_ffs64(full_md_map);
-    handle.memh.md_map         = full_md_map & ~UCS_BIT(md_index);
     /* A missing usable MD must still prevent the MEMH selection attribute. */
     required_mem_flags = context()->tl_mds[md_index].attr.required_mem_flags;
     context()->tl_mds[md_index].attr.required_mem_flags =
             UCS_MEM_FLAG_REGISTRABLE;
-    ucp_proto_select_param_set_memh(&partial.param, context(), &dt_iter);
+    ucp_memh_set_md_map(context(), &handle.memh,
+                        full_md_map & ~UCS_BIT(md_index));
+    ucp_proto_select_param_set_memh(&partial.param, &dt_iter);
     context()->tl_mds[md_index].attr.required_mem_flags =
             UCS_MEM_FLAG_GDR_CAPABLE;
-    ucp_proto_select_param_set_memh(&ineligible.param, context(), &dt_iter);
+    ucp_memh_set_md_map(context(), &handle.memh,
+                        full_md_map & ~UCS_BIT(md_index));
+    ucp_proto_select_param_set_memh(&ineligible.param, &dt_iter);
     context()->tl_mds[md_index].attr.required_mem_flags = required_mem_flags;
 
     EXPECT_NE(base.u64, memh.u64);
