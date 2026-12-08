@@ -1996,8 +1996,8 @@ typedef struct uct_ep_op_info {
             } payload;
         } rma;
 
-        /** Parameters of one original SGL operation, including any delivered
-         * prefix when the operation is only partially delivered. Arrays are
+        /** Parameters of one original SGL operation. Partially delivered
+         * operations are reported with all their original elements. Arrays are
          * valid only inside the purge callback. Zero-length IOV entries have
          * no buffer or memory handle. Memory handles and keys are reconstructed
          * as for @ref UCT_EP_OP_INFO_FIELD_RMA. */

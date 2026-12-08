@@ -1629,12 +1629,13 @@ static ucs_status_t uct_rc_mlx5_op_info_fill_get(
 }
 
 static ucs_status_t
-uct_rc_mlx5_op_info_fill(uct_rc_mlx5_iface_common_t *iface,
-                         const uct_ib_mlx5_txwq_t *txwq,
-                         uct_rc_iface_send_op_t *op,
-                         const struct mlx5_wqe_ctrl_seg *ctrl, size_t wqe_size,
-                         uct_rc_mlx5_op_callback_data_t *callback_data,
-                         uct_ep_op_info_t *info)
+uct_rc_mlx5_op_info_fill_wqe(uct_rc_mlx5_iface_common_t *iface,
+                             const uct_ib_mlx5_txwq_t *txwq,
+                             uct_rc_iface_send_op_t *op,
+                             const struct mlx5_wqe_ctrl_seg *ctrl,
+                             size_t wqe_size,
+                             uct_rc_mlx5_op_callback_data_t *callback_data,
+                             uct_ep_op_info_t *info)
 {
     memset(info, 0, sizeof(*info));
 
@@ -1887,10 +1888,11 @@ uct_rc_mlx5_ep_outstanding_complete_send_ops(uct_rc_iface_t *iface,
 static void uct_rc_mlx5_op_info_fill_sgl(
         uct_rc_mlx5_iface_common_t *iface, const uct_ib_mlx5_txwq_t *txwq,
         uct_rc_iface_send_op_t *op, uint16_t *pi, uint16_t end_pi,
-        size_t *wqe_size, uint32_t *num_packets, void *buffer, size_t max_count,
+        size_t *wqe_size, uint32_t *num_packets,
         uct_rc_mlx5_op_callback_data_t *callback_data, uct_ep_op_info_t *info)
 {
-    uint64_t *addrs    = buffer;
+    size_t max_count   = uct_rc_mlx5_base_sgl_zcopy_max_count(iface);
+    uint64_t *addrs    = (uint64_t*)callback_data->scratch;
     uct_rkey_t *rkeys  = (uct_rkey_t*)(addrs + max_count);
     uct_iov_t *iov     = (uct_iov_t*)(rkeys + max_count);
     uct_ib_mem_t *memh = (uct_ib_mem_t*)(iov + max_count);
@@ -1904,8 +1906,9 @@ static void uct_rc_mlx5_op_info_fill_sgl(
         ucs_assert_always((*pi != end_pi) && (i < max_count));
         ctrl      = uct_ib_mlx5_txwq_get_wqe(txwq, *pi);
         *wqe_size = uct_ib_mlx5_wqe_size(ctrl);
-        status    = uct_rc_mlx5_op_info_fill(iface, txwq, op, ctrl, *wqe_size,
-                                              callback_data, &element);
+        status    = uct_rc_mlx5_op_info_fill_wqe(iface, txwq, op, ctrl,
+                                                 *wqe_size, callback_data,
+                                                 &element);
         ucs_assert_always(status == UCS_OK);
         ucs_assert_always(element.rma.payload.zcopy.iovcnt <= 1);
         ucs_assert_always((element.rma.payload.zcopy.iov == NULL) ==
@@ -1918,13 +1921,15 @@ static void uct_rc_mlx5_op_info_fill_sgl(
             memset(&iov[i], 0, sizeof(iov[i]));
             iov[i].count = 1;
         }
+
         addrs[i]      = element.rma.remote_addr;
         rkeys[i]      = element.rma.rkey;
         *num_packets += uct_ib_mlx5_wqe_num_packets(&iface->super.super, txwq,
-                                                     ctrl, *wqe_size);
+                                                    ctrl, *wqe_size);
         if (ctrl->fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE) {
             break;
         }
+
         *pi = uct_ib_mlx5_txwq_next_wqe_index(*pi, *wqe_size);
     }
 
@@ -1938,6 +1943,23 @@ static void uct_rc_mlx5_op_info_fill_sgl(
     info->sgl.rkeys        = rkeys;
     info->sgl.count        = i + 1;
     uct_rc_mlx5_op_info_fill_user_comp(op, info);
+}
+
+static ucs_status_t uct_rc_mlx5_op_info_fill(
+        uct_rc_mlx5_iface_common_t *iface, const uct_ib_mlx5_txwq_t *txwq,
+        uct_rc_iface_send_op_t *op, uint16_t *pi, uint16_t end_pi,
+        size_t *wqe_size, uint32_t *num_packets,
+        uct_rc_mlx5_op_callback_data_t *callback_data, uct_ep_op_info_t *info)
+{
+    if ((op != NULL) && uct_rc_mlx5_send_op_is_sgl_zcopy(op)) {
+        uct_rc_mlx5_op_info_fill_sgl(iface, txwq, op, pi, end_pi, wqe_size,
+                                   num_packets, callback_data, info);
+        return UCS_OK;
+    }
+
+    return uct_rc_mlx5_op_info_fill_wqe(iface, txwq, op,
+                                      uct_ib_mlx5_txwq_get_wqe(txwq, *pi),
+                                      *wqe_size, callback_data, info);
 }
 
 ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
@@ -2018,7 +2040,8 @@ ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
 #if HAVE_IBV_DM
     if (iface->dm.dm != NULL) {
         scratch_size = ucs_max(scratch_size,
-                              ucs_align_up(iface->dm.seg_len, sizeof(uint64_t)));
+                               ucs_align_up(iface->dm.seg_len,
+                                            sizeof(uint64_t)));
     }
 #endif
     callback_data.scratch = ucs_alloc_on_stack(scratch_size, "rc_purge");
@@ -2038,23 +2061,8 @@ ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
         op              = cancel_on_purge ? NULL :
                           uct_rc_mlx5_ep_outstanding_peek_send_op(ep, pi);
         is_sgl          = (op != NULL) && uct_rc_mlx5_send_op_is_sgl_zcopy(op);
-        if (is_sgl) {
-            uct_rc_mlx5_op_info_fill_sgl(iface, txwq, op, &pi, end_pi, &wqe_size,
-                                          &num_packets, callback_data.scratch,
-                                          max_sgl_count, &callback_data, &info);
-            delivered = (rx_token != NULL) &&
-                        (info.operation == UCT_EP_OP_PUT_SGL_ZCOPY) &&
-                        uct_ib_mlx5_wqe_is_delivered(wqe_first_psn,
-                                                      receiver_next_psn,
-                                                      num_packets);
-            comp = op->user_comp;
-            ucs_queue_pull_non_empty(&ep->super.txqp.outstanding);
-            uct_rc_mlx5_ep_outstanding_release_send_op(&iface->super, op);
-            if (delivered && (comp != NULL)) {
-                uct_invoke_completion(comp, UCS_OK);
-            }
-        } else if (!cancel_on_purge && (rx_token != NULL) &&
-                   (num_packets != 0)) {
+        if (!is_sgl && !cancel_on_purge && (rx_token != NULL) &&
+            (num_packets != 0)) {
             /*
              * receiver_next_psn only proves the read request was accepted by
              * the responder. The response data travels in the opposite
@@ -2074,18 +2082,34 @@ ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
                           uct_rc_mlx5_send_op_is_flush_remote(op)));
         }
 
-        if (!delivered && !cancel_on_purge) {
-            status = is_sgl ? UCS_OK :
-                     uct_rc_mlx5_op_info_fill(iface, txwq, op, ctrl, wqe_size,
-                                                &callback_data, &info);
-            if (status == UCS_OK) {
-                params->cb(&info, callback_arg);
-            } else if (status != UCS_ERR_NO_ELEM) {
+        if (!cancel_on_purge && (is_sgl || !delivered)) {
+            status = uct_rc_mlx5_op_info_fill(iface, txwq, op, &pi, end_pi,
+                                              &wqe_size, &num_packets,
+                                              &callback_data, &info);
+            if ((status != UCS_OK) && (status != UCS_ERR_NO_ELEM)) {
                 ucs_fatal("rc mlx5: ep %p qp 0x%x failed to parse outstanding "
                           "WQE pi %u opcode 0x%x size %zu psn %u: %s",
                           ep, txwq->super.qp_num, pi,
                           uct_ib_mlx5_wqe_opcode(ctrl), wqe_size, wqe_first_psn,
                           ucs_status_string(status));
+            }
+
+            if (is_sgl) {
+                delivered = (rx_token != NULL) &&
+                            (info.operation == UCT_EP_OP_PUT_SGL_ZCOPY) &&
+                            uct_ib_mlx5_wqe_is_delivered(wqe_first_psn,
+                                                         receiver_next_psn,
+                                                         num_packets);
+                comp = op->user_comp;
+                ucs_queue_pull_non_empty(&ep->super.txqp.outstanding);
+                uct_rc_mlx5_ep_outstanding_release_send_op(&iface->super, op);
+                if (delivered && (comp != NULL)) {
+                    uct_invoke_completion(comp, UCS_OK);
+                }
+            }
+
+            if (!delivered && (status == UCS_OK)) {
+                params->cb(&info, callback_arg);
             }
         }
 
