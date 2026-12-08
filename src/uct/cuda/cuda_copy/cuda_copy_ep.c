@@ -411,7 +411,6 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
     uct_cuda_copy_iface_t *iface = ucs_derived_of(tl_ep->iface,
                                                   uct_cuda_copy_iface_t);
     uct_md_h md                  = iface->super.super.md;
-    ucs_memory_type_t mem_type;
     ucs_sys_device_t sys_dev;
     CUdeviceptr cuda_deviceptr;
     CUdevice cuda_device;
@@ -422,9 +421,8 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
 
     /* Check remote_addr first so UCP mem-type pack/unpack (where local_addr is
      * an unregistered host staging buffer) avoids a redundant pointer lookup. */
-    mem_type = uct_cuda_copy_get_mem_type(md, remote_addr, length, &sys_dev);
-    if (ucs_likely((sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) ||
-                   (mem_type != UCS_MEMORY_TYPE_HOST))) {
+    uct_cuda_copy_get_mem_type(md, remote_addr, length, &sys_dev);
+    if (ucs_likely(sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN)) {
         cuda_deviceptr = (CUdeviceptr)remote_addr;
     } else {
         uct_cuda_copy_get_mem_type(md, local_addr, length, &sys_dev);

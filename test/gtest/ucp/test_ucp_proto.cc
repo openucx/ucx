@@ -666,8 +666,7 @@ UCS_TEST_P(test_ucp_proto, rndv_rtr_mtype_no_memreg_cost, "RCACHE_ENABLE=n")
             ucp_proto_perf_node_t *ctrl_node =
                     ucp_proto_perf_node_get_child(seg_node, 0);
             ASSERT_NE(nullptr, ctrl_node);
-            EXPECT_STREQ(UCP_PROTO_RNDV_RTR_NAME,
-                         ucp_proto_perf_node_name(ctrl_node));
+            EXPECT_STREQ("rndv_ctrl", ucp_proto_perf_node_name(ctrl_node));
             for (unsigned i = 0;; ++i) {
                 ucp_proto_perf_node_t *child =
                         ucp_proto_perf_node_get_child(ctrl_node, i);
