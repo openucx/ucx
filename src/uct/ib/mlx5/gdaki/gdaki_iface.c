@@ -40,6 +40,7 @@ typedef struct {
 typedef struct {
     uint64_t pgsz_bitmap;
     size_t   dev_ep_size;
+    size_t   rx_cq_offset;
 } uct_rc_gdaki_pool_priv_t;
 
 static const char *uct_rc_gdaki_ep_alloc_mode_names[] = {
@@ -152,14 +153,14 @@ uct_rc_gdaki_pool_chunk_alloc(ucs_mpool_t *mp, size_t *size_p, void **chunk_p)
 
     gpu_alloc_size = num_elems * priv->dev_ep_size;
     status = uct_rc_gdaki_init_umem(iface, priv->pgsz_bitmap, gpu_alloc_size,
-                                    priv->dev_ep_size, hdr);
+                                    priv->dev_ep_size, priv->rx_cq_offset, hdr);
     if (status != UCS_OK) {
         goto err_free_hdr;
     }
 
     status = uct_rc_gdaki_init_channel_chunk(
             iface, hdr, priv->dev_ep_size, mp,
-            ucs_mpool_chunk_elems(mp, (void*)(hdr + 1)), num_elems);
+            ucs_mpool_chunk_elems(mp, (void*)(hdr + 1)), num_elems, priv->rx_cq_offset);
     if (status != UCS_OK) {
         goto err_umem;
     }
@@ -233,7 +234,7 @@ uct_rc_gdaki_iface_init_channel_pool(uct_rc_gdaki_iface_t *iface,
     priv = ucs_mpool_priv(&iface->channel_pool);
     uct_rc_gdaki_calc_dev_ep_layout(iface->num_channels, qp_attr.len,
                                     uct_rc_gdaki_rx_cq_size(iface),
-                                    &priv->dev_ep_size, &priv->pgsz_bitmap);
+                                    &priv->dev_ep_size, &priv->rx_cq_offset, &priv->pgsz_bitmap);
 
     return UCS_OK;
 }

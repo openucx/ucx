@@ -350,18 +350,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put_with_notif(
                                             notif);
 }
 
-UCS_F_DEVICE void uct_rc_mlx5_gda_publish_rx(uct_rc_gdaki_dev_ep_t *ep,
-                                            uct_rc_gdaki_dev_qp_t *qp,
-                                            uint64_t notif_index)
+UCS_F_DEVICE void uct_rc_mlx5_gda_publish_rx(uct_rc_gdaki_dev_qp_t *qp,
+                                            uint32_t cq_ci, uint32_t rq_pi)
 {
-    const uint32_t ci = static_cast<uint32_t>(notif_index);
-    const uint32_t rx_rq_pi = ci + ep->rq_wqe_num;
     // Equal CQ/RQ depths: new RQ credits enable reuse of consumed CQ slots.
     // The RQ release orders prior CQE reads and the CQ DBR update before reuse.
-    const uint32_t cq_db = doca_gpu_dev_verbs_bswap32(ci & 0x00ffffffu);
+    const uint32_t cq_db = doca_gpu_dev_verbs_bswap32(cq_ci & 0x00ffffffu);
     asm volatile("st.relaxed.sys.global.b32 [%0], %1;"
                  :: "l"(&qp->rx_cq_dbrec[0]), "r"(cq_db) : "memory");
-    const uint32_t rq_db = doca_gpu_dev_verbs_bswap32(rx_rq_pi & 0xffffu);
+    const uint32_t rq_db = doca_gpu_dev_verbs_bswap32(rq_pi & 0xffffu);
     asm volatile("st.release.sys.global.b32 [%0], %1;"
                  :: "l"(&qp->qp_dbrec[MLX5_RCV_DBR]), "r"(rq_db) : "memory");
 }
@@ -377,9 +374,11 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_poll_notif(
     if (depth < 2) {
         return UCS_ERR_UNSUPPORTED;
     }
-    auto cqe = reinterpret_cast<mlx5_cqe64*>(qp->rx_cq_daddr) + (notif_index & (ep->rq_wqe_num - 1));
+    // The CQ continues across reuse while the QP's receive WQEs start at zero.
+    const uint32_t cq_index = qp->cq_reuse_start + static_cast<uint32_t>(notif_index);
+    auto cqe = reinterpret_cast<mlx5_cqe64*>(qp->rx_cq_daddr) + (cq_index & (depth - 1));
     const uint8_t opown = doca_gpu_dev_verbs_load_relaxed_sys_global(&cqe->op_own);
-    if ((opown & 1) != !!(notif_index & ep->rq_wqe_num)) {
+    if ((opown & 1) != !!(cq_index & depth)) {
         return UCS_INPROGRESS;
     }
     asm volatile("fence.acquire.sys;" ::: "memory");
@@ -401,9 +400,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_poll_notif(
     *notif = value;
 
     const unsigned half = depth / 2;
-    const uint64_t next = notif_index + 1;
+    const uint32_t next = static_cast<uint32_t>(notif_index) + 1;
     if ((next & (half - 1)) == 0) {
-        uct_rc_mlx5_gda_publish_rx(ep, qp, next);
+        uct_rc_mlx5_gda_publish_rx(qp, cq_index + 1, next + depth);
     }
     return UCS_OK;
 }

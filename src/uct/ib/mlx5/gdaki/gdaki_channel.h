@@ -42,7 +42,7 @@ size_t uct_rc_gdaki_align_if_rx(size_t value, size_t rx_cq_len);
 
 ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                     uint64_t pgsz_bitmap, size_t mem_size,
-                                    size_t dev_ep_size,
+                                    size_t dev_ep_size, size_t rx_cq_offset,
                                     uct_rc_gdaki_channel_block_mem_t *mem);
 
 void uct_rc_gdaki_channel_block_reset_qps(uct_rc_gdaki_iface_t *iface,
@@ -57,6 +57,6 @@ ucs_status_t
 uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                                 uct_rc_gdaki_channel_block_mem_t *mem,
                                 size_t dev_ep_size, ucs_mpool_t *mp,
-                                void *elems, unsigned num_elems);
+                                void *elems, unsigned num_elems, size_t ep_rx_cq_offset);
 
 #endif /* UCT_GDAKI_CHANNEL_H */
