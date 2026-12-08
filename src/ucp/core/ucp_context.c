@@ -517,8 +517,10 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"RECOVERY_RETRIES", "inf",
    "Maximum number of recovery rounds before a partially failed endpoint\n"
-   "is declared fully failed (inf - retry indefinitely, must be greater\n"
-   "than 0). Each round occurs after UCX_KEEPALIVE_INTERVAL.\n"
+   "is declared fully failed (inf - retry indefinitely while an\n"
+   "alternative path for recovery remains, must be greater than 0).\n"
+   "An endpoint with no alternative path for recovery fails immediately.\n"
+   "Each round occurs after UCX_KEEPALIVE_INTERVAL.\n"
    "Applies only to endpoints created with UCP_ERR_HANDLING_MODE_FAILOVER.",
    ucs_offsetof(ucp_context_config_t, recovery_retries),
    UCS_CONFIG_TYPE_UINT},
