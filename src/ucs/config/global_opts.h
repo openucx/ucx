@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -154,6 +154,14 @@ typedef struct {
        values. */
     size_t                     rcache_stat_min;
     size_t                     rcache_stat_max;
+
+    /* Kernel route cache TTL in seconds; 0 disables it. Global options are
+       parsed before the CPU clock is initialized, so the time cannot be stored
+       in clock units. */
+    double                     netlink_route_cache_ttl;
+
+    /* Timeout in seconds to wait for each reply message of a netlink request */
+    double                     netlink_timeout;
 
     /* Estimated latency and bandwidth between devices according to distance
        within the sysfs device tree */
