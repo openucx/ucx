@@ -18,7 +18,9 @@ jobs:
         demands: ${{ slice.demands }}
       ${{ if eq(slice.gpu, true) }}:
         displayName: 'UCXX GPU tests (${{ slice.name }})'
-        container: ${{ parameters.gpu_container }}
+        # The PR's UCX loads the libcudart of its CUDA major from the image, so
+        # a slice whose CUDA major differs from the default image names its own.
+        container: ${{ coalesce(slice.container, parameters.gpu_container) }}
         timeoutInMinutes: 120
       ${{ if eq(slice.gpu, false) }}:
         displayName: 'UCXX tests (${{ slice.name }})'
