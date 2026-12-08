@@ -2855,6 +2855,12 @@ protected:
         }
 
         ring_length = mpriv->lanes[mpriv->num_lanes - 1].min_end_offset;
+        if ((ring_length != mpriv->num_lanes * mpriv->min_chunk) &&
+            (size < ring_length)) {
+            /* Uneven ring: faster lanes or weighted split */
+            return;
+        }
+
         if (size >= ring_length) {
             num_frags = mpriv->num_lanes;
             advance   = size;
