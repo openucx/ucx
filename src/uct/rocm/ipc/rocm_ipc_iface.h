@@ -19,6 +19,7 @@ typedef struct uct_rocm_ipc_iface_config_params {
     int      enable_ipc_handle_cache;
     unsigned sigpool_max_elems;
     int      signal_invalidate;
+    double   signal_detach_delay;
 } uct_rocm_ipc_iface_config_params_t;
 
 typedef struct uct_rocm_ipc_iface {
@@ -34,5 +35,7 @@ typedef struct uct_rocm_ipc_iface_config {
 } uct_rocm_ipc_iface_config_t;
 
 int uct_rocm_ipc_signal_invalidate_enabled(void);
+
+double uct_rocm_ipc_signal_detach_delay(void);
 
 #endif
