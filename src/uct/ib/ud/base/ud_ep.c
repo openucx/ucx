@@ -898,6 +898,16 @@ static void uct_ud_ep_rx_creq(uct_ud_iface_t *iface, uct_ud_neth_t *neth)
                                  &ctl->conn_req.ep_addr.iface_addr,
                                  ctl->conn_req.path_index,
                                  ctl->conn_req.conn_sn, 0);
+    if ((ep != NULL) && (ep->flags & UCT_UD_EP_FLAG_DISCONNECTED)) {
+        /* Make sure to not use a disconnected endpoint */
+        ucs_diag("iface %p: CREQ matched closed " UCT_UD_EP_TO_DEST_FMT
+                 " (new_ep_id=" UCT_UD_EP_ID_FMT " psn=%u), creating a new"
+                 " endpoint", iface, UCT_UD_EP_TO_DEST_ARG(ep),
+                 UCT_UD_EP_ID_ARG(remote_ep_id), neth->psn);
+        uct_ud_iface_cep_remove_ep(iface, ep);
+        ep = NULL;
+    }
+
     if (ep == NULL) {
         ep = uct_ud_ep_create_passive(iface, ctl);
         if (ep == NULL) {
@@ -1004,14 +1014,17 @@ static void uct_ud_ep_rx_ctl(uct_ud_iface_t *iface, uct_ud_ep_t *ep,
     ucs_trace_func("");
     ucs_assert_always(ctl->type == UCT_UD_PACKET_CREP);
 
-    if (uct_ud_ep_is_connected(ep)) {
-        ucs_assertv_always(ep->dest_ep_id == ctl->conn_rep.src_ep_id,
-                           UCT_UD_EP_TO_DEST_FMT " [path_index=%u flags=0x%x] "
-                           "crep [neth->dest=" UCT_UD_EP_ID_FMT
-                           " src_ep_id=" UCT_UD_EP_ID_FMT "]",
-                           UCT_UD_EP_TO_DEST_ARG(ep), ep->path_index, ep->flags,
-                           UCT_UD_EP_ID_ARG(uct_ud_neth_get_dest_id(neth)),
-                           UCT_UD_EP_ID_ARG(ctl->conn_rep.src_ep_id));
+    if (uct_ud_ep_is_connected(ep) &&
+        (ep->dest_ep_id != ctl->conn_rep.src_ep_id)) {
+        /* The peer answered a late duplicate of our CREQ by a new endpoint,
+         * because the endpoint which answered it first was already closed.
+         * Keep the established connection and ignore this CREP. */
+        ucs_debug("iface %p: dropping CREP from " UCT_UD_EP_ID_FMT " to "
+                  UCT_UD_EP_TO_DEST_FMT " which is connected to another peer"
+                  " endpoint", iface,
+                  UCT_UD_EP_ID_ARG(ctl->conn_rep.src_ep_id),
+                  UCT_UD_EP_TO_DEST_ARG(ep));
+        return;
     }
 
     /* Discard duplicate CREP */

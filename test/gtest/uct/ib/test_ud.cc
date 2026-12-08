@@ -117,6 +117,24 @@ public:
         ucs_atomic_add32(&ep_check_count, 1);
     }
 
+    /* Make a CREQ look as if it was sent by a new process which got the same
+     * address, endpoint id and connection sequence number as the peer of
+     * m_closed_ep */
+    static ucs_status_t
+    creq_from_new_peer(uct_ud_iface_t *iface, uct_ud_neth_t *neth)
+    {
+        uct_ud_ctl_hdr_t *ctl = (uct_ud_ctl_hdr_t*)(neth + 1);
+
+        if ((neth->packet_type & UCT_UD_PACKET_FLAG_CTL) &&
+            (ctl->type == UCT_UD_PACKET_CREQ)) {
+            ctl->conn_req.conn_sn  = m_closed_ep->conn_sn;
+            m_closed_ep->dest_ep_id =
+                    uct_ib_unpack_uint24(ctl->conn_req.ep_addr.ep_id);
+        }
+
+        return UCS_OK;
+    }
+
     void connect_to_iface(unsigned index = 0)
     {
         m_e1->connect_to_iface(index, *m_e2);
@@ -202,6 +220,7 @@ public:
     static volatile ucs_status_t ep_check_status;
     /* Static, since the endpoint teardown completes a check left in flight */
     static uct_completion_t      ep_check_comp;
+    static uct_ud_ep_t           *m_closed_ep;
 };
 
 volatile uint32_t      test_ud::ack_req_tx_cnt = 0;
@@ -213,6 +232,7 @@ volatile uct_ud_psn_t  test_ud::tx_ack_psn = 0;
 volatile uint32_t      test_ud::ep_check_count  = 0;
 volatile ucs_status_t  test_ud::ep_check_status = UCS_OK;
 uct_completion_t       test_ud::ep_check_comp;
+uct_ud_ep_t            *test_ud::m_closed_ep = NULL;
 
 UCS_TEST_SKIP_COND_P(test_ud, basic_tx,
                      !check_caps(UCT_IFACE_FLAG_AM_SHORT)) {
@@ -1015,6 +1035,59 @@ UCS_TEST_P(test_ud, private_ep_keepalive, "UD_TIMEOUT=3s") {
 }
 
 #if UCT_UD_EP_DEBUG_HOOKS
+/* A closed endpoint which lingers must not swallow the CREQ of a new peer which
+ * got the same address, e.g. a new process which reused the QPN of a process
+ * which exited. */
+UCS_TEST_SKIP_COND_P(test_ud, creq_matches_closed_ep,
+                     !check_caps(UCT_IFACE_FLAG_AM_SHORT)) {
+    connect_to_iface();
+    EXPECT_UCS_OK(tx(m_e1));
+    flush();
+
+    /* The endpoint of m_e2 is closed and lingers in the connection table */
+    m_closed_ep = ep(m_e2);
+    m_e2->destroy_ep(0);
+    ASSERT_TRUE(m_closed_ep->flags & UCT_UD_EP_FLAG_DISCONNECTED);
+    m_e1->destroy_ep(0);
+
+    iface(m_e2)->rx.hook = creq_from_new_peer;
+    m_e1->connect_to_iface(0, *m_e2);
+    wait_for_value_change(&ep(m_e1)->dest_ep_id, NULL, true,
+                          TEST_UD_LINGER_TIMEOUT_IN_SEC);
+    iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
+
+    ASSERT_NE((uint32_t)UCT_UD_EP_NULL_ID, ep(m_e1)->dest_ep_id);
+    EXPECT_UCS_OK(tx(m_e1));
+    flush();
+}
+
+/* CREP which comes from a new endpoint, which answered a late duplicate CREQ
+ * after the endpoint which answered it first was closed, must not affect the
+ * connected endpoint. */
+UCS_TEST_SKIP_COND_P(test_ud, crep_after_closed_ep,
+                     !check_caps(UCT_IFACE_FLAG_AM_SHORT)) {
+    /* Keep m_e1 resending its CREQ */
+    m_e1->connect_to_iface(0, *m_e2);
+    ep(m_e1)->rx.rx_hook = drop_ctl;
+    short_progress_loop();
+
+    /* m_e2 takes the endpoint which answered the CREQ and closes it */
+    m_e2->connect_to_iface(0, *m_e1);
+    uint32_t closed_ep_id = ep(m_e2)->ep_id;
+    m_e2->destroy_ep(0);
+
+    /* The resent CREQ is answered by a new endpoint of m_e2 */
+    short_progress_loop(TEST_UD_PROGRESS_TIMEOUT);
+    ep(m_e1)->rx.rx_hook = uct_ud_ep_null_hook;
+    short_progress_loop(TEST_UD_PROGRESS_TIMEOUT);
+
+    ASSERT_NE((uint32_t)UCT_UD_EP_NULL_ID, ep(m_e1)->dest_ep_id);
+    UCS_TEST_MESSAGE << "closed ep_id " << closed_ep_id << " connected to "
+                     << ep(m_e1)->dest_ep_id;
+    EXPECT_UCS_OK(tx(m_e1));
+    flush();
+}
+
 /* Simulate loss of ctl packets during simultaneous CREQs.
  * Use-case: CREQ and CREP packets from m_e2 to m_e1 are lost.
  * Check: that both eps (m_e1 and m_e2) are connected finally */
