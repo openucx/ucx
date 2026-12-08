@@ -114,7 +114,10 @@ static void ucp_ep_flush_error(ucp_request_t *req, ucp_lane_index_t lane,
 
 static int ucp_ep_flush_is_completed(ucp_request_t *req)
 {
-    return (req->send.flush.sw_state != UCP_FLUSH_SW_STATE_RESTART_PENDING) &&
+    /* Replay may still be posting earlier requests. Do not complete even if
+     * there is nothing to flush on the lanes yet. */
+    return !(req->send.ep->flags & UCP_EP_FLAG_BLOCK_FLUSH) &&
+           (req->send.flush.sw_state != UCP_FLUSH_SW_STATE_RESTART_PENDING) &&
            (req->send.state.uct_comp.count == 0) && req->send.flush.sw_done;
 }
 
@@ -747,7 +750,11 @@ ucp_ep_flush_request_start(ucp_request_t *req, const ucp_request_param_t *param)
 {
     ucs_status_t status;
 
-    ucp_ep_flush_progress(req);
+    if (req->send.ep->flags & UCP_EP_FLAG_BLOCK_FLUSH) {
+        ucp_ep_flush_request_resched(req->send.ep, req);
+    } else {
+        ucp_ep_flush_progress(req);
+    }
 
     if (ucp_ep_flush_is_completed(req)) {
         status = ucp_ep_flush_mem_start(req);
