@@ -31,9 +31,12 @@ signals a soft suggestion versus a hard requirement.
 
 ## PR Size and Scope
 
-Large PRs slow down the entire team. Enforce these hard limits:
+Large PRs slow down the entire team. Enforce these limits:
 
-- **More than 500 added lines** — not allowed; ask the author to split
+- **More than ~500 added lines** — ask the author to split the PR only when a
+  clean split exists. In a clean split, each part builds and passes its tests
+  when the parts merge in order. Propose the split at a high level: name each
+  part and tell what it contains.
 - **Bug fix PRs** — must contain only the fix and directly related test
   coverage; no unrelated refactoring
 - **Feature PRs** — must not refactor code unrelated to the feature

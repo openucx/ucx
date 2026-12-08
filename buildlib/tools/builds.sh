@@ -258,6 +258,7 @@ build_debug() {
 	echo "==== Build with --enable-debug option ===="
 	${WORKSPACE}/contrib/configure-devel --prefix=$ucx_inst --enable-debug --enable-examples
 	$MAKEP
+	check_ib_symbol_versions
 
 	# Show UCX info
 	./src/tools/info/ucx_info -s -f -c -v -y -d -b -p -w -e -uart
@@ -636,6 +637,34 @@ check_no_gga() {
 		azure_log_error "build --without-gga created GGA object"
 		exit 1
 	fi
+}
+
+#
+# Fail if an IB module needs a version node newer than rdma-core 50 (Ubuntu
+# 24.04 inbox); newer functions must use UCS_SYS_LIB_FUNC()
+#
+check_ib_symbol_versions() {
+	local lib node max failed=no
+
+	for lib in $(find ${ucx_build_dir}/src/uct/ib -path '*/.libs/libuct_*.so')
+	do
+		for node in $(readelf -V "$lib" | \
+		              grep -oE '(MLX5|IBVERBS|RDMACM|EFA)_[0-9.]+' | sort -u)
+		do
+			case $node in
+			MLX5_*)    max=MLX5_1.24 ;;
+			IBVERBS_*) max=IBVERBS_1.14 ;;
+			RDMACM_*)  max=RDMACM_1.3 ;;
+			EFA_*)     max=EFA_1.3 ;;
+			esac
+			if [ "$(printf '%s\n' $max $node | sort -V | tail -1)" != "$max" ]
+			then
+				azure_log_error "$lib requires $node, newer than $max"
+				failed=yes
+			fi
+		done
+	done
+	[ "$failed" = "no" ] || exit 1
 }
 
 source ${realdir}/soname-build.sh
