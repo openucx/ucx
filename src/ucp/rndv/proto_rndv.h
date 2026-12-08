@@ -131,9 +131,6 @@ typedef struct {
 
     /* Map of mandatory mds which keys should be packed to the rkey */
     ucp_md_map_t                   md_map;
-
-    /* Memory domains already registered on the RNDV control buffer */
-    ucp_md_map_t                   pre_registered_md_map;
 } ucp_proto_rndv_ctrl_init_params_t;
 
 /* Return rendezvous threshold for the provided configuration */

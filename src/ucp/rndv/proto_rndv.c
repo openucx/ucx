@@ -616,16 +616,16 @@ static void ucp_proto_rndv_ctrl_variant_probe(
         return;
     }
 
-    status = ucp_proto_init_add_memreg_time(&params->super,
-                                            rpriv->md_map &
-                                            ~params->pre_registered_md_map,
-                                            UCP_PROTO_PERF_FACTOR_LOCAL_CPU,
-                                            "memory registration",
-                                            params->super.min_length,
-                                            params->super.max_length,
-                                            ctrl_perf);
-    if (status != UCS_OK) {
-        goto out_destroy_ctrl_perf;
+    if (!(params->super.flags & UCP_PROTO_COMMON_KEEP_MD_MAP)) {
+        status = ucp_proto_init_add_memreg_time(&params->super, rpriv->md_map,
+                                                UCP_PROTO_PERF_FACTOR_LOCAL_CPU,
+                                                "memory registration",
+                                                params->super.min_length,
+                                                params->super.max_length,
+                                                ctrl_perf);
+        if (status != UCS_OK) {
+            goto out_destroy_ctrl_perf;
+        }
     }
 
     status = ucp_proto_perf_remote(remote_proto->perf, &remote_perf);
