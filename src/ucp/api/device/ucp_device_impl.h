@@ -292,13 +292,14 @@ UCS_F_DEVICE ucs_status_t ucp_device_put_with_notif(
 
 /**
  * @ingroup UCP_DEVICE
- * @brief Read a notification at the given absolute index in the channel's
- *        completion queue.
+ * @brief Read a notification at the given index on an endpoint's channel.
+ *
+ * Notification indices start at zero on each channel of a new endpoint.
  *
  * On UCS_OK, the call performs a system-scope acquire and writes the
  * notification to @a notif. Each reader advances its own notification index
  * after a successful read. On each channel, callers must successfully read
- * the last entry of each successive half of the completion queue in order.
+ * the last entry in each group of half the queue's capacity, in order.
  * Limit each cycle to half the queue's capacity. All readers must finish
  * before the next cycle starts.
  *
