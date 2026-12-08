@@ -285,6 +285,30 @@ static int ucp_proto_multi_sys_dev_cmp(const void *pa, const void *pb,
     return ucs_topo_sys_device_cmp(sys_dev1, sys_dev2);
 }
 
+static ucp_lane_map_t ucp_proto_multi_least_used_dev_lanes(
+        const ucp_proto_init_params_t *params, const ucp_lane_index_t *lanes,
+        const ucp_proto_lane_selection_t *selection, ucp_lane_map_t lane_map)
+{
+    ucp_lane_map_t least_used_map = 0;
+    uint8_t min_dev_count         = UINT8_MAX;
+    ucp_rsc_index_t dev_index;
+    ucp_lane_index_t index;
+    uint8_t dev_count;
+
+    ucs_for_each_bit(index, lane_map) {
+        dev_index = ucp_proto_common_get_dev_index(params, lanes[index]);
+        dev_count = selection->dev_count[dev_index];
+        if (dev_count < min_dev_count) {
+            min_dev_count  = dev_count;
+            least_used_map = UCS_BIT(index);
+        } else if (dev_count == min_dev_count) {
+            least_used_map |= UCS_BIT(index);
+        }
+    }
+
+    return least_used_map;
+}
+
 static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
         const ucp_proto_init_params_t *params, const ucp_lane_index_t *lanes,
         const ucp_proto_common_tl_perf_t *lanes_perf,
@@ -329,6 +353,13 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
         return UCP_NULL_LANE;
     }
 
+    /* Pass 2: keep the tied lanes on the least used devices. With a path ratio
+     * of at most 1/2, another path of a selected device has the same available
+     * bandwidth as the first path of an unselected device, and the rails must
+     * spread over the devices before adding paths. */
+    lane_map = ucp_proto_multi_least_used_dev_lanes(params, lanes, selection,
+                                                    lane_map);
+
     first_max_bw_lane = ucs_ffs64(lane_map);
 
     if (ucs_popcount(lane_map) == 1) {
@@ -343,7 +374,7 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
         goto out;
     }
 
-    /* Pass 2: collect unique sys_devs among the tied lanes. */
+    /* Pass 3: collect unique sys_devs among the tied lanes. */
     ucs_for_each_bit(index, lane_map) {
         sys_dev = ucp_proto_common_get_sys_dev(params, lanes[index]);
         for (i = 0; i < num_max_bw_devs; ++i) {
@@ -370,7 +401,7 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     seed             = owner_sys_dev_ord % num_max_bw_devs;
     selected_sys_dev = sys_devs[seed];
 
-    /* Pass 3: return the first tied index whose lane is on selected_sys_dev. */
+    /* Pass 4: return the first tied index whose lane is on selected_sys_dev. */
     selected_index = UCP_NULL_LANE;
     ucs_for_each_bit(index, lane_map) {
         if (ucp_proto_common_get_sys_dev(params, lanes[index]) ==

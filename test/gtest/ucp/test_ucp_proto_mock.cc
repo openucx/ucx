@@ -3156,6 +3156,13 @@ protected:
         m_bandwidth[nic_name(index)] = bandwidth;
     }
 
+    /* Fraction of the NIC bandwidth that a single path can use */
+    void set_nic_path_ratio(unsigned index, double path_ratio)
+    {
+        ASSERT_LT(index, ucs_static_array_size(m_nics));
+        m_path_ratio[nic_name(index)] = path_ratio;
+    }
+
     /* Present a mock NIC as a non-network device, e.g. shared memory */
     void set_non_net_device(unsigned index)
     {
@@ -3386,7 +3393,8 @@ private:
     {
         const std::string dev_name = nic_name(index);
 
-        m_bandwidth[dev_name] = 20e9;
+        m_bandwidth[dev_name]  = 20e9;
+        m_path_ratio[dev_name] = 1.0;
         add_mock_iface(
                 dev_name,
                 [this, dev_name](uct_iface_attr_t &iface_attr) {
@@ -3402,8 +3410,13 @@ private:
                     iface_attr.latency.m           = 0;
                 },
                 [this, dev_name](uct_perf_attr_t &perf_attr) {
+                    const double path_ratio = m_path_ratio.at(dev_name);
+
                     perf_attr.bandwidth.shared = m_bandwidth.at(dev_name);
-                    perf_attr.path_bandwidth   = perf_attr.bandwidth;
+                    perf_attr.path_bandwidth.dedicated =
+                            perf_attr.bandwidth.dedicated * path_ratio;
+                    perf_attr.path_bandwidth.shared =
+                            perf_attr.bandwidth.shared * path_ratio;
                 });
     }
 
@@ -3500,6 +3513,7 @@ private:
     }
 
     std::map<std::string, double> m_bandwidth;
+    std::map<std::string, double> m_path_ratio;
     ucs_sys_device_t m_nics[3] = {
         UCS_SYS_DEVICE_ID_UNKNOWN,
         UCS_SYS_DEVICE_ID_UNKNOWN,
@@ -3698,6 +3712,18 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, shared_assignment_spreads_gpus,
 
     expect_direct_candidates(m_gpus[0], {nic(ordinal % num_nics)});
     expect_direct_candidates(m_gpus[1], {nic((ordinal + 1) % num_nics)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_spreads_rails_over_nics,
+           "IB_NUM_PATHS?=2", "MAX_RMA_RAILS=2")
+{
+    /* The second path of the first selected NIC has the same available
+     * bandwidth as the first path of the other NIC */
+    set_nic_path_ratio(0, 0.5);
+    set_nic_path_ratio(1, 0.5);
+    install_assignment(mapped_gpu(), {nic(0), nic(1)});
+
+    expect_direct_candidates(mapped_gpu(), {nic(0), nic(1)});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
