@@ -468,7 +468,9 @@ uct_rc_ep_arbiter_purge_internal_cb(ucs_arbiter_t *arbiter,
 
         ucs_mpool_put(req);
     } else if (req->func == uct_rc_ep_fc_grant) {
-        freq = ucs_derived_of(req, uct_rc_pending_req_t);
+        /* The peer may wait for this grant, so send it with the next AM */
+        ep->flags |= UCT_RC_EP_FLAG_FC_GRANT;
+        freq       = ucs_derived_of(req, uct_rc_pending_req_t);
         ucs_mpool_put(freq);
     } else {
         /* Non-internal request was found */
@@ -543,8 +545,9 @@ void uct_rc_txqp_purge_outstanding(uct_rc_iface_t *iface, uct_rc_txqp_t *txqp,
                                UCS_CIRCULAR_COMPARE16(op->sn, <=, sn)) {
         if ((op->handler != (uct_rc_send_handler_t)ucs_mpool_put) &&
             (op->handler != uct_rc_ep_short_dm_desc_handler)) {
-            /* Allow from destroy flow: clean flush cancel and ep_check ops. */
+            /* Allow internal, flush cancel and ep_check ops in destroy flow. */
             if (warn &&
+                !(op->flags & UCT_RC_IFACE_SEND_OP_FLAG_CANCEL_ON_PURGE) &&
                 (op->handler != uct_rc_ep_flush_op_completion_handler) &&
                 (op->handler != uct_rc_ep_check_completion_handler)) {
                 ucs_warn("destroying txqp %p with uncompleted operation %p"
@@ -626,13 +629,13 @@ ucs_status_t uct_rc_ep_flush(uct_rc_ep_t *ep, int16_t max_available,
         return UCS_ERR_NO_RESOURCE;
     }
 
+    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
+        ep->flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
+    }
+
     if (uct_rc_txqp_available(&ep->txqp) == max_available) {
         UCT_TL_EP_STAT_FLUSH(&ep->super);
         return UCS_OK;
-    }
-
-    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
-        ep->flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
     }
 
     return UCS_INPROGRESS;

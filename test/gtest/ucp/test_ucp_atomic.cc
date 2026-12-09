@@ -324,6 +324,37 @@ UCS_TEST_P(test_ucp_atomic32, fetch) {
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_atomic32)
 
 class test_ucp_atomic64 : public test_ucp_atomic<uint64_t> {
+public:
+    void reject(size_t size, void *expected_data, ucp_mem_h memh,
+                void *target_ptr, ucp_rkey_h rkey, void *arg)
+    {
+        const auto mem_type = *static_cast<ucs_memory_type_t*>(arg);
+        const ucs_status_t expected_status = is_proto_enabled() ?
+                UCS_ERR_CANCELED : UCS_ERR_UNSUPPORTED;
+        uint64_t value           = 1;
+        uint64_t reply           = 0;
+        ucp_request_param_t param = {};
+        const scoped_log_handler slh(hide_errors_logger);
+        void *req;
+
+        ASSERT_EQ(sizeof(value), size);
+        ASSERT_EQ(mem_type, rkey->mem_type);
+        mem_buffer::copy_from(expected_data, target_ptr, size, mem_type);
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE;
+        param.datatype     = ucp_dt_make_contig(size);
+        req = ucp_atomic_op_nbx(sender().ep(), UCP_ATOMIC_OP_ADD, &value, 1,
+                                (uintptr_t)target_ptr, rkey, &param);
+        ASSERT_EQ(expected_status, request_wait(req));
+
+        param.op_attr_mask |= UCP_OP_ATTR_FIELD_REPLY_BUFFER;
+        param.reply_buffer  = &reply;
+        req = ucp_atomic_op_nbx(sender().ep(), UCP_ATOMIC_OP_ADD, &value, 1,
+                                (uintptr_t)target_ptr, rkey, &param);
+        ASSERT_EQ(expected_status, request_wait(req));
+        EXPECT_EQ(0u, reply);
+        EXPECT_FALSE(sender().ep()->flags & UCP_EP_FLAG_FAILED);
+    }
 };
 
 UCS_TEST_P(test_ucp_atomic64, post) {
@@ -332,6 +363,41 @@ UCS_TEST_P(test_ucp_atomic64, post) {
 
 UCS_TEST_P(test_ucp_atomic64, fetch) {
     test(static_cast<send_func_t>(&test_ucp_atomic64::fetch), FETCH_ATOMIC_OPS);
+}
+
+UCS_TEST_P(test_ucp_atomic64, cpu_mode_non_cpu_target)
+{
+    const ucp_context_h context = receiver().ucph();
+    uint64_t detect_mem_types   = 0;
+    bool tested                = false;
+
+    if ((get_variant_value() & ATOMIC_MODE) != UCP_ATOMIC_MODE_CPU) {
+        UCS_TEST_SKIP_R("not cpu atomic mode");
+    }
+
+    for (ucp_md_index_t i = 0; i < context->num_mem_type_detect_mds; ++i) {
+        detect_mem_types |= context->tl_mds[
+                context->mem_type_detect_mds[i]].attr.detect_mem_types;
+    }
+
+    for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (UCP_MEM_IS_ACCESSIBLE_FROM_CPU(mem_type) ||
+            !(detect_mem_types & UCS_BIT(mem_type))) {
+            continue;
+        }
+
+        test_xfer(static_cast<send_func_t>(&test_ucp_atomic64::reject),
+                  sizeof(uint64_t), 1, sizeof(uint64_t), UCS_MEMORY_TYPE_HOST,
+                  mem_type, 0, true, false, &mem_type);
+        tested = true;
+        if (HasFailure()) {
+            return;
+        }
+    }
+
+    if (!tested) {
+        UCS_TEST_SKIP_R("no detectable CPU-inaccessible memory is available");
+    }
 }
 
 

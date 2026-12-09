@@ -208,7 +208,7 @@ try_load_cuda_env() {
     # Check peer mem driver. Required on Azure only; other clusters (dlcluster,
     # funk) may provide GPUDirect RDMA through dmabuf without nvidia_peermem.
     if [ "x$RUNNING_IN_AZURE" = "xyes" ]; then
-        [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ] || return 0
+        lsmod | grep -qP "^nv.*_peer.*mem\W" || return 0
     fi
 
     # Check number of available GPUs
@@ -285,6 +285,19 @@ check_release_build() {
 
     # Split ##vso so the set -x trace is not parsed by the agent
     printf '##%s[task.setvariable variable=Launch;isOutput=true]%s\n' vso "${launch}"
+}
+
+# Fail if the release tag does not match the version in configure.ac
+check_release_version() {
+    tag=$1
+    tag_version=${tag#v}
+    tag_version=${tag_version%%-*}
+    version=$(sed -nE 's/^define\(\[ucx_ver_(major|minor|patch)\], *([0-9]+)\).*/\2/p' \
+              configure.ac | paste -sd. -)
+
+    if [ "${tag_version}" != "${version}" ]; then
+        error "Tag ${tag} does not match configure.ac version ${version}"
+    fi
 }
 
 check_main_pipeline_status() {

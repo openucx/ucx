@@ -1,12 +1,15 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (c) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
+* Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
 
 #include "test_ucp_gpu_nic_assignment.h"
 #include "test_ucp_memheap.h"
+
+#include <algorithm>
 
 extern "C" {
 #include <ucp/core/ucp_context.h>
@@ -15,6 +18,8 @@ extern "C" {
 #include <ucp/core/ucp_rkey.h>
 #include <ucp/core/ucp_rkey.inl>
 #include <ucp/proto/proto_multi.h>
+#include <ucp/proto/proto_select.h>
+#include <ucp/wireup/wireup.h>
 #include <ucs/sys/sys.h>
 #include <uct/api/v2/uct_v2.h>
 }
@@ -398,6 +403,337 @@ UCS_TEST_P(test_ucp_rma, proto_disabled_unsupported, "PROTO_ENABLE=n")
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_rma)
 
 
+/*
+ * A multi-lane put or get request which stalled on one lane may send its next
+ * fragments on a lane which a later flush has already flushed. The transport
+ * limits the outstanding operations of each lane, so most of the requests
+ * stall on both lanes, before and after the flush starts.
+ */
+class test_ucp_rma_stalled_lane : public test_ucp_rma {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA, 0, "flush_worker");
+        add_variant_with_value(variants, UCP_FEATURE_RMA, FLUSH_EP, "flush_ep");
+    }
+
+    test_ucp_rma_stalled_lane() :
+        m_flushed(false), m_inprogress_at_flush(0), m_num_stalled_iters(0)
+    {
+    }
+
+    void init() override
+    {
+        modify_config("MAX_RMA_RAILS", "2");
+        modify_config("RMA_ZCOPY_MAX_SEG_SIZE", std::to_string(FRAG_SIZE));
+        modify_config("IB_NUM_PATHS", "2", SETENV_IF_NOT_EXIST);
+        modify_config("RC_TX_NUM_GET_BYTES", std::to_string(FRAG_SIZE),
+                      SETENV_IF_NOT_EXIST);
+        modify_config("RC_TX_QUEUE_LEN", "8", SETENV_IF_NOT_EXIST);
+        modify_config("RC_TX_CQ_LEN", "16", SETENV_IF_NOT_EXIST);
+        test_ucp_rma::init();
+    }
+
+protected:
+    enum teardown_t {
+        TEARDOWN_WORKER_DESTROY, /* Destroy the worker, do not close the ep */
+        TEARDOWN_CLOSE,          /* Close the ep gracefully */
+        TEARDOWN_FORCE_CLOSE     /* Close the ep by force */
+    };
+
+    void test_flush_after_stalls(bool is_get)
+    {
+        const unsigned num_iters = 10;
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
+        ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+
+        complete_wireup(is_get, lbuf, rbuf, rkey);
+
+        for (unsigned iter = 0; iter < num_iters; ++iter) {
+            flush_after_rma(is_get, lbuf, rbuf, rkey, iter);
+        }
+
+        EXPECT_GT(m_num_stalled_iters, 0u);
+    }
+
+    /* The requests wait for the wireup, and may restart with another
+     * protocol */
+    void test_flush_on_fresh_ep(bool is_get)
+    {
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
+        ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+
+        flush_after_rma(is_get, lbuf, rbuf, rkey, 0);
+        if (m_num_stalled_iters == 0) {
+            UCS_TEST_SKIP_R("no request was added to a pending queue");
+        }
+    }
+
+    void post_parked_flush(const mapped_buffer &lbuf, const mapped_buffer &rbuf,
+                           ucp_rkey_h rkey, void **flush_req_p)
+    {
+        complete_wireup(false, lbuf, rbuf, rkey);
+
+        for (size_t offset = 0; offset < lbuf.size(); offset += REQ_SIZE) {
+            m_rma_reqs.push_back(rma_nbx(false, lbuf, rbuf, rkey, offset));
+        }
+
+        if (ucs_hlist_is_empty(&sender().ep()->ext->pending_rma_reqs)) {
+            ASSERT_UCS_OK(requests_wait(m_rma_reqs));
+            UCS_TEST_SKIP_R("no request was added to a pending queue");
+        }
+
+        /* The flush waits for the queued requests */
+        *flush_req_p = flush_nbx();
+        ASSERT_TRUE(UCS_PTR_IS_PTR(*flush_req_p));
+        EXPECT_FALSE(m_flushed);
+    }
+
+    void test_force_close_parked_flush()
+    {
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
+        ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+        void *flush_req;
+
+        post_parked_flush(lbuf, rbuf, rkey, &flush_req);
+
+        scoped_log_handler slh(wrap_errors_logger);
+        rkey.reset();
+        request_wait(ep_close_nbx(sender().revoke_ep(),
+                                  UCP_EP_CLOSE_FLAG_FORCE));
+        EXPECT_NE(UCS_OK, requests_wait(m_rma_reqs));
+        request_wait(flush_req);
+        EXPECT_TRUE(m_flushed);
+    }
+
+    /* The worker destroy completes the parked flush without progress */
+    void test_destroy_parked_flush(teardown_t teardown)
+    {
+        mapped_buffer lbuf(NUM_REQS * REQ_SIZE, sender());
+        mapped_buffer rbuf(NUM_REQS * REQ_SIZE, receiver());
+        ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+        uint32_t close_flags         = (teardown == TEARDOWN_FORCE_CLOSE) ?
+                                       UCP_EP_CLOSE_FLAG_FORCE : 0;
+        void *flush_req, *close_req;
+        ucp_ep_h ep;
+
+        if (!is_ep_flush()) {
+            UCS_TEST_SKIP_R("the worker destroy does not complete a worker "
+                            "flush");
+        }
+
+        post_parked_flush(lbuf, rbuf, rkey, &flush_req);
+
+        /* Release the requests at once, as applications do */
+        for (void *req : m_rma_reqs) {
+            if (UCS_PTR_IS_PTR(req)) {
+                ucp_request_free(req);
+            }
+        }
+        m_rma_reqs.clear();
+        /* Keep the callback, which reports the flush completion */
+        ucp_request_release(flush_req);
+        rkey.reset();
+
+        ep = sender().revoke_ep();
+        if (teardown != TEARDOWN_WORKER_DESTROY) {
+            close_req = ep_close_nbx(ep, close_flags);
+            ASSERT_FALSE(UCS_PTR_IS_ERR(close_req));
+            if (close_req != NULL) {
+                ucp_request_free(close_req);
+            }
+        }
+
+        {
+            scoped_log_handler slh_warn(wrap_warns_logger);
+            scoped_log_handler slh_err(wrap_errors_logger);
+
+            sender().destroy_worker();
+            receiver().destroy_worker();
+        }
+
+        EXPECT_TRUE(m_flushed);
+    }
+
+private:
+    static constexpr size_t NUM_REQS  = 32;
+    static constexpr size_t FRAG_SIZE = 64 * UCS_KBYTE;
+    static constexpr size_t REQ_SIZE  = 4 * FRAG_SIZE;
+
+    void flush_after_rma(bool is_get, mapped_buffer &lbuf, mapped_buffer &rbuf,
+                         ucp_rkey_h rkey, unsigned iter)
+    {
+        if (is_get) {
+            rbuf.pattern_fill(iter);
+            lbuf.memset(0);
+        } else {
+            lbuf.pattern_fill(iter);
+            rbuf.memset(0);
+        }
+
+        for (size_t offset = 0; offset < lbuf.size(); offset += REQ_SIZE) {
+            m_rma_reqs.push_back(rma_nbx(is_get, lbuf, rbuf, rkey, offset));
+        }
+
+        if (!ucs_hlist_is_empty(&sender().ep()->ext->pending_rma_reqs)) {
+            ++m_num_stalled_iters;
+        }
+
+        ASSERT_UCS_OK(request_wait(flush_nbx()));
+        EXPECT_TRUE(m_flushed);
+        EXPECT_EQ(0u, m_inprogress_at_flush) << "iteration " << iter;
+
+        ASSERT_UCS_OK(requests_wait(m_rma_reqs));
+        if (is_get) {
+            lbuf.pattern_check(iter);
+        } else {
+            flush_workers();
+            rbuf.pattern_check(iter);
+        }
+    }
+
+    void complete_wireup(bool is_get, const mapped_buffer &lbuf,
+                         const mapped_buffer &rbuf, ucp_rkey_h rkey)
+    {
+        /* Complete the wireup, so the endpoint uses its final lanes */
+        ASSERT_UCS_OK(request_wait(rma_nbx(is_get, lbuf, rbuf, rkey, 0)));
+        flush_workers();
+
+        if (ucp_ep_config(sender().ep())->key.rma_bw_lanes[1] ==
+            UCP_NULL_LANE) {
+            UCS_TEST_SKIP_R("requires two RMA lanes");
+        }
+    }
+
+    ucs_status_ptr_t rma_nbx(bool is_get, const mapped_buffer &lbuf,
+                             const mapped_buffer &rbuf, ucp_rkey_h rkey,
+                             size_t offset)
+    {
+        void *buffer         = UCS_PTR_BYTE_OFFSET(lbuf.ptr(), offset);
+        uint64_t remote_addr = (uint64_t)rbuf.ptr() + offset;
+        ucp_request_param_t param;
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH;
+        param.memh         = lbuf.memh();
+        if (is_get) {
+            return ucp_get_nbx(sender().ep(), buffer, REQ_SIZE, remote_addr,
+                               rkey, &param);
+        }
+
+        return ucp_put_nbx(sender().ep(), buffer, REQ_SIZE, remote_addr, rkey,
+                           &param);
+    }
+
+    void *flush_nbx()
+    {
+        ucp_request_param_t param;
+        void *request;
+
+        m_flushed          = false;
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
+                             UCP_OP_ATTR_FIELD_USER_DATA;
+        param.cb.send      = flushed_cb;
+        param.user_data    = this;
+        request            = is_ep_flush() ?
+                                     ucp_ep_flush_nbx(sender().ep(), &param) :
+                                     ucp_worker_flush_nbx(sender().worker(),
+                                                          &param);
+        EXPECT_FALSE(UCS_PTR_IS_ERR(request));
+        if (request == NULL) {
+            flushed();
+        }
+
+        return request;
+    }
+
+    void flushed()
+    {
+        m_inprogress_at_flush = std::count_if(
+                m_rma_reqs.begin(), m_rma_reqs.end(), [](void *req) {
+                    return UCS_PTR_IS_PTR(req) &&
+                           (ucp_request_check_status(req) == UCS_INPROGRESS);
+                });
+        m_flushed             = true;
+    }
+
+    static void flushed_cb(void*, ucs_status_t, void *user_data)
+    {
+        static_cast<test_ucp_rma_stalled_lane*>(user_data)->flushed();
+    }
+
+    std::vector<void*> m_rma_reqs;
+    bool               m_flushed;
+    /* Number of RMA requests in progress when the flush completed */
+    size_t             m_inprogress_at_flush;
+    /* Number of iterations which added a request to a pending queue */
+    unsigned           m_num_stalled_iters;
+};
+
+UCS_TEST_P(test_ucp_rma_stalled_lane, flush_after_stalled_gets)
+{
+    test_flush_after_stalls(true);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane, flush_after_stalled_puts)
+{
+    test_flush_after_stalls(false);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane, flush_gets_on_fresh_ep,
+           "PROTO_REQUEST_RESET=y")
+{
+    test_flush_on_fresh_ep(true);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane, flush_puts_on_fresh_ep,
+           "PROTO_REQUEST_RESET=y")
+{
+    test_flush_on_fresh_ep(false);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_stalled_lane, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_stalled_lane, dcx, "dc_x")
+
+
+class test_ucp_rma_stalled_lane_peer : public test_ucp_rma_stalled_lane {
+protected:
+    ucp_ep_params_t get_ep_params() override
+    {
+        ucp_ep_params_t params = test_ucp_rma_stalled_lane::get_ep_params();
+
+        params.field_mask |= UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
+        params.err_mode    = UCP_ERR_HANDLING_MODE_PEER;
+        return params;
+    }
+};
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, force_close_parked_flush)
+{
+    test_force_close_parked_flush();
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, worker_destroy_parked_flush)
+{
+    test_destroy_parked_flush(TEARDOWN_WORKER_DESTROY);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, close_destroy_parked_flush)
+{
+    test_destroy_parked_flush(TEARDOWN_CLOSE);
+}
+
+UCS_TEST_P(test_ucp_rma_stalled_lane_peer, force_close_destroy_parked_flush)
+{
+    test_destroy_parked_flush(TEARDOWN_FORCE_CLOSE);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_stalled_lane_peer, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_stalled_lane_peer, dcx, "dc_x")
+
+
 class test_ucp_rma_dmabuf : public test_ucp_rma {
 public:
     static void get_test_variants(std::vector<ucp_test_variant>& variants) {
@@ -446,10 +782,18 @@ class test_ucp_rma_gpu_nic :
 public:
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
     {
-        add_variant_values(variants, get_rma_variants,
-                           UCS_MASK(ucs_static_array_size(
-                                   gpu_nic_assignment_modes)),
-                           gpu_nic_assignment_modes);
+        add_variant_values(variants, get_mode_variants,
+                           UCS_BIT(GPU_NIC_ASSIGNMENT_GROUP_BY_NUMA),
+                           gpu_nic_assignment_group_by);
+        /* Grouping does not depend on the mode, so one mode covers it */
+        add_variant_values(variants, get_shared_mode_variants,
+                           UCS_BIT(GPU_NIC_ASSIGNMENT_GROUP_BY_PCI_SWITCH),
+                           gpu_nic_assignment_group_by);
+    }
+
+    std::string init_skip_filter() const override
+    {
+        return no_assignable_devices_error();
     }
 
     void init() override
@@ -460,6 +804,8 @@ public:
 
         modify_config("GPU_NIC_ASSIGNMENT_MODE",
                       gpu_nic_assignment_modes[get_variant_value(1)]);
+        modify_config("GPU_NIC_ASSIGNMENT_GROUP_BY",
+                      gpu_nic_assignment_group_by[get_variant_value(2)]);
         /* Enough lanes to use every NIC assigned to a GPU */
         modify_config("MAX_RMA_LANES", "8");
         modify_config("MAX_RNDV_LANES", "8");
@@ -473,6 +819,22 @@ protected:
     {
         /* The base flags stay clear: flush worker, no user memory handle */
         add_variant_with_value(variants, UCP_FEATURE_RMA, 0, "");
+    }
+
+    static void get_mode_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_values(variants, get_rma_variants,
+                           UCS_MASK(ucs_static_array_size(
+                                   gpu_nic_assignment_modes)),
+                           gpu_nic_assignment_modes);
+    }
+
+    static void
+    get_shared_mode_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_values(variants, get_rma_variants,
+                           UCS_BIT(GPU_NIC_ASSIGNMENT_MODE_SHARED),
+                           gpu_nic_assignment_modes);
     }
 
     void test_cuda_mem_types(send_func_t send_func,
@@ -532,8 +894,8 @@ public:
     void init() override
     {
         modify_config("RNDV_SCHEME",
-                      gpu_nic_rndv_schemes[get_variant_value(2)]);
-        if (get_variant_value(2) == RNDV_SCHEME_PUT_PPLN) {
+                      gpu_nic_rndv_schemes[get_variant_value(3)]);
+        if (get_variant_value(3) == RNDV_SCHEME_PUT_PPLN) {
             modify_config("RNDV_FRAG_MEM_TYPES", "host");
             modify_config("RNDV_FRAG_SIZE", "host:512K");
 
@@ -567,7 +929,7 @@ protected:
 
     void test_rtr_flow(send_func_t send_func)
     {
-        if (get_variant_value(2) == RNDV_SCHEME_PUT_PPLN) {
+        if (get_variant_value(3) == RNDV_SCHEME_PUT_PPLN) {
             /* Larger messages fall back to the zero-copy protocols */
             test_cuda_mem_types(send_func, "rndv/put/mtype", PPLN_FRAG_SIZE);
             return;
@@ -881,6 +1243,51 @@ UCS_TEST_P(test_ucp_rma_rndv_cuda_async, get_nonblocking)
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_rndv_cuda_async, ib, "ib")
 
 
+class test_ucp_rma_rndv_rocm_vmm : public test_ucp_rma_rndv {
+public:
+    void init() override
+    {
+        if (!mem_buffer::is_rocm_vmm_supported()) {
+            UCS_TEST_SKIP_R("ROCm VMM is not supported");
+        }
+        test_ucp_rma_rndv::init();
+    }
+
+protected:
+    mem_buffer *create_mem_buffer(size_t size,
+                                  ucs_memory_type_t mem_type) override
+    {
+        const mem_buffer::alloc_mode mode =
+                (mem_type == UCS_MEMORY_TYPE_ROCM) ?
+                        mem_buffer::alloc_mode::VMM :
+                        mem_buffer::alloc_mode::DEFAULT;
+        return new mem_buffer(size, mem_type, mode);
+    }
+};
+
+UCS_TEST_P(test_ucp_rma_rndv_rocm_vmm, put_blocking)
+{
+    test_forced_rndv(static_cast<send_func_t>(&test_ucp_rma::put_b));
+}
+
+UCS_TEST_P(test_ucp_rma_rndv_rocm_vmm, put_nonblocking)
+{
+    test_forced_rndv(static_cast<send_func_t>(&test_ucp_rma::put_nbi));
+}
+
+UCS_TEST_P(test_ucp_rma_rndv_rocm_vmm, get_blocking)
+{
+    test_forced_rndv(static_cast<send_func_t>(&test_ucp_rma::get_b));
+}
+
+UCS_TEST_P(test_ucp_rma_rndv_rocm_vmm, get_nonblocking)
+{
+    test_forced_rndv(static_cast<send_func_t>(&test_ucp_rma::get_nbi));
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_rndv_rocm_vmm, ib, "ib")
+
+
 class test_ucp_proto_emulation_enable : public test_ucp_rma {
 public:
     static constexpr size_t SMALL_SIZE = 8;
@@ -987,6 +1394,108 @@ UCS_TEST_P(test_ucp_proto_emulation_enable, put_zcopy_forced_success,
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_emulation_enable, ib,
                                         "ib")
+
+
+/* Restart a partially sent PUT, as an endpoint reconfiguration does */
+class test_ucp_rma_restart : public test_ucp_rma {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA, 0, "contig");
+        add_variant_with_value(variants, UCP_FEATURE_RMA, IOV, "iov");
+    }
+
+    test_ucp_rma_restart()
+    {
+        modify_config("PROTO_REQUEST_RESET", "y");
+    }
+
+protected:
+    void test_restart()
+    {
+        /* Larger than the send queue, so it is sent partially */
+        static const size_t size  = 8 * UCS_MBYTE;
+        bool is_iov               = get_variant_value() & IOV;
+        mem_buffer sbuf(size, UCS_MEMORY_TYPE_HOST);
+        mapped_buffer rbuf(size, receiver());
+        ucp_dt_iov_t iov[]        = {{sbuf.ptr(), size / 2},
+                                     {UCS_PTR_BYTE_OFFSET(sbuf.ptr(), size / 2),
+                                      size / 2}};
+        ucp_request_param_t param = {};
+        ucs::handle<ucp_rkey_h> rkey;
+        ucs_queue_head_t pending_q;
+        ucs_status_ptr_t sptr;
+        ucp_request_t *req;
+
+        mem_buffer::pattern_fill(sbuf.ptr(), size, ucs::rand());
+        rbuf.rkey(sender(), rkey);
+
+        /* Complete the wireup, which would hold the request without sending */
+        ASSERT_UCS_OK(request_wait(ucp_put_nbx(sender().ep(), sbuf.ptr(), 1,
+                                               (uint64_t)rbuf.ptr(), rkey,
+                                               &param)));
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE;
+        param.datatype     = is_iov ? ucp_dt_make_iov() : ucp_dt_make_contig(1);
+        sptr = ucp_put_nbx(sender().ep(), is_iov ? (void*)iov : sbuf.ptr(),
+                           is_iov ? ucs_static_array_size(iov) : size,
+                           (uint64_t)rbuf.ptr(), rkey, &param);
+        ASSERT_TRUE(UCS_PTR_IS_PTR(sptr));
+        req = (ucp_request_t*)sptr - 1;
+        UCS_ASYNC_BLOCK(&sender().worker()->async);
+        if (req->send.state.dt_iter.offset == 0) {
+            UCS_ASYNC_UNBLOCK(&sender().worker()->async);
+            ASSERT_UCS_OK(request_wait(sptr));
+            UCS_TEST_SKIP_R("request was not partially sent");
+        }
+
+        ucs_queue_head_init(&pending_q);
+        uct_ep_pending_purge(ucp_ep_get_lane(sender().ep(), req->send.lane),
+                             ucp_request_purge_enqueue_cb, &pending_q);
+        EXPECT_EQ(1, ucs_queue_length(&pending_q));
+        ucp_wireup_replay_pending_requests(sender().ep(), &pending_q);
+
+        /* A contig request skips the sent data, an IOV request resumes */
+        EXPECT_EQ(is_iov,
+                  !!(req->send.proto_config->select_param.op_id_flags &
+                     UCP_PROTO_SELECT_OP_FLAG_RESUME));
+        UCS_ASYNC_UNBLOCK(&sender().worker()->async);
+
+        ASSERT_UCS_OK(request_wait(sptr));
+        flush_ep(sender());
+        EXPECT_TRUE(mem_buffer::compare(sbuf.ptr(), rbuf.ptr(), size,
+                                        UCS_MEMORY_TYPE_HOST));
+    }
+
+private:
+    enum {
+        IOV = UCS_BIT(2)
+    };
+};
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_restart, put_offload_bcopy,
+                     !is_proto_enabled(), "PROTOS=put/offload/bcopy,reconfig")
+{
+    ucp_lane_index_t lane = ucp_ep_config(sender().ep())->key.rma_bw_lanes[0];
+
+    if ((lane == UCP_NULL_LANE) ||
+        !(ucp_ep_get_iface_attr(sender().ep(), lane)->cap.flags &
+          UCT_IFACE_FLAG_PUT_BCOPY)) {
+        UCS_TEST_SKIP_R("put bcopy is not supported");
+    }
+
+    test_restart();
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_rma_restart, put_am_bcopy, !is_proto_enabled(),
+                     "PROTOS=put/am/bcopy,reconfig")
+{
+    test_restart();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_restart, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_restart, shm, "shm")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_restart, tcp, "tcp")
 
 
 class test_ucp_rma_reg : public test_ucp_rma {
@@ -1405,7 +1914,8 @@ UCS_TEST_P(test_ucp_ep_based_fence, test_ep_based_fence_before_atomic) {
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_ep_based_fence, all, "all")
 
-#define UCP_SGL_EMULATION_PROTOS "PROTOS=put/sgl/am/*,reconfig"
+#define UCP_SGL_EMULATION_PROTOS \
+    "PROTOS=put/sgl/am/*,get/sgl/contig,get/am/*,reconfig"
 
 class test_ucp_rma_sgl : public test_ucp_rma {
 public:
@@ -1423,9 +1933,7 @@ public:
 
     static void get_test_variants(std::vector<ucp_test_variant>& variants) {
         static const char *op_names[] = {"put", "get"};
-        /* TODO: Enable the get variant (UCS_MASK(2)) once get SGL is
-         * supported */
-        add_variant_values(variants, get_memtype_variants, UCS_BIT(SGL_OP_PUT),
+        add_variant_values(variants, get_memtype_variants, UCS_MASK(2),
                            op_names);
     }
 
@@ -1452,6 +1960,9 @@ protected:
     };
 
     bool m_require_zcopy_lane = true;
+
+    virtual void check_posted_request(ucs_status_ptr_t sptr) {
+    }
 
     sgl_op_t op() const {
         return static_cast<sgl_op_t>(get_variant_value(2));
@@ -1483,9 +1994,11 @@ protected:
         ctx.src.reserve(num);
         ctx.dst.reserve(num);
 
+        /* A zero-length element still needs a buffer, to have a valid rkey */
         for (size_t i = 0; i < num; i++) {
-            ctx.src.emplace_back(elem_sizes[i], sender(), 0, src_mem_type());
-            ctx.dst.emplace_back(elem_sizes[i], receiver(), 0, dst_mem_type());
+            size_t alloc_size = std::max<size_t>(elem_sizes[i], 1);
+            ctx.src.emplace_back(alloc_size, sender(), 0, src_mem_type());
+            ctx.dst.emplace_back(alloc_size, receiver(), 0, dst_mem_type());
         }
 
         for (size_t i = 0; i < num; i++) {
@@ -1656,6 +2169,7 @@ protected:
 
         ucs_status_ptr_t sptr = sgl_op_nbx(&local, num, UCP_REMOTE_ADDR_INVALID,
                                            UCP_RKEY_INVALID, &param);
+        check_posted_request(sptr);
         if (expect_immediate_completion) {
             EXPECT_FALSE(UCS_PTR_IS_ERR(sptr));
             EXPECT_FALSE(UCS_PTR_IS_PTR(sptr));
@@ -1839,17 +2353,54 @@ protected:
 };
 
 /* Tests which verify the transferred data run for every combination of source
- * and destination memory types */
+ * and destination memory types, with and without the offload protocols */
 class test_ucp_rma_sgl_data : public test_ucp_rma_sgl {
 public:
-    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+    static void get_dst_variants(std::vector<ucp_test_variant>& variants) {
         add_variant_memtypes(variants, test_ucp_rma_sgl::get_test_variants,
                              SGL_MEM_TYPES_MASK);
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+        add_variant_values(variants, get_dst_variants, 0);
+        add_variant_values(variants, get_dst_variants, 1, "no_offload");
+    }
+
+    test_ucp_rma_sgl_data() {
+        if (get_variant_value(4)) {
+            modify_config("PROTOS", "^put/sgl/offload,get/sgl/offload");
+            if ((op() == SGL_OP_GET) && UCP_MEM_IS_HOST(src_mem_type()) &&
+                UCP_MEM_IS_HOST(dst_mem_type())) {
+                m_expected_proto = "get/sgl/offload_sw";
+            }
+        }
     }
 
     virtual ucs_memory_type_t dst_mem_type() const override {
         return static_cast<ucs_memory_type_t>(get_variant_value(3));
     }
+
+protected:
+    void use_emulation() {
+        m_require_zcopy_lane = false;
+        m_expected_proto     = nullptr;
+    }
+
+    virtual void check_posted_request(ucs_status_ptr_t sptr) override {
+        if (m_expected_proto == nullptr) {
+            return;
+        }
+
+        if (!UCS_PTR_IS_PTR(sptr)) {
+            ASSERT_UCS_OK(UCS_PTR_STATUS(sptr));
+            return;
+        }
+
+        const ucp_request_t *req = (const ucp_request_t*)sptr - 1;
+        EXPECT_STREQ(m_expected_proto, req->send.proto_config->proto->name);
+    }
+
+    const char *m_expected_proto = nullptr;
 };
 
 UCS_TEST_P(test_ucp_rma_sgl_data, various_counts) {
@@ -1883,6 +2434,13 @@ UCS_TEST_P(test_ucp_rma_sgl_data, various_lengths) {
     test_sgl({64, 256, UCS_KBYTE, 4 * UCS_KBYTE, 512});
 }
 
+UCS_TEST_P(test_ucp_rma_sgl_data, various_lengths_no_inline_resp) {
+    cleanup();
+    modify_config("IB_TX_INLINE_RESP", "0", SETENV_IF_NOT_EXIST);
+    test_ucp_rma::init();
+    test_sgl({64, 256, UCS_KBYTE, 4 * UCS_KBYTE, 512});
+}
+
 UCS_TEST_P(test_ucp_rma_sgl_data, with_callback) {
     test_sgl(10, UCS_KBYTE, true, true);
 }
@@ -1895,26 +2453,26 @@ UCS_TEST_P(test_ucp_rma_sgl_data, no_remote_count) {
     test_sgl(4, 2 * UCS_KBYTE, true, false, false);
 }
 
-UCS_TEST_P(test_ucp_rma_sgl_data, put_emulation, UCP_SGL_EMULATION_PROTOS) {
-    m_require_zcopy_lane = false;
+UCS_TEST_P(test_ucp_rma_sgl_data, emulation, UCP_SGL_EMULATION_PROTOS) {
+    use_emulation();
     test_sgl({64, 256, UCS_KBYTE, 4 * UCS_KBYTE, 512});
 }
 
-UCS_TEST_P(test_ucp_rma_sgl_data, put_emulation_with_callback,
+UCS_TEST_P(test_ucp_rma_sgl_data, emulation_with_callback,
            UCP_SGL_EMULATION_PROTOS) {
-    m_require_zcopy_lane = false;
+    use_emulation();
     test_sgl(10, UCS_KBYTE, true, true);
 }
 
-UCS_TEST_P(test_ucp_rma_sgl_data, put_emulation_no_memhs,
+UCS_TEST_P(test_ucp_rma_sgl_data, emulation_no_memhs,
            UCP_SGL_EMULATION_PROTOS) {
-    m_require_zcopy_lane = false;
+    use_emulation();
     test_sgl(4, 2 * UCS_KBYTE, false);
 }
 
-UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, put_emulation_fragmented,
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, emulation_fragmented,
                      RUNNING_ON_VALGRIND, UCP_SGL_EMULATION_PROTOS) {
-    m_require_zcopy_lane = false;
+    use_emulation();
     test_sgl(4, 256 * UCS_KBYTE);
 }
 
@@ -1964,6 +2522,30 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, fragmented_elements,
     modify_config("RMA_ZCOPY_MAX_SEG_SIZE", "256");
     test_ucp_rma::init();
     test_sgl({255, 256, 257, 1024, 64});
+}
+
+/* Elements which are shorter than the minimal fragment of a lane */
+UCS_TEST_P(test_ucp_rma_sgl_data, short_elements) {
+    test_sgl({1, 2, 4 * UCS_KBYTE, 4 * UCS_KBYTE, 3, 8 * UCS_KBYTE, 100, 7,
+              4 * UCS_KBYTE, 4 * UCS_KBYTE, 1});
+    test_sgl({1, 2, 3, 4});
+    test_sgl({4 * UCS_KBYTE, 5, 4 * UCS_KBYTE});
+    test_sgl({4 * UCS_KBYTE, 4 * UCS_KBYTE, 4 * UCS_KBYTE, 9});
+    test_sgl({0, 7, 0, 4 * UCS_KBYTE, 4 * UCS_KBYTE, 0});
+    test_sgl({64, 65, 4 * UCS_KBYTE, 64}, false);
+    test_sgl({1, 4 * UCS_KBYTE, 4 * UCS_KBYTE, 2}, true, true);
+}
+
+/* Fragments of long elements which are shorter than the minimal fragment of a
+   lane */
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, short_fragments,
+                     RUNNING_ON_VALGRIND) {
+    cleanup();
+    modify_config("RMA_ZCOPY_MAX_SEG_SIZE", "256");
+    test_ucp_rma::init();
+    test_sgl({1, 300, 4096, 64, 700, 2, 257, 66, 513, 4096});
+    test_sgl({300, 300, 300, 300});
+    test_sgl({65, 66, 67, 68, 69, 70});
 }
 
 UCS_TEST_P(test_ucp_rma_sgl, force_imm_cmpl) {
@@ -2196,8 +2778,57 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, without_proto,
             REMOTE_MASK_DEFAULT, 2, UCS_ERR_UNSUPPORTED);
 }
 
+class test_ucp_rma_sgl_contig : public test_ucp_rma_sgl {
+public:
+    test_ucp_rma_sgl_contig() {
+        const bool host = UCP_MEM_IS_HOST(src_mem_type());
+
+        if (op() == SGL_OP_PUT) {
+            modify_config("PROTOS", host ? "put/sgl/contig,put/offload/*" :
+                                           "put/sgl/contig,put/rndv,rndv/*");
+        } else {
+            modify_config("PROTOS", host ?
+                                    "get/sgl/contig,get/bcopy,get/zcopy" :
+                                    "get/sgl/contig,get/rndv,rndv/*");
+        }
+    }
+
+    virtual void init() override {
+        if (!UCP_MEM_IS_HOST(src_mem_type()) &&
+            mem_buffer::cuda_mem_is_gdr_capable()) {
+            m_env.push_back(
+                    new ucs::scoped_setenv("UCX_IB_GPU_DIRECT_RDMA", "n"));
+        }
+
+        test_ucp_rma_sgl::init();
+        m_require_zcopy_lane = false;
+    }
+
+protected:
+    virtual void check_posted_request(ucs_status_ptr_t sptr) override {
+        if (!UCS_PTR_IS_PTR(sptr)) {
+            ASSERT_UCS_OK(UCS_PTR_STATUS(sptr));
+            return;
+        }
+
+        const ucp_request_t *req = (const ucp_request_t*)sptr - 1;
+        EXPECT_STREQ((op() == SGL_OP_PUT) ? "put/sgl/contig" :
+                                            "get/sgl/contig",
+                     req->send.proto_config->proto->name);
+    }
+};
+
+UCS_TEST_P(test_ucp_rma_sgl_contig, various_sizes) {
+    test_sgl({64, 256, UCS_KBYTE, 4 * UCS_KBYTE, 512});
+}
+
+UCS_TEST_P(test_ucp_rma_sgl_contig, with_callback) {
+    test_sgl(10, UCS_KBYTE, true, true);
+}
+
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl, all, "all")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl, tcp, "tcp")
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_contig, ib, "ib")
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl_data, all, "all")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_data, tcp, "tcp")

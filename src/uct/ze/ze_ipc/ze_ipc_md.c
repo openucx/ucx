@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Intel Corporation, 2023-2024. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2023-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -282,6 +282,8 @@ uct_ze_ipc_md_open(uct_component_h component, const char *md_name,
 
     md->super.ops       = &md_ops;
     md->super.component = &uct_ze_ipc_component;
+    /* Peers import the exported dma-buf file descriptors with pidfd_getfd() */
+    ucs_sys_pidfd_enable_peers();
 
     *md_p = (uct_md_h)md;
     return UCS_OK;

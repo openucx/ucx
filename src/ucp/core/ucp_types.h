@@ -79,6 +79,7 @@ typedef struct ucp_rkey_config_key    ucp_rkey_config_key_t;
 typedef struct ucp_proto              ucp_proto_t;
 typedef struct ucp_mem_desc           ucp_mem_desc_t;
 typedef struct ucp_gpu_nic_assignment ucp_gpu_nic_assignment_t;
+typedef struct ucp_memory_info        ucp_memory_info_t;
 
 
 /**
@@ -277,6 +278,16 @@ typedef enum {
 
 
 /**
+ * Active-message lane mode.
+ */
+typedef enum {
+    UCP_AM_LANE_MODE_AUTO,      /* Separate based on transport capabilities */
+    UCP_AM_LANE_MODE_DEDICATED, /* Always separate from high-bandwidth RMA */
+    UCP_AM_LANE_MODE_LAST
+} ucp_am_lane_mode_t;
+
+
+/**
  * Failover method for UCP_ERR_HANDLING_MODE_FAILOVER endpoints.
  */
 typedef enum {
@@ -380,7 +391,9 @@ enum {
     /* The rendezvous protocols of RMA operations */
     UCP_MIN_DST_VERSION_PROTO_RMA_RNDV            = 22,
     /* The token trailer of the LANES_ADDR messages */
-    UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN         = 24
+    UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN         = 24,
+    /* The slow BW lanes are skipped during the pairwise selection */
+    UCP_MIN_DST_VERSION_WIREUP_SKIP_SLOW_LANES    = 24
 };
 
 

@@ -2,6 +2,7 @@
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2014-2019. ALL RIGHTS RESERVED.
  * Copyright (C) ARM Ltd. 2016-2017.  ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -27,12 +28,21 @@
 #include <sys/ioctl.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <sys/types.h>
 #include <sys/resource.h>
+#include <netinet/in.h>
 #include <net/if.h>
 #include <dirent.h>
 #include <sched.h>
 #include <ctype.h>
+#if defined(__FreeBSD__)
+#include <ifaddrs.h>
+#include <net/if_dl.h>
+#include <pthread_np.h>
+#endif
 #ifdef HAVE_SYS_THR_H
 #include <sys/thr.h>
 #endif
@@ -94,7 +104,7 @@ const char *ucs_get_tmpdir()
 
 const char *ucs_get_host_name()
 {
-    static char hostname[HOST_NAME_MAX] = {0};
+    static char hostname[UCS_HOST_NAME_MAX] = {0};
 
     if (*hostname == 0) {
         gethostname(hostname, sizeof(hostname));
@@ -206,6 +216,54 @@ ucs_status_t ucs_get_loopback_ndev_index(unsigned *ndev_index_p)
     return init_status;
 }
 
+#if defined(__FreeBSD__)
+static uint64_t ucs_get_mac_address()
+{
+    static uint64_t mac_address = 0;
+    struct ifaddrs *ifap = NULL, *ifa;
+
+    if (mac_address != 0) {
+        return mac_address;
+    }
+
+    if (getifaddrs(&ifap) != 0) {
+        ucs_error("getifaddrs() failed: %m");
+        return 0;
+    }
+
+    for (ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        const struct sockaddr *sa = ifa->ifa_addr;
+        const struct sockaddr_dl *sdl;
+        const unsigned char *lladdr;
+
+        if ((ifa->ifa_flags & IFF_LOOPBACK) || (sa == NULL)) {
+            continue;
+        }
+        if (sa->sa_family != AF_LINK) {
+            continue;
+        }
+
+        sdl = (const struct sockaddr_dl *)sa;
+        if (sdl->sdl_alen < 6) {
+            continue;
+        }
+
+        lladdr = (const unsigned char *)LLADDR(sdl);
+        /*
+         * Copy first 6 bytes (MAC). Keep same semantics as Linux code:
+         * store into low bytes of uint64_t.
+         */
+        mac_address = 0;
+        memcpy(&mac_address, lladdr, 6);
+        break;
+    }
+
+    freeifaddrs(ifap);
+
+    ucs_trace("MAC address is 0x%012"PRIX64, mac_address);
+    return mac_address;
+}
+#else
 static uint64_t ucs_get_mac_address()
 {
     static uint64_t mac_address = 0;
@@ -257,6 +315,7 @@ static uint64_t ucs_get_mac_address()
 
     return mac_address;
 }
+#endif
 
 static uint64_t __sumup_host_name(unsigned prime_index)
 {
@@ -735,6 +794,7 @@ ssize_t ucs_get_huge_page_size()
     return huge_page_size;
 }
 
+#ifdef SHM_HUGETLB
 static ssize_t ucs_get_huge_pages_count()
 {
     static ssize_t huge_page_count = -1;
@@ -748,6 +808,7 @@ static ssize_t ucs_get_huge_pages_count()
 
     return huge_page_count;
 }
+#endif /* SHM_HUGETLB */
 
 size_t ucs_get_phys_mem_size()
 {
@@ -798,6 +859,7 @@ size_t ucs_get_shmmax()
     return size;
 }
 
+#if defined(__linux__)
 static void ucs_sysv_shmget_error_check_ENOSPC(size_t alloc_size,
                                                const struct shminfo *ipc_info,
                                                char *buf, size_t max)
@@ -834,6 +896,7 @@ static void ucs_sysv_shmget_error_check_ENOSPC(size_t alloc_size,
                  new_shm_tot, ipc_info->shmall);
     }
 }
+#endif
 
 ucs_status_t ucs_sys_get_proc_cap(uint32_t *effective)
 {
@@ -859,6 +922,112 @@ ucs_status_t ucs_sys_get_proc_cap(uint32_t *effective)
 #endif
 }
 
+int ucs_sys_ptrace_enable_peers()
+{
+    static const char *ptrace_scope_file = "/proc/sys/kernel/yama/ptrace_scope";
+    const char *extra_info_str;
+    int allowed;
+    char buffer[32];
+    ssize_t nread;
+    char *value;
+
+    /* See https://www.kernel.org/doc/Documentation/security/Yama.txt */
+    nread = ucs_read_file(buffer, sizeof(buffer) - 1, 1, "%s",
+                          ptrace_scope_file);
+    if (nread < 0) {
+        /* Cannot read file - assume that Yama security module is not enabled */
+        ucs_debug(
+                "could not read '%s' - assuming Yama security is not enforced",
+                ptrace_scope_file);
+        return 1;
+    }
+
+    ucs_assert(nread < sizeof(buffer));
+    extra_info_str = "";
+    allowed        = 0;
+    buffer[nread]  = '\0';
+    value          = ucs_strtrim(buffer);
+    if (!strcmp(value, "0")) {
+        /* ptrace scope 0 allows attaching within same UID */
+        allowed = 1;
+    } else if (!strcmp(value, "1")) {
+        /* ptrace scope 1 allows attaching with explicit permission by prctl() */
+#if HAVE_DECL_PR_SET_PTRACER
+        if (prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) == 0) {
+            extra_info_str = ", enabled PR_SET_PTRACER_ANY";
+            allowed        = 1;
+        } else {
+            extra_info_str =
+                    " and prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY) failed";
+        }
+#else
+        extra_info_str = " but no PR_SET_PTRACER";
+#endif
+    } else if (!strcmp(value, "2")) {
+        /* ptrace scope 2 means only a process with CAP_SYS_PTRACE can attach */
+#if HAVE_SYS_CAPABILITY_H
+        ucs_status_t status;
+        uint32_t ecap;
+
+        status = ucs_sys_get_proc_cap(&ecap);
+        UCS_STATIC_ASSERT(CAP_SYS_PTRACE < 32);
+        if ((status == UCS_OK) && (ecap & UCS_BIT(CAP_SYS_PTRACE))) {
+            extra_info_str = ", process has CAP_SYS_PTRACE";
+            allowed        = 1;
+        } else
+#endif
+            extra_info_str = " but no CAP_SYS_PTRACE";
+    } else {
+        /* ptrace scope 3 means attach is completely disabled on the system */
+    }
+
+    /* coverity[result_independent_of_operands] */
+    ucs_log(allowed ? UCS_LOG_LEVEL_TRACE : UCS_LOG_LEVEL_DEBUG,
+            "ptrace_scope is %s%s, ptrace access from peers is %sallowed",
+            value, extra_info_str, allowed ? "" : "not ");
+    return allowed;
+}
+
+ucs_status_t
+ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p)
+{
+#if HAVE_DECL_SYS_PIDFD_GETFD
+    ucs_status_t status;
+    int pidfd, local_fd;
+
+    pidfd = syscall(SYS_pidfd_open, pid, 0);
+    if (pidfd < 0) {
+        ucs_log(err_level, "pidfd_open(pid %d) failed: %m", pid);
+        return UCS_ERR_IO_ERROR;
+    }
+
+    local_fd = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
+    if (local_fd < 0) {
+        ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) failed: %m", pid, fd);
+        status = UCS_ERR_IO_ERROR;
+        goto out_close_pidfd;
+    }
+
+    ucs_debug("duplicated fd %d of pid %d to fd %d", fd, pid, local_fd);
+    *fd_p  = local_fd;
+    status = UCS_OK;
+
+out_close_pidfd:
+    close(pidfd);
+    return status;
+#else
+    ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) is not supported", pid, fd);
+    return UCS_ERR_UNSUPPORTED;
+#endif
+}
+
+void ucs_sys_pidfd_enable_peers()
+{
+#if HAVE_DECL_SYS_PIDFD_GETFD
+    ucs_sys_ptrace_enable_peers();
+#endif
+}
+
 /**
  * Checks whether the process has memory lock capability.
  *
@@ -879,6 +1048,7 @@ static int ucs_sys_get_mlock_cap()
 #endif
 }
 
+#if defined(__linux__)
 static void ucs_sysv_shmget_error_check_EPERM(int flags, char *buf, size_t max)
 {
     if (!ucs_sys_get_mlock_cap()) {
@@ -888,14 +1058,23 @@ static void ucs_sysv_shmget_error_check_EPERM(int flags, char *buf, size_t max)
                  "SHM_HUGETLB");
     }
 }
+#endif
+
+#if defined(__FreeBSD__)
+#define UCS_SYSV_SHM_LIMITS_HINT "'sysctl kern.ipc' / 'ipcs -a'"
+#else
+#define UCS_SYSV_SHM_LIMITS_HINT "'ipcs -l'"
+#endif
 
 static void ucs_sysv_shmget_format_error(size_t alloc_size, int flags,
                                          const char *alloc_name, int sys_errno,
                                          char *buf, size_t max)
 {
-    struct shminfo ipc_info;
     char *p, *endp, *errp;
+#if defined(__linux__)
+    struct shminfo ipc_info;
     int ret;
+#endif
 
     buf[0] = '\0';
     p      = buf;
@@ -906,6 +1085,7 @@ static void ucs_sysv_shmget_format_error(size_t alloc_size, int flags,
     p   += strlen(p);
     errp = p; /* save current string pointer to detect if anything was added */
 
+#if defined(__linux__)
     ret = shmctl(0, IPC_INFO, (struct shmid_ds *)&ipc_info);
     if (ret >= 0) {
         if ((sys_errno == EINVAL) && (alloc_size > ipc_info.shmmax)) {
@@ -925,10 +1105,12 @@ static void ucs_sysv_shmget_format_error(size_t alloc_size, int flags,
         ucs_sysv_shmget_error_check_EPERM(flags, p, endp - p);
         p += strlen(p);
     }
+#endif
 
     /* default error message if no useful information was added to the string */
     if (p == errp) {
-        snprintf(p, endp - p, ", please check shared memory limits by 'ipcs -l'");
+        snprintf(p, endp - p, ", please check shared memory limits by "
+                 UCS_SYSV_SHM_LIMITS_HINT);
     }
 }
 
@@ -1320,24 +1502,64 @@ double ucs_get_cpuinfo_clock_freq(const char *header, double scale)
     return value * scale;
 }
 
+#if defined(__FreeBSD__)
+static void *ucs_sys_mmap(size_t length)
+{
+    /* __syscall() preserves pointer width and bypasses UCM mmap hooks */
+    return (void*)(uintptr_t)__syscall(SYS_mmap, NULL, length,
+                                       PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON, -1, (off_t)0);
+}
+#else
+static void *ucs_sys_mmap(size_t length)
+{
+    /* Note: Must pass the 0 offset as "long", otherwise it will be
+     * partially undefined when converted to syscall arguments */
+    return (void*)syscall(SYS_mmap, NULL, length, PROT_READ|PROT_WRITE,
+                          MAP_PRIVATE|MAP_ANONYMOUS, -1, 0ul);
+}
+#endif
+
 void *ucs_sys_realloc(void *old_ptr, size_t old_length, size_t new_length)
 {
     void *ptr;
 
     new_length = ucs_align_up_pow2(new_length, ucs_get_page_size());
     if (old_ptr == NULL) {
-        /* Note: Must pass the 0 offset as "long", otherwise it will be
-         * partially undefined when converted to syscall arguments */
-        ptr = (void*)syscall(__NR_mmap, NULL, new_length, PROT_READ|PROT_WRITE,
-                             MAP_PRIVATE|MAP_ANONYMOUS, -1, 0ul);
+        ptr = ucs_sys_mmap(new_length);
         if (ptr == MAP_FAILED) {
             ucs_log_fatal_error("mmap(NULL, %zu, READ|WRITE, PRIVATE|ANON) failed: %m",
                                 new_length);
             return NULL;
         }
-    } else {
+    }
+#if defined(__FreeBSD__)
+    else {
+        size_t copy_length;
+
         old_length = ucs_align_up_pow2(old_length, ucs_get_page_size());
-        ptr = (void*)syscall(__NR_mremap, old_ptr, old_length, new_length,
+        ptr = ucs_sys_mmap(new_length);
+        if (ptr == MAP_FAILED) {
+            ucs_log_fatal_error("mmap(NULL, %zu, READ|WRITE, PRIVATE|ANON) failed: %m",
+                                new_length);
+            return NULL;
+        }
+
+        copy_length = ucs_min(old_length, new_length);
+        memcpy(ptr, old_ptr, copy_length);
+
+        if (syscall(SYS_munmap, old_ptr, old_length) != 0) {
+            ucs_log_fatal_error("munmap(%p, %zu) failed: %m", old_ptr, old_length);
+            if (syscall(SYS_munmap, ptr, new_length) != 0) {
+                ucs_log_fatal_error("munmap(%p, %zu) failed: %m", ptr, new_length);
+            }
+            return NULL;
+        }
+    }
+#else
+    else {
+        old_length = ucs_align_up_pow2(old_length, ucs_get_page_size());
+        ptr = (void*)syscall(SYS_mremap, old_ptr, old_length, new_length,
                              MREMAP_MAYMOVE);
         if (ptr == MAP_FAILED) {
             ucs_log_fatal_error("mremap(%p, %zu, %zu, MAYMOVE) failed: %m",
@@ -1345,6 +1567,7 @@ void *ucs_sys_realloc(void *old_ptr, size_t old_length, size_t new_length)
             return NULL;
         }
     }
+#endif
 
     return ptr;
 }
@@ -1355,7 +1578,7 @@ void ucs_sys_free(void *ptr, size_t length)
 
     if (ptr != NULL) {
         length = ucs_align_up_pow2(length, ucs_get_page_size());
-        ret = syscall(__NR_munmap, ptr, length);
+        ret = syscall(SYS_munmap, ptr, length);
         if (ret) {
             ucs_log_fatal_error("munmap(%p, %zu) failed: %m", ptr, length);
         }
@@ -1428,8 +1651,11 @@ int ucs_sys_getaffinity(ucs_sys_cpuset_t *cpuset)
 
 ucs_status_t ucs_sys_pthread_getaffinity(ucs_sys_cpuset_t *cpuset)
 {
-    if (pthread_getaffinity_np(pthread_self(), sizeof(*cpuset), cpuset)) {
-        ucs_error("pthread_getaffinity_np() failed: %m");
+    int ret;
+
+    ret = pthread_getaffinity_np(pthread_self(), sizeof(*cpuset), cpuset);
+    if (ret != 0) {
+        ucs_error("pthread_getaffinity_np() failed: %s", strerror(ret));
         return UCS_ERR_INVALID_PARAM;
     }
 
@@ -1610,7 +1836,7 @@ ucs_status_t ucs_pthread_create(pthread_t *thread_id_p,
 
     ret = pthread_create(&thread_id, NULL, start_routine, arg);
     if (ret != 0) {
-        ucs_error("pthread_create() failed: %m");
+        ucs_error("pthread_create() failed: %s", strerror(ret));
         return UCS_ERR_IO_ERROR;
     }
 

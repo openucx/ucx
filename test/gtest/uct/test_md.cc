@@ -77,15 +77,17 @@ void* test_md::alloc_thread(void *arg)
 }
 
 ucs_status_t test_md::reg_mem(unsigned flags, void *address, size_t length,
-                              uct_mem_h *memh_p)
+                              uct_mem_h *memh_p, ucs_memory_type_t mem_type)
 {
     /* Register memory respecting MD reg_alignment */
     ucs_align_ptr_range(&address, &length, md_attr().reg_alignment);
 
     uct_md_mem_reg_params_t reg_params;
 
-    reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS;
+    reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS |
+                            UCT_MD_MEM_REG_FIELD_MEM_TYPE;
     reg_params.flags      = flags;
+    reg_params.mem_type   = mem_type;
 
     return uct_md_mem_reg_v2(md(), address, length, &reg_params, memh_p);
 }
@@ -213,12 +215,17 @@ bool test_md::is_bf_arm() const
     return false;
 }
 
+void test_md::open_md(ucs::handle<uct_md_h> &md) const
+{
+    UCS_TEST_CREATE_HANDLE(uct_md_h, md, uct_md_close, uct_md_open,
+                           GetParam().component, GetParam().md_name.c_str(),
+                           m_md_config);
+}
+
 void test_md::init()
 {
     ucs::test_base::init();
-    UCS_TEST_CREATE_HANDLE(uct_md_h, m_md, uct_md_close, uct_md_open,
-                           GetParam().component, GetParam().md_name.c_str(),
-                           m_md_config);
+    ASSERT_NO_FATAL_FAILURE(open_md(m_md));
 
     m_md_attr.field_mask = UINT64_MAX;
     ucs_status_t status  = uct_md_query_v2(m_md, &m_md_attr);
@@ -400,7 +407,8 @@ UCS_TEST_SKIP_COND_P(test_md, rkey_ptr, !check_caps(UCT_MD_FLAG_RKEY_PTR)) {
             // allocate memory using system allocator and register it
             alloc_memory(&ptr, size, nullptr, mem_type);
             rva = static_cast<unsigned *>(ptr);
-            ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh));
+            ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh,
+                                  mem_type));
         }
 
         // pack
@@ -481,6 +489,8 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     ucs_status_t status;
     void *address;
     unsigned mem_type;
+    double timeout;
+    ucs_time_t deadline;
     uct_allocated_memory_t mem;
     uct_mem_alloc_params_t alloc_params;
     uct_md_mkey_pack_params_t pack_params;
@@ -504,6 +514,9 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
     max_size               = ucs_align_down_pow2(max_size, sizeof(size_t));
 
     ucs_for_each_bit(mem_type, md_attr().alloc_mem_types) {
+        /* Other processes on the host may hold all device memory for a while */
+        timeout  = (mem_type == UCS_MEMORY_TYPE_RDMA) ? 30.0 : 0.0;
+        deadline = ucs_get_time() + ucs_time_from_sec(timeout);
         for (unsigned i = 0; i < iterations; ++i) {
             size = orig_size = ucs::rand() % max_size;
             if (size == 0) {
@@ -515,11 +528,18 @@ UCS_TEST_SKIP_COND_P(test_md, alloc,
             alloc_params.mem_type = (ucs_memory_type_t)mem_type;
 
             ucs_log_push_handler(ignore_alloc_failure_log_handler);
-            status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+            for (;;) {
+                status = uct_mem_alloc(size, &method, 1, &alloc_params, &mem);
+                if ((status != UCS_ERR_NO_MEMORY) ||
+                    (ucs_get_time() >= deadline)) {
+                    break;
+                }
+
+                usleep(ucs::rand_range(10000));
+            }
             ucs_log_pop_handler();
 
             if (status == UCS_ERR_NO_MEMORY) {
-                usleep(ucs::rand_range(10000));
                 num_alloc_failures++;
                 continue;
             }
@@ -633,6 +653,20 @@ UCS_TEST_P(test_md, mem_type_detect_mds) {
     }
 }
 
+UCS_TEST_P(test_md, query_stream_ordered_mem_types) {
+    uct_md_attr_v2_t attr = {};
+
+    attr.field_mask               = UCT_MD_ATTR_FIELD_FLAGS;
+    attr.stream_ordered_mem_types = UINT64_MAX;
+    ASSERT_UCS_OK(uct_md_query_v2(md(), &attr));
+    EXPECT_EQ(UINT64_MAX, attr.stream_ordered_mem_types);
+
+    attr.field_mask = UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES;
+    ASSERT_UCS_OK(uct_md_query_v2(md(), &attr));
+    EXPECT_EQ(md_attr().stream_ordered_mem_types,
+              attr.stream_ordered_mem_types);
+}
+
 UCS_TEST_P(test_md, mem_query) {
     ASSERT_GT(md_attr().reg_alignment, 0);
 
@@ -716,7 +750,8 @@ UCS_TEST_SKIP_COND_P(test_md, reg,
 
             alloc_memory(&address, size, &fill_buffer[0], mem_type);
 
-            status = reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh);
+            status = reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh,
+                             mem_type);
 
             ASSERT_UCS_OK(status);
             ASSERT_TRUE(memh != UCT_MEM_HANDLE_NULL);
@@ -754,7 +789,8 @@ UCS_TEST_SKIP_COND_P(test_md, reg_perf,
             unsigned n = 0;
             while (n < count) {
                 uct_mem_h memh;
-                status = reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh);
+                status = reg_mem(UCT_MD_MEM_ACCESS_ALL, ptr, size, &memh,
+                                 mem_type);
                 ASSERT_UCS_OK(status);
                 ASSERT_TRUE(memh != UCT_MEM_HANDLE_NULL);
 
@@ -1146,6 +1182,47 @@ UCS_TEST_SKIP_COND_P(test_md, rkey_compare,
     EXPECT_UCS_OK(ucs_mmap_free(address, size));
 }
 
+UCS_TEST_SKIP_COND_P(test_md, mkey_pack_all_bytes,
+                     !check_caps(UCT_MD_FLAG_REG | UCT_MD_FLAG_NEED_RKEY))
+{
+    const size_t size                     = 4096;
+    const size_t rkey_size                = md_attr().rkey_packed_size;
+    uct_md_mkey_pack_params_t pack_params = {};
+    uct_mem_h memh;
+    void *address;
+
+    for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (!(md_attr().reg_mem_types & UCS_BIT(mem_type))) {
+            continue;
+        }
+
+        /* The buffers differ in every byte, to detect a byte which packing
+         * does not write, and have one more byte to detect a write past the
+         * packed key */
+        std::vector<uint8_t> rkey_buffer1(rkey_size + 1, 0x00);
+        std::vector<uint8_t> rkey_buffer2(rkey_size + 1, 0xff);
+
+        alloc_memory(&address, size, NULL, mem_type);
+        ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, address, size, &memh,
+                              mem_type));
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, address, size,
+                                          &pack_params, &rkey_buffer1[0]));
+        ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, address, size,
+                                          &pack_params, &rkey_buffer2[0]));
+
+        EXPECT_EQ(0, memcmp(&rkey_buffer1[0], &rkey_buffer2[0], rkey_size))
+                << mem_buffer::mem_type_name(mem_type);
+        EXPECT_EQ(0x00, rkey_buffer1[rkey_size]);
+        EXPECT_EQ(0xff, rkey_buffer2[rkey_size]);
+        /* A byte copied from uninitialized memory is equal in both buffers */
+        EXPECT_FALSE(VALGRIND_CHECK_MEM_IS_DEFINED(&rkey_buffer1[0],
+                                                   rkey_size));
+
+        EXPECT_UCS_OK(uct_md_mem_dereg(md(), memh));
+        free_memory(address, mem_type);
+    }
+}
+
 class test_rdu_md : public test_md {
 protected:
     /* Remove the 1 MB memory type cache entry a test added at an address */
@@ -1301,9 +1378,9 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     if (pid == 0) {
         char buf[REG_SIZE];
         memset(buf, 42, REG_SIZE);
-        /* child touch the page */
-        EXPECT_EQ(0, memcmp(page, buf, REG_SIZE));
-        exit(0);
+       /* Touch the page in the child and exit without running leak checks,
+        * which report false leaks for parent threads missing in the child */
+        _exit((memcmp(page, buf, REG_SIZE) == 0) ? 0 : 1);
     }
 
     EXPECT_NE(-1, pid);
@@ -1321,15 +1398,13 @@ UCS_TEST_SKIP_COND_P(test_md_fork, fork,
     ASSERT_EQ(pid, waitpid(pid, &child_status, 0));
     EXPECT_TRUE(WIFEXITED(child_status)) << ucs::exit_status_info(child_status);
 
-#ifndef __SANITIZE_ADDRESS__
     if (!RUNNING_ON_VALGRIND) {
-        /* Under valgrind or ASAN, leaks are possible due to early exit,
+        /* Under valgrind, leaks are possible due to early exit,
          * so don't expect an exit status of 0
          */
         EXPECT_EQ(0, WEXITSTATUS(child_status)) <<
                 ucs::exit_status_info(child_status);
     }
-#endif
 
     free(page);
 }
@@ -1366,9 +1441,7 @@ protected:
 
 UCS_TEST_P(test_md_memlock_limit, md_open)
 {
-    UCS_TEST_CREATE_HANDLE(uct_md_h, m_md, uct_md_close, uct_md_open,
-                           GetParam().component, GetParam().md_name.c_str(),
-                           m_md_config);
+    open_md(m_md);
 }
 
 UCT_MD_INSTANTIATE_TEST_CASE(test_md_memlock_limit)
@@ -1434,7 +1507,14 @@ UCS_TEST_P(test_md_dmabuf, mem_query_dmabuf)
 
             ucs_status_t status = uct_md_mem_query(md(), mem_buf.ptr(),
                                                    mem_buf.size(), &mem_attr);
-            if (status == UCS_OK) {
+            if (md_attr().detect_mem_types & UCS_BIT(mem_type)) {
+                /* A memory type the MD detects must be queryable even when
+                 * a dmabuf fd is requested for it */
+                ASSERT_UCS_OK(status, << " mem_type="
+                                      << ucs_memory_type_names[mem_type]);
+                EXPECT_EQ(mem_type, mem_attr.mem_type);
+                EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
+            } else if (status == UCS_OK) {
                 /* MDs may report a valid memory type without a dmabuf fd */
                 EXPECT_EQ(UCT_DMABUF_FD_INVALID, mem_attr.dmabuf_fd);
             } else {

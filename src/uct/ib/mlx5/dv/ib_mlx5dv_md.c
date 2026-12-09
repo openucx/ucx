@@ -14,6 +14,7 @@
 
 #include <ucs/arch/bitops.h>
 #include <ucs/profile/profile.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/time/time.h>
 #include <ucs/type/serialize.h>
@@ -38,6 +39,7 @@ uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
 #if HAVE_DECL_MLX5DV_GET_DATA_DIRECT_SYSFS_PATH
     struct ibv_context *ctx     = dev->ibv_context;
     ucs_sys_device_t sys_dev_ib = dev->sys_dev;
+    ucs_typeof(mlx5dv_get_data_direct_sysfs_path) *get_sysfs_path;
     char sys_path[PATH_MAX];
     char dev_name[64];
     int ret;
@@ -56,7 +58,13 @@ uct_ib_mlx5dv_check_direct_nic(uct_ib_device_t *dev, int enabled)
         goto out;
     }
 
-    ret = mlx5dv_get_data_direct_sysfs_path(ctx, sys_path, sizeof(sys_path));
+    get_sysfs_path = UCS_SYS_LIB_FUNC("libmlx5.so.1",
+                                      mlx5dv_get_data_direct_sysfs_path);
+    if (get_sysfs_path == NULL) {
+        goto out_not_supported;
+    }
+
+    ret = get_sysfs_path(ctx, sys_path, sizeof(sys_path));
     if (ret != 0) {
         ucs_debug("%s: mlx5dv_get_data_direct_sysfs_path() failed: ret=%d",
                   uct_ib_device_name(dev), ret);
@@ -783,12 +791,18 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
                               uint64_t access_flags)
 {
 #if HAVE_DECL_MLX5DV_REG_DMABUF_MR
+    ucs_typeof(mlx5dv_reg_dmabuf_mr) *reg_dmabuf_mr;
     int dmabuf_fd;
     size_t dmabuf_offset;
     struct ibv_mr *mr;
     ucs_time_t UCS_V_UNUSED start_time;
 
     if (md->direct_nic_sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+        return NULL;
+    }
+
+    reg_dmabuf_mr = UCS_SYS_LIB_FUNC("libmlx5.so.1", mlx5dv_reg_dmabuf_mr);
+    if (reg_dmabuf_mr == NULL) {
         return NULL;
     }
 
@@ -803,11 +817,11 @@ uct_ib_mlx5_direct_nic_reg_mr(uct_ib_mlx5_md_t *md, void *address,
     access_flags  = uct_ib_md_access_flags(&md->super, access_flags);
     start_time    = ucs_get_time();
 
-    mr = UCS_PROFILE_CALL_ALWAYS(mlx5dv_reg_dmabuf_mr, md->super.pd, 0,
-                                 length + dmabuf_offset,
-                                 (uintptr_t)address - dmabuf_offset, dmabuf_fd,
-                                 access_flags,
-                                 MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
+    mr = UCS_PROFILE_NAMED_CALL_ALWAYS(
+            "mlx5dv_reg_dmabuf_mr", reg_dmabuf_mr,
+            md->super.pd, 0, length + dmabuf_offset,
+            (uintptr_t)address - dmabuf_offset, dmabuf_fd, access_flags,
+            MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT);
     if (mr == NULL) {
         ucs_debug("mlx5dv_reg_dmabuf_mr() failed: %m");
         return NULL;
@@ -996,8 +1010,9 @@ uct_ib_mlx5_devx_mem_reg(uct_md_h uct_md, void *address, size_t length,
 
     strict_order_mr =
             uct_ib_md_is_strict_order_mr_required(&md->super, params);
-    status = uct_ib_mlx5_devx_memh_alloc(md, length, flags, strict_order_mr,
-                                         sizeof(memh->mrs[0]), &memh);
+    status = uct_ib_mlx5_devx_memh_alloc(
+            md, length, uct_ib_md_memh_alloc_flags(&md->super, params),
+            strict_order_mr, sizeof(memh->mrs[0]), &memh);
     if (status != UCS_OK) {
         goto err;
     }
@@ -2312,6 +2327,18 @@ static void uct_ib_mlx5dv_check_dm_ksm_reg(uct_ib_mlx5_md_t *md)
 static ucs_status_t
 uct_ib_mlx5dv_check_ddp(struct ibv_context *ctx, uct_ib_mlx5_md_t *md);
 
+static uint8_t uct_ib_mlx5_devx_umr_fence_flag(uint8_t umr_fence)
+{
+    switch (umr_fence) {
+    case UCT_IB_MLX5_UMR_FENCE_NONE:
+        return 0;
+    case UCT_IB_MLX5_UMR_FENCE_SMALL:
+        return UCT_IB_MLX5_WQE_CTRL_FLAG_INITIATOR_SMALL_FENCE;
+    default:
+        return UCT_IB_MLX5_WQE_CTRL_FLAG_STRONG_ORDER;
+    }
+}
+
 ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
                                              struct ibv_device *ibv_device,
                                              const uct_ib_md_config_t *md_config,
@@ -2411,6 +2438,9 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
     md->log_max_dci_stream_channels = ucs_min(md->log_max_dci_stream_channels,
                                               UCT_IB_MLX5_MD_MAX_DCI_CHANNELS);
 
+    md->umr_fence_flag = uct_ib_mlx5_devx_umr_fence_flag(
+            UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, umr_fence));
+
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, log_max_msg) !=
         UCT_IB_MLX5_LOG_MAX_MSG_SIZE) {
         status = UCS_ERR_UNSUPPORTED;
@@ -2455,6 +2485,15 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
 
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, fixed_buffer_size)) {
         md->flags |= UCT_IB_MLX5_MD_FLAG_KSM;
+    }
+
+    if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, dump_fill_mkey)) {
+        md->flags |= UCT_IB_MLX5_MD_FLAG_DUMP_FILL_MKEY;
+    }
+
+    if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, qpc_extension) &&
+        UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, qp_error_syndrome)) {
+        md->flags |= UCT_IB_MLX5_MD_FLAG_QP_ERROR_SYNDROME;
     }
 
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, ext_stride_num_range)) {

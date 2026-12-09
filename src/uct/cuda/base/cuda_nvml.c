@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -12,6 +12,7 @@
 
 #include <ucs/debug/assert.h>
 #include <ucs/debug/log_def.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/preprocessor.h>
 
 #include <stddef.h>
@@ -39,9 +40,8 @@
 
 #define UCT_CUDA_NVML_FPTR_LOAD(_func, _fail_action) \
     do { \
-        UCT_CUDA_NVML_FPTR( \
-                _func) = uct_cuda_nvml_dlsym(lib_handle, \
-                                             UCS_PP_MAKE_STRING(_func)); \
+        UCT_CUDA_NVML_FPTR(_func) = ucs_sys_dlsym(lib_handle, \
+                                                  UCS_PP_MAKE_STRING(_func)); \
         if (UCT_CUDA_NVML_FPTR(_func) == NULL) { \
             _fail_action; \
         } \
@@ -56,6 +56,7 @@
     _macro(nvmlDeviceGetFieldValues, _fail_action); \
     _macro(nvmlDeviceGetP2PStatus, _fail_action); \
     _macro(nvmlDeviceGetNvLinkRemotePciInfo, _fail_action); \
+    _macro(nvmlDeviceGetArchitecture, _fail_action); \
     _macro(nvmlShutdown, _fail_action)
 
 #define UCT_CUDA_NVML_FPTR_CALL(_func, ...) \
@@ -133,21 +134,6 @@ nvmlDeviceGetGpuFabricInfoV_proxy(nvmlDevice_t device,
     return NVML_SUCCESS;
 }
 #endif
-
-static void *uct_cuda_nvml_dlsym(void *handle, const char *name)
-{
-    void *symbol;
-    const char *error;
-
-    symbol = dlsym(handle, name);
-    if (symbol == NULL) {
-        error = dlerror();
-        ucs_debug("dlsym('%s') failed: %s", name,
-                  error ? error : "unknown error");
-    }
-
-    return symbol;
-}
 
 static ucs_status_t uct_cuda_nvml_init()
 {

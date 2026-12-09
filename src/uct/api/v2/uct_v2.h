@@ -1085,7 +1085,13 @@ typedef enum uct_md_attr_field {
     UCT_MD_ATTR_FIELD_GVA_MEM_TYPES             = UCS_BIT(17),
 
     /** Memory flags required for registration by this MD. */
-    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18)
+    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18),
+
+    /** Indicate memory types supported for stream-ordered short copies. */
+    UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES  = UCS_BIT(19),
+
+    /** Mask of all memory domain attributes defined by this header. */
+    UCT_MD_ATTR_FIELD_ALL                       = UCS_MASK(20)
 } uct_md_attr_field_t;
 
 
@@ -1206,6 +1212,12 @@ typedef struct {
      * Memory flags required for registration by this MD.
      */
     uint8_t           required_mem_flags;
+
+    /**
+     * Bitmap of buffer memory types supported for stream-ordered short copies
+     * without requiring @ref UCS_MEM_FLAG_GDR_CAPABLE.
+     */
+    uint64_t          stream_ordered_mem_types;
 } uct_md_attr_v2_t;
 
 
@@ -1370,6 +1382,10 @@ typedef struct {
 /**
  * @ingroup UCT_MD
  * @brief Query for memory domain attributes.
+ *
+ * @note Use @ref UCT_MD_ATTR_FIELD_ALL to query all fields defined by this
+ *       header. A @c UINT64_MAX mask queries the legacy fields through
+ *       @ref UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS.
  *
  * @param [in]  md       Memory domain to query.
  * @param [out] md_attr  Filled with memory domain attributes.
@@ -1695,7 +1711,11 @@ uct_rkey_compare(uct_component_h component, uct_rkey_t rkey1, uct_rkey_t rkey2,
  *       If the remote key buffer cannot be unpacked with the given component,
  *       UCS_ERR_INVALID_PARAM will be returned.
  *
- * @return UCS_OK on success or error code in case of failure.
+ * @return UCS_OK on success, UCS_ERR_UNREACHABLE if the remote device is not
+ *         accessible from the local one (so local memory is not expected to be
+ *         accessible from the remote device either), UCS_ERR_UNSUPPORTED if
+ *         only the remote memory described by this key is not accessible, or
+ *         another error code in case of failure.
  */
 ucs_status_t uct_rkey_unpack_v2(uct_component_h component,
                                 const void *rkey_buffer,

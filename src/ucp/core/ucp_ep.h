@@ -110,7 +110,7 @@ enum {
                                                         while merging pending queues */
     UCP_EP_FLAG_CONNECT_PRE_REQ_QUEUED = UCS_BIT(9), /* Pre-Connection request was queued */
     UCP_EP_FLAG_CLOSED                 = UCS_BIT(10),/* EP was closed */
-    /* 11 bit is vacant for a flag */
+    UCP_EP_FLAG_PATH_DEGRADED          = UCS_BIT(11),/* Lane path is degraded */
     UCP_EP_FLAG_ERR_HANDLER_INVOKED    = UCS_BIT(12),/* error handler was called */
     UCP_EP_FLAG_INTERNAL               = UCS_BIT(13),/* the internal EP which holds
                                                         temporary wireup configuration or
@@ -600,6 +600,13 @@ typedef struct ucp_ep_ext {
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
+    /* Put and get requests which were added to a lane pending queue, and the
+     * flush requests submitted after them which wait for their completion, in
+     * the order they were added. Such a request may still send fragments on
+     * lanes which a later flush has already flushed, also after a restart
+     * selects a multi-lane protocol. The last put or get request before a
+     * waiting flush resumes it, and an endpoint purge completes it */
+    ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
     ucs_time_t                    ka_last_round; /* Time of last KA round done */
 #endif
@@ -835,6 +842,10 @@ ucs_status_ptr_t ucp_ep_flush_internal(ucp_ep_h ep, unsigned req_flags,
  * @a lane_mask are initially flushed. If the endpoint topology changes while
  * the flush is active, current live lanes are added conservatively.
  *
+ * Unlike @ref ucp_ep_flush_internal, it does not wait for the pending RMA
+ * requests of the endpoint, only for the operations which were already posted
+ * on the lanes, also when a lane failure restarts the flush.
+ *
  * Device visibility state is shared by all lanes of the endpoint. A partial
  * flush can clear this state while an excluded lane still has writes in
  * flight, causing a later flush to skip the visibility work for those writes.
@@ -863,7 +874,14 @@ void ucp_destroyed_ep_pending_purge(uct_pending_req_t *self, void *arg);
 
 void ucp_ep_disconnected(ucp_ep_h ep, int force);
 
+void ucp_ep_close_force(ucp_ep_h ep);
+
 void ucp_ep_destroy_internal(ucp_ep_h ep);
+
+int ucp_ep_failover_in_wireup(ucp_ep_h ucp_ep, ucp_lane_index_t lane);
+
+ucs_status_t ucp_ep_set_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
+                               ucs_status_t status);
 
 void ucp_ep_set_lanes_failed(ucp_ep_h ucp_ep, ucp_lane_map_t lanes,
                              ucs_status_t status);
@@ -929,6 +947,24 @@ size_t ucp_ep_config_get_zcopy_auto_thresh(size_t iovcnt,
 
 ucs_status_t ucp_worker_mem_type_eps_create(ucp_worker_h worker);
 
+/**
+ * Find the first stream-ordered short-copy candidate for @a mem_type and
+ * @a operation. The caller must validate the buffer flags before using it.
+ */
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p);
+
+/**
+ * Select a stream-ordered short-copy lane for the given buffer and operation.
+ */
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p);
+
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker);
 
 void ucp_worker_mem_type_eps_print_info(ucp_worker_h worker,
@@ -968,6 +1004,15 @@ void ucp_ep_flush_completion(uct_completion_t *self);
 void ucp_ep_flush_mem_completion(uct_completion_t *self);
 
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
+
+void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
+
+void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
+
+int ucp_ep_pending_rma_reqs_resume_filter(const ucs_callbackq_elem_t *elem,
+                                          void *arg);
+
+void ucp_ep_pending_rma_reqs_purge(ucp_ep_h ep, ucs_status_t status);
 
 void
 ucp_ep_purge_lanes(ucp_ep_h ep, uct_pending_purge_callback_t purge_cb,
