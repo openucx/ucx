@@ -677,8 +677,8 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
     return UCS_OK;
 }
 
-/* Relax the assignment only after an assigned RMA lane has failed. The
- * endpoint and remote key already constrain the live candidates. */
+/* Relax the assignment after a lane on an assigned NIC has failed. The
+ * endpoint and any remote key already constrain the live candidates. */
 static UCS_F_NOINLINE ucp_md_map_t ucp_proto_multi_failover_reg_md_map(
         const ucp_proto_init_params_t *params,
         const ucs_sys_device_bitmap_t *assigned_nics, ucs_sys_device_t gpu,
@@ -688,18 +688,26 @@ static UCS_F_NOINLINE ucp_md_map_t ucp_proto_multi_failover_reg_md_map(
     ucp_context_h context          = params->worker->context;
     ucp_lane_map_t failed_lanes    = ucp_ep_config_get_failed_lanes(key);
     ucp_lane_index_t lane;
+    ucs_sys_device_t sys_dev;
+    ucp_md_map_t reg_md_map;
 
     ucs_for_each_bit(lane, failed_lanes) {
-        if ((key->lanes[lane].lane_types & UCS_BIT(UCP_LANE_TYPE_RMA_BW)) &&
-            ucp_proto_common_is_net_dev(params, lane) &&
-            ucp_gpu_nic_bitmap_get(assigned_nics,
-                                   ucp_proto_common_get_sys_dev(params, lane))) {
-            return ucp_context_select_reg_mds(
-                    context,
-                    context->reg_md_map[mem_type] &
-                            ucp_context_get_net_md_map(context),
-                    gpu);
+        if (!ucp_proto_common_is_net_dev(params, lane)) {
+            continue;
         }
+
+        sys_dev = ucp_proto_common_get_sys_dev(params, lane);
+        if (!ucp_gpu_nic_bitmap_get(assigned_nics, sys_dev)) {
+            continue;
+        }
+
+        reg_md_map = context->reg_md_map[mem_type] &
+                     ucp_context_get_net_md_map(context);
+        if (UCP_MEM_IS_GPU(mem_type)) {
+            reg_md_map = ucp_context_select_reg_mds(context, reg_md_map, gpu);
+        }
+
+        return reg_md_map;
     }
 
     return 0;
@@ -718,8 +726,8 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     ucp_lane_index_t num_filtered_lanes        = 0;
     ucp_lane_index_t num_bulk_lanes_kept       = 0;
     ucp_lane_index_t num_gpu_lanes_kept        = 0;
-    ucp_md_map_t failover_md_map               = 0;
     const ucs_sys_device_bitmap_t *assigned_nic_bitmap;
+    ucp_md_map_t failover_md_map;
     ucp_lane_index_t i, lane, num_removed_lanes;
     ucs_memory_type_t mem_type;
     ucp_lane_type_t lane_type;
@@ -734,16 +742,9 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
         return UCS_OK;
     }
 
-    mem_type = ucp_proto_multi_get_owner_mem_type(params);
-    if ((init_params->ep_config_key->err_mode ==
-         UCP_ERR_HANDLING_MODE_FAILOVER) &&
-        (params->first.lane_type == UCP_LANE_TYPE_RMA_BW) &&
-        (params->middle.lane_type == UCP_LANE_TYPE_RMA_BW) &&
-        ucp_proto_init_check_op(init_params, UCS_BIT(UCP_OP_ID_PUT) |
-                                                     UCS_BIT(UCP_OP_ID_GET))) {
-        failover_md_map = ucp_proto_multi_failover_reg_md_map(
-                init_params, assigned_nic_bitmap, gpu_sys_dev, mem_type);
-    }
+    mem_type        = ucp_proto_multi_get_owner_mem_type(params);
+    failover_md_map = ucp_proto_multi_failover_reg_md_map(
+            init_params, assigned_nic_bitmap, gpu_sys_dev, mem_type);
 
     /* Classify before compaction because index zero has the first-lane role. */
     for (i = 0; i < num_lanes; ++i) {
@@ -792,8 +793,8 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
             continue;
         }
 
-        ucs_trace("assignment keeps lane %d on network sys_dev %d",
-                  lane, lane_sys_dev);
+        ucs_trace("assignment keeps lane %d on network sys_dev %d", lane,
+                  lane_sys_dev);
         lanes[num_filtered_lanes++] = lane;
         ++num_bulk_lanes_kept;
         ++num_gpu_lanes_kept;

@@ -3383,14 +3383,12 @@ protected:
         return m_assignment;
     }
 
-    void expect_rma_lanes(
-            std::initializer_list<unsigned> failed,
-            const sys_dev_set_t &expected,
-            ucp_err_handling_mode_t mode = UCP_ERR_HANDLING_MODE_FAILOVER)
+    void set_failed_lanes(std::initializer_list<unsigned> failed)
     {
         auto ep              = sender().ep();
         auto key             = ucp_ep_config(ep)->key;
-        const unsigned flags = ucp_ep_err_mode_init_flags(mode);
+        const unsigned flags = ucp_ep_err_mode_init_flags(
+                UCP_ERR_HANDLING_MODE_FAILOVER);
 
         ucp_ep_config_key_set_err_mode(&key, flags);
         for (unsigned index : failed) {
@@ -3405,8 +3403,6 @@ protected:
 
         ASSERT_UCS_OK(ucp_worker_get_ep_config(ep->worker, &key, flags,
                                                &m_test_cfg_index));
-        expect_direct_candidates(mapped_gpu(), expected);
-        m_test_cfg_index = UCP_WORKER_CFG_INDEX_NULL;
     }
 
 private:
@@ -3802,9 +3798,14 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, registered_standby,
     set_nic_bandwidth(1, 10e9);
     install_assignment(mapped_gpu(), {primary});
 
-    expect_rma_lanes({}, {primary});
-    expect_rma_lanes({0}, {backup});
-    expect_rma_lanes({0}, {}, UCP_ERR_HANDLING_MODE_PEER);
+    set_failed_lanes({});
+    expect_direct_candidates(mapped_gpu(), {primary});
+
+    set_failed_lanes({1});
+    expect_direct_candidates(mapped_gpu(), {primary});
+
+    set_failed_lanes({0});
+    expect_direct_candidates(mapped_gpu(), {backup});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, failover_unknown_sys_dev) {
@@ -3815,7 +3816,8 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, failover_unknown_sys_dev) {
     set_nic_sys_dev(1, primary);
     set_nic_sys_dev(2, UCS_SYS_DEVICE_ID_UNKNOWN);
 
-    expect_rma_lanes({0}, {primary, UCS_SYS_DEVICE_ID_UNKNOWN});
+    set_failed_lanes({0});
+    expect_direct_candidates(mapped_gpu(), {primary, UCS_SYS_DEVICE_ID_UNKNOWN});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
@@ -3823,7 +3825,8 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
     const auto primary = nic(0);
     install_assignment(mapped_gpu(), {primary});
 
-    expect_rma_lanes({0}, {});
+    set_failed_lanes({0});
+    expect_direct_candidates(mapped_gpu(), {});
 }
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
@@ -4017,6 +4020,19 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_am_bw,
     expect_am_protocol_candidates(unmapped_gpu(), endpoint_nics());
     /* The first AM lane is kept even though its NIC is not assigned */
     expect_am_protocol_candidates(mapped_gpu(), {am_lane_nic(), assigned_nic});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_am_bw, failover_am_bw_lanes) {
+    const unsigned failed = (am_lane_nic() == nic(0)) ? 1 : 0;
+    auto expected_nics    = endpoint_nics();
+
+    install_assignment(mapped_gpu(), {nic(failed)});
+    expected_nics.erase(nic(failed));
+    set_failed_lanes({failed});
+
+    expect_protocol_candidates(UCP_OP_ID_AM_SEND, UCS_MEMORY_TYPE_CUDA,
+                               UCP_DATATYPE_CONTIG, mapped_gpu(), 1,
+                               "am/egr/multi/zcopy/psn", expected_nics);
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_am_bw,
