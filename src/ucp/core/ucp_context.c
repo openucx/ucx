@@ -1774,7 +1774,7 @@ static ucs_status_t ucp_fill_tl_md(ucp_context_h context,
     }
 
     VALGRIND_MAKE_MEM_UNDEFINED(&tl_md->attr, sizeof(tl_md->attr));
-    tl_md->attr.field_mask = UINT64_MAX;
+    tl_md->attr.field_mask = UCT_MD_ATTR_FIELD_ALL;
     /* Save MD attributes */
     status                 = uct_md_query_v2(tl_md->md, &tl_md->attr);
     if (status != UCS_OK) {
