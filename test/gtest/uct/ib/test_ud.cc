@@ -135,6 +135,46 @@ public:
         return UCS_OK;
     }
 
+    /* Save a copy of the first CREQ, to deliver it again later */
+    static ucs_status_t save_creq(uct_ud_iface_t *iface, uct_ud_neth_t *neth)
+    {
+        uct_ud_ctl_hdr_t *ctl = (uct_ud_ctl_hdr_t*)(neth + 1);
+        size_t length         = sizeof(*neth) + sizeof(*ctl) +
+                                iface->super.addr_size;
+
+        if ((neth->packet_type & UCT_UD_PACKET_FLAG_CTL) &&
+            (ctl->type == UCT_UD_PACKET_CREQ) && m_saved_creq.empty()) {
+            m_saved_creq.assign((char*)neth, (char*)neth + length);
+        }
+
+        return UCS_OK;
+    }
+
+    void deliver_saved_creq(entity *e)
+    {
+        uct_ud_iface_t *ud_iface = iface(e);
+        uct_ud_recv_skb_t *skb;
+
+        ASSERT_FALSE(m_saved_creq.empty());
+        uct_ud_enter(ud_iface);
+        skb = (uct_ud_recv_skb_t*)ucs_mpool_get(&ud_iface->rx.mp);
+        ASSERT_TRUE(skb != NULL);
+        uct_ud_ep_process_rx(ud_iface, (uct_ud_neth_t*)&m_saved_creq[0],
+                             m_saved_creq.size(), skb, 0);
+        uct_ud_leave(ud_iface);
+    }
+
+    void wait_for_connect(entity *e)
+    {
+        wait_for_cond(
+                [this, e]() {
+                    return ep(e)->dest_ep_id != UCT_UD_EP_NULL_ID;
+                },
+                [this]() { short_progress_loop(); },
+                TEST_UD_LINGER_TIMEOUT_IN_SEC);
+        ASSERT_NE((uint32_t)UCT_UD_EP_NULL_ID, ep(e)->dest_ep_id);
+    }
+
     void connect_to_iface(unsigned index = 0)
     {
         m_e1->connect_to_iface(index, *m_e2);
@@ -221,6 +261,7 @@ public:
     /* Static, since the endpoint teardown completes a check left in flight */
     static uct_completion_t      ep_check_comp;
     static uct_ud_ep_t           *m_closed_ep;
+    static std::vector<char>     m_saved_creq;
 };
 
 volatile uint32_t      test_ud::ack_req_tx_cnt = 0;
@@ -233,6 +274,7 @@ volatile uint32_t      test_ud::ep_check_count  = 0;
 volatile ucs_status_t  test_ud::ep_check_status = UCS_OK;
 uct_completion_t       test_ud::ep_check_comp;
 uct_ud_ep_t            *test_ud::m_closed_ep = NULL;
+std::vector<char>      test_ud::m_saved_creq;
 
 UCS_TEST_SKIP_COND_P(test_ud, basic_tx,
                      !check_caps(UCT_IFACE_FLAG_AM_SHORT)) {
@@ -1040,7 +1082,9 @@ UCS_TEST_P(test_ud, private_ep_keepalive, "UD_TIMEOUT=3s") {
  * which exited. */
 UCS_TEST_SKIP_COND_P(test_ud, creq_matches_closed_ep,
                      !check_caps(UCT_IFACE_FLAG_AM_SHORT)) {
-    connect_to_iface();
+    m_e1->connect_to_iface(0, *m_e2);
+    wait_for_connect(m_e1);
+    m_e2->connect_to_iface(0, *m_e1);
     EXPECT_UCS_OK(tx(m_e1));
     flush();
 
@@ -1052,40 +1096,49 @@ UCS_TEST_SKIP_COND_P(test_ud, creq_matches_closed_ep,
 
     iface(m_e2)->rx.hook = creq_from_new_peer;
     m_e1->connect_to_iface(0, *m_e2);
-    wait_for_value_change(&ep(m_e1)->dest_ep_id, NULL, true,
-                          TEST_UD_LINGER_TIMEOUT_IN_SEC);
+    wait_for_connect(m_e1);
     iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
 
-    ASSERT_NE((uint32_t)UCT_UD_EP_NULL_ID, ep(m_e1)->dest_ep_id);
     EXPECT_UCS_OK(tx(m_e1));
     flush();
 }
 
-/* CREP which comes from a new endpoint, which answered a late duplicate CREQ
- * after the endpoint which answered it first was closed, must not affect the
- * connected endpoint. */
+/* CREP which comes from a new endpoint, which answered a resent CREQ after the
+ * endpoint which answered it first was closed, must not affect the connected
+ * endpoint. */
 UCS_TEST_SKIP_COND_P(test_ud, crep_after_closed_ep,
-                     !check_caps(UCT_IFACE_FLAG_AM_SHORT)) {
-    /* Keep m_e1 resending its CREQ */
+                     !check_caps(UCT_IFACE_FLAG_AM_SHORT), "UD_TIMEOUT=3s") {
+    m_saved_creq.clear();
+    iface(m_e2)->rx.hook = save_creq;
     m_e1->connect_to_iface(0, *m_e2);
-    ep(m_e1)->rx.rx_hook = drop_ctl;
-    short_progress_loop();
+    wait_for_connect(m_e1);
+    iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
+    uint32_t dest_ep_id = ep(m_e1)->dest_ep_id;
 
     /* m_e2 takes the endpoint which answered the CREQ and closes it */
     m_e2->connect_to_iface(0, *m_e1);
-    uint32_t closed_ep_id = ep(m_e2)->ep_id;
+    ASSERT_EQ(dest_ep_id, ep(m_e2)->ep_id);
     m_e2->destroy_ep(0);
 
-    /* The resent CREQ is answered by a new endpoint of m_e2 */
-    short_progress_loop(TEST_UD_PROGRESS_TIMEOUT);
-    ep(m_e1)->rx.rx_hook = uct_ud_ep_null_hook;
+    /* A resent copy of the CREQ arrives late and is answered by a new
+     * endpoint of m_e2 */
+    deliver_saved_creq(m_e2);
+    uct_ud_ep_t *new_ep = find_private_ep(m_e2, ep(m_e1)->ep_id);
+    ASSERT_TRUE(new_ep != NULL);
     short_progress_loop(TEST_UD_PROGRESS_TIMEOUT);
 
-    ASSERT_NE((uint32_t)UCT_UD_EP_NULL_ID, ep(m_e1)->dest_ep_id);
-    UCS_TEST_MESSAGE << "closed ep_id " << closed_ep_id << " connected to "
-                     << ep(m_e1)->dest_ep_id;
+    /* Its CREP does not change the established connection */
+    EXPECT_EQ(dest_ep_id, ep(m_e1)->dest_ep_id);
     EXPECT_UCS_OK(tx(m_e1));
     flush();
+
+    /* The new endpoint is never acknowledged, so it must be released */
+    wait_for_cond([new_ep]() {
+                      return new_ep->flags & UCT_UD_EP_FLAG_DISCONNECTED;
+                  },
+                  [this]() { short_progress_loop(); },
+                  TEST_UD_LINGER_TIMEOUT_IN_SEC);
+    EXPECT_TRUE(new_ep->flags & UCT_UD_EP_FLAG_DISCONNECTED);
 }
 
 /* Simulate loss of ctl packets during simultaneous CREQs.
