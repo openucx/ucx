@@ -2866,15 +2866,15 @@ protected:
 
     /* A request of 'size' bytes must start on the lane which owns
      * 'lane_offset' in the lane ring, post one fragment on each of the next
-     * 'num_frags' lanes, and move the endpoint's offset by the smallest minimal
-     * chunk per fragment if it is shorter than the ring, or else by its size.
-     * A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH must start on the
+     * 'num_frags' lanes, and move the endpoint's offset by its size if it is
+     * as long as the ring, to the end of its last lane if it has several
+     * fragments, or else by the smallest minimal chunk. A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH must start on the
      * first lane, on any ring, and keep the offset */
     void check_split(ucs_status_ptr_t sptr, size_t size, size_t lane_offset)
     {
         const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
         const ucp_proto_multi_priv_t *mpriv = multi_priv(sptr, size);
-        size_t ring_length, offset, num_frags, advance;
+        size_t ring_length, offset, num_frags, next_offset;
         ucp_lane_index_t start, lane;
 
         if (mpriv == NULL) {
@@ -2898,12 +2898,10 @@ protected:
 
         if (size >= ring_length) {
             num_frags = mpriv->num_lanes;
-            advance   = size;
         } else {
             num_frags = std::max<size_t>(
                     1, std::min<size_t>(mpriv->num_lanes - 1,
                                         size / mpriv->min_chunk));
-            advance   = num_frags * mpriv->min_chunk;
         }
 
         for (lane = 0; lane < mpriv->num_lanes; ++lane) {
@@ -2919,10 +2917,19 @@ protected:
             ++start;
         }
 
+        if (size >= ring_length) {
+            next_offset = offset + size;
+        } else if (num_frags > 1) {
+            next_offset = mpriv->lanes[(start + num_frags - 1) %
+                                       mpriv->num_lanes].min_end_offset;
+        } else {
+            next_offset = offset + mpriv->min_chunk;
+        }
+
         EXPECT_EQ((start + num_frags - 1) % mpriv->num_lanes,
                   static_cast<size_t>(req->send.multi_lane_idx))
                 << "size " << size << " lanes " << (int)mpriv->num_lanes;
-        EXPECT_EQ((offset + advance) % ring_length,
+        EXPECT_EQ(next_offset % ring_length,
                   sender().ep()->ext->rma_lane_offset)
                 << "size " << size << " lanes " << (int)mpriv->num_lanes;
         ++m_num_checked;
@@ -3081,10 +3088,19 @@ UCS_TEST_P(test_ucp_rma_split, uneven_ring_short_first_lane)
             << " lanes";
 }
 
-/* Fragments scaled by the lanes of an uneven ring transfer the whole message */
+/* Fragments scaled by the lanes of an uneven ring transfer the whole message,
+ * and the next request starts after their last lane, so that every lane ends
+ * a request in turn */
 UCS_TEST_P(test_ucp_rma_split, uneven_ring_multi_frag)
 {
     uneven_ring_xfer(100 * UCS_KBYTE, 32 * UCS_KBYTE, 0xaa);
+
+    if (m_num_lanes >= 3) {
+        EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_MASK(m_num_lanes)),
+                  m_start_lanes)
+                << m_num_checked << " requests on " << (int)m_num_lanes
+                << " lanes";
+    }
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_split, rcx, "rc_x")

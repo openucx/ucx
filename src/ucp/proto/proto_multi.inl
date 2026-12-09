@@ -494,10 +494,11 @@ ucp_proto_rma_max_payload(ucp_request_t *req,
 
 /* Start on the lane which owns the endpoint's offset in the lane ring, so that
  * the lanes take requests in turn, in proportion to the parts of the ring they
- * own. A message shorter than the ring moves the offset by the smallest
- * minimal chunk per fragment rather than by its length, since a fragment
- * longer than that chunk still occupies one lane, and moving further would
- * skip the next one. A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH
+ * own. A single fragment moves the offset by the smallest minimal chunk rather
+ * than by its length, since a fragment longer than that chunk still occupies
+ * one lane, and moving further would skip the next one. Several fragments
+ * move it to the end of their last lane, so that the next request starts on
+ * the following lane. A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH
  * starts on the first lane, and keeps the offset. */
 static UCS_F_ALWAYS_INLINE void
 ucp_proto_rma_start_lane(ucp_request_t *req,
@@ -508,6 +509,7 @@ ucp_proto_rma_start_lane(ucp_request_t *req,
     size_t offset             = ep_ext->rma_lane_offset;
     size_t length             = ucp_proto_rma_length(req);
     ucp_lane_index_t lane_idx = 0;
+    ucp_lane_index_t last_idx;
 
     if (length < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) {
         req->send.multi_lane_idx = 0;
@@ -526,7 +528,11 @@ ucp_proto_rma_start_lane(ucp_request_t *req,
     if (length >= ring_length) {
         offset += length % ring_length;
     } else if (!ucp_proto_rma_is_single_frag(mpriv, length)) {
-        offset += ucp_proto_rma_num_frags(mpriv, length) * mpriv->min_chunk;
+        last_idx = lane_idx + ucp_proto_rma_num_frags(mpriv, length) - 1;
+        if (last_idx >= mpriv->num_lanes) {
+            last_idx -= mpriv->num_lanes;
+        }
+        offset = mpriv->lanes[last_idx].min_end_offset;
     } else {
         offset += mpriv->min_chunk;
     }
