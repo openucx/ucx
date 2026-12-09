@@ -11,6 +11,7 @@
 
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_ep.h>
+#include <ucp/core/ucp_mm.inl>
 #include <ucp/core/ucp_worker.h>
 #include <ucp/dt/dt_contig.h>
 #include <ucp/dt/datatype_iter.h>
@@ -159,7 +160,7 @@ ucp_proto_select_param_set_memh(ucp_proto_select_param_t *select_param,
 {
     if ((dt_iter->dt_class == UCP_DATATYPE_CONTIG) &&
         (dt_iter->type.contig.memh != NULL) &&
-        (dt_iter->type.contig.memh->flags & UCP_MEMH_FLAG_ALL_MDS_REG)) {
+        ucp_memh_has_all_mds(dt_iter->type.contig.memh)) {
         select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_MEMH;
     }
 }

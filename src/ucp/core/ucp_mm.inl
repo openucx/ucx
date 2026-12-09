@@ -54,6 +54,17 @@ ucp_memh_set_md_map(ucp_context_h context, ucp_mem_h memh, ucp_md_map_t md_map)
     }
 }
 
+static UCS_F_ALWAYS_INLINE int ucp_memh_has_all_mds(const ucp_mem_t *memh)
+{
+    ucs_assertv(!(memh->flags & UCP_MEMH_FLAG_ALL_MDS_REG) ||
+                (ucp_memh_missing_md_map(
+                         memh->context, memh,
+                         memh->context->reg_md_map[memh->mem_type]) == 0),
+                "memh %p: md_map 0x%" PRIx64 " changed without "
+                "ucp_memh_set_md_map()", memh, memh->md_map);
+    return memh->flags & UCP_MEMH_FLAG_ALL_MDS_REG;
+}
+
 static UCS_F_ALWAYS_INLINE void
 ucp_memh_rcache_print(ucp_mem_h memh, void *address, size_t length)
 {

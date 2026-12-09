@@ -569,6 +569,7 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
     ucs_string_buffer_t strb;
     std::string without_memh, with_memh;
 
+    handle.memh.context   = context();
     handle.memh.mem_type  = UCS_MEMORY_TYPE_HOST;
     handle.memh.mem_flags = mem_info.flags;
     full_md_map           = ucp_memh_missing_md_map(
