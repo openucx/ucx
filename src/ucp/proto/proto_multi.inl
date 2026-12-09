@@ -485,8 +485,10 @@ ucp_proto_rma_max_payload(ucp_request_t *req,
     const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
     size_t remaining, frag_size;
 
-    /* Path samples split the message by the lane positions */
-    if (ucs_unlikely(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+    /* Path samples, and requests which do not rotate their start lane, split
+     * the message by the lane positions */
+    if (ucs_unlikely(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED) ||
+        !mpriv->rma_rotate) {
         return ucp_proto_multi_max_payload(req, lpriv, 0);
     }
 
@@ -560,7 +562,7 @@ ucp_proto_multi_rma_init_func(ucp_request_t *req)
 {
     const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
 
-    if ((mpriv->num_lanes > 1) &&
+    if ((mpriv->num_lanes > 1) && mpriv->rma_rotate &&
         !(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
         ucp_proto_rma_start_lane(req, mpriv);
     }
@@ -576,22 +578,27 @@ static UCS_F_ALWAYS_INLINE size_t
 ucp_proto_rma_sgl_max_payload(const ucp_request_t *req,
                               const ucp_proto_multi_lane_priv_t *lpriv)
 {
-    size_t length = req->send.rma.sgl.length;
+    const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
+    size_t length                       = req->send.rma.sgl.length;
 
-    if (ucs_unlikely(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
-        return ucp_proto_multi_lane_payload(lpriv, length, length,
-                                            lpriv->max_frag);
+    if (ucs_likely(!(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED))) {
+        if ((length >= UCP_PROTO_RMA_MIN_ROTATE_LENGTH) &&
+            ucp_proto_rma_sgl_is_single(req)) {
+            return ucs_min(
+                    ucs_max(ucp_proto_multi_scaled_length(lpriv->weight,
+                                                          length), 1),
+                    lpriv->max_frag);
+        }
+
+        if (mpriv->rma_rotate) {
+            return ucp_proto_rma_frag_size(mpriv, lpriv, length);
+        }
     }
 
-    if ((length >= UCP_PROTO_RMA_MIN_ROTATE_LENGTH) &&
-        ucp_proto_rma_sgl_is_single(req)) {
-        return ucs_min(ucs_max(ucp_proto_multi_scaled_length(lpriv->weight,
-                                                             length), 1),
-                       lpriv->max_frag);
-    }
-
-    return ucp_proto_rma_frag_size(req->send.proto_config->priv, lpriv,
-                                   length);
+    /* Path samples, and requests which do not rotate their start lane, split
+     * the message by the lane positions */
+    return ucp_proto_multi_lane_payload(lpriv, length, length,
+                                        lpriv->max_frag);
 }
 
 /* Copy up to max_frag_count fragments (splitting elements if needed) to local

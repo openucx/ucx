@@ -160,6 +160,14 @@ static const char *ucp_rndv_modes[] = {
     [UCP_RNDV_MODE_LAST]         = NULL,
 };
 
+static const char *ucp_rma_lane_rotations[] = {
+    [UCP_RMA_LANE_ROTATION_NO]   = "n",
+    [UCP_RMA_LANE_ROTATION_YES]  = "y",
+    [UCP_RMA_LANE_ROTATION_GPU]  = "gpu",
+    [UCP_RMA_LANE_ROTATION_AUTO] = "auto",
+    [UCP_RMA_LANE_ROTATION_LAST] = NULL
+};
+
 static size_t ucp_rndv_frag_default_sizes[] = {
     [UCS_MEMORY_TYPE_HOST]         = 512 * UCS_KBYTE,
     [UCS_MEMORY_TYPE_CUDA]         = 4 * UCS_MBYTE,
@@ -298,6 +306,18 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Minimum chunk size to split the message sent with RMA protocol on\n"
    "multiple rails. Must be greater than 0.",
    ucs_offsetof(ucp_context_config_t, min_rma_chunk_size), UCS_CONFIG_TYPE_MEMUNITS},
+
+  {"RMA_LANE_ROTATION", "auto",
+   "Rotate the start lane between multi-lane RMA requests, so that the lanes\n"
+   "take the requests in turn:\n"
+   " y    - rotate all requests.\n"
+   " n    - start every request on the first lane.\n"
+   " gpu  - rotate the requests which write GPU memory.\n"
+   " auto - rotate unless the requests write host memory over lanes of more\n"
+   "        than one device, since devices writing the same host memory at once\n"
+   "        slow each other down on some platforms.",
+   ucs_offsetof(ucp_context_config_t, rma_lane_rotation),
+   UCS_CONFIG_TYPE_ENUM(ucp_rma_lane_rotations)},
 
   {"RMA_ZCOPY_MAX_SEG_SIZE", "auto",
    "Max size of a segment for rma/rndv zcopy.",

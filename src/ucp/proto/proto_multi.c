@@ -923,6 +923,62 @@ ucp_proto_multi_aggregate_perf(const ucp_proto_multi_init_params_t *params,
     *min_bandwidth_p  = min_bandwidth;
 }
 
+/* Whether RMA requests rotate their start lane, as UCX_RMA_LANE_ROTATION sets.
+ * Lanes of different devices writing the same host memory at once slow each
+ * other down on some platforms, so by default requests writing host memory
+ * over lanes of several devices start on the first lane and split the message
+ * as the lanes are ordered. */
+static int
+ucp_proto_multi_rma_rotate(const ucp_proto_multi_init_params_t *params,
+                           ucp_lane_map_t lane_map)
+{
+    const ucp_proto_init_params_t *init_params = &params->super.super;
+    ucp_context_h context                      = init_params->worker->context;
+    ucp_rma_lane_rotation_t rotation           =
+            context->config.ext.rma_lane_rotation;
+    ucp_rsc_index_t dev_index                  = UCP_NULL_RESOURCE;
+    ucs_memory_type_t dst_mem_type;
+    ucp_rsc_index_t rsc_index;
+    ucp_lane_index_t lane;
+
+    if (rotation == UCP_RMA_LANE_ROTATION_YES) {
+        return 1;
+    } else if (rotation == UCP_RMA_LANE_ROTATION_NO) {
+        return 0;
+    }
+
+    switch (ucp_proto_select_op_id(init_params->select_param)) {
+    case UCP_OP_ID_PUT:
+        if (init_params->rkey_config_key == NULL) {
+            return 0;
+        }
+        dst_mem_type = init_params->rkey_config_key->mem_type;
+        break;
+    case UCP_OP_ID_GET:
+        dst_mem_type = (ucs_memory_type_t)init_params->select_param->mem_type;
+        break;
+    default:
+        return 1;
+    }
+
+    if (!UCP_MEM_IS_ACCESSIBLE_FROM_CPU(dst_mem_type)) {
+        return 1;
+    } else if (rotation == UCP_RMA_LANE_ROTATION_GPU) {
+        return 0;
+    }
+
+    ucs_for_each_bit(lane, lane_map) {
+        rsc_index = ucp_proto_common_get_rsc_index(init_params, lane);
+        if (dev_index == UCP_NULL_RESOURCE) {
+            dev_index = context->tl_rscs[rsc_index].dev_index;
+        } else if (context->tl_rscs[rsc_index].dev_index != dev_index) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 /* Initialize multi-lane private data and relative weights */
 static ucs_status_t
 ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
@@ -1061,6 +1117,8 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
         }
     }
     ucs_assert(mpriv->num_lanes == ucs_popcount(selection->lane_map));
+    mpriv->rma_rotate = ucp_proto_multi_rma_rotate(params,
+                                                   selection->lane_map);
 
     if (params->use_single_lane_min_length) {
         perf->min_length = mpriv->min_frag;

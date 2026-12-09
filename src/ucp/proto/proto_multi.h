@@ -114,6 +114,8 @@ typedef struct {
     size_t                      max_frag_sum; /* 'max_frag' sum of all lanes */
     ucp_lane_map_t              lane_map;     /* Map of used lanes */
     ucp_lane_index_t            num_lanes;    /* Number of lanes to use */
+    uint8_t                     rma_rotate;   /* Whether RMA requests rotate
+                                                 their start lane */
     size_t                      align_thresh; /* Cached value of threshold for
                                                  enabling data split alignment */
     size_t                      min_chunk;    /* Smallest minimal chunk of the

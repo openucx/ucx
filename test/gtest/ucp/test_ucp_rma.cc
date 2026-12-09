@@ -2777,10 +2777,13 @@ public:
     test_ucp_rma_split() :
         m_num_checked(0), m_start_lanes(0), m_num_lanes(0), m_ring_chunks(0),
         m_fast_extra(0), m_slow_lanes(0), m_mpriv(NULL), m_sgl_elems(1),
-        m_sgl_op_attr(0)
+        m_sgl_op_attr(0), m_no_rotation(false), m_last_lane(-1)
     {
-        /* Set before the configuration of a test, which can override it */
+        /* Set before the configuration of a test, which can override it. The
+         * lanes rotate also when they write host memory from several
+         * devices. */
         modify_config("MAX_RMA_RAILS", "4");
+        modify_config("RMA_LANE_ROTATION", "y");
     }
 
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
@@ -2829,7 +2832,9 @@ public:
         }
 
         ASSERT_TRUE(UCS_PTR_IS_PTR(sptr));
-        if (m_slow_lanes == 0) {
+        if (m_no_rotation) {
+            check_no_rotation(sptr, size, lane_offset);
+        } else if (m_slow_lanes == 0) {
             check_split(sptr, size, lane_offset);
         } else {
             check_uneven_ring(sptr, size);
@@ -3127,6 +3132,53 @@ protected:
         ++m_num_checked;
     }
 
+    /* A request which does not rotate its start lane must keep the endpoint's
+     * offset, and requests of the same size must end on the same lane */
+    void check_no_rotation(ucs_status_ptr_t sptr, size_t size,
+                           size_t lane_offset)
+    {
+        const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
+        const ucp_proto_multi_priv_t *mpriv = multi_priv(sptr, size);
+
+        if ((mpriv == NULL) || mpriv->rma_rotate) {
+            return;
+        }
+
+        EXPECT_EQ(lane_offset, sender().ep()->ext->rma_lane_offset)
+                << "size " << size;
+        if (m_last_lane < 0) {
+            m_last_lane = req->send.multi_lane_idx;
+        } else {
+            EXPECT_EQ(m_last_lane, req->send.multi_lane_idx) << "size " << size;
+        }
+
+        ++m_num_checked;
+    }
+
+    /* Host memory requests of several sizes, which must not rotate if their
+     * protocol does not, or else the test is skipped with 'skip_reason' */
+    void no_rotation_test(const char *skip_reason)
+    {
+        static const size_t sizes[] = {16 * UCS_KBYTE, 48 * UCS_KBYTE,
+                                       100 * UCS_KBYTE, UCS_MBYTE};
+        ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
+                                         UCS_MEMORY_TYPE_HOST};
+
+        m_no_rotation = true;
+        for (size_t size : sizes) {
+            m_last_lane = -1;
+            test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::split_xfer),
+                      size, 8, 1, UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST,
+                      0, is_ep_flush(), false, mem_types);
+        }
+
+        if (m_num_checked == 0) {
+            UCS_TEST_SKIP_R(skip_reason);
+        }
+
+        UCS_TEST_MESSAGE << m_num_checked << " requests checked";
+    }
+
     void sgl_split_test(size_t size, size_t num_elems, uint32_t op_attr)
     {
         ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
@@ -3150,6 +3202,8 @@ protected:
     std::vector<size_t>    m_lane_requests;
     size_t                 m_sgl_elems;
     uint32_t               m_sgl_op_attr;
+    bool                   m_no_rotation;
+    int                    m_last_lane;
 };
 
 UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
@@ -3179,6 +3233,26 @@ UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
     }
 
     UCS_TEST_MESSAGE << m_num_checked << " requests checked";
+}
+
+/* Requests writing host memory without rotation keep the endpoint's offset,
+ * and requests to the same memory always use the same lanes */
+UCS_TEST_P(test_ucp_rma_split, host_no_rotation, "RMA_LANE_ROTATION=n")
+{
+    no_rotation_test("no multi-lane zcopy protocol");
+}
+
+UCS_TEST_P(test_ucp_rma_split, host_no_gpu_rotation, "RMA_LANE_ROTATION=gpu")
+{
+    no_rotation_test("no multi-lane zcopy protocol");
+}
+
+/* By default, only requests writing host memory over lanes of several devices
+ * do not rotate */
+UCS_TEST_P(test_ucp_rma_split, host_lanes_auto_rotation,
+           "RMA_LANE_ROTATION=auto")
+{
+    no_rotation_test("no multi-lane zcopy protocol over several devices");
 }
 
 /* Requests of one and a half minimal chunks are posted in one fragment each,

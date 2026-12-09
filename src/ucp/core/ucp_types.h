@@ -339,6 +339,19 @@ typedef enum {
 } ucp_rndv_mode_t;
 
 
+/*
+ * Rotation of the start lane between multi-lane RMA requests.
+ */
+typedef enum {
+    UCP_RMA_LANE_ROTATION_NO,   /* Start every request on the first lane */
+    UCP_RMA_LANE_ROTATION_YES,  /* Rotate all requests */
+    UCP_RMA_LANE_ROTATION_GPU,  /* Rotate requests which write GPU memory */
+    UCP_RMA_LANE_ROTATION_AUTO, /* Rotate unless writing host memory over lanes
+                                   of more than one device */
+    UCP_RMA_LANE_ROTATION_LAST
+} ucp_rma_lane_rotation_t;
+
+
 /* Versions enumeration used for various UCP objects (e.g. ucp worker address,
  * sockaddr data structure, etc).
  */
