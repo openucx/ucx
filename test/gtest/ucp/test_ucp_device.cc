@@ -36,7 +36,8 @@ protected:
         enum mem_list_mode_t {
             MODE_DATA_ONLY,
             MODE_COUNTER_ONLY,
-            MODE_WITH_GAP_ELEMENT
+            MODE_WITH_GAP_ELEMENT,
+            MODE_RECEIVER_TO_SENDER
         };
 
         mem_list(test_ucp_device &test, size_t size, unsigned count,
@@ -122,14 +123,17 @@ test_ucp_device::mem_list::mem_list(test_ucp_device &test, size_t size,
     bool has_counter  = (mode == MODE_COUNTER_ONLY);
     size_t gap_count  = (mode == MODE_WITH_GAP_ELEMENT) ? 1 : 0;
     size_t data_count = (has_counter) ? count - 1 : count;
+    bool reverse      = (mode == MODE_RECEIVER_TO_SENDER);
+    auto &sender      = reverse ? test.receiver() : test.sender();
+    auto &receiver    = reverse ? test.sender() : test.receiver();
     ucs_status_t status;
 
     // Prepare src and dst buffers
     for (auto i = 0; i < data_count; ++i) {
-        m_src.emplace_back(new mapped_buffer(size, test.sender(), 0, mem_type));
-        m_dst.emplace_back(new mapped_buffer(size, test.receiver(), 0,
+        m_src.emplace_back(new mapped_buffer(size, sender, 0, mem_type));
+        m_dst.emplace_back(new mapped_buffer(size, receiver, 0,
                                              test.rx_mem_type()));
-        m_rkeys.push_back(m_dst.back()->rkey(test.sender()));
+        m_rkeys.push_back(m_dst.back()->rkey(sender));
         m_src.back()->pattern_fill(SEED_SRC, size);
         m_dst.back()->pattern_fill(SEED_DST, size);
     }
@@ -162,7 +166,7 @@ test_ucp_device::mem_list::mem_list(test_ucp_device &test, size_t size,
         params.element_size = sizeof(local_elems[0]);
         params.num_elements = data_count;
         params.elements     = local_elems.data();
-        params.worker       = test.sender().worker();
+        params.worker       = sender.worker();
         // Create memory list (with retry on connection)
         status = ucp_device_local_mem_list_create(&params, &m_local_mem_list_h);
 
@@ -181,7 +185,7 @@ test_ucp_device::mem_list::mem_list(test_ucp_device &test, size_t size,
         remote_elems[i].field_mask  = UCP_DEVICE_MEM_LIST_ELEM_FIELD_EP |
                                       UCP_DEVICE_MEM_LIST_ELEM_FIELD_REMOTE_ADDR |
                                       UCP_DEVICE_MEM_LIST_ELEM_FIELD_RKEY;
-        remote_elems[i].ep          = test.sender().ep();
+        remote_elems[i].ep          = sender.ep();
         remote_elems[i].remote_addr = reinterpret_cast<uint64_t>(
                 m_dst[data_index]->ptr());
         remote_elems[i].rkey        = m_rkeys[data_index];
@@ -568,6 +572,32 @@ UCS_TEST_P(test_ucp_device_kernel, local_counter)
     // Check counter value using device API
     params.operation = TEST_UCP_DEVICE_KERNEL_COUNTER_READ;
     launch_kernel(params);
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_device_kernel, put_with_notif,
+                     (get_device_level() != UCS_DEVICE_LEVEL_THREAD) ||
+                     (rx_mem_type() != UCS_MEMORY_TYPE_CUDA),
+                     "RC_GDA_RX_QUEUE_LEN?=64")
+{
+    constexpr unsigned half_depth = 32;
+    constexpr unsigned count      = 3 * half_depth;
+    mem_list tx(*this, count * sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+
+    auto params               = init_params();
+    params.operation          = TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF;
+    params.num_channels       = 1;
+    params.local_mem_list     = tx.local_handle();
+    params.remote_mem_list    = tx.remote_handle();
+    params.notif.recv_list    = rx.remote_handle();
+    params.notif.src          = static_cast<const uint64_t*>(tx.src_ptr(0));
+    params.notif.dst          = reinterpret_cast<const uint64_t*>(tx.dst_ptr(0));
+    for (unsigned first = 0; first < count; first += half_depth) {
+        params.notif.first = first;
+        params.notif.end   = first + half_depth;
+        launch_kernel(params);
+    }
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_kernel, rc_gda,

@@ -16,6 +16,54 @@
 #include <cuda.h>
 
 
+UCS_F_DEVICE ucs_status_t
+ucp_test_put_with_notif(const test_ucp_device_kernel_params_t &params)
+{
+    constexpr uint32_t notif_base = 0xa1b2c300u;
+    const auto &batch             = params.notif;
+    uint32_t notif;
+    ucs_status_t status;
+
+    /* At wraparound the first slot still contains the previous lap's CQE. */
+    status = ucp_device_poll_notif(batch.recv_list, 0, 0, batch.first, &notif);
+    if (status != UCS_INPROGRESS) {
+        ucs_device_error("expected empty CQ at index %u, status %d",
+                         batch.first, status);
+        return (status == UCS_OK) ? UCS_ERR_IO_ERROR : status;
+    }
+
+    for (unsigned index = batch.first; index < batch.end; ++index) {
+        size_t offset = index * sizeof(uint64_t);
+        status        = ucp_device_put_with_notif(
+                params.local_mem_list, 0, offset, params.remote_mem_list, 0,
+                offset, sizeof(uint64_t), notif_base + index, 0,
+                UCP_DEVICE_FLAG_NODELAY, nullptr);
+        if (UCS_STATUS_IS_ERR(status)) {
+            return status;
+        }
+    }
+
+    for (unsigned index = batch.first; index < batch.end; ++index) {
+        const unsigned long long start = clock64();
+        do {
+            status = ucp_device_poll_notif(batch.recv_list, 0, 0, index, &notif);
+        } while ((status == UCS_INPROGRESS) &&
+                 (clock64() - start < 1000000000ull));
+        if (status != UCS_OK) {
+            ucs_device_error("poll failed at index %u, status %d", index, status);
+            return (status == UCS_INPROGRESS) ? UCS_ERR_TIMED_OUT : status;
+        }
+
+        const uint64_t payload = batch.dst[index];
+        if ((notif != notif_base + index) || (payload != batch.src[index])) {
+            ucs_device_error("index %u: notif %#x, payload %#llx", index,
+                             notif, (unsigned long long)payload);
+            return UCS_ERR_IO_ERROR;
+        }
+    }
+    return UCS_OK;
+}
+
 template<ucs_device_level_t level>
 ucs_status_t UCS_F_DEVICE
 ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
@@ -40,6 +88,8 @@ ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
                                        params.put.length, channel_id, flags,
                                        req_ptr);
         break;
+    case TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF:
+        return ucp_test_put_with_notif(params);
     case TEST_UCP_DEVICE_KERNEL_COUNTER_INC:
         status = ucp_device_counter_inc<level>(
                 params.counter_inc.inc_value,
