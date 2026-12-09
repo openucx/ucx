@@ -348,7 +348,7 @@ protected:
         ucp_proto_select_param_init(&select_param, op_id, 0, 0,
                                     UCP_DATATYPE_CONTIG, &mem_info, 1);
         if (registered_memh) {
-            select_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_MEMH;
+            select_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
         }
         select_elem = ucp_proto_select_lookup_slow(
                 worker(), proto_select, 0, ep_cfg_index, rkey_cfg_index,
@@ -382,7 +382,7 @@ protected:
         ASSERT_NE(nullptr, remote_proto_config);
         EXPECT_EQ(UCP_OP_ID_RNDV_RECV | expected_flags,
                   remote_proto_config->select_param.op_id_flags);
-        EXPECT_FALSE(ucp_proto_select_param_has_memh(
+        EXPECT_FALSE(ucp_proto_select_param_is_registered(
                              &remote_proto_config->select_param));
 
         EXPECT_EQ(0, count_rkey_configs_with_flag(
@@ -596,9 +596,9 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
 
     EXPECT_NE(base.u64, memh.u64);
     EXPECT_EQ(base.u64, partial.u64);
-    EXPECT_FALSE(ucp_proto_select_param_has_memh(&base.param));
-    EXPECT_TRUE(ucp_proto_select_param_has_memh(&memh.param));
-    EXPECT_FALSE(ucp_proto_select_param_has_memh(&partial.param));
+    EXPECT_FALSE(ucp_proto_select_param_is_registered(&base.param));
+    EXPECT_TRUE(ucp_proto_select_param_is_registered(&memh.param));
+    EXPECT_FALSE(ucp_proto_select_param_is_registered(&partial.param));
     EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(base.param.op_attr));
     EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(memh.param.op_attr));
 
@@ -612,9 +612,9 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
     ucs_string_buffer_cleanup(&strb);
 
     EXPECT_NE(without_memh, with_memh);
-    EXPECT_EQ(std::string::npos, without_memh.find("memh"));
+    EXPECT_EQ(std::string::npos, without_memh.find("reg"));
     EXPECT_NE(std::string::npos,
-              with_memh.find("(fast-completion|multi,memh)"));
+              with_memh.find("(fast-completion|multi,reg)"));
 }
 
 UCS_TEST_P(test_ucp_proto, rndv_rtr_mtype_no_memreg_cost, "RCACHE_ENABLE=n")
@@ -734,10 +734,10 @@ UCS_TEST_P(test_ucp_proto, registered_memory_model_cost, "RCACHE_ENABLE=n")
     };
 
     check_cost(0, UCP_PROTO_PERF_FACTOR_LOCAL_CPU, true);
-    check_cost(UCP_PROTO_SELECT_OP_ATTR_MEMH,
+    check_cost(UCP_PROTO_SELECT_OP_ATTR_REGISTERED,
                UCP_PROTO_PERF_FACTOR_LOCAL_CPU, false);
     check_cost(0, UCP_PROTO_PERF_FACTOR_REMOTE_CPU, true);
-    check_cost(UCP_PROTO_SELECT_OP_ATTR_MEMH,
+    check_cost(UCP_PROTO_SELECT_OP_ATTR_REGISTERED,
                UCP_PROTO_PERF_FACTOR_REMOTE_CPU, true);
 }
 
@@ -986,7 +986,7 @@ UCS_TEST_P(test_ucp_proto_rma_rndv, rma_get_memh_remote_model)
     const ucp_proto_config_t *remote_proto_config =
             select_rma_rndv_remote_proto_config(UCP_OP_ID_GET, true);
     ASSERT_NE(nullptr, remote_proto_config);
-    EXPECT_TRUE(ucp_proto_select_param_has_memh(
+    EXPECT_TRUE(ucp_proto_select_param_is_registered(
                         &remote_proto_config->select_param));
 }
 

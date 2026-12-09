@@ -254,7 +254,7 @@ ucp_proto_init_add_memreg_time(const ucp_proto_common_init_params_t *params,
 
     if ((reg_md_map == 0) ||
         ((cpu_factor_id == UCP_PROTO_PERF_FACTOR_LOCAL_CPU) &&
-         ucp_proto_select_param_has_memh(params->super.select_param))) {
+         ucp_proto_select_param_is_registered(params->super.select_param))) {
         /* The operation buffer is registered on all relevant MDs. */
         return UCS_OK;
     }

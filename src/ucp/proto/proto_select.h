@@ -26,7 +26,8 @@
 #define UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE UCS_BIT(4)
 
 /* The operation buffer is already registered on every relevant memory domain */
-#define UCP_PROTO_SELECT_OP_ATTR_MEMH (UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE << 0)
+#define UCP_PROTO_SELECT_OP_ATTR_REGISTERED \
+    (UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE << 0)
 
 /* Operation flags start bit. The uint8_t op_id_flags field is full; adding
  * another operation flag requires widening the field first. */

@@ -56,9 +56,10 @@ ucp_proto_select_op_attr_unpack(uint8_t op_attr)
 }
 
 static UCS_F_ALWAYS_INLINE int
-ucp_proto_select_param_has_memh(const ucp_proto_select_param_t *select_param)
+ucp_proto_select_param_is_registered(
+        const ucp_proto_select_param_t *select_param)
 {
-    return !!(select_param->op_attr & UCP_PROTO_SELECT_OP_ATTR_MEMH);
+    return !!(select_param->op_attr & UCP_PROTO_SELECT_OP_ATTR_REGISTERED);
 }
 
 static UCS_F_ALWAYS_INLINE ucp_operation_id_t
@@ -161,7 +162,7 @@ ucp_proto_select_param_set_memh(ucp_proto_select_param_t *select_param,
     if ((dt_iter->dt_class == UCP_DATATYPE_CONTIG) &&
         (dt_iter->type.contig.memh != NULL) &&
         ucp_memh_has_all_mds(dt_iter->type.contig.memh)) {
-        select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_MEMH;
+        select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
     }
 }
 

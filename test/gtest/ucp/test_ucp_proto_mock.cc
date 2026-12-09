@@ -2872,7 +2872,7 @@ protected:
 
         ucp_proto_select_key_t key = any_key();
         key.param.op_id_flags      = UCP_OP_ID_GET;
-        key.param.op_attr          = UCP_PROTO_SELECT_OP_ATTR_MEMH;
+        key.param.op_attr          = UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
 
         const std::string bcopy_config = "rc_mlx5/" + bcopy_mock + "/path0";
         const std::string zcopy_config = "rc_mlx5/" + zcopy_mock + "/path0";
