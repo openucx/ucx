@@ -2775,7 +2775,8 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_data, tcp, "tcp")
 class test_ucp_rma_split : public test_ucp_rma {
 public:
     test_ucp_rma_split() :
-        m_num_checked(0), m_start_lanes(0), m_num_lanes(0), m_ring_chunks(0)
+        m_num_checked(0), m_start_lanes(0), m_num_lanes(0), m_ring_chunks(0),
+        m_fast_extra(0), m_slow_lanes(0), m_mpriv(NULL)
     {
         /* Set before the configuration of a test, which can override it */
         modify_config("MAX_RMA_RAILS", "4");
@@ -2792,6 +2793,17 @@ public:
         modify_config("MIN_RMA_CHUNK_SIZE", "32k");
         modify_config("ZCOPY_THRESH", "0");
         test_ucp_rma::init();
+    }
+
+    virtual void cleanup() override
+    {
+        if (m_mpriv != NULL) {
+            for (ucp_lane_index_t lane = 0; lane < m_mpriv->num_lanes; ++lane) {
+                m_mpriv->lanes[lane].min_end_offset = m_end_offsets[lane];
+            }
+        }
+
+        test_ucp_rma::cleanup();
     }
 
     void split_xfer(size_t size, void *expected_data, ucp_mem_h memh,
@@ -2816,7 +2828,11 @@ public:
         }
 
         ASSERT_TRUE(UCS_PTR_IS_PTR(sptr));
-        check_split(sptr, size, lane_offset);
+        if (m_slow_lanes == 0) {
+            check_split(sptr, size, lane_offset);
+        } else {
+            check_uneven_ring(sptr, size);
+        }
         ASSERT_UCS_OK(request_wait(sptr));
     }
 
@@ -2830,36 +2846,53 @@ protected:
         return get_variant_value() & GET;
     }
 
-    /* A request of 'size' bytes must start on the lane which owns
-     * 'lane_offset' in the lane ring, post one fragment on each of the next
-     * 'num_frags' lanes, and move the endpoint's offset by the smallest minimal
-     * chunk per fragment if it is shorter than the ring, or else by its size.
-     * A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH keeps the
-     * offset */
-    void check_split(ucs_status_ptr_t sptr, size_t size, size_t lane_offset)
+    /* The multi-lane zcopy protocol of a request sent at once, or NULL */
+    ucp_proto_multi_priv_t *multi_priv(ucs_status_ptr_t sptr, size_t size)
     {
         const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
         const char *proto_name   = is_get() ? "get/zcopy" : "put/offload/zcopy";
-        const ucp_proto_multi_priv_t *mpriv;
-        size_t ring_length, offset, num_frags, advance;
-        ucp_lane_index_t start, lane;
+        ucp_proto_multi_priv_t *mpriv;
 
         if ((strcmp(req->send.proto_config->proto->name, proto_name) != 0) ||
             (req->send.state.dt_iter.offset != size) ||
             (sender().ep()->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+            return NULL;
+        }
+
+        mpriv = static_cast<ucp_proto_multi_priv_t*>(
+                const_cast<void*>(req->send.proto_config->priv));
+        return (mpriv->num_lanes < 2) ? NULL : mpriv;
+    }
+
+    /* A request of 'size' bytes must start on the lane which owns
+     * 'lane_offset' in the lane ring, post one fragment on each of the next
+     * 'num_frags' lanes, and move the endpoint's offset by the smallest minimal
+     * chunk per fragment if it is shorter than the ring, or else by its size.
+     * A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH must start on the
+     * first lane, on any ring, and keep the offset */
+    void check_split(ucs_status_ptr_t sptr, size_t size, size_t lane_offset)
+    {
+        const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
+        const ucp_proto_multi_priv_t *mpriv = multi_priv(sptr, size);
+        size_t ring_length, offset, num_frags, advance;
+        ucp_lane_index_t start, lane;
+
+        if (mpriv == NULL) {
             return;
         }
 
-        mpriv = static_cast<const ucp_proto_multi_priv_t*>(
-                req->send.proto_config->priv);
-        if (mpriv->num_lanes < 2) {
+        if (size < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) {
+            EXPECT_EQ(0, req->send.multi_lane_idx) << "size " << size;
+            EXPECT_EQ(lane_offset, sender().ep()->ext->rma_lane_offset)
+                    << "size " << size;
+            ++m_num_checked;
             return;
         }
 
         ring_length = mpriv->lanes[mpriv->num_lanes - 1].min_end_offset;
         if ((ring_length != mpriv->num_lanes * mpriv->min_chunk) &&
             (size < ring_length)) {
-            /* Uneven ring: faster lanes or weighted split */
+            /* Uneven ring: fragments and lanes follow the arcs */
             return;
         }
 
@@ -2870,8 +2903,7 @@ protected:
             num_frags = std::max<size_t>(
                     1, std::min<size_t>(mpriv->num_lanes - 1,
                                         size / mpriv->min_chunk));
-            advance   = (size < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) ?
-                        0 : (num_frags * mpriv->min_chunk);
+            advance   = num_frags * mpriv->min_chunk;
         }
 
         for (lane = 0; lane < mpriv->num_lanes; ++lane) {
@@ -2899,10 +2931,66 @@ protected:
         m_ring_chunks  = ucs_div_round_up(ring_length, mpriv->min_chunk);
     }
 
-    size_t           m_num_checked;
-    ucp_lane_map_t   m_start_lanes;
-    ucp_lane_index_t m_num_lanes;
-    size_t           m_ring_chunks;
+    /* The first request selects the protocol, whose ring then gets the
+     * smallest minimal chunk on 'm_slow_lanes' and 'm_fast_extra' bytes more
+     * on the other lanes. The next requests record their start lanes. */
+    void check_uneven_ring(ucs_status_ptr_t sptr, size_t size)
+    {
+        const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
+        ucp_proto_multi_priv_t *mpriv = multi_priv(sptr, size);
+        size_t end_offset             = 0;
+        ucp_lane_index_t lane;
+
+        if (mpriv == NULL) {
+            return;
+        }
+
+        if (m_mpriv == NULL) {
+            m_mpriv = mpriv;
+            for (lane = 0; lane < mpriv->num_lanes; ++lane) {
+                m_end_offsets.push_back(mpriv->lanes[lane].min_end_offset);
+                end_offset += mpriv->min_chunk;
+                if (!(m_slow_lanes & UCS_BIT(lane))) {
+                    end_offset += m_fast_extra;
+                }
+                mpriv->lanes[lane].min_end_offset = end_offset;
+            }
+            return;
+        }
+
+        ++m_num_checked;
+        ++m_lane_requests[req->send.multi_lane_idx];
+        m_start_lanes |= UCS_BIT(req->send.multi_lane_idx);
+        m_num_lanes    = mpriv->num_lanes;
+    }
+
+    void uneven_ring_xfer(size_t size, size_t fast_extra,
+                          ucp_lane_map_t slow_lanes)
+    {
+        ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
+                                         UCS_MEMORY_TYPE_HOST};
+
+        m_fast_extra = fast_extra;
+        m_slow_lanes = slow_lanes;
+        m_lane_requests.assign(UCP_MAX_LANES, 0);
+        test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::split_xfer),
+                  size, 17, 1, UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST, 0,
+                  is_ep_flush(), false, mem_types);
+
+        if (m_num_checked == 0) {
+            UCS_TEST_SKIP_R("no multi-lane zcopy protocol");
+        }
+    }
+
+    size_t                 m_num_checked;
+    ucp_lane_map_t         m_start_lanes;
+    ucp_lane_index_t       m_num_lanes;
+    size_t                 m_ring_chunks;
+    size_t                 m_fast_extra;
+    ucp_lane_map_t         m_slow_lanes;
+    ucp_proto_multi_priv_t *m_mpriv;
+    std::vector<size_t>    m_end_offsets;
+    std::vector<size_t>    m_lane_requests;
 };
 
 UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
@@ -2952,6 +3040,51 @@ UCS_TEST_P(test_ucp_rma_split, fixed_size_every_lane, "MAX_RMA_RAILS=3")
     EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_MASK(m_num_lanes)), m_start_lanes)
             << m_num_checked << " requests on " << (int)m_num_lanes
             << " lanes";
+}
+
+/* Single fragments take every lane of a ring whose lanes differ by one byte */
+UCS_TEST_P(test_ucp_rma_split, near_even_ring_every_lane)
+{
+    uneven_ring_xfer(48 * UCS_KBYTE, 1, UCS_BIT(0));
+
+    EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_MASK(m_num_lanes)), m_start_lanes)
+            << m_num_checked << " requests on " << (int)m_num_lanes
+            << " lanes";
+}
+
+/* Single fragments take every lane of an uneven ring, and the lanes of half
+ * the bandwidth of the others take fewer of them */
+UCS_TEST_P(test_ucp_rma_split, uneven_ring_lane_shares)
+{
+    ucp_lane_index_t fast, slow;
+
+    uneven_ring_xfer(48 * UCS_KBYTE, 32 * UCS_KBYTE, 0xaa);
+
+    EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_MASK(m_num_lanes)), m_start_lanes)
+            << m_num_checked << " requests on " << (int)m_num_lanes
+            << " lanes";
+    for (fast = 0; fast < m_num_lanes; fast += 2) {
+        for (slow = 1; slow < m_num_lanes; slow += 2) {
+            EXPECT_GT(m_lane_requests[fast], m_lane_requests[slow])
+                    << "lanes " << (int)fast << " and " << (int)slow;
+        }
+    }
+}
+
+/* Short requests start on the first lane of an uneven ring too */
+UCS_TEST_P(test_ucp_rma_split, uneven_ring_short_first_lane)
+{
+    uneven_ring_xfer(4 * UCS_KBYTE, 32 * UCS_KBYTE, 0xaa);
+
+    EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_BIT(0)), m_start_lanes)
+            << m_num_checked << " requests on " << (int)m_num_lanes
+            << " lanes";
+}
+
+/* Fragments scaled by the lanes of an uneven ring transfer the whole message */
+UCS_TEST_P(test_ucp_rma_split, uneven_ring_multi_frag)
+{
+    uneven_ring_xfer(100 * UCS_KBYTE, 32 * UCS_KBYTE, 0xaa);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_split, rcx, "rc_x")
