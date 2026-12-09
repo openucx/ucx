@@ -1,0 +1,46 @@
+# Temporary ARM64 CUDA 12 verification with a snapshot in the job container.
+stages:
+  - stage: UCXX_local_snapshot_check
+    displayName: 'UCXX local snapshot verification'
+    dependsOn: []
+    jobs:
+      - job: ucxx_local_snapshot_arm64_cuda12
+        displayName: 'Build UCX and UCXX from a temporary local channel'
+        workspace:
+          clean: all
+        pool:
+          name: MLNX
+          demands: ucx_arm64
+        container: ucxx_rapidsai_ci_conda
+        timeoutInMinutes: 65
+        variables:
+          CI_UCX_DIR: $(Agent.BuildDirectory)/ucx
+          RAPIDS_CUDA_VERSION: '12.9.2'
+          RAPIDS_PY_VERSION: '3.12'
+        steps:
+          - checkout: self
+            path: ucx
+            fetchDepth: 100
+            retryCountOnTaskFailure: 5
+          - task: DownloadBuildArtifacts@1
+            displayName: Fetch ARM64 CUDA 12 dependency manifests
+            inputs:
+              buildType: specific
+              project: $(System.TeamProjectId)
+              pipeline: '11'
+              buildVersionToDownload: specific
+              buildId: '149718'
+              artifactName: ucxx-conda-python-aarch64_cuda12_py312
+              downloadPath: $(Pipeline.Workspace)/ucxx-snapshot-seed
+          - bash: |
+              bash "$(CI_UCX_DIR)/buildlib/tools/verify_ucxx_local_snapshot.sh" \
+                "$(Pipeline.Workspace)/ucxx-snapshot-seed/ucxx-conda-python-aarch64_cuda12_py312"
+            displayName: Create the temporary channel and build UCX and UCXX
+            env:
+              UCXX_DIR: $(CI_UCX_DIR)/bindings/ucxx
+              RAPIDS_BLD_OUTPUT_DIR: $(Build.ArtifactStagingDirectory)/ucxx-local-arm64-cuda12
+          - task: PublishBuildArtifacts@1
+            displayName: Publish UCXX packages built from the local channel
+            inputs:
+              pathToPublish: $(Build.ArtifactStagingDirectory)/ucxx-local-arm64-cuda12
+              artifactName: ucxx-local-arm64-cuda12

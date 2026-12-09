@@ -383,6 +383,8 @@ stages:
           demands: ucx_docker -equals yes
           container: coverity_rh7
 
+  - template: ucxx_local_snapshot_check.yml
+
   - template: ucxx_ucx.yml
     parameters:
       dependsOn: [Basic_compile]
