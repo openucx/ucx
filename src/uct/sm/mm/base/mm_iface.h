@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) ARM Ltd. 2016.  ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
@@ -251,15 +251,16 @@ uct_mm_iface_query_tl_devices(uct_md_h md,
  *
  * @param _name         Component name token
  * @param _md_ops       Memory domain operations, of type uct_mm_md_ops_t
+ * @param _md_open      Memory domain open function
  * @param _rkey_unpack  Remote key unpack function
  * @param _rkey_release Remote key release function
  * @param _cfg_prefix   Prefix for configuration variables
  * @param _cfg_table    Configuration table
  */
-#define UCT_MM_TL_DEFINE(_name, _md_ops, _rkey_unpack, _rkey_release, \
-                         _cfg_prefix, _cfg_table) \
-    UCT_MM_COMPONENT_DEFINE(_name, _md_ops, _rkey_unpack, _rkey_release, \
-                            _cfg_prefix) \
+#define UCT_MM_TL_DEFINE(_name, _md_ops, _md_open, _rkey_unpack, \
+                         _rkey_release, _cfg_prefix, _cfg_table) \
+    UCT_MM_COMPONENT_DEFINE(_name, _md_ops, _md_open, _rkey_unpack, \
+                            _rkey_release, _cfg_prefix) \
     UCT_TL_DEFINE_ENTRY(&UCT_COMPONENT_NAME(_name).super, _name, \
                         uct_mm_iface_query_tl_devices, uct_mm_iface_t, \
                         _cfg_prefix, _cfg_table, uct_mm_iface_config_t)

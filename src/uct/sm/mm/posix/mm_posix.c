@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) ARM Ltd. 2016.  ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
@@ -793,8 +793,8 @@ static uct_mm_md_mapper_ops_t uct_posix_md_ops = {
     .is_reachable      = uct_posix_is_reachable
 };
 
-UCT_MM_TL_DEFINE(posix, &uct_posix_md_ops, uct_posix_rkey_unpack,
-                 uct_posix_rkey_release, "POSIX_",
+UCT_MM_TL_DEFINE(posix, &uct_posix_md_ops, uct_mm_md_open,
+                 uct_posix_rkey_unpack, uct_posix_rkey_release, "POSIX_",
                  uct_posix_iface_config_table);
 
 UCT_SINGLE_TL_INIT(&uct_posix_component.super, posix,,,)
