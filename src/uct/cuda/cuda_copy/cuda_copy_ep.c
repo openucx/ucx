@@ -405,12 +405,14 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_zcopy,
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
-        uct_ep_h tl_ep, CUdeviceptr dst, CUdeviceptr src,
-        const void *remote_addr, const void *local_addr, unsigned length)
+        uct_ep_h tl_ep, CUdeviceptr remote_addr, CUdeviceptr local_addr,
+        unsigned length, int is_put)
 {
     uct_cuda_copy_iface_t *iface = ucs_derived_of(tl_ep->iface,
                                                   uct_cuda_copy_iface_t);
     uct_md_h md                  = iface->super.super.md;
+    CUdeviceptr dst              = is_put ? remote_addr : local_addr;
+    CUdeviceptr src              = is_put ? local_addr : remote_addr;
     ucs_sys_device_t sys_dev;
     CUdeviceptr cuda_deviceptr;
     CUdevice cuda_device;
@@ -421,12 +423,13 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
 
     /* Check remote_addr first so UCP mem-type pack/unpack (where local_addr is
      * an unregistered host staging buffer) avoids a redundant pointer lookup. */
-    uct_cuda_copy_get_mem_type(md, remote_addr, length, &sys_dev);
+    uct_cuda_copy_get_mem_type(md, (const void*)remote_addr, length, &sys_dev);
     if (ucs_likely(sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN)) {
-        cuda_deviceptr = (CUdeviceptr)remote_addr;
+        cuda_deviceptr = remote_addr;
     } else {
-        uct_cuda_copy_get_mem_type(md, local_addr, length, &sys_dev);
-        cuda_deviceptr = (CUdeviceptr)local_addr;
+        uct_cuda_copy_get_mem_type(md, (const void*)local_addr, length,
+                                   &sys_dev);
+        cuda_deviceptr = local_addr;
     }
 
     status = uct_cuda_copy_ctx_rsc_get(iface, sys_dev, cuda_deviceptr,
@@ -462,9 +465,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_short,
     ucs_status_t status;
 
     status = uct_cuda_copy_ep_rma_short(tl_ep, (CUdeviceptr)remote_addr,
-                                        (CUdeviceptr)buffer,
-                                        (const void*)remote_addr, buffer,
-                                        length);
+                                        (CUdeviceptr)buffer, length, 1);
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, SHORT, length);
     ucs_trace_data("PUT_SHORT size %d from %p to %p",
@@ -479,10 +480,8 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_get_short,
 {
     ucs_status_t status;
 
-    status = uct_cuda_copy_ep_rma_short(tl_ep, (CUdeviceptr)buffer,
-                                        (CUdeviceptr)remote_addr,
-                                        (const void*)remote_addr, buffer,
-                                        length);
+    status = uct_cuda_copy_ep_rma_short(tl_ep, (CUdeviceptr)remote_addr,
+                                        (CUdeviceptr)buffer, length, 0);
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), GET, SHORT, length);
     ucs_trace_data("GET_SHORT size %d from %p to %p",
