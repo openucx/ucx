@@ -3033,6 +3033,7 @@ public:
 
         m_gpus[0]    = register_mock_gpu(0x11);
         m_gpus[1]    = register_mock_gpu(0x12);
+        m_gpus[2]    = register_mock_gpu(0x13);
         m_absent_nic = register_absent_nic();
 
         test_ucp_proto_mock::init();
@@ -3294,6 +3295,27 @@ protected:
                                         UCP_DATATYPE_CONTIG, sys_dev, 1,
                                         direct_protocol_name(op_id))
                 .lane_map;
+    }
+
+    /* Each GPU uses a different NIC for every rail, and no two GPUs share a
+     * lane */
+    void expect_rails_spread(const std::vector<ucs_sys_device_t> &gpus,
+                             unsigned num_rails)
+    {
+        const ucp_operation_id_t op_ids[] = {UCP_OP_ID_PUT, UCP_OP_ID_GET};
+
+        for (auto op_id : op_ids) {
+            ucp_lane_map_t used_lane_map = 0;
+
+            for (auto gpu : gpus) {
+                const ucp_lane_map_t lane_map = direct_lane_map(op_id, gpu);
+
+                EXPECT_EQ(num_rails, ucs_popcount(lane_map));
+                EXPECT_EQ(num_rails, lane_map_sys_devs(lane_map).size());
+                EXPECT_EQ(0u, used_lane_map & lane_map);
+                used_lane_map |= lane_map;
+            }
+        }
     }
 
     void
@@ -3738,23 +3760,53 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_spreads_rails_over_nics,
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_spreads_gpus_over_paths,
            "IB_NUM_PATHS?=2", "MAX_RMA_RAILS=2")
 {
-    /* The GPUs share the NICs and have consecutive device ordinals, so each
-     * GPU uses a path of every NIC, and the GPUs use different paths */
-    const ucp_operation_id_t op_ids[] = {UCP_OP_ID_PUT, UCP_OP_ID_GET};
-    const sys_dev_set_t nics          = {nic(0), nic(1)};
-
+    /* The GPUs share the NICs and have consecutive device ordinals */
     set_nic_path_ratio(0, 0.5);
     set_nic_path_ratio(1, 0.5);
-    install_assignment({m_gpus[0], m_gpus[1]}, nics,
+    install_assignment({m_gpus[0], m_gpus[1]}, {nic(0), nic(1)},
+                       UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
+
+    expect_rails_spread({m_gpus[0], m_gpus[1]}, 2);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
+           tie_break_spreads_three_gpus_over_paths, "IB_NUM_PATHS?=2",
+           "MAX_RMA_RAILS=2")
+{
+    /* The rails of every GPU take two of the three NICs, and the six rails
+     * take every path of every NIC */
+    for (unsigned i = 0; i < 3; ++i) {
+        set_nic_path_ratio(i, 0.5);
+    }
+
+    install_assignment({m_gpus[0], m_gpus[1], m_gpus[2]}, endpoint_nics(),
+                       UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
+
+    expect_rails_spread({m_gpus[0], m_gpus[1], m_gpus[2]}, 2);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_skips_faster_nic_rails,
+           "IB_NUM_PATHS?=2", "MAX_RMA_RAILS=3")
+{
+    /* Both GPUs take the two paths of the faster NIC outright, and their third
+     * rails spread over the slower NICs */
+    const ucp_operation_id_t op_ids[] = {UCP_OP_ID_PUT, UCP_OP_ID_GET};
+
+    set_nic_bandwidth(0, 40e9);
+    for (unsigned i = 0; i < 3; ++i) {
+        set_nic_path_ratio(i, 0.5);
+    }
+
+    install_assignment({m_gpus[0], m_gpus[1]}, endpoint_nics(),
                        UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
 
     for (auto op_id : op_ids) {
         const ucp_lane_map_t lane_map0 = direct_lane_map(op_id, m_gpus[0]);
         const ucp_lane_map_t lane_map1 = direct_lane_map(op_id, m_gpus[1]);
 
-        EXPECT_EQ(nics, lane_map_sys_devs(lane_map0));
-        EXPECT_EQ(nics, lane_map_sys_devs(lane_map1));
-        EXPECT_EQ(0u, lane_map0 & lane_map1);
+        EXPECT_EQ(3u, ucs_popcount(lane_map0));
+        EXPECT_EQ(3u, ucs_popcount(lane_map1));
+        EXPECT_EQ(endpoint_nics(), lane_map_sys_devs(lane_map0 | lane_map1));
     }
 }
 
