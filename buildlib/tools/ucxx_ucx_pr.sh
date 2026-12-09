@@ -4,7 +4,7 @@
 # Sourced by build_ucxx.sh. Provides:
 #   build_ucx_pr_conda  - build the PR's UCX into UCX_PR_PREFIX via a
 #                         conda-forge toolchain env
-# Requires: ucx_dir, ucxx_conda_dir, UCX_PR_PREFIX exported by the caller.
+# Requires: ucx_dir, UCXX_CONDA_SNAPSHOT_DIR, UCX_PR_PREFIX from the caller.
 
 # This file's own path, so build_ucx_pr_conda can re-source it in the toolchain
 # shell instead of relying on an exported function surviving conda run.
@@ -41,7 +41,7 @@ build_ucx_pr_conda() {
   local sysroot_pkg="sysroot_linux-64"
   [ "$(uname -m)" = "aarch64" ] && sysroot_pkg="sysroot_linux-aarch64"
   rapids-mamba-retry create -y -n ucx-build --override-channels \
-    -c "file://$ucxx_conda_dir/conda-forge" \
+    -c "file://$UCXX_CONDA_SNAPSHOT_DIR/conda-forge" \
     gcc=14 gxx=14 binutils make autoconf automake libtool=2.4.7 "$sysroot_pkg=2.17" \
     cuda-cudart-dev cuda-driver-dev cuda-nvml-dev cuda-crt cuda-cccl \
     "cuda-version=${RAPIDS_CUDA_VERSION%.*}" \

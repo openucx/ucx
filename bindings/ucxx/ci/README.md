@@ -6,11 +6,12 @@ The scripts in this directory are run by the UCX Azure pipeline (see
 
 ## Local Conda build dependencies
 
-UCX PR CI requires a Conda snapshot at `/auto/sw_tools/ucxx-conda` on the
-existing `/auto/sw_tools` mount. It must contain separate `rapidsai-nightly`
-and `conda-forge` channels with package archives and `repodata.json` indexes
-for `linux-64`, `linux-aarch64`, and `noarch`. Include transitive dependencies
-for the UCX PR toolchain and all UCXX Conda build variants.
+UCX PR CI defaults `UCXX_CONDA_SNAPSHOT_DIR` to `/auto/sw_tools/ucxx-conda` on
+the existing `/auto/sw_tools` mount. Set it to an absolute path to use another
+mounted snapshot. The UCX PR toolchain uses `conda-forge`. The UCXX Conda builds
+use `rapidsai-nightly` followed by `conda-forge`. The snapshot must contain
+package archives and `repodata.json` indexes for `linux-64`, `linux-aarch64`,
+and `noarch`, including transitive dependencies for all build variants.
 
 The Python build searches the staged PR-built `libucxx` channel first.
 
