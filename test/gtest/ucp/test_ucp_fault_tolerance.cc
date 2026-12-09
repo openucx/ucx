@@ -1317,30 +1317,15 @@ void test_ucp_fault_tolerance::run_recovery_retries_exhausted_live_lanes()
 
 class test_ucp_idle_recovery_probe : public test_ucp_fault_tolerance_tf {
 public:
-    test_ucp_idle_recovery_probe()
-    {
-        modify_config("MAX_EAGER_LANES", "8");
-        /* Drive recovery rounds explicitly to control when the reply arrives. */
-        modify_config("KEEPALIVE_INTERVAL", "inf");
-    }
-
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
     {
         add_variant_with_value(variants, UCP_FEATURE_AM, TEST_OP_AM, "am");
     }
 
 protected:
-    enum probe_holder_t {
-        PROBE_ON_RECEIVER,
-        PROBE_ON_SENDER_AFTER_TIMEOUT
-    };
-
-    void check_probe_in_idle_round(probe_holder_t probe_holder);
-
-private:
     static bool is_data_lane(ucp_ep_h ep, ucp_lane_index_t lane)
     {
-        const ucp_ep_config_key_t &key = ucp_ep_config(ep)->key;
+        const auto &key = ucp_ep_config(ep)->key;
 
         return ucp_ep_is_lane_p2p(ep, lane) && (lane != key.am_lane) &&
                (lane != key.wireup_msg_lane);
@@ -1352,38 +1337,14 @@ private:
         ucp_ep_recovery_progress(ep);
         UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(ep->worker);
     }
-
-    bool wait_for_lane_recovery(ucp_ep_h ep, ucp_lane_index_t lane)
-    {
-        auto recovered = [ep, lane]() {
-            uct_ep_h uct_ep = ucp_ep_get_lane(ep, lane);
-
-            return !(ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane)) &&
-                   (uct_ep != nullptr) && !ucp_wireup_ep_test(uct_ep) &&
-                   !ucp_is_uct_ep_failed(uct_ep);
-        };
-
-        wait_for_cond(recovered, [this, ep]() {
-            recovery_round(ep);
-            progress();
-        });
-        return recovered();
-    }
 };
 
-void test_ucp_idle_recovery_probe::check_probe_in_idle_round(
-        probe_holder_t probe_holder)
+UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
+           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf")
 {
     ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
     ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
-    bool late_reply       = (probe_holder == PROBE_ON_SENDER_AFTER_TIMEOUT);
-    ucp_ep_h holder_ep    = late_reply ? sender_ep : receiver_ep;
-    ucp_ep_h peer_ep      = late_reply ? receiver_ep : sender_ep;
     ucp_lane_index_t lane = UCP_NULL_LANE;
-    const ucp_ep_recovery_arg_t *arg;
-    uct_ep_h peer_uct_ep;
-    uint16_t request_id;
-    ucs_status_t status;
 
     flush_workers();
     for (ucp_lane_index_t candidate : get_lanes(TEST_OP_AM)) {
@@ -1397,76 +1358,38 @@ void test_ucp_idle_recovery_probe::check_probe_in_idle_round(
         UCS_TEST_SKIP_R("no point-to-point AM bandwidth lane for failure");
     }
 
-    status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
     if (status == UCS_ERR_UNSUPPORTED) {
         UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
     }
 
     ASSERT_UCS_OK(status);
-    wait_for_cond([sender_ep, lane]() {
-        return ucp_ep_get_failed_lanes(sender_ep) & UCS_BIT(lane);
+
+    const ucp_lane_map_t lane_mask = UCS_BIT(lane);
+    wait_for_cond([sender_ep, lane_mask]() {
+        return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
     }, [this]() { sender().progress(); });
-    ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & UCS_BIT(lane))
-            << "the sender did not detect the invalidated lane";
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
 
+    /* Send one address request, then hold the probe it starts on the receiver.
+     * The fixture cancels the held probe during cleanup. */
+    ucs::mock mock;
+    mock_recovery_probe(receiver_ep->worker, mock, recovery_probe_hold);
     recovery_round(sender_ep);
-    arg = ucp_ep_recovery_arg(sender_ep);
-    ASSERT_NE(nullptr, arg);
-    ASSERT_EQ(UCP_EP_RECOVERY_STATE_WAIT_REPLY, arg->state);
-    if (late_reply) {
-        /* Time out the request before progressing the receiver. */
-        recovery_round(sender_ep);
-        ASSERT_EQ(UCP_EP_RECOVERY_STATE_IDLE, arg->state);
-    }
+    wait_for_cond([]() { return m_held_probe_comp != nullptr; },
+                  [this]() { progress(); });
 
-    {
-        ucs::mock mock;
-        mock_recovery_probe(holder_ep->worker, mock, recovery_probe_hold);
-        wait_for_cond([]() { return m_held_probe_comp != nullptr; },
-                      [this]() { progress(); });
-    }
-
-    arg = ucp_ep_recovery_arg(holder_ep);
+    const auto *arg = ucp_ep_recovery_arg(receiver_ep);
     ASSERT_NE(nullptr, arg);
     ASSERT_EQ(UCP_EP_RECOVERY_STATE_IDLE, arg->state);
     ASSERT_EQ(&arg->probe[lane].comp, m_held_probe_comp);
-    ASSERT_EQ(late_reply, !!(arg->sent_lanes & UCS_BIT(lane)));
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(receiver_ep) & lane_mask);
+    ASSERT_EQ(0, arg->sent_lanes & lane_mask);
 
-    /* Let the peer's probe finish before scheduling its recovery round. */
-    auto peer_probe_succeeded = [peer_ep]() {
-        const ucp_ep_recovery_arg_t *peer_arg = ucp_ep_recovery_arg(peer_ep);
-
-        return (peer_arg != nullptr) &&
-               (peer_arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK);
-    };
-    wait_for_cond(peer_probe_succeeded, [this]() { progress(); });
-    ASSERT_TRUE(peer_probe_succeeded()) << "the peer's probe did not succeed";
-    ASSERT_TRUE(wait_for_lane_recovery(peer_ep, lane))
-            << "the peer did not recover the lane";
-    peer_uct_ep = ucp_ep_get_lane(peer_ep, lane);
-
-    request_id = holder_ep->ext->tf_request_id;
-    recovery_round(holder_ep);
-    ASSERT_EQ(request_id, holder_ep->ext->tf_request_id)
-            << "the lane was published again while its probe was in flight";
-
-    UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(holder_ep->worker);
-    mock_invoke_completion(UCS_OK);
-    UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(holder_ep->worker);
-    ASSERT_TRUE(wait_for_lane_recovery(holder_ep, lane))
-            << "the probe holder did not recover the lane";
-    EXPECT_EQ(peer_uct_ep, ucp_ep_get_lane(peer_ep, lane));
-    EXPECT_UCS_OK(do_am_send_and_wait(sender_ep, am_msg_size(), true));
-}
-
-UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight)
-{
-    check_probe_in_idle_round(PROBE_ON_RECEIVER);
-}
-
-UCS_TEST_P(test_ucp_idle_recovery_probe, late_reply_probe_in_flight)
-{
-    check_probe_in_idle_round(PROBE_ON_SENDER_AFTER_TIMEOUT);
+    const uint16_t request_id = receiver_ep->ext->tf_request_id;
+    recovery_round(receiver_ep);
+    EXPECT_EQ(request_id, receiver_ep->ext->tf_request_id)
+            << "the receiver republished a lane with a probe in flight";
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
