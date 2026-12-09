@@ -11,7 +11,7 @@
 #   needs UCXX_DIR, RAPIDS_CUDA_VERSION, RAPIDS_PY_VERSION, RAPIDS_BLD_OUTPUT_DIR.
 # wheel_ucxx phase also requires WHEEL_INPUT_DIR (libucxx wheel artifact dir)
 # Docs phase env: CPP_CHANNEL_DIR, PYTHON_CHANNEL_DIR, RAPIDS_DOCS_DIR
-# ucx_pr and conda package builds can use a mounted UCXX_CONDA_SNAPSHOT_DIR.
+# ucx_pr and conda package builds use the mounted Conda snapshot.
 #
 # All packages build against the UCX built from this checkout (the PR under
 # test) - see ucxx_ucx_pr.sh. The ucx_pr phase builds it once and tars it for
@@ -25,26 +25,21 @@ phase=${1:?phase required}
 
 case "$phase" in
   ucx_pr|conda_cpp|conda_python)
-    if [ -n "${UCXX_CONDA_SNAPSHOT_DIR:-}" ]; then
-      if [[ "$UCXX_CONDA_SNAPSHOT_DIR" != /* ]]; then
-        echo "ERROR: UCXX_CONDA_SNAPSHOT_DIR must be an absolute path" >&2
+    export ucxx_conda_dir=/auto/sw_tools/ucxx-conda
+    for channel in rapidsai-nightly conda-forge; do
+      index="$ucxx_conda_dir/$channel/noarch/repodata.json"
+      if [ ! -r "$index" ]; then
+        echo "ERROR: missing or unreadable Conda snapshot index: $index" >&2
         exit 1
       fi
-      for channel in rapidsai-nightly conda-forge; do
-        index="$UCXX_CONDA_SNAPSHOT_DIR/$channel/noarch/repodata.json"
-        if [ ! -r "$index" ]; then
-          echo "ERROR: missing or unreadable Conda snapshot index: $index" >&2
-          exit 1
-        fi
-      done
-    fi
+    done
+    ucx_dir=$(cd "$(dirname "$0")/../.." && pwd)
     ;;
 esac
 
 if [ "$phase" = "ucx_pr" ]; then
   : "${RAPIDS_CUDA_VERSION:?RAPIDS_CUDA_VERSION required}"
   export RAPIDS_CUDA_VERSION
-  ucx_dir=$(cd "$(dirname "$0")/../.." && pwd)
   export ucx_dir UCX_PR_PREFIX=/tmp/ucx-pr
   source "$ucx_dir/buildlib/tools/ucxx_ucx_pr.sh"
   build_ucx_pr_conda
@@ -145,6 +140,11 @@ EOF
 chmod +x "$HOME/.local/bin/rapids-generate-version"
 
 export PATH="$HOME/.local/bin:$PATH"
+
+# Give the shared UCXX build scripts the local channels in UCX CI.
+if [[ "$phase" == conda_* ]]; then
+  export PATH="$ucx_dir/buildlib/tools/ucxx-conda:$PATH"
+fi
 
 cd "$UCXX_DIR"
 

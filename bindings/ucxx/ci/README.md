@@ -6,21 +6,13 @@ The scripts in this directory are run by the UCX Azure pipeline (see
 
 ## Local Conda build dependencies
 
-Set the non-secret Azure pipeline variable `UCXX_CONDA_SNAPSHOT_DIR` to the
-absolute path of a versioned, read-only Conda snapshot visible inside the job
-containers. The PR pipeline already mounts `/auto/sw_tools` and `/hpc/local`.
+UCX PR CI requires a Conda snapshot at `/auto/sw_tools/ucxx-conda` on the
+existing `/auto/sw_tools` mount. It must contain separate `rapidsai-nightly`
+and `conda-forge` channels with package archives and `repodata.json` indexes
+for `linux-64`, `linux-aarch64`, and `noarch`. Include transitive dependencies
+for the UCX PR toolchain and all UCXX Conda build variants.
 
-The snapshot must contain separate `rapidsai-nightly` and `conda-forge` channels
-with package archives and `repodata.json` indexes for `linux-64`,
-`linux-aarch64`, and `noarch`. Include transitive dependencies for the UCX PR
-toolchain and the supported UCXX Conda build variants. The indexes must point
-to the local archives. Refresh and index a new snapshot before changing the
-pipeline variable.
-
-The UCX PR toolchain and both UCXX Conda package builds use the local channels
-when the variable is set. The Python build keeps the PR-built `libucxx` channel
-first. A missing snapshot fails the build, and an unset variable retains the
-default channels. The Conda test and docs jobs use their own environments.
+The Python build searches the staged PR-built `libucxx` channel first.
 
 ## Building and testing against a non-conda/non-wheel UCX (`UCXX_NO_LIBUCX`)
 

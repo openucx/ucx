@@ -4,21 +4,21 @@
 
 set -euo pipefail
 
-export UCXX_CONDA_SNAPSHOT_DIR=/conda-snapshot
+export ucxx_conda_dir=/auto/sw_tools/ucxx-conda
+export PATH="$PWD/../../buildlib/tools/ucxx-conda:$PATH"
 export RAPIDS_CONDA_BLD_OUTPUT_DIR=/package-output
 export RAPIDS_CUDA_VERSION=12.9.2
 
-# Keep the image's channel selection and stub the build and its setup.
+# Use the UCX CI channel helper and stub the build and its setup.
 source() {
     case "$1" in
         rapids-configure-sccache|rapids-datetime-string) ;;
         *) builtin source "$@" ;;
     esac
 }
-rapids-is-release-build() { return 1; }
 rapids-logger() { :; }
 rapids-print-env() { :; }
-rapids-generate-version() { printf '0.53.00\n'; }
+rapids-generate-version() { head -n 1 VERSION; }
 rapids-artifact-name() { :; }
 rapids-download-from-github() { printf '/pr-libucxx\n'; }
 sccache() { :; }
@@ -37,8 +37,8 @@ rattler-build() {
 }
 
 expected=(
-    file:///conda-snapshot/rapidsai-nightly
-    file:///conda-snapshot/conda-forge
+    file:///auto/sw_tools/ucxx-conda/rapidsai-nightly
+    file:///auto/sw_tools/ucxx-conda/conda-forge
 )
 ( checked=false; source ci/build_cpp.sh; [[ "$checked" == true ]] )
 expected=(/pr-libucxx "${expected[@]}")
