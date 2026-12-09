@@ -372,7 +372,8 @@ static void ucp_ep_flush_assert_started_lanes(ucp_ep_h ep, ucp_request_t *req)
     ucp_lane_index_t lane;
     uct_ep_h uct_ep;
 
-    ucs_assertv(!(UCS_BIT(req->send.lane) & req->send.flush.started_lanes),
+    ucs_assertv((req->send.lane == UCP_NULL_LANE) ||
+                !(UCS_BIT(req->send.lane) & req->send.flush.started_lanes),
                 "req=%p lane=%d started_lanes=0x%" PRIx64, req,
                 req->send.lane, req->send.flush.started_lanes);
 
