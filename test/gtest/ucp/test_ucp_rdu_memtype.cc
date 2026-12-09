@@ -6,6 +6,8 @@
 #include <common/mem_buffer.h>
 #include <common/test.h>
 
+#include <dlfcn.h>
+
 extern "C" {
 #include <ucp/api/ucp.h>
 #include <ucs/memory/memtype_cache.h>
@@ -168,4 +170,37 @@ UCS_TEST_F(test_ucp_rdu_memtype, detect_caches_rdu) {
     EXPECT_EQ(UCS_MEMORY_TYPE_RDU, mem_info.type)
             << "memory type " << ucs_memory_type_names[mem_info.type];
     EXPECT_NE(UCS_SYS_DEVICE_ID_UNKNOWN, mem_info.sys_dev);
+}
+
+/* The runtime maps tensors and PEF segments without rdu_malloc(), at addresses
+ * of released buffers whose BAR2 slot stays mapped, and reports nothing then.
+ * Such an address must still be detected as RDU memory, and not be taken for
+ * host memory because the release dropped it from the memory type cache. */
+UCS_TEST_F(test_ucp_rdu_memtype, free_slot_stays_mapped) {
+    typedef int (*detect_func_t)(const void *va, uint32_t *rdu_id,
+                                 uint64_t *dev_addr);
+    uint32_t rdu_id;
+    uint64_t dev_addr;
+
+    create_context();
+    lookup_host_buffer();
+
+    void *keep   = mem_buffer::allocate_rdu(BUF_LEN,
+                                            mem_buffer::rdu_mem_kind::HBM);
+    void *buffer = mem_buffer::allocate_rdu(BUF_LEN,
+                                            mem_buffer::rdu_mem_kind::HBM);
+    EXPECT_EQ(UCS_MEMORY_TYPE_RDU, map_detect(buffer, BUF_LEN));
+    mem_buffer::release(buffer, UCS_MEMORY_TYPE_RDU);
+
+    /* The runtime still maps the address to RDU memory only if another
+     * mapping uses its BAR2 slot */
+    auto detect = reinterpret_cast<detect_func_t>(
+            dlsym(RTLD_DEFAULT, "rdu_detect"));
+    if ((detect == NULL) || (detect(buffer, &rdu_id, &dev_addr) != 0)) {
+        mem_buffer::release(keep, UCS_MEMORY_TYPE_RDU);
+        UCS_TEST_SKIP_R("the BAR2 slot of the buffer was unmapped");
+    }
+
+    EXPECT_EQ(UCS_MEMORY_TYPE_RDU, map_detect(buffer, BUF_LEN));
+    mem_buffer::release(keep, UCS_MEMORY_TYPE_RDU);
 }

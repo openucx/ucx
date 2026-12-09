@@ -161,11 +161,12 @@ uct_rdu_md_detect_memory_type(uct_md_h md, const void *address, size_t length,
 /*
  * Mark the memory type cache entry of an RDU allocation as RDU memory, only if
  * it is cached as unknown memory, as the UCM hooks of rdu_malloc() add it, or
- * as RDU memory by an earlier query. Memory which the cache does not know,
- * such as memory mapped by the runtime, is not added: no release event would
- * remove the entry, and later memory at that address would look like RDU
- * memory. Nothing is cached until the system device of the RDU is resolved,
- * since UCP queries the memory again only while it is cached as unknown.
+ * as RDU memory by an earlier query; the UCM hooks also add the RDU device
+ * mapping and the BAR2 slots mapped by the runtime as unknown memory. Memory
+ * which the cache does not know is not added: no release event would remove
+ * the entry, and later memory at that address would look like RDU memory.
+ * Nothing is cached until the system device of the RDU is resolved, since UCP
+ * queries the memory again only while it is cached as unknown.
  */
 static void
 uct_rdu_md_memtype_cache_update(const void *address, size_t length,

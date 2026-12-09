@@ -20,6 +20,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdbool.h>
 
 
 static const char *ucm_rdu_devmem_libs[] = UCX_RDU_DEVMEM_LIBS;
@@ -31,6 +32,12 @@ typedef void (*ucm_rdu_free_func_t)(uint32_t rdu_id, void *ptr);
 typedef void (*ucm_rdu_foreach_cb_t)(const void *va, size_t size,
                                      uint32_t rdu_id, void *arg);
 typedef void (*ucm_rdu_foreach_func_t)(ucm_rdu_foreach_cb_t cb, void *arg);
+typedef void (*ucm_rdu_mapping_cb_t)(const void *bar2_va, size_t size,
+                                     uint32_t rdu_id, bool mapped, void *arg);
+typedef int (*ucm_rdu_add_mapping_hook_func_t)(ucm_rdu_mapping_cb_t cb,
+                                               void *arg);
+typedef void (*ucm_rdu_foreach_mapping_func_t)(ucm_rdu_mapping_cb_t cb,
+                                               void *arg);
 
 typedef struct {
     const void *ptr;
@@ -236,6 +243,7 @@ void ucm_rdu_free(uint32_t rdu_id, void *ptr)
 {
     static void *orig_func_ptr = NULL;
     ucm_rdu_free_func_t orig_func;
+    size_t size;
 
     orig_func = (ucm_rdu_free_func_t)ucm_rdu_get_orig("rdu_free",
                                                       &orig_func_ptr);
@@ -244,11 +252,18 @@ void ucm_rdu_free(uint32_t rdu_id, void *ptr)
 
     ucm_trace("ucm_rdu_free(rdu_id=%u ptr=%p)", rdu_id, ptr);
 
-    /* The runtime keeps the address range mapped and later reuses it for other
-     * allocations, so invalidate cached information before releasing it */
+    /* The runtime keeps the address range mapped and later reuses it, so
+     * invalidate cached information before releasing it. The range stays in
+     * the RDU device mapping, and may stay mapped to RDU memory and be reused
+     * without another event (e.g. for a tensor mapped by the runtime), so
+     * report it again as memory of unknown type, as it was reported when the
+     * device mapping was found. Unmapping its ATR slot, if this releases the
+     * last mapping in it, removes it. */
     if (ptr != NULL) {
-        ucm_dispatch_mem_type_free(ptr, ucm_rdu_get_alloc_size(ptr),
-                                   UCS_MEMORY_TYPE_UNKNOWN);
+        size = ucm_rdu_get_alloc_size(ptr);
+        ucm_dispatch_mem_type_free(ptr, size, UCS_MEMORY_TYPE_UNKNOWN);
+        ucm_dispatch_mem_type_alloc(ptr, size, UCS_MEMORY_TYPE_UNKNOWN,
+                                    UCS_MEM_FLAG_REGISTRABLE);
     }
 
     orig_func(rdu_id, ptr);
@@ -274,6 +289,83 @@ void ucm_override_rdu_free(uint32_t rdu_id, void *ptr)
     ucm_rdu_free(rdu_id, ptr);
 }
 
+/*
+ * Called by the runtime when an ATR slot of an RDU's BAR2 aperture takes its
+ * first mapping (mapped) or drops its last one. The VA of a slot stays mapped
+ * in the process, so this is how a VA starts or stops reaching RDU memory, as
+ * cuMemMap() and cuMemUnmap() do for CUDA virtual memory: report it the same
+ * way, with an unknown memory type, so the memory type cache asks the RDU
+ * memory domain for the type and the device of the memory.
+ *
+ * The runtime calls it with its ATR table lock held, and the handlers do not
+ * call the runtime. The event lock is held while the handlers run, so a
+ * handler removed by another thread is not released under them.
+ */
+static void ucm_rdu_mapping_changed(const void *bar2_va, size_t size,
+                                    uint32_t rdu_id, bool mapped, void *arg)
+{
+    ucm_trace("rdu%u BAR2 slot %p..%p %s", rdu_id, bar2_va,
+              UCS_PTR_BYTE_OFFSET(bar2_va, size),
+              mapped ? "mapped" : "unmapped");
+
+    ucm_event_enter();
+    if (mapped) {
+        ucm_dispatch_mem_type_alloc((void*)bar2_va, size,
+                                    UCS_MEMORY_TYPE_UNKNOWN,
+                                    UCS_MEM_FLAG_REGISTRABLE);
+    } else {
+        ucm_dispatch_mem_type_free((void*)bar2_va, size,
+                                   UCS_MEMORY_TYPE_UNKNOWN);
+    }
+    ucm_event_leave();
+}
+
+/*
+ * Ask the runtime to report the mappings of BAR2 ATR slots. This is done once
+ * the runtime library is loaded, so it is retried by every installation until
+ * then. Runtimes without this function report only allocations and releases
+ * of rdu_malloc(), through the relocation hooks.
+ *
+ * The hook is never removed: the runtime may call it until the process exits,
+ * and this module and libucm are not unloaded (they are loaded with
+ * RTLD_NODELETE).
+ */
+static void ucm_rdu_add_mapping_hook(void)
+{
+    static void *add_func_ptr     = NULL;
+    static void *foreach_func_ptr = NULL;
+    static int hook_added         = 0;
+    ucm_rdu_add_mapping_hook_func_t add_func;
+    ucm_rdu_foreach_mapping_func_t foreach_func;
+    int ret;
+
+    if (hook_added) {
+        return;
+    }
+
+    add_func     = (ucm_rdu_add_mapping_hook_func_t)
+            ucm_rdu_get_func("rdu_add_bar2_mapping_hook", &add_func_ptr);
+    foreach_func = (ucm_rdu_foreach_mapping_func_t)
+            ucm_rdu_get_func("rdu_foreach_bar2_mapping", &foreach_func_ptr);
+    if ((add_func == NULL) || (foreach_func == NULL)) {
+        ucm_debug("BAR2 mapping hooks are not available");
+        return;
+    }
+
+    ret = add_func(ucm_rdu_mapping_changed, NULL);
+    if (ret != 0) {
+        ucm_diag("failed to add BAR2 mapping hook: %d", ret);
+        return;
+    }
+
+    /* Report the slots mapped before the hook was added; a slot mapped in
+     * between may be reported twice, which is harmless */
+    foreach_func(ucm_rdu_mapping_changed, NULL);
+
+    ucm_debug("BAR2 mapping hook is ready");
+    hook_added = 1;
+}
+
 static ucm_reloc_patch_t patches[] = {{UCS_PP_MAKE_STRING(rdu_malloc),
                                        ucm_override_rdu_malloc},
                                       {UCS_PP_MAKE_STRING(rdu_free),
@@ -292,6 +384,8 @@ static ucs_status_t ucm_rdumem_install(int events)
     }
 
     pthread_mutex_lock(&install_mutex);
+
+    ucm_rdu_add_mapping_hook();
 
     if (ucm_rdumem_installed) {
         goto out_unlock;
