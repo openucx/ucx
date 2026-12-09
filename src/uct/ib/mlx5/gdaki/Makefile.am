@@ -1,5 +1,5 @@
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
 #
 
@@ -21,7 +21,11 @@ libuct_ib_mlx5_gda_la_LIBADD   = $(top_builddir)/src/ucs/libucs.la \
 libuct_ib_mlx5_gda_ladir       = $(includedir)/uct/ib/mlx5/gdaki
 
 libuct_ib_mlx5_gda_la_SOURCES = \
-	gdaki.c
+	gdaki_channel.c \
+	gdaki_cuda.c \
+	gdaki_ep.c \
+	gdaki_iface.c \
+	gdaki_topo.c
 
 nobase_dist_libuct_ib_mlx5_gda_la_HEADERS = \
 	gdaki.cuh \
@@ -37,7 +41,11 @@ nobase_dist_libuct_ib_mlx5_gda_la_HEADERS = \
 	gpunetio/device/doca_gpunetio_dev_verbs_cq.cuh
 
 noinst_HEADERS = \
-	gdaki.h
+	gdaki_channel.h \
+	gdaki_cuda.h \
+	gdaki_ep.h \
+	gdaki_iface.h \
+	gdaki_topo.h
 
 PKG_CONFIG_NAME=ib-mlx5-gda
 
