@@ -1687,7 +1687,12 @@ private:
 
         ~held_zcopy_guard()
         {
-            m_test.release_zcopy_completions();
+            /* progress() can throw a skip exception, which must not leave a
+             * destructor */
+            try {
+                m_test.release_zcopy_completions();
+            } catch (...) {
+            }
         }
 
     private:
