@@ -40,8 +40,13 @@ build_ucx_pr() {
 build_ucx_pr_conda() {
   [ -x "$UCX_PR_PREFIX/bin/ucx_info" ] && return 0
   local sysroot_pkg="sysroot_linux-64"
+  local channels=(-c conda-forge)
   [ "$(uname -m)" = "aarch64" ] && sysroot_pkg="sysroot_linux-aarch64"
-  rapids-mamba-retry create -y -n ucx-build -c conda-forge \
+  if [ -n "${UCXX_CONDA_SNAPSHOT_DIR:-}" ]; then
+    channels=(--override-channels
+              -c "file://$UCXX_CONDA_SNAPSHOT_DIR/conda-forge")
+  fi
+  rapids-mamba-retry create -y -n ucx-build "${channels[@]}" \
     gcc=14 gxx=14 binutils make autoconf automake libtool=2.4.7 "$sysroot_pkg=2.17" \
     cuda-cudart-dev cuda-driver-dev cuda-nvml-dev cuda-crt cuda-cccl \
     "cuda-version=${RAPIDS_CUDA_VERSION%.*}" \

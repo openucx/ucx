@@ -11,6 +11,7 @@
 #   needs UCXX_DIR, RAPIDS_CUDA_VERSION, RAPIDS_PY_VERSION, RAPIDS_BLD_OUTPUT_DIR.
 # wheel_ucxx phase also requires WHEEL_INPUT_DIR (libucxx wheel artifact dir)
 # Docs phase env: CPP_CHANNEL_DIR, PYTHON_CHANNEL_DIR, RAPIDS_DOCS_DIR
+# ucx_pr and conda package builds can use a mounted UCXX_CONDA_SNAPSHOT_DIR.
 #
 # All packages build against the UCX built from this checkout (the PR under
 # test) - see ucxx_ucx_pr.sh. The ucx_pr phase builds it once and tars it for
@@ -21,6 +22,24 @@
 set -eE -o pipefail
 
 phase=${1:?phase required}
+
+case "$phase" in
+  ucx_pr|conda_cpp|conda_python)
+    if [ -n "${UCXX_CONDA_SNAPSHOT_DIR:-}" ]; then
+      if [[ "$UCXX_CONDA_SNAPSHOT_DIR" != /* ]]; then
+        echo "ERROR: UCXX_CONDA_SNAPSHOT_DIR must be an absolute path" >&2
+        exit 1
+      fi
+      for channel in rapidsai-nightly conda-forge; do
+        index="$UCXX_CONDA_SNAPSHOT_DIR/$channel/noarch/repodata.json"
+        if [ ! -r "$index" ]; then
+          echo "ERROR: missing or unreadable Conda snapshot index: $index" >&2
+          exit 1
+        fi
+      done
+    fi
+    ;;
+esac
 
 if [ "$phase" = "ucx_pr" ]; then
   : "${RAPIDS_CUDA_VERSION:?RAPIDS_CUDA_VERSION required}"
