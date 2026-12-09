@@ -41,13 +41,13 @@ case "$phase" in
         exit 1
       fi
     done
+    ucx_dir=$(cd "$(dirname "$0")/../.." && pwd)
     ;;
 esac
 
 if [ "$phase" = "ucx_pr" ]; then
   : "${RAPIDS_CUDA_VERSION:?RAPIDS_CUDA_VERSION required}"
   export RAPIDS_CUDA_VERSION
-  ucx_dir=$(cd "$(dirname "$0")/../.." && pwd)
   export ucx_dir UCX_PR_PREFIX=/tmp/ucx-pr
   source "$ucx_dir/buildlib/tools/ucxx_ucx_pr.sh"
   build_ucx_pr_conda
@@ -102,17 +102,7 @@ export RAPIDS_DEPENDENCIES=${RAPIDS_DEPENDENCIES:-latest}
 mkdir -p "$RAPIDS_BLD_OUTPUT_DIR"
 
 case "$phase" in
-  conda_cpp|conda_python)
-    export RAPIDS_CONDA_BLD_OUTPUT_DIR="$RAPIDS_BLD_OUTPUT_DIR"
-    RATTLER_CHANNELS=(
-      -c "file://$UCXX_CONDA_SNAPSHOT_DIR/rapidsai-nightly"
-      -c "file://$UCXX_CONDA_SNAPSHOT_DIR/conda-forge"
-    )
-    RATTLER_ARGS=(--experimental --no-build-id --channel-priority strict
-                  --output-dir "$RAPIDS_CONDA_BLD_OUTPUT_DIR")
-    printf 'Using local Rattler channels: %s\n' "${RATTLER_CHANNELS[*]}"
-    printf 'Using rattler-build args: %s\n' "${RATTLER_ARGS[*]}"
-    ;;
+  conda_*) export RAPIDS_CONDA_BLD_OUTPUT_DIR="$RAPIDS_BLD_OUTPUT_DIR" ;;
   wheel_*) export RAPIDS_WHEEL_BLD_OUTPUT_DIR="$RAPIDS_BLD_OUTPUT_DIR" ;;
   docs)
     : "${CPP_CHANNEL_DIR:?CPP_CHANNEL_DIR required for docs phase}"
@@ -159,6 +149,11 @@ chmod +x "$HOME/.local/bin/rapids-generate-version"
 
 export PATH="$HOME/.local/bin:$PATH"
 
+# Give the shared UCXX build scripts the local channels in UCX CI.
+if [[ "$phase" == conda_* ]]; then
+  export PATH="$ucx_dir/buildlib/tools/ucxx-conda:$PATH"
+fi
+
 cd "$UCXX_DIR"
 
 # Point every ucxx build at the PR's UCX instead of released ucx, through
@@ -184,10 +179,9 @@ fi
 [ -x "$UCX_PR_PREFIX/bin/ucx_info" ] \
   || { echo "ERROR: UCX (PR) not staged at $UCX_PR_PREFIX - UCXX_ucx artifact missing?" >&2; exit 1; }
 
-# Source the Conda builds in subshells so they inherit the Rattler arrays.
 case "$phase" in
-  conda_cpp)              (set --; source ci/build_cpp.sh) ;;
-  conda_python)           (set --; source ci/build_python.sh) ;;
+  conda_cpp)              bash ci/build_cpp.sh ;;
+  conda_python)           bash ci/build_python.sh ;;
   wheel_libucxx)          bash ci/build_wheel_libucxx.sh ;;
   wheel_ucxx)
     : "${WHEEL_INPUT_DIR:?WHEEL_INPUT_DIR required for wheel_ucxx (libucxx wheel dir)}"

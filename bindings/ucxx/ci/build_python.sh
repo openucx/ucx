@@ -20,9 +20,8 @@ sccache --stop-server 2>/dev/null || true
 UCXX_PACKAGE_VERSION=$(rapids-generate-version)
 export UCXX_PACKAGE_VERSION
 
-if [[ -z "${RATTLER_CHANNELS[0]:-}" ]]; then
-    source rapids-rattler-channel-string
-fi
+# Creates and exports $RATTLER_CHANNELS
+source rapids-rattler-channel-string
 
 # --no-build-id allows for caching with `sccache`
 # more info is available at

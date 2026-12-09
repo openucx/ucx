@@ -1,0 +1,17 @@
+#!/bin/bash
+#
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# See file LICENSE for terms.
+#
+# Sourced by the UCXX build scripts in UCX CI.
+
+RATTLER_CHANNELS=(
+    -c "file://$UCXX_CONDA_SNAPSHOT_DIR/rapidsai-nightly"
+    -c "file://$UCXX_CONDA_SNAPSHOT_DIR/conda-forge"
+)
+RATTLER_ARGS=(--experimental --no-build-id --channel-priority strict
+              --output-dir "$RAPIDS_CONDA_BLD_OUTPUT_DIR")
+
+rapids-logger "Using local Rattler channels: ${RATTLER_CHANNELS[*]}"
+rapids-logger "Using rattler-build args: ${RATTLER_ARGS[*]}"
