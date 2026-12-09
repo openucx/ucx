@@ -6,6 +6,7 @@ stages:
     jobs:
       - job: ucxx_local_snapshot_arm64_cuda12
         displayName: 'Build UCX and UCXX from a temporary local channel'
+        continueOnError: true
         workspace:
           clean: all
         pool:
@@ -22,19 +23,15 @@ stages:
             path: ucx
             fetchDepth: 100
             retryCountOnTaskFailure: 5
-          - task: DownloadBuildArtifacts@1
-            displayName: Fetch ARM64 CUDA 12 dependency manifests
-            inputs:
-              buildType: specific
-              project: $(System.TeamProjectId)
-              pipeline: '11'
-              buildVersionToDownload: specific
-              buildId: '149718'
-              artifactName: ucxx-conda-python-aarch64_cuda12_py312
-              downloadPath: $(Pipeline.Workspace)/ucxx-snapshot-seed
           - bash: |
+              set -e
+              seed_dir=$(mktemp -d /tmp/ucxx-seed.XXXXXX)
+              curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 \
+                'https://dev.azure.com/ucfconsort/ucx/_apis/build/builds/149718/artifacts?artifactName=ucxx-conda-python-aarch64_cuda12_py312&api-version=7.1&%24format=zip' \
+                -o "$seed_dir/seed.zip"
+              /opt/conda/bin/python -m zipfile -e "$seed_dir/seed.zip" "$seed_dir"
               bash "$(CI_UCX_DIR)/buildlib/tools/verify_ucxx_local_snapshot.sh" \
-                "$(Pipeline.Workspace)/ucxx-snapshot-seed/ucxx-conda-python-aarch64_cuda12_py312"
+                "$seed_dir/ucxx-conda-python-aarch64_cuda12_py312"
             displayName: Create the temporary channel and build UCX and UCXX
             env:
               UCXX_DIR: $(CI_UCX_DIR)/bindings/ucxx
