@@ -616,6 +616,8 @@ static void ucp_proto_rndv_ctrl_variant_probe(
         return;
     }
 
+    /* Pre-registered fragment buffers (UCP_PROTO_COMMON_KEEP_MD_MAP) incur no
+     * per-message memory registration cost. */
     if (!(params->super.flags & UCP_PROTO_COMMON_KEEP_MD_MAP)) {
         status = ucp_proto_init_add_memreg_time(&params->super, rpriv->md_map,
                                                 UCP_PROTO_PERF_FACTOR_LOCAL_CPU,
