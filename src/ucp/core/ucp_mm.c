@@ -447,15 +447,13 @@ static void ucp_memh_put_rcache(ucp_context_h context, ucp_mem_h memh)
 
 static int ucp_memh_memtype_map_is_used(ucp_mem_h memh)
 {
-    /* Imported memhs are not registered, and without detect MDs any memory is
-     * detected as host, which other contexts in the process would trust */
-    return ucs_memtype_map_is_enabled() &&
-           (memh->context->num_mem_type_detect_mds > 0) &&
+    /* Imported memhs are not registered */
+    return ucp_context_memtype_map_is_used(memh->context) &&
            !(memh->flags & UCP_MEMH_FLAG_IMPORTED);
 }
 
-/* Add the memory of a user memory handle to the memtype map, if the map is used
- * instead of the event-driven memtype cache */
+/* Add the memory of a memory handle (user mapping or internal mpool chunk) to
+ * the memtype map, if the map is used instead of the event-driven memtype cache */
 static void
 ucp_memh_memtype_map_register(ucp_mem_h memh)
 {

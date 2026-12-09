@@ -346,6 +346,12 @@ typedef struct ucp_rndv_zcopy {
 } ucp_ep_rndv_zcopy_config_t;
 
 
+enum {
+    /* The mapped remote memory range was added to the explicit memtype map */
+    UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP = UCS_BIT(0)
+};
+
+
 /*
  * Element in ep peer memory hash. The element represents remote peer shared
  * memory segment. Having it hashed helps to avoid expensive rkey unpacking
@@ -361,6 +367,8 @@ typedef struct {
     size_t           size;
     /* MD index corresponding to memtype ep */
     ucp_md_index_t   md_index;
+    /* Peer memory flags */
+    uint8_t          flags;
     /* Memory handle holding registration of the remote buffer on memtype
      * ep MD */
     uct_mem_h        uct_memh;

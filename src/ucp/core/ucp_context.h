@@ -748,6 +748,15 @@ ucp_memory_info_set_host(ucp_memory_info_t *mem_info)
     mem_info->flags   = UCS_MEM_FLAG_REGISTRABLE;
 }
 
+static UCS_F_ALWAYS_INLINE int
+ucp_context_memtype_map_is_used(ucp_context_h context)
+{
+    /* Without detect MDs any memory is detected as host, which other contexts
+     * in the process would trust */
+    return ucs_memtype_map_is_enabled() &&
+           (context->num_mem_type_detect_mds > 0);
+}
+
 static UCS_F_ALWAYS_INLINE void
 ucp_memory_detect_internal(ucp_context_h context, const void *address,
                            size_t length, ucs_memory_info_t *mem_info)
