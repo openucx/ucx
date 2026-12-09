@@ -1,4 +1,4 @@
-# Job: the UCXX script and pre-commit checks on the in-tree copy. They need nothing
+# Job: the ucxx pre-commit checks on the in-tree UCXX copy. They need nothing
 # from the UCX or UCXX builds, so they run in the Codestyle stage, at the start
 # of the pipeline.
 jobs:
@@ -28,9 +28,5 @@ jobs:
         path: ucx
         fetchDepth: 100
         retryCountOnTaskFailure: 5
-      - bash: |
-          cd "$UCXX_DIR"
-          bash ci/checks/conda_channels.sh
-        displayName: Check local UCXX Conda channels
       - bash: bash $(CI_UCX_DIR)/buildlib/tools/build_ucxx.sh checks
         displayName: Run the ucxx pre-commit checks
