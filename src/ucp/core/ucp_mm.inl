@@ -24,8 +24,8 @@ static UCS_F_ALWAYS_INLINE size_t ucp_memh_size(ucp_context_h context)
 }
 
 static UCS_F_ALWAYS_INLINE ucp_md_map_t
-ucp_memh_reg_md_map(ucp_context_h context, const ucp_mem_h memh,
-                    ucp_md_map_t md_map)
+ucp_memh_missing_md_map(ucp_context_h context, const ucp_mem_t *memh,
+                        ucp_md_map_t md_map)
 {
     ucp_md_map_t reg_md_map = md_map & ~memh->md_map;
     ucp_md_index_t md_index;
@@ -46,8 +46,8 @@ ucp_memh_set_md_map(ucp_context_h context, ucp_mem_h memh, ucp_md_map_t md_map)
 {
     ucs_assert(memh->mem_type < UCS_MEMORY_TYPE_LAST);
     memh->md_map = md_map;
-    if (ucp_memh_reg_md_map(context, memh,
-                            context->reg_md_map[memh->mem_type]) == 0) {
+    if (ucp_memh_missing_md_map(context, memh,
+                                context->reg_md_map[memh->mem_type]) == 0) {
         memh->flags |= UCP_MEMH_FLAG_ALL_MDS_REG;
     } else {
         memh->flags &= ~UCP_MEMH_FLAG_ALL_MDS_REG;

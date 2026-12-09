@@ -643,7 +643,17 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
         }
     }
 
-    reg_md_map = ucp_memh_reg_md_map(context, memh, md_map);
+    reg_md_map = ucp_memh_missing_md_map(context, memh, md_map);
+    if (ucs_log_is_enabled(UCS_LOG_LEVEL_TRACE)) {
+        ucs_for_each_bit(md_index, (~memh->md_map & md_map) & ~reg_md_map) {
+            ucs_trace("md[%d]=%s skipped: mem_flags=0x%x do not include "
+                      "required_mem_flags=0x%x",
+                      md_index, context->tl_mds[md_index].rsc.md_name,
+                      memh->mem_flags,
+                      context->tl_mds[md_index].attr.required_mem_flags);
+        }
+    }
+
     if (reg_md_map == 0) {
         return UCS_OK;
     }
