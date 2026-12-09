@@ -14,10 +14,29 @@ and `rapidsai-ci-wheel.Dockerfile`.
 `<VER>` is the RAPIDS CalVer, e.g. `26.08`. `<REV>` is the wrapper revision
 (`azp-1`, `azp-2`, ...), new for every rebuild so a pushed tag is never
 overwritten under running CI. The script builds all three images with the same
-`<REV>`, so it has to be one that none of them has used. The wrappers only add a `chmod` so the
-non-root UID Azure runs steps as can write (`/opt/conda`, `/pyenv`) and `gdb` for
-stack capture. Each image is a multi-arch manifest (`linux/amd64` + `linux/arm64`);
+`<REV>`, so it has to be one that none of them has used. The wrappers add a `chmod` so the
+non-root UID Azure runs steps as can write (`/opt/conda`, `/pyenv`), `gdb` for
+stack capture, and keep the RAPIDS channels out of the jobs (next section). Each
+image is a multi-arch manifest (`linux/amd64` + `linux/arm64`);
 Azure picks the right arch per agent automatically.
+
+## RAPIDS channels
+
+The in-tree ucxx needs two packages of the RAPIDS channels: `rapids-build-backend`
+and its dependency `rapids-dependency-file-generator`. Everything else comes from
+conda-forge and PyPI. So that no UCXX job depends on the availability of the
+RAPIDS channels:
+
+- the conda image holds both packages in a channel at `/opt/rapids-channels`,
+  pinned by version and checksum in `rapidsai-ci-conda.Dockerfile`;
+- its `.condarc` maps the `rapidsai` and `rapidsai-nightly` channel names to that
+  channel (`custom_channels`), which covers every `conda` and `mamba` call;
+- `rattler-build` does not read `.condarc`: the ucxx build scripts pass it the
+  channel from `UCXX_RAPIDS_CHANNEL`, which the image sets;
+- all three images drop the RAPIDS nightly index from the pip configuration.
+
+A solve that fails on a missing RAPIDS package means the in-tree ucxx started to
+need one more: add it to the Dockerfile and rebuild.
 
 ## When to rebuild
 
@@ -30,6 +49,8 @@ intentionally advance that pin and the new ucxx CI scripts need it:
 - **refreshed base, same version** - the new ucxx scripts call a tool (e.g. from
   gha-tools) that RAPIDS added to the `<VER>` base images after our wrappers were
   built: same `<VER>`, next `<REV>`.
+- **RAPIDS package change** - the new ucxx needs another version of a package in
+  the image channel, or one more package: same `<VER>`, next `<REV>`.
 
 The CI images, the ucxx ref, and the in-repo CI scripts move together.
 
