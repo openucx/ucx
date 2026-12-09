@@ -21,6 +21,11 @@ ucs_rcache_region_test(ucs_rcache_region_t *region, int prot, size_t alignment)
 static UCS_F_ALWAYS_INLINE void
 ucs_rcache_region_lru_get_impl(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
 {
+    /* Another thread may have removed it before the LRU lock was taken */
+    if (!(region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU)) {
+        return;
+    }
+
     ucs_rcache_region_trace(rcache, region, "lru remove");
     ucs_list_del(&region->lru_list);
     region->lru_flags &= ~UCS_RCACHE_LRU_FLAG_IN_LRU;
@@ -38,10 +43,7 @@ ucs_rcache_region_lru_get(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
     /* A used region cannot be evicted */
     if (rcache->lru.mode == UCS_RCACHE_LRU_LOCKED) {
         ucs_spin_lock(&rcache->lru.lock);
-        /* Another thread may have removed it after the check above */
-        if (region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU) {
-            ucs_rcache_region_lru_get_impl(rcache, region);
-        }
+        ucs_rcache_region_lru_get_impl(rcache, region);
         ucs_spin_unlock(&rcache->lru.lock);
     } else {
         ucs_rcache_region_lru_get_impl(rcache, region);
@@ -51,6 +53,11 @@ ucs_rcache_region_lru_get(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
 static UCS_F_ALWAYS_INLINE void
 ucs_rcache_region_lru_put_impl(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
 {
+    /* Another thread may have added it before the LRU lock was taken */
+    if (region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU) {
+        return;
+    }
+
     ucs_rcache_region_trace(rcache, region, "lru add");
     ucs_list_add_tail(&rcache->lru.list, &region->lru_list);
     region->lru_flags |= UCS_RCACHE_LRU_FLAG_IN_LRU;
@@ -68,10 +75,7 @@ ucs_rcache_region_lru_put(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
     /* When we finish using a region, it's a candidate for LRU eviction */
     if (rcache->lru.mode == UCS_RCACHE_LRU_LOCKED) {
         ucs_spin_lock(&rcache->lru.lock);
-        /* Another thread may have added it after the check above */
-        if (!(region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU)) {
-            ucs_rcache_region_lru_put_impl(rcache, region);
-        }
+        ucs_rcache_region_lru_put_impl(rcache, region);
         ucs_spin_unlock(&rcache->lru.lock);
     } else {
         ucs_rcache_region_lru_put_impl(rcache, region);
