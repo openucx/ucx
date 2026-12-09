@@ -325,7 +325,8 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     const ucp_proto_common_tl_perf_t *lane_perf;
     ucs_sys_device_t sys_dev, selected_sys_dev;
     const char *UCS_V_UNUSED tie_break;
-    unsigned seed;
+    unsigned seed, dev_lane_pos;
+    ucp_lane_map_t dev_lane_map;
     double avail_bw;
     int cmp;
 
@@ -401,19 +402,29 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     seed             = owner_sys_dev_ord % num_max_bw_devs;
     selected_sys_dev = sys_devs[seed];
 
-    /* Pass 4: return the first tied index whose lane is on selected_sys_dev. */
-    selected_index = UCP_NULL_LANE;
+    /* Pass 4: return the tied index on selected_sys_dev at the position of the
+     * owner ordinal, so owners that share a device use different paths of it,
+     * e.g. different ports of a RoCE LAG device. */
+    dev_lane_map = 0;
     ucs_for_each_bit(index, lane_map) {
         if (ucp_proto_common_get_sys_dev(params, lanes[index]) ==
             selected_sys_dev) {
+            dev_lane_map |= UCS_BIT(index);
+        }
+    }
+
+    ucs_assertv(dev_lane_map != 0,
+                "selected_sys_dev=%d num_max_bw_devs=%u seed=%u",
+                selected_sys_dev, num_max_bw_devs, seed);
+
+    dev_lane_pos   = owner_sys_dev_ord % ucs_popcount(dev_lane_map);
+    selected_index = UCP_NULL_LANE;
+    ucs_for_each_bit(index, dev_lane_map) {
+        if (dev_lane_pos-- == 0) {
             selected_index = index;
             break;
         }
     }
-
-    ucs_assertv(selected_index != UCP_NULL_LANE,
-                "selected_sys_dev=%d num_max_bw_devs=%u seed=%u",
-                selected_sys_dev, num_max_bw_devs, seed);
 
     ucs_trace("device-ordinal tie-break: bdf_ord %u num_max_bw_devs %u "
               "seed %u -> sys_dev %d",
