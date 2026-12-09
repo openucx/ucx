@@ -511,7 +511,8 @@ ucp_proto_rma_max_payload(ucp_request_t *req,
  * one lane, and moving further would skip the next one. Several fragments
  * move it to the end of their last lane, so that the next request starts on
  * the following lane. A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH,
- * or a single SGL request, starts on the first lane, and keeps the offset. */
+ * a single SGL request, or a request as long as the ring, which is split over
+ * all lanes anyway, starts on the first lane, and keeps the offset. */
 static UCS_F_ALWAYS_INLINE void
 ucp_proto_rma_start_lane(ucp_request_t *req,
                          const ucp_proto_multi_priv_t *mpriv)
@@ -524,7 +525,7 @@ ucp_proto_rma_start_lane(ucp_request_t *req,
     ucp_lane_index_t last_idx;
 
     if ((length < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) ||
-        ucp_proto_rma_sgl_is_single(req)) {
+        (length >= ring_length) || ucp_proto_rma_sgl_is_single(req)) {
         req->send.multi_lane_idx = 0;
         return;
     }
@@ -538,9 +539,7 @@ ucp_proto_rma_start_lane(ucp_request_t *req,
         ++lane_idx;
     }
 
-    if (length >= ring_length) {
-        offset += length % ring_length;
-    } else if (!ucp_proto_rma_is_single_frag(mpriv, length)) {
+    if (!ucp_proto_rma_is_single_frag(mpriv, length)) {
         last_idx = lane_idx + ucp_proto_rma_num_frags(mpriv, length) - 1;
         if (last_idx >= mpriv->num_lanes) {
             last_idx -= mpriv->num_lanes;

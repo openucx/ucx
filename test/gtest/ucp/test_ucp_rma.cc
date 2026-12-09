@@ -2867,10 +2867,12 @@ protected:
 
     /* A request of 'size' bytes must start on the lane which owns
      * 'lane_offset' in the lane ring, post one fragment on each of the next
-     * 'num_frags' lanes, and move the endpoint's offset by its size if it is
-     * as long as the ring, to the end of its last lane if it has several
-     * fragments, or else by the smallest minimal chunk. A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH must start on the
-     * first lane, on any ring, and keep the offset */
+     * 'num_frags' lanes, and move the endpoint's offset to the end of its last
+     * lane if it has several fragments, or else by the smallest minimal chunk.
+     * A request as long as the ring must post one fragment on every lane from
+     * the first one, and a request shorter than
+     * UCP_PROTO_RMA_MIN_ROTATE_LENGTH must start on the first lane, on any
+     * ring. Both keep the offset. */
     void check_split(ucs_status_ptr_t sptr, size_t size, size_t lane_offset)
     {
         const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
@@ -2912,15 +2914,23 @@ protected:
             }
         }
 
+        if (size >= ring_length) {
+            EXPECT_EQ(mpriv->num_lanes - 1,
+                      static_cast<int>(req->send.multi_lane_idx))
+                    << "size " << size << " lanes " << (int)mpriv->num_lanes;
+            EXPECT_EQ(lane_offset, sender().ep()->ext->rma_lane_offset)
+                    << "size " << size;
+            ++m_num_checked;
+            return;
+        }
+
         offset = lane_offset % ring_length;
         start  = 0;
         while (offset >= mpriv->lanes[start].min_end_offset) {
             ++start;
         }
 
-        if (size >= ring_length) {
-            next_offset = offset + size;
-        } else if (num_frags > 1) {
+        if (num_frags > 1) {
             next_offset = mpriv->lanes[(start + num_frags - 1) %
                                        mpriv->num_lanes].min_end_offset;
         } else {
