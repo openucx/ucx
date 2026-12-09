@@ -12,6 +12,7 @@
 
 typedef enum {
     TEST_UCP_DEVICE_KERNEL_PUT,
+    TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF,
     TEST_UCP_DEVICE_KERNEL_COUNTER_INC,
     TEST_UCP_DEVICE_KERNEL_COUNTER_WRITE,
     TEST_UCP_DEVICE_KERNEL_COUNTER_READ
@@ -37,6 +38,13 @@ typedef struct {
             uint64_t   remote_address;
             size_t     length;
         } put;
+        struct {
+            ucp_device_remote_mem_list_h recv_list;
+            const uint64_t               *src;
+            const volatile uint64_t      *dst;
+            unsigned                     first;
+            unsigned                     end;
+        } notif;
         struct {
             unsigned mem_list_index;
             uint64_t inc_value;
