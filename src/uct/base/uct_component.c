@@ -79,8 +79,9 @@ void uct_release_component_list(uct_component_h *components)
     ucs_free(components);
 }
 
-ucs_status_t uct_component_query(uct_component_h component,
-                                 uct_component_attr_t *component_attr)
+ucs_status_t uct_component_query_internal(uct_component_h component,
+                                          uct_component_attr_t *component_attr,
+                                          uct_md_resource_desc_t **resources_p)
 {
     uct_md_resource_desc_t *resources = NULL;
     unsigned num_resources            = 0;
@@ -119,8 +120,18 @@ ucs_status_t uct_component_query(uct_component_h component,
         component_attr->flags = component->flags;
     }
 
-    ucs_free(resources);
+    if (resources_p != NULL) {
+        *resources_p = resources;
+    } else {
+        ucs_free(resources);
+    }
     return UCS_OK;
+}
+
+ucs_status_t uct_component_query(uct_component_h component,
+                                 uct_component_attr_t *component_attr)
+{
+    return uct_component_query_internal(component, component_attr, NULL);
 }
 
 ucs_status_t uct_config_read(uct_config_bundle_t **bundle,
