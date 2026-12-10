@@ -15,6 +15,7 @@ extern "C" {
 #include <ucs/datastruct/mpool.inl>
 #include <ucs/memory/memtype_cache.h>
 #include <uct/api/uct.h>
+#include <uct/base/uct_md.h>
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_mm.h>
 #include <ucp/core/ucp_mm.inl>
@@ -278,6 +279,62 @@ UCS_TEST_P(test_ucp_memtype_map, rndv_frag_registered)
     ucs_mpool_put_inline(mdesc);
 }
 
+/* Intercepts uct_md_ops_t::mem_query on a single MD and counts queries falling
+ * within [addr, addr + size). */
+class scoped_md_mem_query_counter {
+public:
+    scoped_md_mem_query_counter(uct_md_h md, const void *addr, size_t size) :
+        m_md(md), m_orig_ops(md->ops), m_ops(*md->ops)
+    {
+        ucs_assert(s_orig_mem_query == NULL);
+        s_target_start   = reinterpret_cast<uintptr_t>(addr);
+        s_target_end     = s_target_start + size;
+        s_orig_mem_query = m_orig_ops->mem_query;
+        s_query_count    = 0;
+        m_ops.mem_query  = mem_query;
+        m_md->ops        = &m_ops;
+    }
+
+    ~scoped_md_mem_query_counter()
+    {
+        m_md->ops        = m_orig_ops;
+        s_orig_mem_query = NULL;
+    }
+
+    size_t count() const
+    {
+        return s_query_count;
+    }
+
+private:
+    static ucs_status_t mem_query(uct_md_h md, const void *address,
+                                  size_t length,
+                                  uct_md_mem_attr_v2_t *mem_attr)
+    {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(address);
+
+        if ((addr >= s_target_start) && (addr < s_target_end)) {
+            ++s_query_count;
+        }
+
+        return s_orig_mem_query(md, address, length, mem_attr);
+    }
+
+    uct_md_h                       m_md;
+    uct_md_ops_t                   *m_orig_ops;
+    uct_md_ops_t                   m_ops;
+
+    static uintptr_t               s_target_start;
+    static uintptr_t               s_target_end;
+    static uct_md_mem_query_func_t s_orig_mem_query;
+    static size_t                  s_query_count;
+};
+
+uintptr_t scoped_md_mem_query_counter::s_target_start                 = 0;
+uintptr_t scoped_md_mem_query_counter::s_target_end                   = 0;
+uct_md_mem_query_func_t scoped_md_mem_query_counter::s_orig_mem_query = NULL;
+size_t scoped_md_mem_query_counter::s_query_count                     = 0;
+
 /* Short mem-type pack/unpack copies between a mapped GPU buffer and an
  * unregistered host staging buffer. */
 UCS_TEST_P(test_ucp_memtype_map, pack_unpack_unregistered_host)
@@ -285,31 +342,50 @@ UCS_TEST_P(test_ucp_memtype_map, pack_unpack_unregistered_host)
     static const uint64_t SEED = 0x1122334455667788lu;
     const size_t size          = 4096;
     std::vector<uint8_t> host_buf(size);
-    ucs_memory_info_t info;
+    ucs_memory_info_t gpu_info, host_info;
     ucp_memory_info_t mem_info;
     ucp_mem_h memh;
+    ucp_ep_h ep;
+    ucp_lane_index_t lane;
+    uct_md_h md;
 
-    if (sender().worker()->mem_type_ep[mem_type()] == NULL) {
+    ep = sender().worker()->mem_type_ep[mem_type()];
+    if (ep == NULL) {
         UCS_TEST_SKIP_R("No mem-type endpoint for this memory type");
     }
 
+    lane = ucp_ep_config(ep)->key.rma_lanes[0];
+    ASSERT_NE(UCP_NULL_LANE, lane);
+    md = ucp_ep_md(ep, lane);
+
     mem_buffer gpu_buf(size, mem_type());
     ASSERT_UCS_OK(map(gpu_buf.ptr(), size, &memh));
-    ASSERT_UCS_OK(lookup(gpu_buf.ptr(), size, &info));
-    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(host_buf.data(), size, &info));
+    ASSERT_UCS_OK(lookup(gpu_buf.ptr(), size, &gpu_info));
+    if (mem_type() == UCS_MEMORY_TYPE_CUDA) {
+        EXPECT_NE(UCS_SYS_DEVICE_ID_UNKNOWN, gpu_info.sys_dev);
+    }
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(host_buf.data(), size, &host_info));
 
     mem_info = ucp_memory_info_from_memh(memh);
     mem_buffer::pattern_fill(host_buf.data(), size, SEED);
     mem_buffer::pattern_fill(gpu_buf.ptr(), size, 0, mem_type());
 
-    ucp_mem_type_unpack(sender().worker(), gpu_buf.ptr(), host_buf.data(),
-                        size, mem_type(), &mem_info);
-    mem_buffer::pattern_check(gpu_buf.ptr(), size, SEED, mem_type());
+    {
+        scoped_md_mem_query_counter query_counter(md, host_buf.data(), size);
 
-    std::fill(host_buf.begin(), host_buf.end(), 0);
-    ucp_mem_type_pack(sender().worker(), host_buf.data(), gpu_buf.ptr(),
-                      size, mem_type(), &mem_info);
-    mem_buffer::pattern_check(host_buf.data(), size, SEED);
+        ucp_mem_type_unpack(sender().worker(), gpu_buf.ptr(), host_buf.data(),
+                            size, mem_type(), &mem_info);
+        mem_buffer::pattern_check(gpu_buf.ptr(), size, SEED, mem_type());
+
+        std::fill(host_buf.begin(), host_buf.end(), 0);
+        ucp_mem_type_pack(sender().worker(), host_buf.data(), gpu_buf.ptr(),
+                          size, mem_type(), &mem_info);
+        mem_buffer::pattern_check(host_buf.data(), size, SEED);
+
+        if (gpu_info.sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) {
+            EXPECT_EQ(0u, query_counter.count());
+        }
+    }
 
     unmap(memh);
 }
