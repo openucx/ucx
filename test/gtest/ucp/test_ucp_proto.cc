@@ -318,7 +318,7 @@ protected:
     }
 
     const ucp_proto_config_t *select_rma_rndv_remote_proto_config(
-            ucp_operation_id_t op_id, bool registered_memh = false)
+            ucp_operation_id_t op_id, bool registered = false)
     {
         ucp_worker_cfg_index_t ep_cfg_index = sender().ep()->cfg_index;
         ucp_rkey_config_key_t rkey_config_key = create_rkey_config_key(0);
@@ -347,7 +347,7 @@ protected:
                 &ucp_worker_rkey_config(worker(), rkey_cfg_index)->proto_select;
         ucp_proto_select_param_init(&select_param, op_id, 0, 0,
                                     UCP_DATATYPE_CONTIG, &mem_info, 1);
-        if (registered_memh) {
+        if (registered) {
             select_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
         }
         select_elem = ucp_proto_select_lookup_slow(
@@ -562,12 +562,12 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
                                         UCS_MEM_FLAG_REGISTRABLE};
     const uint32_t op_flags = UCP_OP_ATTR_FLAG_FAST_CMPL |
                               UCP_OP_ATTR_FLAG_MULTI_SEND;
-    ucp_proto_select_key_t base = {}, memh = {}, partial = {};
+    ucp_proto_select_key_t base = {}, registered = {}, partial = {};
     ucp_mem_dummy_handle_t handle = {};
     ucp_datatype_iter_t dt_iter = {};
     ucp_md_map_t full_md_map;
     ucs_string_buffer_t strb;
-    std::string without_memh, with_memh;
+    std::string unregistered_str, registered_str;
 
     handle.memh.context   = context();
     handle.memh.mem_type  = UCS_MEMORY_TYPE_HOST;
@@ -581,40 +581,41 @@ UCS_TEST_P(test_ucp_proto, registration_select_key)
 
     ucp_proto_select_param_init(&base.param, UCP_OP_ID_RNDV_RECV, op_flags,
                                 0, UCP_DATATYPE_CONTIG, &mem_info, 1);
-    memh                     = base;
+    registered               = base;
     partial                  = base;
     dt_iter.dt_class         = UCP_DATATYPE_CONTIG;
     dt_iter.mem_info         = mem_info;
     dt_iter.type.contig.memh = &handle.memh;
 
     ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
-    ucp_proto_select_param_set_memh(&memh.param, &dt_iter);
+    ucp_proto_select_param_set_memh(&registered.param, &dt_iter);
 
     ucp_memh_set_md_map(context(), &handle.memh,
                         full_md_map & ~UCS_BIT(ucs_ffs64(full_md_map)));
     ucp_proto_select_param_set_memh(&partial.param, &dt_iter);
 
-    EXPECT_NE(base.u64, memh.u64);
+    EXPECT_NE(base.u64, registered.u64);
     EXPECT_EQ(base.u64, partial.u64);
     EXPECT_FALSE(ucp_proto_select_param_is_registered(&base.param));
-    EXPECT_TRUE(ucp_proto_select_param_is_registered(&memh.param));
+    EXPECT_TRUE(ucp_proto_select_param_is_registered(&registered.param));
     EXPECT_FALSE(ucp_proto_select_param_is_registered(&partial.param));
     EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(base.param.op_attr));
-    EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(memh.param.op_attr));
+    EXPECT_EQ(op_flags,
+              ucp_proto_select_op_attr_unpack(registered.param.op_attr));
 
     ucs_string_buffer_init(&strb);
     ucp_proto_select_param_str(&base.param, ucp_operation_names, &strb);
-    without_memh = ucs_string_buffer_cstr(&strb);
+    unregistered_str = ucs_string_buffer_cstr(&strb);
 
     ucs_string_buffer_reset(&strb);
-    ucp_proto_select_param_str(&memh.param, ucp_operation_names, &strb);
-    with_memh = ucs_string_buffer_cstr(&strb);
+    ucp_proto_select_param_str(&registered.param, ucp_operation_names, &strb);
+    registered_str = ucs_string_buffer_cstr(&strb);
     ucs_string_buffer_cleanup(&strb);
 
-    EXPECT_NE(without_memh, with_memh);
-    EXPECT_EQ(std::string::npos, without_memh.find("reg"));
+    EXPECT_NE(unregistered_str, registered_str);
+    EXPECT_EQ(std::string::npos, unregistered_str.find(",reg)"));
     EXPECT_NE(std::string::npos,
-              with_memh.find("(fast-completion|multi,reg)"));
+              registered_str.find("(fast-completion|multi,reg)"));
 }
 
 UCS_TEST_P(test_ucp_proto, rndv_rtr_mtype_no_memreg_cost, "RCACHE_ENABLE=n")
@@ -979,7 +980,7 @@ UCS_TEST_P(test_ucp_proto_rma_rndv,
     check_rma_rndv_remote_proto_config(UCP_OP_ID_GET, 0);
 }
 
-UCS_TEST_P(test_ucp_proto_rma_rndv, rma_get_memh_remote_model)
+UCS_TEST_P(test_ucp_proto_rma_rndv, rma_get_registered_remote_model)
 {
     require_cuda_rndv_support();
 
