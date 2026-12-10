@@ -1150,9 +1150,14 @@ test_ucp_dlopen() {
 
 test_ucm_hooks() {
     total=30
+    # Leave a CPU to the patching thread: with more threads than CPUs, a thread
+    # preempted inside the patched code may not run again before the bistro
+    # grace period ends
+    num_cpus=$((NPROC < $(nproc) ? NPROC : $(nproc)))
+    max_threads=$((num_cpus > 1 ? num_cpus - 1 : 1))
     echo "==== Running UCM Bistro hook test ===="
     for i in $(seq 1 $total); do
-        threads=$(((RANDOM % (2 * ${NPROC})) + 1))
+        threads=$(((RANDOM % max_threads) + 1))
 
         echo "iteration $i/$total: $threads threads"
         timeout 10 ./test/apps/test_hooks -n $threads >test_hooks.log 2>&1 || \
