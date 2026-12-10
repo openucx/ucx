@@ -2651,6 +2651,7 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_ep_t, const uct_ep_params_t *params)
                 &self->super.super.super.super, iface->ext_ctx,
                 &self->super.ext_ctx);
         if (status != UCS_OK) {
+            self->super.ext_ctx = NULL;
             goto err_ext_ep_init;
         }
     }
