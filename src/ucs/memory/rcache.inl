@@ -1,5 +1,5 @@
 /**
- * Copyright (C) 2022, NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+ * Copyright (C) 2022-2026, NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -21,6 +21,11 @@ ucs_rcache_region_test(ucs_rcache_region_t *region, int prot, size_t alignment)
 static UCS_F_ALWAYS_INLINE void
 ucs_rcache_region_lru_get_impl(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
 {
+    /* Another thread may have removed it before the LRU lock was taken */
+    if (!(region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU)) {
+        return;
+    }
+
     ucs_rcache_region_trace(rcache, region, "lru remove");
     ucs_list_del(&region->lru_list);
     region->lru_flags &= ~UCS_RCACHE_LRU_FLAG_IN_LRU;
@@ -48,6 +53,11 @@ ucs_rcache_region_lru_get(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
 static UCS_F_ALWAYS_INLINE void
 ucs_rcache_region_lru_put_impl(ucs_rcache_t *rcache, ucs_rcache_region_t *region)
 {
+    /* Another thread may have added it before the LRU lock was taken */
+    if (region->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU) {
+        return;
+    }
+
     ucs_rcache_region_trace(rcache, region, "lru add");
     ucs_list_add_tail(&rcache->lru.list, &region->lru_list);
     region->lru_flags |= UCS_RCACHE_LRU_FLAG_IN_LRU;

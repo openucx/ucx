@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2016. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -707,6 +707,89 @@ UCS_MT_TEST_F(test_rcache, lookup_shared_region, 6) {
     EXPECT_EQ(1u + num_threads(), region1->super.refcount);
     barrier();
     put(region1);
+    shared_free(mem);
+}
+
+class test_rcache_lru_lock : public test_rcache {
+protected:
+    virtual ucs_rcache_params_t rcache_params()
+    {
+        ucs_rcache_params_t params = test_rcache::rcache_params();
+        params.flags              |= UCS_RCACHE_FLAG_NEED_LRU_LOCK;
+        /* Enable the LRU without evicting any region of the test */
+        params.max_regions         = 1000;
+        return params;
+    }
+
+    void check_lru_list(const std::vector<region*> &regions)
+    {
+        ucs_list_link_t *head = &m_rcache.get()->lru.list;
+        size_t count          = 0;
+        ucs_list_link_t *elem;
+        ucs_rcache_region_t *rregion;
+
+        /* A corrupted list may never return to its head */
+        for (elem = head->next; (elem != head) && (count <= regions.size());
+             elem = elem->next) {
+            EXPECT_EQ(elem, elem->prev->next);
+            rregion = ucs_container_of(elem, ucs_rcache_region_t, lru_list);
+            EXPECT_TRUE(rregion->lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU);
+            ++count;
+        }
+
+        EXPECT_EQ(head, head->prev->next);
+        /* The last LRU operation on every region was a put */
+        EXPECT_EQ(regions.size(), count);
+        for (auto r : regions) {
+            EXPECT_TRUE(r->super.lru_flags & UCS_RCACHE_LRU_FLAG_IN_LRU);
+        }
+
+        if (HasFailure()) {
+            /* Let the rcache cleanup skip the corrupted list */
+            ucs_list_head_init(head);
+            for (auto r : regions) {
+                r->super.lru_flags = 0;
+            }
+        }
+    }
+};
+
+UCS_MT_TEST_F(test_rcache_lru_lock, lookup_shared_region, 6) {
+    static const size_t size        = 4 * 1024;
+    static const size_t num_regions = 4;
+    const int count                 = 100000 / ucs::test_time_multiplier();
+    void *mem                       = shared_malloc(2 * num_regions * size);
+    std::vector<void*> ptrs;
+    std::vector<region*> regions;
+    ucs_rcache_region_t *rregion;
+
+    for (size_t i = 0; i < num_regions; ++i) {
+        /* Leave a gap after each region to prevent merging */
+        ptrs.push_back(UCS_PTR_BYTE_OFFSET(mem, 2 * i * size));
+        regions.push_back(get(ptrs.back(), size));
+    }
+
+    for (int i = 0; i < count; ++i) {
+        rregion = ucs_rcache_lookup(m_rcache, ptrs[0], size,
+                                    UCS_PGT_ADDR_ALIGN, PROT_READ | PROT_WRITE);
+        if (rregion != NULL) {
+            ucs_rcache_region_put(m_rcache, rregion);
+        }
+
+        put(get(ptrs[0], size));
+        /* Move the LRU neighbors of the shared region */
+        put(get(ptrs[1 + (i % (num_regions - 1))], size));
+    }
+
+    if (barrier()) {
+        check_lru_list(regions);
+    }
+
+    barrier();
+    for (auto r : regions) {
+        put(r);
+    }
+
     shared_free(mem);
 }
 
