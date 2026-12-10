@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) Los Alamos National Security, LLC. 2016.  ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
@@ -25,6 +25,7 @@
 /* XPMEM memory domain configuration */
 typedef struct uct_xpmem_md_config {
     uct_mm_md_config_t      super;
+    unsigned long           cache_max_regions;
 } uct_xpmem_md_config_t;
 
 /* Remote process memory */
@@ -62,11 +63,20 @@ static xpmem_segid_t   uct_xpmem_global_xsegid        = -1;
 /* Hash of remote regions */
 static khash_t(xpmem_remote_mem) uct_xpmem_remote_mem_hash = KHASH_STATIC_INITIALIZER;
 static ucs_recursive_spinlock_t  uct_xpmem_remote_mem_lock;
+static unsigned long             uct_xpmem_remote_mem_max_regions = ULONG_MAX;
 
 static ucs_config_field_t uct_xpmem_md_config_table[] = {
   {"MM_", "", NULL,
    ucs_offsetof(uct_xpmem_md_config_t, super),
    UCS_CONFIG_TYPE_TABLE(uct_mm_md_config_table)},
+
+  {"CACHE_MAX_REGIONS", "128",
+   "Maximum number of regions in each per-peer XPMEM attachment cache.\n"
+   "Each remote peer has a separate cache; this limit applies independently\n"
+   "to each one. Unused regions are detached in LRU order when this limit is\n"
+   "exceeded, since a region is not detached when the peer frees its memory.",
+   ucs_offsetof(uct_xpmem_md_config_t, cache_max_regions),
+   UCS_CONFIG_TYPE_ULUNITS},
 
   {NULL}
 };
@@ -105,6 +115,30 @@ static ucs_status_t uct_xpmem_md_query(uct_md_h md, uct_md_attr_v2_t *md_attr)
     md_attr->reg_mem_types          = UCS_BIT(UCS_MEMORY_TYPE_HOST);
     md_attr->reg_nonblock_mem_types = UCS_BIT(UCS_MEMORY_TYPE_HOST);
     md_attr->rkey_packed_size       = sizeof(uct_xpmem_packed_rkey_t);
+
+    return UCS_OK;
+}
+
+static ucs_status_t
+uct_xpmem_md_open(uct_component_t *component, const char *md_name,
+                  const uct_md_config_t *config, uct_md_h *md_p)
+{
+    const uct_xpmem_md_config_t *xpmem_config =
+            ucs_derived_of(config, uct_xpmem_md_config_t);
+    ucs_status_t status;
+
+    status = uct_mm_md_open(component, md_name, config, md_p);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    /* Remote memory caches are shared by all memory domains, so apply the
+     * strictest limit */
+    ucs_recursive_spin_lock(&uct_xpmem_remote_mem_lock);
+    uct_xpmem_remote_mem_max_regions =
+            ucs_min(uct_xpmem_remote_mem_max_regions,
+                    xpmem_config->cache_max_regions);
+    ucs_recursive_spin_unlock(&uct_xpmem_remote_mem_lock);
 
     return UCS_OK;
 }
@@ -253,7 +287,9 @@ uct_xpmem_rmem_add(xpmem_segid_t xsegid, uct_xpmem_remote_mem_t **rmem_p)
     rcache_params.ucm_event_priority = 0;
     rcache_params.ops                = &uct_xpmem_rcache_ops;
     rcache_params.context            = rmem;
-    rcache_params.flags              = UCS_RCACHE_FLAG_NO_PFN_CHECK;
+    rcache_params.flags              = UCS_RCACHE_FLAG_NO_PFN_CHECK |
+                                       UCS_RCACHE_FLAG_NEED_LRU_LOCK;
+    rcache_params.max_regions        = uct_xpmem_remote_mem_max_regions;
 
     status = ucs_rcache_create(&rcache_params, "xpmem_remote_mem",
                                ucs_stats_get_root(), &rmem->rcache);
@@ -578,8 +614,8 @@ static void uct_xpmem_global_cleanup()
     ucs_recursive_spinlock_destroy(&uct_xpmem_remote_mem_lock);
 }
 
-UCT_MM_TL_DEFINE(xpmem, &uct_xpmem_md_ops, uct_xpmem_rkey_unpack,
-                 uct_xpmem_rkey_release, "XPMEM_",
+UCT_MM_TL_DEFINE(xpmem, &uct_xpmem_md_ops, uct_xpmem_md_open,
+                 uct_xpmem_rkey_unpack, uct_xpmem_rkey_release, "XPMEM_",
                  uct_xpmem_iface_config_table);
 
 UCT_SINGLE_TL_INIT(&uct_xpmem_component.super, xpmem, ctor,

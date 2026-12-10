@@ -987,6 +987,32 @@ UCS_TEST_F(test_rcache_with_limit, by_size_inuse) {
     free(ptr1);
 }
 
+class test_rcache_with_limit_no_pfn_check : public test_rcache_with_limit {
+protected:
+    virtual ucs_rcache_params_t rcache_params()
+    {
+        ucs_rcache_params_t params = test_rcache_with_limit::rcache_params();
+        params.flags              |= UCS_RCACHE_FLAG_NO_PFN_CHECK;
+        return params;
+    }
+};
+
+UCS_TEST_F(test_rcache_with_limit_no_pfn_check, by_count) {
+    static const size_t size = 32;
+    std::vector<void*> ptrs;
+
+    for (int i = 0; i < 3; ++i) {
+        ptrs.push_back(malloc(size));
+        get_put(ptrs.back(), size);
+    }
+
+    EXPECT_EQ(2, m_rcache.get()->num_regions);
+
+    for (auto ptr : ptrs) {
+        free(ptr);
+    }
+}
+
 class test_rcache_merge_adjacent : public test_rcache {
 protected:
     virtual ucs_rcache_params_t rcache_params()

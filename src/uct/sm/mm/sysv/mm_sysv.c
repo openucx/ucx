@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -221,8 +221,8 @@ static uct_mm_md_mapper_ops_t uct_sysv_md_ops = {
     .is_reachable      = (uct_mm_mapper_is_reachable_func_t)ucs_empty_function_return_one_int
 };
 
-UCT_MM_TL_DEFINE(sysv, &uct_sysv_md_ops, uct_sysv_rkey_unpack,
-                 uct_sysv_rkey_release, "SYSV_",
+UCT_MM_TL_DEFINE(sysv, &uct_sysv_md_ops, uct_mm_md_open,
+                 uct_sysv_rkey_unpack, uct_sysv_rkey_release, "SYSV_",
                  uct_sysv_iface_config_table);
 
 UCT_SINGLE_TL_INIT(&uct_sysv_component.super, sysv,,,)
