@@ -252,10 +252,7 @@ ucp_proto_init_add_memreg_time(const ucp_proto_common_init_params_t *params,
     ucp_proto_perf_node_t *reg_perf_node;
     ucs_status_t status;
 
-    if ((reg_md_map == 0) ||
-        ((cpu_factor_id == UCP_PROTO_PERF_FACTOR_LOCAL_CPU) &&
-         ucp_proto_select_param_is_registered(params->super.select_param))) {
-        /* The operation buffer is registered on all relevant MDs. */
+    if (reg_md_map == 0) {
         return UCS_OK;
     }
 
@@ -265,6 +262,12 @@ ucp_proto_init_add_memreg_time(const ucp_proto_common_init_params_t *params,
         perf_node = ucp_proto_perf_node_new_data("rcache lookup", "");
         return ucp_proto_perf_add_funcs(perf, range_start, range_end,
                                         perf_factors, perf_node, NULL);
+    }
+
+    if ((cpu_factor_id == UCP_PROTO_PERF_FACTOR_LOCAL_CPU) &&
+        ucp_proto_select_param_is_registered(params->super.select_param)) {
+        /* The operation buffer is registered on all relevant MDs. */
+        return UCS_OK;
     }
 
     reg_perf_node = ucp_proto_init_memreg_node(context, &reg_md_map,
