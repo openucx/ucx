@@ -2676,9 +2676,10 @@ UCS_CLASS_CLEANUP_FUNC(uct_rc_mlx5_ep_t)
 
     cleanup_ctx = ucs_malloc(sizeof(*cleanup_ctx), "mlx5_qp_cleanup_ctx");
     ucs_assert_always(cleanup_ctx != NULL);
-    cleanup_ctx->qp    = self->super.tx.wq.super;
-    cleanup_ctx->tm_qp = self->tm_qp;
-    cleanup_ctx->reg   = self->super.tx.wq.reg;
+    cleanup_ctx->qp      = self->super.tx.wq.super;
+    cleanup_ctx->tm_qp   = self->tm_qp;
+    cleanup_ctx->reg     = self->super.tx.wq.reg;
+    cleanup_ctx->ext_ctx = self->super.ext_ctx;
 
     uct_rc_txqp_purge_outstanding(&iface->super, &self->super.super.txqp,
                                   UCS_ERR_CANCELED, self->super.tx.wq.sw_pi, 1);
