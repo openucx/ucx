@@ -3156,7 +3156,8 @@ protected:
         m_bandwidth[nic_name(index)] = bandwidth;
     }
 
-    void check_rndv_get_lane_swap(unsigned first_net_slot)
+    void check_rndv_get_lane_swap(unsigned first_net_slot,
+                                 const char *first_net_device = nullptr)
     {
         const auto key        = make_select_key(
                 UCP_OP_ID_RNDV_RECV, UCS_MEMORY_TYPE_HOST, UCP_DATATYPE_CONTIG,
@@ -3166,19 +3167,29 @@ protected:
                                                          "rndv/get/zcopy");
         ASSERT_NE(nullptr, candidate);
 
-        const auto *priv  = reinterpret_cast<const ucp_proto_rndv_bulk_priv_t*>(
-                &ucs_array_elem(&selection->proto_init.priv_buf,
-                                candidate->priv_offset));
-        const auto &mpriv = priv->mpriv;
-        unsigned i        = 0;
+        const auto *priv       =
+                reinterpret_cast<const ucp_proto_rndv_bulk_priv_t*>(
+                        &ucs_array_elem(&selection->proto_init.priv_buf,
+                                        candidate->priv_offset));
+        const auto &mpriv      = priv->mpriv;
+        const auto ep          = sender().ep();
+        unsigned selected_slot = (first_net_device == nullptr) ? 2 : 3;
+        unsigned i             = 0;
         ucp_lane_index_t expected_lanes[3], lane;
 
         ASSERT_EQ(3, mpriv.num_lanes);
         ASSERT_EQ(3, ucs_popcount(mpriv.lane_map));
         ucs_for_each_bit(lane, mpriv.lane_map) {
+            if ((first_net_device != nullptr) &&
+                (strcmp(ucp_ep_get_tl_rsc(ep, lane)->dev_name,
+                        first_net_device) == 0)) {
+                selected_slot = i;
+            }
             expected_lanes[i++] = lane;
         }
-        std::swap(expected_lanes[first_net_slot], expected_lanes[2]);
+        ASSERT_LT(selected_slot, 3u);
+        std::swap(expected_lanes[first_net_slot],
+                  expected_lanes[selected_slot]);
 
         uint32_t weight_sum   = 0;
         size_t max_frag_sum   = 0;
@@ -3800,7 +3811,13 @@ protected:
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
            rndv_get_rank_uses_first_net_slot, "NODE_LOCAL_ID=1")
 {
-    check_rndv_get_lane_swap(1);
+    check_rndv_get_lane_swap(1, "mock_2:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
+           rndv_get_rank_skips_slower_net_lane, "NODE_LOCAL_ID=0")
+{
+    check_rndv_get_lane_swap(1, "mock_2:1");
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_mixed, rcx,

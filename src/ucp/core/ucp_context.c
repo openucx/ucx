@@ -779,8 +779,8 @@ static ucs_config_field_t ucp_context_config_table[] = {
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
    "When SINGLE_NET_DEVICE is enabled, the ID selects a network device.\n"
-   "Otherwise, rendezvous GET and PUT choose their first network lane by\n"
-   "taking the ID modulo the number of selected network lanes.\n"
+   "Otherwise, rendezvous GET and PUT use the ID to choose their first\n"
+   "network lane from the selected paths tied for highest bandwidth.\n"
    " 'auto' : use ucp_params_t.node_local_id when provided. Without an ID,\n"
    "          use the default lane order. Single-device selection falls\n"
    "          back to the requesting device's class ordinal (e.g. local\n"

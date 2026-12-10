@@ -936,6 +936,8 @@ ucp_proto_rndv_bulk_select_first_net_lane(const ucp_proto_init_params_t *params,
     const ucp_context_t *context       = params->worker->context;
     ucp_proto_multi_lane_priv_t *lanes = mpriv->lanes;
     ucp_lane_index_t num_net_lanes     = 0;
+    ucp_lane_index_t num_fast_lanes    = 0;
+    float max_bandwidth                = 0;
     ucp_lane_index_t net_lanes[UCP_MAX_LANES], i, first, selected;
 
     if (context->config.ext.proto_use_single_net_device ||
@@ -946,6 +948,8 @@ ucp_proto_rndv_bulk_select_first_net_lane(const ucp_proto_init_params_t *params,
     for (i = 0; i < mpriv->num_lanes; ++i) {
         if (ucp_proto_common_is_net_dev(params, lanes[i].super.lane)) {
             net_lanes[num_net_lanes++] = i;
+            max_bandwidth              = ucs_max(max_bandwidth,
+                                                 lanes[i].bandwidth);
         }
     }
 
@@ -953,8 +957,15 @@ ucp_proto_rndv_bulk_select_first_net_lane(const ucp_proto_init_params_t *params,
         return;
     }
 
-    first    = net_lanes[0];
-    selected = net_lanes[context->config.node_local_id % num_net_lanes];
+    first = net_lanes[0];
+    for (i = 0; i < num_net_lanes; ++i) {
+        if (ucs_fp_compare(lanes[net_lanes[i]].bandwidth, max_bandwidth) == 0) {
+            net_lanes[num_fast_lanes++] = net_lanes[i];
+        }
+    }
+
+    ucs_assert(num_fast_lanes > 0);
+    selected = net_lanes[context->config.node_local_id % num_fast_lanes];
     if (first == selected) {
         return;
     }
