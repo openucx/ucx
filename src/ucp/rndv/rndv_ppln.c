@@ -268,6 +268,7 @@ static ucs_status_t ucp_proto_rndv_ppln_progress(uct_pending_req_t *uct_req)
     ucs_status_t status;
     ucp_request_t *freq;
     size_t overlap;
+    int at_end;
 
     /* Nested pipeline is prevented during protocol selection */
     ucs_assert(!(req->flags & UCP_REQUEST_FLAG_RNDV_FRAG));
@@ -279,7 +280,8 @@ static ucs_status_t ucp_proto_rndv_ppln_progress(uct_pending_req_t *uct_req)
     req->send.rndv.ppln.ack_data_size = 0;
     rpriv                             = req->send.proto_config->priv;
 
-    while (!ucp_datatype_iter_is_end(&req->send.state.dt_iter)) {
+    at_end = ucp_datatype_iter_is_end(&req->send.state.dt_iter);
+    while (!at_end) {
         status = ucp_proto_rndv_frag_request_alloc(worker, req, &freq);
         if (status != UCS_OK) {
             ucp_proto_request_abort(req, status);
@@ -311,10 +313,11 @@ static ucs_status_t ucp_proto_rndv_ppln_progress(uct_pending_req_t *uct_req)
 
         ucp_trace_req(req, "send freq %p offset %zu size %zu", freq,
                       freq->send.rndv.offset, freq->send.state.dt_iter.length);
-        UCS_PROFILE_CALL_VOID_ALWAYS(ucp_request_send, freq);
-
         ucp_datatype_iter_copy_position(&req->send.state.dt_iter, &next_iter,
                                         UCS_BIT(UCP_DATATYPE_CONTIG));
+        /* Sending the final fragment can complete and release the parent. */
+        at_end = ucp_datatype_iter_is_end(&req->send.state.dt_iter);
+        UCS_PROFILE_CALL_VOID_ALWAYS(ucp_request_send, freq);
     }
 
     return UCS_OK;
