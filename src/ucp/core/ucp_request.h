@@ -347,12 +347,14 @@ struct ucp_request {
                             union {
                                 /* Used by rndv/put and rndv/put/frag */
                                 struct {
+                                    /* Lanes selected to send ATP */
+                                    ucp_lane_map_t   atp_map;
+
                                     /* Next lane to flush is the first set bit
                                        in rpriv->flush_map that's >= flush_lane */
                                     ucp_lane_index_t flush_lane;
 
-                                    /* Next lane to send ATP is the first set bit
-                                       in rpriv->atp_map that's >= atp_lane */
+                                    /* First ATP lane in atp_map >= atp_lane */
                                     ucp_lane_index_t atp_lane;
 
                                     /* Number of ATP messages sent so far */

@@ -778,11 +778,14 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"NODE_LOCAL_ID", "auto",
    "An optimization hint for the local identifier on a single node.\n"
-   " 'auto' : derive the id from the requesting device's ordinal among the\n"
-   "          devices of its class (e.g. the local GPU index). Devices with no\n"
-   "          such ordinal (e.g. host memory) fall back to 0.\n"
-   " <N>    : use the given id for all selections, overrides the value passed \n"
-   "          through ucp_params_t.node_local_id\n",
+   "When SINGLE_NET_DEVICE is enabled, the ID selects a network device.\n"
+   "Otherwise, rendezvous GET and PUT choose their first network lane by\n"
+   "taking the ID modulo the number of selected network lanes.\n"
+   " 'auto' : use ucp_params_t.node_local_id when provided. Without an ID,\n"
+   "          use the default lane order. Single-device selection falls\n"
+   "          back to the requesting device's class ordinal (e.g. local\n"
+   "          GPU index) or 0 when unavailable.\n"
+   " <N>    : override ucp_params_t.node_local_id.",
    ucs_offsetof(ucp_context_config_t, node_local_id), UCS_CONFIG_TYPE_ULUNITS},
 
   {"PRINT_TRANSPORT_TABLES", "auto",

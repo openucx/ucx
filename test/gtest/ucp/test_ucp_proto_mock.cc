@@ -3156,6 +3156,47 @@ protected:
         m_bandwidth[nic_name(index)] = bandwidth;
     }
 
+    void check_rndv_get_lane_swap(unsigned first_net_slot)
+    {
+        const auto key        = make_select_key(
+                UCP_OP_ID_RNDV_RECV, UCS_MEMORY_TYPE_HOST, UCP_DATATYPE_CONTIG,
+                UCS_SYS_DEVICE_ID_UNKNOWN, 1);
+        const auto *selection = select_direct(key.param);
+        const auto *candidate = find_protocol_candidate(selection,
+                                                         "rndv/get/zcopy");
+        ASSERT_NE(nullptr, candidate);
+
+        const auto *priv  = reinterpret_cast<const ucp_proto_rndv_bulk_priv_t*>(
+                &ucs_array_elem(&selection->proto_init.priv_buf,
+                                candidate->priv_offset));
+        const auto &mpriv = priv->mpriv;
+        unsigned i        = 0;
+        ucp_lane_index_t expected_lanes[3], lane;
+
+        ASSERT_EQ(3, mpriv.num_lanes);
+        ASSERT_EQ(3, ucs_popcount(mpriv.lane_map));
+        ucs_for_each_bit(lane, mpriv.lane_map) {
+            expected_lanes[i++] = lane;
+        }
+        std::swap(expected_lanes[first_net_slot], expected_lanes[2]);
+
+        uint32_t weight_sum   = 0;
+        size_t max_frag_sum   = 0;
+        size_t min_end_offset = 0;
+
+        for (i = 0; i < mpriv.num_lanes; ++i) {
+            const auto &lpriv = mpriv.lanes[i];
+
+            weight_sum   += lpriv.weight;
+            max_frag_sum += lpriv.max_frag;
+            EXPECT_EQ(expected_lanes[i], lpriv.super.lane);
+            EXPECT_EQ(weight_sum, lpriv.weight_sum);
+            EXPECT_EQ(max_frag_sum, lpriv.max_frag_sum);
+            EXPECT_GT(lpriv.min_end_offset, min_end_offset);
+            min_end_offset = lpriv.min_end_offset;
+        }
+    }
+
     /* Present a mock NIC as a non-network device, e.g. shared memory */
     void set_non_net_device(unsigned index)
     {
@@ -3642,6 +3683,12 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, host_memory_keeps_all_lanes)
                              UCS_MEMORY_TYPE_HOST);
 }
 
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, rndv_get_rank_swaps_net_lanes,
+           "NODE_LOCAL_ID=5")
+{
+    check_rndv_get_lane_swap(0);
+}
+
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
            partial_assignment_uses_available_nic)
 {
@@ -3738,6 +3785,26 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, full_assignment_keeps_all_lanes)
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic, rcx, "rc_x")
+
+class test_ucp_proto_mock_rcx_gpu_nic_mixed
+    : public test_ucp_proto_mock_rcx_gpu_nic {
+protected:
+    void post_ucp_init() override
+    {
+        test_ucp_proto_mock_rcx_gpu_nic::post_ucp_init();
+        set_non_net_device(0);
+        set_nic_bandwidth(1, 10e9);
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
+           rndv_get_rank_uses_first_net_slot, "NODE_LOCAL_ID=1")
+{
+    check_rndv_get_lane_swap(1);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_mixed, rcx,
+                              "rc_x")
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
     public test_ucp_proto_mock_rcx_gpu_nic {
@@ -4532,6 +4599,29 @@ protected:
         check_rma(UCP_OP_ID_GET, ep, first, second, size, tolerance);
     }
 
+    void check_rndv_put_atp_lane()
+    {
+        const auto ep   = sender().ep();
+        const auto &key = ucp_ep_config(ep)->key;
+
+        ASSERT_NE(UCP_NULL_LANE, key.rma_bw_lanes[0]);
+        ASSERT_NE(UCP_NULL_LANE, key.rma_bw_lanes[1]);
+        ASSERT_EQ(UCP_NULL_LANE, key.rma_bw_lanes[2]);
+
+        auto lane        = std::max(key.rma_bw_lanes[0], key.rma_bw_lanes[1]);
+        auto expected_ep = ucp_ep_get_lane(ep, lane);
+        for (auto tl_ep : rma_bw_lane_eps(ep)) {
+            m_hooks.setup(&tl_ep->iface->ops.ep_am_short, record_atp_lane);
+        }
+
+        reset_counters();
+        send_recv_am(1);
+
+        ASSERT_EQ(1ul, m_bytes[0] + m_bytes[1]);
+        EXPECT_EQ(1ul, m_bytes[m_lane_ids.at(expected_ep)]);
+        EXPECT_EQ(expected_ep, m_atp_ep);
+    }
+
     void put_sgl(ucp_ep_h ep, size_t num_elems, size_t elem_size)
     {
         std::vector<std::unique_ptr<mem_buffer>> src, dst;
@@ -4595,6 +4685,19 @@ protected:
     unsigned m_fragments[2] = {};
 
 private:
+    static ucs_status_t
+    record_atp_lane(uct_ep_h ep, uint8_t id, uint64_t header,
+                    const void *payload, unsigned length)
+    {
+        auto status = m_self->m_hooks.orig_func(&ep->iface->ops.ep_am_short, ep,
+                                                id, header, payload, length);
+        if ((status == UCS_OK) && (id == UCP_AM_ID_RNDV_ATP)) {
+            m_self->m_atp_ep = ep;
+        }
+
+        return status;
+    }
+
     static void count_bytes(uct_ep_h ep, size_t bytes)
     {
         auto it = m_self->m_lane_ids.find(ep);
@@ -4684,6 +4787,7 @@ private:
 
     static test_ucp_proto_mock_path_bw *m_self;
     ucs::mock m_hooks;
+    uct_ep_h m_atp_ep = nullptr;
     std::string m_tl_name;
     std::map<uct_ep_h, double> m_samples;
     std::map<uct_ep_h, ucs_status_t> m_query_status;
@@ -4902,6 +5006,25 @@ UCS_TEST_P(test_ucp_proto_mock_path_bw, get_zero_sample_skips_lane)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw, rcx, "rc_x")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw, mm_cma, "posix,cma")
+
+class test_ucp_proto_mock_path_bw_rcx : public test_ucp_proto_mock_path_bw {};
+
+UCS_TEST_P(test_ucp_proto_mock_path_bw_rcx, rndv_put_single_byte_atp_lane,
+           "RNDV_THRESH=1", "RNDV_SCHEME=put_zcopy", "RNDV_PUT_FORCE_FLUSH=n",
+           "MAX_RNDV_RAILS=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
+{
+    check_rndv_put_atp_lane();
+}
+
+UCS_TEST_P(test_ucp_proto_mock_path_bw_rcx,
+           rndv_put_single_byte_flushed_atp_lane,
+           "RNDV_THRESH=1", "RNDV_SCHEME=put_zcopy", "RNDV_PUT_FORCE_FLUSH=y",
+           "MAX_RNDV_RAILS=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
+{
+    check_rndv_put_atp_lane();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw_rcx, rcx, "rc_x")
 
 
 /* Get has half of the path estimate, as on ports which limit reads */

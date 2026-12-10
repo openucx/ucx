@@ -929,6 +929,52 @@ ucp_proto_rndv_ack_init(const ucp_proto_common_init_params_t *init_params,
                                     UCS_LINEAR_FUNC_ZERO, perf_p);
 }
 
+static void
+ucp_proto_rndv_bulk_select_first_net_lane(const ucp_proto_init_params_t *params,
+                                          ucp_proto_multi_priv_t *mpriv)
+{
+    const ucp_context_t *context       = params->worker->context;
+    ucp_proto_multi_lane_priv_t *lanes = mpriv->lanes;
+    ucp_lane_index_t num_net_lanes     = 0;
+    ucp_lane_index_t net_lanes[UCP_MAX_LANES], i, first, selected;
+
+    if (context->config.ext.proto_use_single_net_device ||
+        (context->config.node_local_id >= UCS_ULUNITS_AUTO)) {
+        return;
+    }
+
+    for (i = 0; i < mpriv->num_lanes; ++i) {
+        if (ucp_proto_common_is_net_dev(params, lanes[i].super.lane)) {
+            net_lanes[num_net_lanes++] = i;
+        }
+    }
+
+    if (num_net_lanes < 2) {
+        return;
+    }
+
+    first    = net_lanes[0];
+    selected = net_lanes[context->config.node_local_id % num_net_lanes];
+    if (first == selected) {
+        return;
+    }
+
+    /* Convert cumulative boundaries to per-lane contributions for the swap. */
+    for (i = selected; i > 0; --i) {
+        lanes[i].weight_sum      = lanes[i].weight;
+        lanes[i].max_frag_sum    = lanes[i].max_frag;
+        lanes[i].min_end_offset -= lanes[i - 1].min_end_offset;
+    }
+    ucs_swap(&lanes[first], &lanes[selected]);
+
+    /* Fragment offsets after the selected slot already have the correct sum. */
+    for (i = 1; i <= selected; ++i) {
+        lanes[i].weight_sum     += lanes[i - 1].weight_sum;
+        lanes[i].max_frag_sum   += lanes[i - 1].max_frag_sum;
+        lanes[i].min_end_offset += lanes[i - 1].min_end_offset;
+    }
+}
+
 ucs_status_t
 ucp_proto_rndv_bulk_init(const ucp_proto_multi_init_params_t *init_params,
                          const char *op_name, const char *ack_name,
@@ -946,6 +992,8 @@ ucp_proto_rndv_bulk_init(const ucp_proto_multi_init_params_t *init_params,
     if (status != UCS_OK) {
         return status;
     }
+
+    ucp_proto_rndv_bulk_select_first_net_lane(&init_params->super.super, mpriv);
 
     /* Adjust align split threshold by user configuration */
     mpriv->align_thresh = ucs_max(rndv_align_thresh,
