@@ -91,6 +91,10 @@ typedef struct uct_rc_mlx5_ext_ops {
     /**
      * @brief Release provider endpoint state.
      *
+     * Called when the endpoint is destroyed, while its QP still exists. If
+     * the provider implements ep_qp_cleanup, the context must remain valid
+     * until that hook is called.
+     *
      * @param [in] ep_ctx Provider context from ep_init.
      */
     void (*ep_cleanup)(void *ep_ctx);
@@ -106,6 +110,19 @@ typedef struct uct_rc_mlx5_ext_ops {
      * @return UCS_OK if the requested bandwidth was filled.
      */
     ucs_status_t (*ep_query)(void *ep_ctx, uct_ep_attr_t *ep_attr);
+
+    /**
+     * @brief Release provider endpoint state after the QP is destroyed.
+     *
+     * This optional hook is called once for every provider context returned
+     * from ep_init, after ep_cleanup and before iface_cleanup. The QP is
+     * destroyed asynchronously, so the endpoint no longer exists and must not
+     * be accessed. Release here the resources which outstanding send requests
+     * of the QP may still use, and the provider context itself.
+     *
+     * @param [in] ep_ctx Provider context from ep_init.
+     */
+    void (*ep_qp_cleanup)(void *ep_ctx);
 } uct_rc_mlx5_ext_ops_t;
 
 
