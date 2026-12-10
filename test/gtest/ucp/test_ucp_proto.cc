@@ -678,6 +678,32 @@ UCS_TEST_P(test_ucp_proto, registration_select_key_with_rcache,
             UCP_PROTO_PERF_EPSILON));
 }
 
+UCS_TEST_P(test_ucp_proto, zero_length_memh_tag_send_sync)
+{
+    static constexpr ucp_tag_t tag = 0x12345678;
+    ucp_request_param_t send_param = {};
+    ucp_request_param_t recv_param = {};
+    ucp_mem_h memh                 = sender().mem_map(nullptr, 0);
+    void *send_req, *recv_req;
+
+    ASSERT_TRUE(ucp_memh_is_zero_length(memh));
+    EXPECT_EQ(nullptr, memh->context);
+
+    if (!is_self()) {
+        receiver().connect(&sender(), get_ep_params());
+    }
+
+    recv_req                = ucp_tag_recv_nbx(receiver().worker(), nullptr, 0,
+                                               tag, UINT64_MAX, &recv_param);
+    send_param.op_attr_mask = UCP_OP_ATTR_FIELD_MEMH;
+    send_param.memh         = memh;
+    send_req                = ucp_tag_send_sync_nbx(sender().ep(), nullptr, 0,
+                                                    tag, &send_param);
+
+    ASSERT_UCS_OK(requests_wait({send_req, recv_req}));
+    sender().mem_unmap(memh);
+}
+
 UCS_TEST_P(test_ucp_proto, rndv_rtr_mtype_no_memreg_cost, "RCACHE_ENABLE=n")
 {
     require_cuda_rndv_support();

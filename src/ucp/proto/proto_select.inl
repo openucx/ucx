@@ -161,6 +161,7 @@ ucp_proto_select_param_set_memh(ucp_proto_select_param_t *select_param,
 {
     if ((dt_iter->dt_class == UCP_DATATYPE_CONTIG) &&
         (dt_iter->type.contig.memh != NULL) &&
+        !ucp_memh_is_zero_length(dt_iter->type.contig.memh) &&
         (dt_iter->type.contig.memh->context->rcache == NULL) &&
         ucp_memh_has_all_mds(dt_iter->type.contig.memh)) {
         select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
