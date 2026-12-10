@@ -3141,6 +3141,8 @@ ucp_ep_tf_abort_pending(ucs_queue_head_t *pending_q, ucs_status_t status)
 
 static unsigned ucp_ep_tf_resume_progress(void *arg);
 
+static void ucp_ep_tf_resume_schedule(ucp_ep_h ep);
+
 /*
  * Send the requests from the pending queues of held lanes once no held lane has
  * outstanding operations left to purge, so they follow the operations which
@@ -3177,21 +3179,39 @@ static void ucp_ep_tf_resume(ucp_ep_h ep)
 
     ucp_wireup_replay_pending_requests(ep, &pending_q);
     if (!ucs_queue_is_empty(&arg->tf_pending_q)) {
-        ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
-                                  ucp_ep_tf_resume_progress, ep);
-        ucp_worker_signal_internal(ep->worker);
+        ucp_ep_tf_resume_schedule(ep);
     }
 }
 
 static unsigned ucp_ep_tf_resume_progress(void *arg)
 {
-    ucp_ep_h ep         = arg;
-    ucp_worker_h worker = ep->worker;
+    ucp_ep_h ep                = arg;
+    ucp_worker_h worker        = ep->worker;
+    ucp_ep_recovery_arg_t *rec = ucp_ep_recovery_arg(ep);
 
     UCS_ASYNC_BLOCK(&worker->async);
+    /* Cleared before resume, so a repost during resume can queue one more. */
+    if (rec != NULL) {
+        rec->tf_resume_sched = 0;
+    }
+
     ucp_ep_tf_resume(ep);
     UCS_ASYNC_UNBLOCK(&worker->async);
     return 1;
+}
+
+static void ucp_ep_tf_resume_schedule(ucp_ep_h ep)
+{
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+
+    if ((arg == NULL) || arg->tf_resume_sched) {
+        return;
+    }
+
+    arg->tf_resume_sched = 1;
+    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                              ucp_ep_tf_resume_progress, ep);
+    ucp_worker_signal_internal(ep->worker);
 }
 
 void ucp_ep_tf_repost_defer(ucp_request_t *req)
@@ -3202,9 +3222,7 @@ void ucp_ep_tf_repost_defer(ucp_request_t *req)
     ucs_assert(arg != NULL);
     ucs_assert(!(ep->flags & UCP_EP_FLAG_FAILED));
     ucs_queue_push(&arg->tf_pending_q, (ucs_queue_elem_t*)&req->send.uct.priv);
-    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
-                              ucp_ep_tf_resume_progress, ep);
-    ucp_worker_signal_internal(ep->worker);
+    ucp_ep_tf_resume_schedule(ep);
 }
 
 /* Complete an outstanding operation. Teardown must not allocate a repost. */
@@ -3359,9 +3377,7 @@ void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
      * send the requests of the user */
     arg = ucp_ep_recovery_arg(ep);
     if ((arg != NULL) && !ucs_queue_is_empty(&arg->tf_pending_q)) {
-        ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
-                                  ucp_ep_tf_resume_progress, ep);
-        ucp_worker_signal_internal(ep->worker);
+        ucp_ep_tf_resume_schedule(ep);
     }
 }
 

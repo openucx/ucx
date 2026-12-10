@@ -367,9 +367,12 @@ ucp_proto_put_offload_zcopy_probe_param(
 
 static ucs_status_t ucp_proto_put_offload_zcopy_reset(ucp_request_t *req)
 {
-    if (ucp_proto_rma_offload_resume(req)) {
-        ucp_proto_rma_offload_resume_reset(req);
-        return UCS_OK;
+    int handled;
+    ucs_status_t status;
+
+    status = ucp_proto_rma_offload_reset(req, &handled);
+    if (handled) {
+        return status;
     }
 
     return ucp_proto_offload_zcopy_reset(req);

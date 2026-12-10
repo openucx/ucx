@@ -10,8 +10,10 @@
 
 #include "proto_debug.h"
 #include "proto_common.inl"
+#include "proto_multi.h"
 
 #include <ucp/am/ucp_am.inl>
+#include <ucp/core/ucp_ep.inl>
 #include <ucp/wireup/wireup.h>
 #include <uct/api/v2/uct_v2.h>
 
@@ -19,6 +21,7 @@
 extern ucp_proto_t ucp_get_offload_bcopy_proto;
 extern ucp_proto_t ucp_get_offload_zcopy_proto;
 extern ucp_proto_t ucp_put_offload_zcopy_proto;
+extern ucp_proto_t ucp_reconfig_proto;
 
 
 ucp_proto_common_init_params_t
@@ -888,6 +891,10 @@ void ucp_proto_request_restart(ucp_request_t *req)
 
     status = ucp_proto_request_init(req, &select_param);
     if (status == UCS_OK) {
+        status = ucp_proto_rma_offload_resume_reg(req);
+    }
+
+    if (status == UCS_OK) {
         ucp_request_send(req);
     } else {
         ucp_proto_request_abort(req, status);
@@ -939,10 +946,18 @@ void ucp_proto_request_zcopy_abort(ucp_request_t *req, ucs_status_t status)
 
 ucs_status_t ucp_proto_request_zcopy_reset(ucp_request_t *req)
 {
-    if (req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED) {
-        ucp_proto_request_zcopy_clean(req, UCP_DT_MASK_ALL);
+    if (!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
+        return UCS_OK;
     }
 
+    /* Posted fragments still hold this completion. Drop the send reference
+     * and let the last one restart the request. */
+    if (req->send.state.uct_comp.count > 1) {
+        ucp_invoke_uct_completion(&req->send.state.uct_comp, UCS_ERR_CANCELED);
+        return UCS_ERR_CANCELED;
+    }
+
+    ucp_proto_request_zcopy_clean(req, UCP_DT_MASK_ALL);
     return UCS_OK;
 }
 
@@ -1034,4 +1049,126 @@ void ucp_proto_rma_offload_resume_reset(ucp_request_t *req)
     /* The posted fragments still hold this completion. The tail starts from
      * the first lane of the protocol selected for the remaining offset. */
     req->send.multi_lane_idx = 0;
+}
+
+static const ucp_proto_t *
+ucp_proto_rma_offload_proto(const ucp_request_t *req)
+{
+    if (req->send.proto_config == NULL) {
+        return NULL;
+    }
+
+    return req->send.proto_config->proto;
+}
+
+int ucp_proto_rma_offload_token_owns(const ucp_request_t *req)
+{
+    const ucp_proto_t *proto = ucp_proto_rma_offload_proto(req);
+
+    ucp_worker_iface_t *wiface;
+    ucp_failover_mode_t mode;
+    ucp_lane_index_t lane;
+    ucp_ep_h ep;
+
+    if ((proto != &ucp_put_offload_zcopy_proto) &&
+        (proto != &ucp_get_offload_bcopy_proto) &&
+        (proto != &ucp_get_offload_zcopy_proto)) {
+        return 0;
+    }
+
+    ep = req->send.ep;
+    if (!ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER)) {
+        return 0;
+    }
+
+    mode = ep->worker->context->config.ext.failover_mode;
+    if (mode == UCP_FAILOVER_MODE_TOKEN) {
+        return 1;
+    }
+
+    if (mode != UCP_FAILOVER_MODE_AUTO) {
+        return 0;
+    }
+
+    /* AUTO keeps software restart on a lane that cannot be token-purged. */
+    lane = req->send.lane;
+    if ((lane == UCP_NULL_LANE) || (lane >= ucp_ep_num_lanes(ep))) {
+        return 0;
+    }
+
+    wiface = ucp_worker_iface(ep->worker, ucp_ep_get_rsc_index(ep, lane));
+    return (wiface != NULL) &&
+           (wiface->attr_v2.cap.flags & UCT_IFACE_FLAG_V2_QUERY_TOKEN);
+}
+
+ucs_status_t ucp_proto_rma_offload_resume_reg(ucp_request_t *req)
+{
+    const ucp_proto_multi_priv_t *mpriv;
+    unsigned uct_flags;
+
+    if (!ucp_proto_rma_offload_resume(req)) {
+        return UCS_OK;
+    }
+
+    mpriv     = req->send.proto_config->priv;
+    uct_flags = (ucp_proto_rma_offload_proto(req) ==
+                 &ucp_put_offload_zcopy_proto) ?
+                UCT_MD_MEM_ACCESS_LOCAL_READ :
+                UCT_MD_MEM_ACCESS_LOCAL_WRITE;
+    return ucp_datatype_iter_mem_reg(req->send.ep->worker->context,
+                                     &req->send.state.dt_iter,
+                                     mpriv->reg_md_map, uct_flags,
+                                     UCP_DT_MASK_ALL);
+}
+
+/* Select and post the tail. The protocol abort finishes the request when no
+ * protocol can take it, so this function does not touch the completion. */
+static ucs_status_t ucp_proto_rma_offload_resume_continue(ucp_request_t *req)
+{
+    const ucp_proto_config_t *config = req->send.proto_config;
+    ucp_proto_select_param_t select_param;
+    ucs_status_t status;
+
+    select_param               = config->select_param;
+    select_param.op_id_flags  |= UCP_PROTO_SELECT_OP_FLAG_RESUME;
+    ucp_proto_rma_offload_resume_reset(req);
+
+    status = ucp_proto_request_init(req, &select_param);
+    if (status == UCS_OK) {
+        status = ucp_proto_rma_offload_resume_reg(req);
+    }
+
+    if ((status == UCS_OK) &&
+        (req->send.proto_config->proto != &ucp_reconfig_proto)) {
+        ucp_request_send(req);
+        return UCS_OK;
+    }
+
+    /* Keep the protocol that posted the fragments. Reconfig would free the
+     * request from its own abort. */
+    req->send.proto_config = config;
+    return (status == UCS_OK) ? UCS_ERR_CANCELED : status;
+}
+
+ucs_status_t ucp_proto_rma_offload_reset(ucp_request_t *req, int *handled)
+{
+    ucs_status_t status;
+
+    *handled = ucp_proto_rma_offload_resume(req);
+    if (!*handled) {
+        return UCS_OK;
+    }
+
+    /* The extra references are fragments this protocol posted. */
+    if (req->send.state.uct_comp.count == 1) {
+        ucp_proto_rma_offload_resume_reset(req);
+        return UCS_OK;
+    }
+
+    status = ucp_proto_rma_offload_resume_continue(req);
+    if (status != UCS_OK) {
+        ucp_proto_request_zcopy_abort(req, status);
+    }
+
+    return UCS_ERR_CANCELED;
 }

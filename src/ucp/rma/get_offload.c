@@ -140,9 +140,18 @@ static void ucp_proto_get_offload_reset(ucp_request_t *req)
 
 static ucs_status_t ucp_proto_get_offload_bcopy_reset(ucp_request_t *req)
 {
-    if (ucp_proto_rma_offload_resume(req)) {
-        ucp_proto_rma_offload_resume_reset(req);
-        return UCS_OK;
+    ucs_status_t status;
+    int handled;
+
+    status = ucp_proto_rma_offload_reset(req, &handled);
+    if (handled) {
+        return status;
+    }
+
+    /* Posted fragments still hold this completion. */
+    status = ucp_proto_request_zcopy_reset(req);
+    if (status != UCS_OK) {
+        return status;
     }
 
     ucp_proto_get_offload_reset(req);
@@ -278,9 +287,12 @@ ucp_proto_get_offload_zcopy_probe(const ucp_proto_init_params_t *init_params)
 
 static ucs_status_t ucp_proto_get_offload_zcopy_reset(ucp_request_t *req)
 {
-    if (ucp_proto_rma_offload_resume(req)) {
-        ucp_proto_rma_offload_resume_reset(req);
-        return UCS_OK;
+    ucs_status_t status;
+    int handled;
+
+    status = ucp_proto_rma_offload_reset(req, &handled);
+    if (handled) {
+        return status;
     }
 
     ucp_proto_get_offload_reset(req);

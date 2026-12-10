@@ -377,9 +377,22 @@ ucs_status_t ucp_proto_offload_zcopy_reset(ucp_request_t *req);
  * iterator. The completion stays with the fragments already posted. */
 int ucp_proto_rma_offload_resume(const ucp_request_t *req);
 
+/* Token purge owns this completion, so a transport error must not restart it.
+ * Explicit token mode owns every put/get offload. AUTO owns only a lane that
+ * can be purged. */
+int ucp_proto_rma_offload_token_owns(const ucp_request_t *req);
+
 unsigned ucp_proto_rma_offload_resume_flags(
         const ucp_proto_init_params_t *init_params);
 
 void ucp_proto_rma_offload_resume_reset(ucp_request_t *req);
+
+/* When *handled is set, this protocol kept its completion and the return
+ * value is the reset status. Otherwise the caller resets as usual. */
+ucs_status_t ucp_proto_rma_offload_reset(ucp_request_t *req, int *handled);
+
+/* Register the iterator on the memory domains of the protocol selected for
+ * the tail. The completion and PROTO_INITIALIZED flag stay as they are. */
+ucs_status_t ucp_proto_rma_offload_resume_reg(ucp_request_t *req);
 
 #endif

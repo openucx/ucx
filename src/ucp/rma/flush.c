@@ -119,8 +119,9 @@ static int ucp_ep_flush_is_completed(ucp_request_t *req)
 
 static void ucp_ep_flush_progress(ucp_request_t *req)
 {
-    ucp_ep_h ep                  = req->send.ep;
-    ucp_lane_map_t ep_live_lanes = ucp_ep_get_live_lanes(ep);
+    ucp_ep_h ep                     = req->send.ep;
+    ucp_lane_map_t ep_live_lanes    = ucp_ep_get_live_lanes(ep);
+    ucp_ep_recovery_arg_t *tf_arg   = ucp_ep_recovery_arg(ep);
     ucp_ep_flush_state_t *flush_state;
     ucp_lane_index_t lane;
     ucs_status_t status;
@@ -215,6 +216,13 @@ static void ucp_ep_flush_progress(ucp_request_t *req)
 
     if ((req->send.flush.sw_state == UCP_FLUSH_SW_STATE_NOT_STARTED) &&
         (req->send.state.uct_comp.count == 0)) {
+        /* A deferred repost is not on a lane yet. Completing the flush now
+         * would report success before that put or get is sent. */
+        if ((tf_arg != NULL) && !ucs_queue_is_empty(&tf_arg->tf_pending_q)) {
+            ucp_ep_flush_request_resched(ep, req);
+            return;
+        }
+
         /* Start waiting for remote completions only after all lanes are flushed
          * on the transport level, so we are sure all pending requests were sent.
          * We don't need to wait for remote completions in these cases:

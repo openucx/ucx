@@ -552,6 +552,8 @@ typedef struct ucp_ep_recovery_arg {
     /* The next idle round republishes lanes already sent. A new failure
      * clears this and publishes only lanes that have not been sent. */
     uint8_t                 resend;
+    /* A ucp_ep_tf_resume_progress callback is already queued. */
+    uint8_t                 tf_resume_sched;
     /* Highest peer LANES_ADDR request id accepted while this object is
      * alive. 0 means none. Moved into the ext slot when the object is freed. */
     uint16_t                seen_peer_id;

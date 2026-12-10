@@ -1813,6 +1813,14 @@ public:
 protected:
     void cleanup() override
     {
+        if (m_large && !m_parked) {
+            ADD_FAILURE() << "large RMA did not park a tail";
+        }
+
+        if (m_large && !m_resume_seen) {
+            ADD_FAILURE() << "large RMA tail was not sent again";
+        }
+
         m_mock.cleanup();
         if (m_memh != NULL) {
             sender().mem_unmap(m_memh);
@@ -1820,6 +1828,80 @@ protected:
         }
 
         test_ucp_fault_tolerance_tf::cleanup();
+    }
+
+    /* Longer than the 8k segment, so a parked tail is not the first byte. */
+    static constexpr size_t resume_min_length = 16384;
+
+    void note_rma_post(ucp_request_t *req)
+    {
+        if (req->send.state.dt_iter.offset < m_park_offset) {
+            UCS_TEST_ABORT("RMA resumed below its parked offset");
+        }
+
+        m_resume_seen = true;
+    }
+
+    /* After the tail is purged, watch later posts of that request. The
+     * no-resource hooks are gone, so this cannot park the tail again. */
+    void watch_iface(uct_iface_h iface)
+    {
+        uct_iface_ops_t *ops;
+
+        if (iface == NULL) {
+            return;
+        }
+
+        ops = &iface->ops;
+        m_mock.setup(&ops->ep_put_zcopy,
+                     watch_zcopy<&uct_iface_ops_t::ep_put_zcopy>);
+        m_mock.setup(&ops->ep_get_zcopy,
+                     watch_zcopy<&uct_iface_ops_t::ep_get_zcopy>);
+        m_mock.setup(&ops->ep_get_bcopy, watch_get_bcopy);
+    }
+
+    void arm_resume_watch()
+    {
+        ucp_ep_h ep = sender().ep(0, INJECTED_EP_INDEX);
+        ucp_lane_index_t lane;
+
+        if (m_park_req == NULL) {
+            return;
+        }
+
+        for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+            uct_ep_h uct_ep = ucp_ep_get_lane(ep, lane);
+
+            if (uct_ep == NULL) {
+                continue;
+            }
+
+            if (ucp_wireup_ep_test(uct_ep)) {
+                uct_ep = ucp_wireup_ep_get_msg_ep(ucp_wireup_ep(uct_ep));
+            }
+
+            if (uct_ep != NULL) {
+                watch_iface(uct_ep->iface);
+            }
+        }
+    }
+
+    void note_rma_park(uct_pending_req_t *pending)
+    {
+        ucp_request_t *req = ucs_container_of(pending, ucp_request_t,
+                                              send.uct);
+
+        if (req->send.state.dt_iter.length <= resume_min_length) {
+            return;
+        }
+
+        m_large       = true;
+        m_park_req    = req;
+        m_park_offset = req->send.state.dt_iter.offset;
+        m_parked      = true;
+        if (m_park_offset == 0) {
+            UCS_TEST_ABORT("large RMA parked at offset 0");
+        }
     }
 
     ucp_mem_h rma_memh(const mem_buffer &buf) override
@@ -1844,6 +1926,9 @@ protected:
         m_posts       = 1;
         m_pending_req = NULL;
         m_failed_ep   = uct_ep;
+        if (rma_msg_size() > resume_min_length) {
+            m_large = true;
+        }
         m_orig_purge  = ops->ep_pending_purge;
         m_mock.setup(&ops->ep_put_zcopy,
                      zcopy<&uct_iface_ops_t::ep_put_zcopy>);
@@ -1865,6 +1950,7 @@ protected:
         m_failed_ep   = NULL;
         m_pending_req = NULL;
         m_orig_purge  = NULL;
+        m_park_req    = NULL;
         m_posts       = 0;
     }
 
@@ -1883,6 +1969,16 @@ protected:
     zcopy(uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
           uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
     {
+        if (comp != NULL) {
+            ucp_request_t *req = ucs_container_of(comp, ucp_request_t,
+                                                  send.state.uct_comp);
+
+            /* Pointer compare only, unless this is the parked request. */
+            if (req == m_self->m_park_req) {
+                m_self->note_rma_post(req);
+            }
+        }
+
         if (no_resource(ep)) {
             return UCS_ERR_NO_RESOURCE;
         }
@@ -1896,6 +1992,16 @@ protected:
               size_t length, uint64_t remote_addr, uct_rkey_t rkey,
               uct_completion_t *comp)
     {
+        if (comp != NULL) {
+            ucp_request_t *req = ucs_container_of(comp, ucp_request_t,
+                                                  send.state.uct_comp);
+
+            /* Pointer compare only, unless this is the parked request. */
+            if (req == m_self->m_park_req) {
+                m_self->note_rma_post(req);
+            }
+        }
+
         if (no_resource(ep)) {
             return UCS_ERR_NO_RESOURCE;
         }
@@ -1916,6 +2022,7 @@ protected:
         }
 
         m_self->m_pending_req = req;
+        m_self->note_rma_park(req);
         return UCS_OK;
     }
 
@@ -1935,7 +2042,45 @@ protected:
         m_self->m_orig_purge(ep, cb, arg);
         if (delivered) {
             m_self->m_mock.cleanup();
+            m_self->arm_resume_watch();
         }
+    }
+
+    template<uct_ep_put_zcopy_func_t uct_iface_ops_t::*op>
+    static ucs_status_t
+    watch_zcopy(uct_ep_h ep, const uct_iov_t *iov, size_t iovcnt,
+                uint64_t remote_addr, uct_rkey_t rkey, uct_completion_t *comp)
+    {
+        if (comp != NULL) {
+            ucp_request_t *req = ucs_container_of(comp, ucp_request_t,
+                                                  send.state.uct_comp);
+
+            if (req == m_self->m_park_req) {
+                m_self->note_rma_post(req);
+            }
+        }
+
+        return m_self->m_mock.orig_func(&(ep->iface->ops.*op), ep, iov, iovcnt,
+                                        remote_addr, rkey, comp);
+    }
+
+    static ucs_status_t
+    watch_get_bcopy(uct_ep_h ep, uct_unpack_callback_t unpack_cb, void *arg,
+                    size_t length, uint64_t remote_addr, uct_rkey_t rkey,
+                    uct_completion_t *comp)
+    {
+        if (comp != NULL) {
+            ucp_request_t *req = ucs_container_of(comp, ucp_request_t,
+                                                  send.state.uct_comp);
+
+            if (req == m_self->m_park_req) {
+                m_self->note_rma_post(req);
+            }
+        }
+
+        return m_self->m_mock.orig_func(&ep->iface->ops.ep_get_bcopy, ep,
+                                        unpack_cb, arg, length, remote_addr,
+                                        rkey, comp);
     }
 
 private:
@@ -1945,7 +2090,12 @@ private:
     uct_pending_req_t                       *m_pending_req = NULL;
     uct_ep_pending_purge_func_t              m_orig_purge  = NULL;
     ucp_mem_h                                m_memh        = NULL;
+    ucp_request_t                           *m_park_req    = NULL;
+    size_t                                   m_park_offset = 0;
     int                                      m_posts       = 0;
+    bool                                     m_large       = false;
+    bool                                     m_parked      = false;
+    bool                                     m_resume_seen = false;
 };
 
 test_ucp_fault_tolerance_tf_hold *test_ucp_fault_tolerance_tf_hold::m_self =
