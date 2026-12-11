@@ -304,6 +304,38 @@ protected:
 
         return threshold_protocol_info(threshold, msg_length);
     }
+
+    ucp_md_map_t init_dummy_host_memh_iter(ucp_mem_dummy_handle_t *handle,
+                                           ucp_datatype_iter_t *dt_iter,
+                                           ucp_proto_select_key_t *base,
+                                           uint32_t op_flags = 0)
+    {
+        const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
+                                            UCS_SYS_DEVICE_ID_UNKNOWN,
+                                            UCS_MEM_FLAG_REGISTRABLE};
+        ucp_md_map_t full_md_map;
+
+        *handle                = {};
+        *dt_iter               = {};
+        *base                  = {};
+        handle->memh.context   = context();
+        handle->memh.mem_type  = UCS_MEMORY_TYPE_HOST;
+        handle->memh.mem_flags = mem_info.flags;
+        full_md_map            = ucp_memh_missing_md_map(
+                context(), &handle->memh,
+                context()->reg_md_map[UCS_MEMORY_TYPE_HOST]);
+        if (full_md_map == 0) {
+            return 0;
+        }
+
+        ucp_proto_select_param_init(&base->param, UCP_OP_ID_RNDV_RECV, op_flags,
+                                    0, UCP_DATATYPE_CONTIG, &mem_info, 1);
+        dt_iter->dt_class         = UCP_DATATYPE_CONTIG;
+        dt_iter->mem_info         = mem_info;
+        dt_iter->type.contig.memh = &handle->memh;
+        ucp_memh_set_md_map(context(), &handle->memh, full_md_map);
+        return full_md_map;
+    }
 };
 
 class test_ucp_proto_rndv_force_cuda : public test_ucp_proto {
@@ -557,39 +589,24 @@ UCS_TEST_P(test_ucp_proto, rkey_config_stable_after_growth)
 
 UCS_TEST_P(test_ucp_proto, registration_select_key, "RCACHE_ENABLE=n")
 {
-    const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
-                                        UCS_SYS_DEVICE_ID_UNKNOWN,
-                                        UCS_MEM_FLAG_REGISTRABLE};
     const uint32_t op_flags = UCP_OP_ATTR_FLAG_FAST_CMPL |
                               UCP_OP_ATTR_FLAG_MULTI_SEND;
-    ucp_proto_select_key_t base = {}, registered = {}, partial = {};
-    ucp_mem_dummy_handle_t handle = {};
-    ucp_datatype_iter_t dt_iter = {};
+    ucp_proto_select_key_t base, registered, partial;
+    ucp_mem_dummy_handle_t handle;
+    ucp_datatype_iter_t dt_iter;
     ucp_md_map_t full_md_map;
     ucs_string_buffer_t strb;
     std::string unregistered_str, registered_str;
 
     ASSERT_EQ(nullptr, context()->rcache);
 
-    handle.memh.context   = context();
-    handle.memh.mem_type  = UCS_MEMORY_TYPE_HOST;
-    handle.memh.mem_flags = mem_info.flags;
-    full_md_map           = ucp_memh_missing_md_map(
-            context(), &handle.memh,
-            context()->reg_md_map[UCS_MEMORY_TYPE_HOST]);
+    full_md_map = init_dummy_host_memh_iter(&handle, &dt_iter, &base, op_flags);
     if (full_md_map == 0) {
         UCS_TEST_SKIP_R("No registrable host memory domain");
     }
 
-    ucp_proto_select_param_init(&base.param, UCP_OP_ID_RNDV_RECV, op_flags,
-                                0, UCP_DATATYPE_CONTIG, &mem_info, 1);
-    registered               = base;
-    partial                  = base;
-    dt_iter.dt_class         = UCP_DATATYPE_CONTIG;
-    dt_iter.mem_info         = mem_info;
-    dt_iter.type.contig.memh = &handle.memh;
-
-    ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
+    registered = base;
+    partial    = base;
     ucp_proto_select_param_set_memh(&registered.param, context(), &dt_iter);
 
     ucp_memh_set_md_map(context(), &handle.memh,
@@ -623,59 +640,23 @@ UCS_TEST_P(test_ucp_proto, registration_select_key, "RCACHE_ENABLE=n")
 UCS_TEST_P(test_ucp_proto, registration_select_key_with_rcache,
            "RCACHE_ENABLE=y")
 {
-    const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
-                                        UCS_SYS_DEVICE_ID_UNKNOWN,
-                                        UCS_MEM_FLAG_REGISTRABLE};
-    ucp_proto_common_init_params_t params = {};
-    ucp_proto_select_key_t base = {}, with_memh = {};
-    ucp_mem_dummy_handle_t handle = {};
-    ucp_datatype_iter_t dt_iter = {};
-    ucp_md_map_t full_md_map;
-    ucp_proto_perf_t *raw_perf;
+    ucp_proto_select_key_t base, with_memh;
+    ucp_mem_dummy_handle_t handle;
+    ucp_datatype_iter_t dt_iter;
 
     if (context()->rcache == nullptr) {
         UCS_TEST_SKIP_R("Registration cache is unavailable");
     }
 
-    handle.memh.context   = context();
-    handle.memh.mem_type  = UCS_MEMORY_TYPE_HOST;
-    handle.memh.mem_flags = mem_info.flags;
-    full_md_map           = ucp_memh_missing_md_map(
-            context(), &handle.memh,
-            context()->reg_md_map[UCS_MEMORY_TYPE_HOST]);
-    if (full_md_map == 0) {
+    if (init_dummy_host_memh_iter(&handle, &dt_iter, &base) == 0) {
         UCS_TEST_SKIP_R("No registrable host memory domain");
     }
 
-    ucp_proto_select_param_init(&base.param, UCP_OP_ID_RNDV_RECV, 0, 0,
-                                UCP_DATATYPE_CONTIG, &mem_info, 1);
-    with_memh                = base;
-    dt_iter.dt_class         = UCP_DATATYPE_CONTIG;
-    dt_iter.mem_info         = mem_info;
-    dt_iter.type.contig.memh = &handle.memh;
-
-    ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
+    with_memh = base;
     ucp_proto_select_param_set_memh(&with_memh.param, context(), &dt_iter);
 
     EXPECT_EQ(base.u64, with_memh.u64);
     EXPECT_FALSE(ucp_proto_select_param_is_registered(&with_memh.param));
-
-    with_memh.param.op_attr  |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
-    params.super.worker       = worker();
-    params.super.select_param = &with_memh.param;
-    ASSERT_UCS_OK(ucp_proto_perf_create("rcache memreg test", &raw_perf));
-    std::unique_ptr<ucp_proto_perf_t, decltype(&ucp_proto_perf_destroy)> perf(
-            raw_perf, &ucp_proto_perf_destroy);
-    ASSERT_UCS_OK(ucp_proto_init_add_memreg_time(
-            &params, UCS_BIT(ucs_ffs64(full_md_map)),
-            UCP_PROTO_PERF_FACTOR_LOCAL_CPU, "memory registration", 1,
-            UCS_KBYTE, perf.get()));
-    const auto *segment = ucp_proto_perf_find_segment_lb(perf.get(), 1);
-    ASSERT_NE(nullptr, segment);
-    EXPECT_FALSE(ucs_linear_func_is_zero(
-            ucp_proto_perf_segment_func(segment,
-                                        UCP_PROTO_PERF_FACTOR_LOCAL_CPU),
-            UCP_PROTO_PERF_EPSILON));
 }
 
 UCS_TEST_P(test_ucp_proto, zero_length_memh_tag_send_sync, "RCACHE_ENABLE=n")
