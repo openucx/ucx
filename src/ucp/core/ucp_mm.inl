@@ -48,21 +48,22 @@ ucp_memh_set_md_map(ucp_context_h context, ucp_mem_h memh, ucp_md_map_t md_map)
     memh->md_map = md_map;
     if (ucp_memh_missing_md_map(context, memh,
                                 context->reg_md_map[memh->mem_type]) == 0) {
-        memh->flags |= UCP_MEMH_FLAG_ALL_MDS_REG;
+        memh->flags |= UCP_MEMH_FLAG_FULLY_REGISTERED;
     } else {
-        memh->flags &= ~UCP_MEMH_FLAG_ALL_MDS_REG;
+        memh->flags &= ~UCP_MEMH_FLAG_FULLY_REGISTERED;
     }
 }
 
-static UCS_F_ALWAYS_INLINE int ucp_memh_has_all_mds(const ucp_mem_t *memh)
+static UCS_F_ALWAYS_INLINE int
+ucp_memh_is_fully_registered(const ucp_mem_t *memh)
 {
-    ucs_assertv(!(memh->flags & UCP_MEMH_FLAG_ALL_MDS_REG) ||
+    ucs_assertv(!(memh->flags & UCP_MEMH_FLAG_FULLY_REGISTERED) ||
                 (ucp_memh_missing_md_map(
                          memh->context, memh,
                          memh->context->reg_md_map[memh->mem_type]) == 0),
                 "memh %p: md_map 0x%" PRIx64 " changed without "
                 "ucp_memh_set_md_map()", memh, memh->md_map);
-    return memh->flags & UCP_MEMH_FLAG_ALL_MDS_REG;
+    return memh->flags & UCP_MEMH_FLAG_FULLY_REGISTERED;
 }
 
 static UCS_F_ALWAYS_INLINE void
