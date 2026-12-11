@@ -18,7 +18,9 @@ jobs:
         demands: ${{ slice.demands }}
       ${{ if eq(slice.gpu, true) }}:
         displayName: 'UCXX GPU tests (${{ slice.name }})'
-        container: ${{ parameters.gpu_container }}
+        # The PR's UCX loads the libcudart of its CUDA major from the image, so
+        # a slice whose CUDA major differs from the default image names its own.
+        container: ${{ coalesce(slice.container, parameters.gpu_container) }}
         timeoutInMinutes: 120
       ${{ if eq(slice.gpu, false) }}:
         displayName: 'UCXX tests (${{ slice.name }})'
@@ -31,6 +33,7 @@ jobs:
         IS_GPU: ${{ slice.gpu }}
         RAPIDS_CUDA_VERSION: ${{ slice.rapids_cuda_version }}
         RAPIDS_PY_VERSION: ${{ slice.rapids_py_version }}
+        RAPIDS_DEPENDENCIES: ${{ coalesce(slice.rapids_dependencies, 'latest') }}
         CONDA_CHANNEL_DIR: $(Build.ArtifactStagingDirectory)/conda-channel
       steps:
         - checkout: self
