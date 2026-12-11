@@ -245,18 +245,18 @@ get_non_rdma_ip_addr() {
 		return
 	fi
 
-	# get the interface of the ip address that is the default gateway (pure Ethernet IPv4 address).
-	eth_iface=$(ip route show| sed -n 's/default via \(\S*\) dev \(\S*\).*/\2/p')
+	# use the first default gateway interface that is not an IPoIB or RoCE interface
+	for eth_iface in $(ip route show | sed -n 's/default via \(\S*\) dev \(\S*\).*/\2/p')
+	do
+		if ! ibdev2netdev | grep -qw "${eth_iface}"
+		then
+			get_ifaddr ${eth_iface}
+			return
+		fi
+	done
 
-	# the pure Ethernet interface should not appear in the ibdev2netdev output. it should not be an IPoIB or
-	# RoCE interface.
-	if ibdev2netdev|grep -qw "${eth_iface}"
-	then
-		echo "Failed to retrieve an IP of a non IPoIB/RoCE interface"
-		exit 1
-	fi
-
-	get_ifaddr ${eth_iface}
+	echo "Failed to retrieve an IP of a non IPoIB/RoCE interface"
+	exit 1
 }
 
 #
