@@ -7,7 +7,9 @@ import functools
 import gc
 import inspect
 import os
+import sys
 import tempfile
+import types
 import weakref
 
 import pytest
@@ -15,6 +17,7 @@ import pytest_asyncio
 
 import ucxx
 from ucxx._lib_async.pytest_stash_keys import ASYNCIO_PLUGIN_TIMEOUT_STASH_KEY
+from ucxx._lib_async.utils_test import ucxx_retain_cuda_primary_context  # noqa: F401
 
 
 _CALL_REPORT_STASH_KEY = pytest.StashKey[pytest.TestReport]()
@@ -185,6 +188,70 @@ class _CreatedResources:
         return live
 
 
+def _live_generator_frames():
+    """Return the IDs of the frames of all coroutines and generators still alive.
+
+    A coroutine, generator or asynchronous generator keeps its frame while suspended
+    or running, and drops it (``cr_frame``, ``gi_frame`` or ``ag_frame`` is ``None``)
+    once finished.
+    """
+    frames = set()
+    for obj in gc.get_objects():
+        if isinstance(obj, types.CoroutineType):
+            frame = obj.cr_frame
+        elif isinstance(obj, types.GeneratorType):
+            frame = obj.gi_frame
+        elif isinstance(obj, types.AsyncGeneratorType):
+            frame = obj.ag_frame
+        else:
+            continue
+        if frame is not None:
+            frames.add(id(frame))
+    return frames
+
+
+def _clear_failed_test_frames():
+    """Clear the locals of the frames in the traceback of the failed test.
+
+    pytest (``sys.last_exc``) and pytest-rerunfailures keep the exception of a failed
+    test until after teardown. The frames in its traceback reference objects such as
+    the ``ApplicationContext`` (e.g., ``self`` of a failed ``create_endpoint()``),
+    which would otherwise make ``ucxx.reset()`` fail. The report has already been
+    generated at this point.
+
+    Frames of coroutines and generators that are still alive (suspended or running)
+    are skipped: until Python 3.13, ``frame.clear()`` closes a suspended coroutine
+    rather than raising ``RuntimeError``, and such a coroutine (e.g., one that caught
+    the exception) may still be in use.
+    """
+    live_frames = _live_generator_frames()
+    pending = [getattr(sys, "last_exc", None)]
+    seen = set()
+    while pending:
+        exc = pending.pop()
+        if exc is None or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        tb = exc.__traceback__
+        while tb is not None:
+            frame = tb.tb_frame
+            if id(frame) in live_frames:
+                tb = tb.tb_next
+                continue
+            try:
+                frame.clear()
+            except RuntimeError:
+                pass  # The frame is still executing
+            else:
+                # Until Python 3.13, accessing `f_locals` (as pytest does) caches a
+                # snapshot of the locals in the frame, accessing it again after
+                # `clear()` synchronizes it with the cleared locals.
+                frame.f_locals
+            tb = tb.tb_next
+        pending += [exc.__cause__, exc.__context__]
+        pending += getattr(exc, "exceptions", ())
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def ucxx_setup_teardown(monkeypatch, request):
     """Setup UCXX and verify implicit resource cleanup before closing the loop."""
@@ -229,6 +296,7 @@ async def ucxx_setup_teardown(monkeypatch, request):
     else:
         # Failed-test tracebacks retain local resources until after teardown.
         await resources.close()
+        _clear_failed_test_frames()
     ucxx.reset()
 
 
