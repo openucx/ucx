@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
@@ -756,7 +756,7 @@ UCS_TEST_P(test_uct_ib_roce, local_subnet_only,
     send_recv_short();
 }
 
-UCS_TEST_P(test_uct_ib_roce, kernel_route, "IB_ROCE_REACHABILITY_MODE=kernel") {
+UCS_TEST_P(test_uct_ib_roce, route, "IB_ROCE_REACHABILITY_MODE=route") {
     send_recv_short();
 }
 
