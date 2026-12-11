@@ -424,14 +424,31 @@ int uct_rocm_base_is_dmabuf_supported()
 
 static void uct_rocm_base_dmabuf_export(const void *addr, const size_t length,
                                         ucs_memory_type_t mem_type,
-                                        int *dmabuf_fd, size_t *dmabuf_offset)
+                                        int UCS_V_UNUSED vmm_exportable,
+                                        int *dmabuf_fd,
+                                        size_t *dmabuf_offset)
 {
     int fd          = UCT_DMABUF_FD_INVALID;
     uint64_t offset = 0;
-#if HAVE_HSA_AMD_PORTABLE_EXPORT_DMABUF
-    hsa_status_t status;
 
-    if (mem_type == UCS_MEMORY_TYPE_ROCM) {
+    if (mem_type != UCS_MEMORY_TYPE_ROCM) {
+        goto out;
+    }
+
+#ifdef HAVE_ROCM_VMM_TYPE
+    if (vmm_exportable) {
+        /* portable_export_dmabuf rejects VMM pointers; use the vmem path. */
+        if (uct_rocm_base_vmm_export_fd((void*)addr, &fd) != UCS_OK) {
+            fd = UCT_DMABUF_FD_INVALID;
+        }
+        goto out;
+    }
+#endif
+
+#if HAVE_HSA_AMD_PORTABLE_EXPORT_DMABUF
+    {
+        hsa_status_t status;
+
         status = hsa_amd_portable_export_dmabuf(addr, length, &fd, &offset);
         if (status != HSA_STATUS_SUCCESS) {
             fd     = UCT_DMABUF_FD_INVALID;
@@ -444,6 +461,8 @@ static void uct_rocm_base_dmabuf_export(const void *addr, const size_t length,
                   addr, length, fd, offset);
     }
 #endif
+
+out:
     *dmabuf_fd     = fd;
     *dmabuf_offset = (size_t)offset;
 }
@@ -456,6 +475,8 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
     ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST;
     ucs_sys_device_t sys_dev   = UCS_SYS_DEVICE_ID_UNKNOWN;
     int dmabuf_fd              = UCT_DMABUF_FD_INVALID;
+    int is_vmm                 = 0;
+    int vmm_exportable         = 0;
     hsa_status_t status;
     hsa_device_type_t dev_type;
     hsa_amd_pointer_type_t hsa_mem_type;
@@ -483,6 +504,7 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
             void *vmm_base;
             size_t vmm_size;
 
+            is_vmm = 1;
             /* agentBaseAddress is the queried pointer for VMEM, not the mapping
              * base; use the true base/size from the vmm registry so the
              * reported base_address and the memtype cache update below are not
@@ -491,6 +513,32 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
                                               NULL) == UCS_OK) {
                 base_addr = vmm_base;
                 base_size = vmm_size;
+                /* A single exported vmem handle can only describe a standalone
+                 * mapping that fully contains the buffer. Pooled (adjacent
+                 * chunk, e.g. hipMallocAsync) or straddling allocations must
+                 * stage, matching the rocm_ipc path: withholding the dmabuf
+                 * makes UCP fall back instead of registering past the handle. */
+                if ((UCS_PTR_BYTE_OFFSET(addr, length) <=
+                     UCS_PTR_BYTE_OFFSET(vmm_base, vmm_size)) &&
+                    !uct_rocm_base_vmm_is_pooled(vmm_base, vmm_size)) {
+                    vmm_exportable = 1;
+                } else {
+                    /* Pooled/straddling VMM stages fine intra-node (rocm_ipc),
+                     * but inter-node has no stage-capable rocm transport and the
+                     * IB md cannot register it without a dmabuf, so the transfer
+                     * fails. There is no per-buffer way to steer UCP rndv to the
+                     * host-staging pipeline from here; UCX_IB_GPU_DIRECT_RDMA=no
+                     * forces staging and works. Emit the hint once. */
+                    static volatile int pooled_vmm_warned = 0;
+                    if (!pooled_vmm_warned) {
+                        pooled_vmm_warned = 1;
+                        ucs_diag("ROCm pooled/multi-chunk VMM (e.g. "
+                                 "hipMallocAsync) cannot be dmabuf-exported for "
+                                 "GPUDirect RDMA; inter-node RDMA of such buffers "
+                                 "is unsupported -- set UCX_IB_GPU_DIRECT_RDMA=no "
+                                 "to stage through host memory.");
+                    }
+                }
             }
         }
     } else {
@@ -516,9 +564,12 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
 
     if ((mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) ||
         (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET)) {
-        if (have_dmabuf) {
+        /* VMM memory can only be dmabuf-exported through the vmem handle path
+         * (vmm_exportable); skip export for pooled/straddling VMM so it stages. */
+        if (have_dmabuf && (!is_vmm || vmm_exportable)) {
             uct_rocm_base_dmabuf_export(base_addr, base_size, mem_type,
-                                        &dmabuf_fd, &dmabuf_offset);
+                                        vmm_exportable, &dmabuf_fd,
+                                        &dmabuf_offset);
         }
 
         /* Offset is defined only relative to a valid dmabuf_fd. Check the fd
