@@ -590,11 +590,11 @@ UCS_TEST_P(test_ucp_proto, registration_select_key, "RCACHE_ENABLE=n")
     dt_iter.type.contig.memh = &handle.memh;
 
     ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
-    ucp_proto_select_param_set_memh(&registered.param, &dt_iter);
+    ucp_proto_select_param_set_memh(&registered.param, context(), &dt_iter);
 
     ucp_memh_set_md_map(context(), &handle.memh,
                         full_md_map & ~UCS_BIT(ucs_ffs64(full_md_map)));
-    ucp_proto_select_param_set_memh(&partial.param, &dt_iter);
+    ucp_proto_select_param_set_memh(&partial.param, context(), &dt_iter);
 
     EXPECT_NE(base.u64, registered.u64);
     EXPECT_EQ(base.u64, partial.u64);
@@ -655,7 +655,7 @@ UCS_TEST_P(test_ucp_proto, registration_select_key_with_rcache,
     dt_iter.type.contig.memh = &handle.memh;
 
     ucp_memh_set_md_map(context(), &handle.memh, full_md_map);
-    ucp_proto_select_param_set_memh(&with_memh.param, &dt_iter);
+    ucp_proto_select_param_set_memh(&with_memh.param, context(), &dt_iter);
 
     EXPECT_EQ(base.u64, with_memh.u64);
     EXPECT_FALSE(ucp_proto_select_param_is_registered(&with_memh.param));
@@ -678,7 +678,7 @@ UCS_TEST_P(test_ucp_proto, registration_select_key_with_rcache,
             UCP_PROTO_PERF_EPSILON));
 }
 
-UCS_TEST_P(test_ucp_proto, zero_length_memh_tag_send_sync)
+UCS_TEST_P(test_ucp_proto, zero_length_memh_tag_send_sync, "RCACHE_ENABLE=n")
 {
     static constexpr ucp_tag_t tag = 0x12345678;
     ucp_request_param_t send_param = {};

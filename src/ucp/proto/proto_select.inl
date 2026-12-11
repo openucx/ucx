@@ -157,12 +157,12 @@ static UCS_F_ALWAYS_INLINE void ucp_proto_select_param_init_common(
 
 static UCS_F_ALWAYS_INLINE void
 ucp_proto_select_param_set_memh(ucp_proto_select_param_t *select_param,
+                                ucp_context_h context,
                                 const ucp_datatype_iter_t *dt_iter)
 {
-    if ((dt_iter->dt_class == UCP_DATATYPE_CONTIG) &&
+    if ((context->rcache == NULL) &&
+        (dt_iter->dt_class == UCP_DATATYPE_CONTIG) &&
         (dt_iter->type.contig.memh != NULL) &&
-        !ucp_memh_is_zero_length(dt_iter->type.contig.memh) &&
-        (dt_iter->type.contig.memh->context->rcache == NULL) &&
         ucp_memh_has_all_mds(dt_iter->type.contig.memh)) {
         select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
     }
