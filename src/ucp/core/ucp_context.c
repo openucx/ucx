@@ -2085,41 +2085,58 @@ ucp_reg_select_md_cmp(const void *pa, const void *pb, void *UCS_V_UNUSED arg)
     return strcmp(a->name, b->name);
 }
 
+/* Returns the system devices that belong to the memory domain */
+static ucp_sys_dev_map_t
+ucp_context_md_sys_dev_map(ucp_context_h context, ucp_md_index_t md_index)
+{
+    ucp_sys_dev_map_t sys_dev_map = 0;
+    const ucp_tl_resource_desc_t *rsc;
+
+    ucs_carray_for_each(rsc, context->tl_rscs, context->num_tls) {
+        if (rsc->md_index != md_index) {
+            continue;
+        }
+
+        if (rsc->tl_rsc.sys_device >= UCP_MAX_SYS_DEVICES) {
+            continue;
+        }
+
+        /* TODO: rc_gda has the gpu in the sys_dev_map so we need to skip it.
+         * This should be fixed in the tl. */
+        if (strncmp(rsc->tl_rsc.dev_name, "cuda", 4) == 0) {
+            continue;
+        }
+
+        sys_dev_map |= UCS_BIT(rsc->tl_rsc.sys_device);
+    }
+
+    return sys_dev_map;
+}
+
 ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
                                         ucp_md_map_t md_map,
                                         ucs_sys_device_t mem_sys_dev)
 {
     const ucp_context_config_t *config = &context->config.ext;
-    ucp_md_map_t result                = 0;
     unsigned count                     = 0;
     ucp_reg_select_md_t select_mds[UCP_MAX_MDS];
     ucs_sys_dev_distance_t distance, best;
+    ucp_md_map_t net_md_map, result;
     ucp_sys_dev_map_t sys_dev_map;
     ucs_sys_device_t sys_dev;
     unsigned select_count, i;
     ucp_md_index_t md_index;
-    ucp_rsc_index_t tl_idx;
     int reachable;
 
     if (ucp_reg_devices_mode(config->max_hca_per_gpu) == UCP_REG_DEVICES_ALL) {
         return md_map;
     }
 
-    ucs_for_each_bit(md_index, md_map) {
-        /* TODO: rc_gda has the gpu in the sys_dev_map so we need to skip it.
-         * This should be fixed in the tl. */
-        sys_dev_map = 0;
-        for (tl_idx = 0; tl_idx < context->num_tls; tl_idx++) {
-            if ((context->tl_rscs[tl_idx].md_index == md_index) &&
-                (context->tl_rscs[tl_idx].tl_rsc.sys_device <
-                 UCP_MAX_SYS_DEVICES) &&
-                (strncmp(context->tl_rscs[tl_idx].tl_rsc.dev_name,
-                         "cuda", 4) != 0)) {
-                sys_dev_map |=
-                    UCS_BIT(context->tl_rscs[tl_idx].tl_rsc.sys_device);
-            }
-        }
+    net_md_map = ucp_context_get_net_md_map(context);
+    result     = md_map & ~net_md_map;
 
+    ucs_for_each_bit(md_index, md_map & net_md_map) {
+        sys_dev_map    = ucp_context_md_sys_dev_map(context, md_index);
         best.latency   = UCS_INFINITY;
         best.bandwidth = 0;
         reachable      = 1;
@@ -2153,7 +2170,7 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
     }
 
     if (count == 0) {
-        return 0;
+        return result;
     }
 
     ucs_qsort_r(select_mds, count, sizeof(select_mds[0]),
@@ -2200,6 +2217,29 @@ ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context)
     }
 
     return net_md_map;
+}
+
+/* Returns the MDs in md_map that have a system device in device_bitmap */
+static ucp_md_map_t
+ucp_context_get_sys_devs_md_map(ucp_context_h context, ucp_md_map_t md_map,
+                                const ucs_sys_device_bitmap_t *device_bitmap)
+{
+    ucp_md_map_t matching_md_map = 0;
+    ucp_sys_dev_map_t sys_dev_map;
+    ucs_sys_device_t sys_dev;
+    ucp_md_index_t md_index;
+
+    ucs_for_each_bit(md_index, md_map) {
+        sys_dev_map = ucp_context_md_sys_dev_map(context, md_index);
+        ucs_for_each_bit(sys_dev, sys_dev_map) {
+            if (ucp_gpu_nic_bitmap_get(device_bitmap, sys_dev)) {
+                matching_md_map |= UCS_BIT(md_index);
+                break;
+            }
+        }
+    }
+
+    return matching_md_map;
 }
 
 static void ucp_fill_resources_reg_md_map_update(ucp_context_h context)
@@ -3126,6 +3166,59 @@ ucp_context_gpu_nic_assignment_unavailable(ucp_context_h context,
     return UCS_ERR_INVALID_PARAM;
 }
 
+/* Logs the assigned NICs that UCX_MAX_HCA_PER_GPU excludes from the
+ * registration of each GPU's memory */
+static void ucp_context_gpu_nic_assignment_log_reg_policy(ucp_context_h context)
+{
+    const ucp_md_map_t reg_md_map = context->reg_md_map[UCS_MEMORY_TYPE_CUDA];
+    const unsigned num_devices    = ucs_topo_num_devices();
+    const ucs_sys_device_bitmap_t *nic_sys_dev_bitmap;
+    ucp_md_map_t excluded_md_map, excluded_assigned_md_map;
+    char gpu_bdf_name[UCS_SYS_BDF_NAME_MAX];
+    ucs_sys_device_t sys_dev;
+    ucp_md_index_t md_index;
+    unsigned i;
+
+    if (!ucs_log_is_enabled(UCS_LOG_LEVEL_DIAG)) {
+        return;
+    }
+
+    for (i = 0; i < num_devices; ++i) {
+        UCS_STRING_BUFFER_ONSTACK(excluded_nics_strb, 256);
+
+        sys_dev            = (ucs_sys_device_t)i;
+        nic_sys_dev_bitmap = ucp_gpu_nic_assignment_lookup(
+                context->gpu_nic_assignment, sys_dev);
+        if (nic_sys_dev_bitmap == NULL) {
+            continue;
+        }
+
+        excluded_md_map = reg_md_map & ~ucp_context_select_reg_mds(context,
+                                                                   reg_md_map,
+                                                                   sys_dev);
+        excluded_assigned_md_map = ucp_context_get_sys_devs_md_map(
+                context, excluded_md_map, nic_sys_dev_bitmap);
+        if (excluded_assigned_md_map == 0) {
+            continue;
+        }
+
+        ucs_for_each_bit(md_index, excluded_assigned_md_map) {
+            ucs_string_buffer_appendf(&excluded_nics_strb, "%s, ",
+                                      context->tl_mds[md_index].rsc.md_name);
+        }
+        ucs_string_buffer_rtrim(&excluded_nics_strb, ", ");
+
+        ucs_diag("nics [%s] are excluded from memory registration while being "
+                 "assigned to gpu %s (bdf %s sys_dev %d), consider changing "
+                 "the value of UCX_MAX_HCA_PER_GPU",
+                 ucs_string_buffer_cstr(&excluded_nics_strb),
+                 ucs_topo_sys_device_get_name(sys_dev),
+                 ucs_topo_sys_device_bdf_name(sys_dev, gpu_bdf_name,
+                                              sizeof(gpu_bdf_name)),
+                 sys_dev);
+    }
+}
+
 static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
 {
     ucp_gpu_nic_assignment_mode_t mode =
@@ -3198,6 +3291,7 @@ static ucs_status_t ucp_context_gpu_nic_assignment_init(ucp_context_h context)
     }
 
     context->gpu_nic_assignment = assignment;
+    ucp_context_gpu_nic_assignment_log_reg_policy(context);
 
 out_release_groups:
     ucs_topo_release_groups(&groups);
