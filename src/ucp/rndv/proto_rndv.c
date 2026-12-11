@@ -365,8 +365,9 @@ static ucs_status_t ucp_proto_rndv_ctrl_select_remote_proto(
      * the peer device is not reachable, the peer is expected to fail unpacking
      * them from our remote key as well, so mark them as unreachable. If only
      * the peer's buffer was not accessible (e.g. it has no IPC handle), local
-     * buffers which keep their full MD map (UCP_PROTO_COMMON_KEEP_MD_MAP, e.g.
-     * the rndv fragments) may still be accessible by the peer.
+     * buffers which keep their full MD map
+     * (UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER, e.g. the rndv fragments)
+     * may still be accessible by the peer.
      */
     remote_md_map = ucp_proto_rndv_md_map_to_remote(params, md_map);
     peer_key      = params->super.super.rkey_config_key;
@@ -554,7 +555,7 @@ ucp_proto_rndv_ctrl_init_priv(const ucp_proto_rndv_ctrl_init_params_t *params,
     /* Use only memory domains for which the unpacking of the remote key was
      * successful */
     if ((init_params->rkey_config_key != NULL) &&
-        !(params->super.flags & UCP_PROTO_COMMON_KEEP_MD_MAP)) {
+        !(params->super.flags & UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER)) {
         rpriv->md_map &= ~init_params->rkey_config_key->unreachable_md_map;
     }
 
@@ -616,18 +617,14 @@ static void ucp_proto_rndv_ctrl_variant_probe(
         return;
     }
 
-    /* Pre-registered fragment buffers (UCP_PROTO_COMMON_KEEP_MD_MAP) incur no
-     * per-message memory registration cost. */
-    if (!(params->super.flags & UCP_PROTO_COMMON_KEEP_MD_MAP)) {
-        status = ucp_proto_init_add_memreg_time(&params->super, rpriv->md_map,
-                                                UCP_PROTO_PERF_FACTOR_LOCAL_CPU,
-                                                "memory registration",
-                                                params->super.min_length,
-                                                params->super.max_length,
-                                                ctrl_perf);
-        if (status != UCS_OK) {
-            goto out_destroy_ctrl_perf;
-        }
+    status = ucp_proto_init_add_memreg_time(&params->super, rpriv->md_map,
+                                            UCP_PROTO_PERF_FACTOR_LOCAL_CPU,
+                                            "memory registration",
+                                            params->super.min_length,
+                                            params->super.max_length,
+                                            ctrl_perf);
+    if (status != UCS_OK) {
+        goto out_destroy_ctrl_perf;
     }
 
     status = ucp_proto_perf_remote(remote_proto->perf, &remote_perf);

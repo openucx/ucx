@@ -77,9 +77,10 @@ typedef enum {
     /* Supports starting the request when its datatype iterator offset is > 0 */
     UCP_PROTO_COMMON_INIT_FLAG_RESUME        = UCS_BIT(10),
 
-    /* Local buffer is a pre-registered fragment that keeps its full MD map
-     * and therefore incurs no per-message memory registration cost */
-    UCP_PROTO_COMMON_KEEP_MD_MAP             = UCS_BIT(11),
+    /* Local buffer is already registered on its full MD map (e.g. a
+     * pre-registered fragment), so it keeps its full MD map and incurs no
+     * per-message memory registration cost */
+    UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER = UCS_BIT(11),
 
     /* Supports failover error handling mode */
     UCP_PROTO_COMMON_INIT_FLAG_FAILOVER      = UCS_BIT(12)

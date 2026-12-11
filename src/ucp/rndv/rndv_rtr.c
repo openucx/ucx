@@ -478,7 +478,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
         .super.send_op       = UCT_EP_OP_AM_BCOPY,
         .super.memtype_op    = UCT_EP_OP_LAST,
         .super.flags         = UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING |
-                               UCP_PROTO_COMMON_KEEP_MD_MAP,
+                               UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER,
         .super.exclude_map   = 0,
         .remote_op_id        = UCP_OP_ID_RNDV_SEND,
         .remote_op_flags     = ucp_proto_rndv_shm_pipeline_force_enabled(
