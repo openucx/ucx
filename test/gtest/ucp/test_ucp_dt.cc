@@ -296,14 +296,20 @@ protected:
     }
 
     void init_sgl_iter(size_t count,
-                       const std::vector<size_t> &lengths = {})
+                       const std::vector<size_t> &lengths = {},
+                       const std::vector<size_t> &counts  = {},
+                       const std::vector<size_t> &strides = {})
     {
         ASSERT_TRUE(lengths.empty() || (lengths.size() == count));
+        ASSERT_EQ(counts.size(), strides.size());
 
         m_buffers.resize(count);
         m_lengths.resize(count);
+        m_remote_lengths.resize(count);
         m_remote_addrs.resize(count);
         m_rkeys.resize(count);
+        m_counts  = counts;
+        m_strides = strides;
 
         m_dummy_rkey           = {};
         m_dummy_rkey.cfg_index = 0;
@@ -312,10 +318,12 @@ protected:
 #endif
 
         for (size_t i = 0; i < count; i++) {
-            m_buffers[i]      = &m_buffers[i];
-            m_lengths[i]      = lengths.empty() ? (i + 1) * 64 : lengths[i];
-            m_remote_addrs[i] = 0x1000 + i * 0x100;
-            m_rkeys[i]        = &m_dummy_rkey;
+            m_buffers[i]        = &m_buffers[i];
+            m_lengths[i]        = lengths.empty() ? (i + 1) * 64 : lengths[i];
+            m_remote_lengths[i] = m_lengths[i] *
+                                  (counts.empty() ? 1 : counts[i]);
+            m_remote_addrs[i]   = 0x1000 + i * 0x100;
+            m_rkeys[i]          = &m_dummy_rkey;
         }
 
         m_local            = {};
@@ -323,13 +331,20 @@ protected:
                              UCP_DT_LOCAL_SGL_FIELD_LENGTHS;
         m_local.buffers    = m_buffers.data();
         m_local.lengths    = m_lengths.data();
+        if (!counts.empty()) {
+            m_local.field_mask |= UCP_DT_LOCAL_SGL_FIELD_COUNTS |
+                                  UCP_DT_LOCAL_SGL_FIELD_STRIDES;
+            m_local.counts      = m_counts.data();
+            m_local.strides     = m_strides.data();
+        }
+        m_blocks = ucp_dt_sgl_local_blocks(&m_local);
 
         m_remote              = {};
         m_remote.field_mask   = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS |
                                 UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
                                 UCP_DT_REMOTE_SGL_FIELD_RKEYS;
         m_remote.remote_addrs = m_remote_addrs.data();
-        m_remote.lengths      = m_lengths.data();
+        m_remote.lengths      = m_remote_lengths.data();
         m_remote.rkeys        = m_rkeys.data();
 
         ucp_request_param_t param = {};
@@ -356,7 +371,7 @@ protected:
         m_next_iter = {};
         return ucp_datatype_iter_next_sgl_frags(&m_dt_iter,
                                                 m_remote_addrs.data(),
-                                                max_frag_count,
+                                                &m_blocks, max_frag_count,
                                                 max_frag_length, min_frag,
                                                 &m_next_iter, buffers, lengths,
                                                 remote_addrs, elem_indices);
@@ -412,14 +427,20 @@ protected:
     }
 
     void check_desc(size_t desc_index, size_t elem_index, size_t frag_offset,
-                    size_t length)
+                    size_t length, size_t local_offset)
     {
         EXPECT_EQ(elem_index, m_desc_elem_indices[desc_index]);
         EXPECT_EQ(length, m_desc_lengths[desc_index]);
-        EXPECT_EQ(UCS_PTR_BYTE_OFFSET(m_buffers[elem_index], frag_offset),
+        EXPECT_EQ(UCS_PTR_BYTE_OFFSET(m_buffers[elem_index], local_offset),
                   m_desc_buffers[desc_index]);
         EXPECT_EQ(m_remote_addrs[elem_index] + frag_offset,
                   m_desc_remote_addrs[desc_index]);
+    }
+
+    void check_desc(size_t desc_index, size_t elem_index, size_t frag_offset,
+                    size_t length)
+    {
+        check_desc(desc_index, elem_index, frag_offset, length, frag_offset);
     }
 
     void advance()
@@ -438,6 +459,10 @@ protected:
     ucs::handle<ucp_context_h> m_ucph;
     std::vector<void*>         m_buffers;
     std::vector<size_t>        m_lengths;
+    std::vector<size_t>        m_remote_lengths;
+    std::vector<size_t>        m_counts;
+    std::vector<size_t>        m_strides;
+    ucp_dt_sgl_blocks_t        m_blocks;
     std::vector<uint64_t>      m_remote_addrs;
     ucp_datatype_iter_t        m_dt_iter;
     ucp_datatype_iter_t        m_next_iter;
@@ -488,9 +513,8 @@ UCS_TEST_F(test_ucp_dt_sgl, mem_reg_provided_memh_missing_md) {
     dt_iter.type.sgl.frag_offset = 0;
     ucp_memory_info_set_host(&dt_iter.mem_info);
 
-    EXPECT_UCS_OK(ucp_datatype_iter_mem_reg(m_ucph, &dt_iter,
-                                            UCS_BIT(md_index), FLAGS,
-                                            UCS_BIT(UCP_DATATYPE_SGL)));
+    EXPECT_UCS_OK(ucp_datatype_iter_sgl_mem_reg(m_ucph, &dt_iter, NULL,
+                                                UCS_BIT(md_index), FLAGS));
 
     for (size_t i = 0; i < NUM_ELEMS; ++i) {
         EXPECT_TRUE(memhs[i]->md_map & UCS_BIT(md_index));
@@ -715,6 +739,109 @@ UCS_TEST_F(test_ucp_dt_sgl, iter_next_frag_mixed_lengths) {
     check_next_iter(3, 0);
     advance();
     EXPECT_TRUE(ucp_datatype_iter_is_end(&m_dt_iter));
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_strided_blocks) {
+    static constexpr size_t LENGTH = 64;
+    static constexpr size_t COUNT  = 4;
+    static constexpr size_t STRIDE = 256;
+
+    init_sgl_iter(1, {LENGTH}, {COUNT}, {STRIDE});
+
+    ASSERT_EQ(COUNT, next_batch(2 * COUNT, SIZE_MAX));
+    for (size_t i = 0; i < COUNT; i++) {
+        check_desc(i, 0, i * LENGTH, LENGTH, i * STRIDE);
+    }
+    check_next_iter(1, 0);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_strided_max_count) {
+    init_sgl_iter(1, {64}, {4}, {256});
+
+    ASSERT_EQ(3u, next_batch(3, SIZE_MAX));
+    check_desc(2, 0, 128, 64, 512);
+    check_next_iter(0, 192);
+    advance();
+
+    ASSERT_EQ(1u, next_batch(3, SIZE_MAX));
+    check_desc(0, 0, 192, 64, 768);
+    check_next_iter(1, 0);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_strided_frag_in_block) {
+    static constexpr size_t MAX_TOTAL = 96;
+
+    init_sgl_iter(1, {64}, {3}, {256});
+
+    ASSERT_EQ(2u, next_batch(4, MAX_TOTAL));
+    check_desc(0, 0, 0, 64, 0);
+    check_desc(1, 0, 64, 32, 256);
+    check_next_iter(0, MAX_TOTAL);
+    advance();
+
+    ASSERT_EQ(2u, next_batch(4, MAX_TOTAL));
+    check_desc(0, 0, 96, 32, 288);
+    check_desc(1, 0, 128, 64, 512);
+    check_next_iter(1, 0);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_strided_min_frag) {
+    static constexpr size_t MIN_FRAG = 65;
+
+    init_sgl_iter(1, {300}, {2}, {512});
+
+    EXPECT_EQ(1u, next_frag(256, MIN_FRAG));
+    check_frag(0, 0, 300 - MIN_FRAG, 0, 300 - MIN_FRAG);
+    advance();
+
+    /* The rest of the first block is not merged with the second block */
+    ASSERT_EQ(1u, next_frag(256, MIN_FRAG));
+    check_frag(0, 300 - MIN_FRAG, MIN_FRAG, 0, 300);
+    advance();
+
+    ASSERT_EQ(1u, next_frag(256, MIN_FRAG));
+    EXPECT_EQ(UCS_PTR_BYTE_OFFSET(m_buffers[0], 512), m_buffer);
+    EXPECT_EQ(m_remote_addrs[0] + 300, m_remote_addr);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_strided_after_empty) {
+    init_sgl_iter(4, {0, 64, 32, 16}, {1, 0, 2, 1}, {0, 64, 100, 0});
+
+    ASSERT_EQ(3u, next_batch(4, SIZE_MAX));
+    check_desc(0, 2, 0, 32, 0);
+    check_desc(1, 2, 32, 32, 100);
+    check_desc(2, 3, 0, 16);
+    check_next_iter(4, 0);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, iter_strided_tight) {
+    init_sgl_iter(1, {64}, {4}, {64});
+
+    ASSERT_EQ(1u, next_batch(4, SIZE_MAX));
+    check_desc(0, 0, 0, 256);
+    check_next_iter(1, 0);
+}
+
+UCS_TEST_F(test_ucp_dt_sgl, mem_reg_strided) {
+    static constexpr size_t LENGTH = 64;
+    static constexpr size_t COUNT  = 4;
+    static constexpr size_t STRIDE = 64 * UCS_KBYTE;
+    static constexpr size_t SPAN   = ((COUNT - 1) * STRIDE) + LENGTH;
+
+    ucp_md_map_t md_map = m_ucph->cache_md_map[UCS_MEMORY_TYPE_HOST];
+    if (md_map == 0) {
+        UCS_TEST_SKIP_R("no cacheable memory domain");
+    }
+
+    std::vector<uint8_t> data(SPAN);
+    init_sgl_iter(1, {LENGTH}, {COUNT}, {STRIDE});
+    m_buffers[0] = data.data();
+
+    ASSERT_UCS_OK(ucp_datatype_iter_sgl_mem_reg(m_ucph, &m_dt_iter, &m_blocks,
+                                                md_map, UCT_MD_MEM_ACCESS_RMA));
+    EXPECT_TRUE(ucp_memh_is_buffer_in_range(m_dt_iter.type.sgl.memhs[0],
+                                            data.data(), SPAN));
+    ucp_datatype_iter_mem_dereg(&m_dt_iter, UCS_BIT(UCP_DATATYPE_SGL));
 }
 
 UCS_TEST_F(test_ucp_dt_sgl, iter_seek) {

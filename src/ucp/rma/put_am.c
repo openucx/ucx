@@ -101,7 +101,8 @@ ucp_proto_put_sgl_am_bcopy_send_func(ucp_request_t *req,
     max_payload = lpriv->max_frag - sizeof(ucp_put_hdr_t);
 
     if (ucp_datatype_iter_next_sgl_frags(dt_iter,
-                                         req->send.rma.sgl.remote_addrs, 1,
+                                         req->send.rma.sgl.remote_addrs,
+                                         &req->send.rma.sgl.blocks, 1,
                                          max_payload, 0, next_iter, &buffer,
                                          &length, &remote_addr,
                                          &elem_index) == 0) {
@@ -112,7 +113,8 @@ ucp_proto_put_sgl_am_bcopy_send_func(ucp_request_t *req,
     pack_ctx.buffer      = buffer;
     pack_ctx.remote_addr = remote_addr;
     pack_ctx.length      = length;
-    pack_ctx.elem_length = dt_iter->type.sgl.lengths[elem_index];
+    pack_ctx.elem_length = ucp_datatype_iter_sgl_elem_length(
+            dt_iter, &req->send.rma.sgl.blocks, elem_index);
 
     return ucp_rma_sw_do_am_bcopy(req, UCP_AM_ID_PUT, lpriv->super.lane,
                                   ucp_proto_put_sgl_am_bcopy_pack, &pack_ctx,

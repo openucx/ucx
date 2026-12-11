@@ -74,6 +74,18 @@
                                UCP_DT_LOCAL_SGL_FIELD_MEMHS) && \
                               (_local->memhs == NULL), \
                               "local memhs array must not be NULL"); \
+            UCP_RMA_SGL_CHECK(((_local->field_mask & \
+                                UCP_DT_LOCAL_SGL_FIELD_COUNTS) == 0) != \
+                              ((_local->field_mask & \
+                                UCP_DT_LOCAL_SGL_FIELD_STRIDES) == 0), \
+                              "local counts and strides must be set " \
+                              "together"); \
+            UCP_RMA_SGL_CHECK((_local->field_mask & \
+                               UCP_DT_LOCAL_SGL_FIELD_COUNTS) && \
+                              ((_local->counts == NULL) || \
+                               (_local->strides == NULL)), \
+                              "local counts and strides arrays must not be " \
+                              "NULL"); \
             \
             _remote = (_param)->remote; \
             \
@@ -102,6 +114,7 @@ typedef struct {
     size_t                     contig_length;
     size_t                     sgl_length;
     size_t                     sgl_min_length;
+    ucp_dt_sgl_blocks_t        sgl_blocks;
     const ucp_dt_remote_sgl_t *remote;
 } ucp_rma_dt_info_t;
 
@@ -116,13 +129,17 @@ typedef struct {
         if ((_param)->op_attr_mask & UCP_OP_ATTR_FIELD_DATATYPE) { \
             (_dt_info).datatype = (_param)->datatype; \
             if (UCP_DT_IS_SGL((_dt_info).datatype)) { \
+                const ucp_dt_local_sgl_t *_sgl = (const ucp_dt_local_sgl_t*) \
+                        (_buffer); \
+                \
                 UCP_RMA_SGL_CHECK_PARAMS(_buffer, _count, _remote_addr, \
                                          _rkey, _param); \
                 (_dt_info).remote     = (_param)->remote; \
                 (_rkey)               = (_dt_info).remote->rkeys[0]; \
+                (_dt_info).sgl_blocks = ucp_dt_sgl_local_blocks(_sgl); \
                 (_dt_info).sgl_length = ucp_dt_sgl_length( \
-                        ((const ucp_dt_local_sgl_t*)(_buffer))->lengths, \
-                        _count, &(_dt_info).sgl_min_length); \
+                        _sgl->lengths, (_dt_info).sgl_blocks.counts, _count, \
+                        &(_dt_info).sgl_min_length); \
             } else if (UCP_DT_IS_CONTIG((_dt_info).datatype)) { \
                 (_dt_info).contig_length = \
                         ucp_contig_dt_length((_dt_info).datatype, _count); \
@@ -141,6 +158,7 @@ ucp_rma_request_set_sgl(ucp_request_t *req, const ucp_rma_dt_info_t *dt_info)
         req->send.rma.sgl.rkeys           = dt_info->remote->rkeys;
         req->send.rma.sgl.length          = dt_info->sgl_length;
         req->send.rma.sgl.min_elem_length = dt_info->sgl_min_length;
+        req->send.rma.sgl.blocks          = dt_info->sgl_blocks;
     }
 }
 
