@@ -365,8 +365,9 @@ static ucs_status_t ucp_proto_rndv_ctrl_select_remote_proto(
      * the peer device is not reachable, the peer is expected to fail unpacking
      * them from our remote key as well, so mark them as unreachable. If only
      * the peer's buffer was not accessible (e.g. it has no IPC handle), local
-     * buffers which keep their full MD map (UCP_PROTO_COMMON_KEEP_MD_MAP, e.g.
-     * the rndv fragments) may still be accessible by the peer.
+     * buffers which keep their full MD map
+     * (UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER, e.g. the rndv fragments)
+     * may still be accessible by the peer.
      */
     remote_md_map = ucp_proto_rndv_md_map_to_remote(params, md_map);
     peer_key      = params->super.super.rkey_config_key;
@@ -554,7 +555,7 @@ ucp_proto_rndv_ctrl_init_priv(const ucp_proto_rndv_ctrl_init_params_t *params,
     /* Use only memory domains for which the unpacking of the remote key was
      * successful */
     if ((init_params->rkey_config_key != NULL) &&
-        !(params->super.flags & UCP_PROTO_COMMON_KEEP_MD_MAP)) {
+        !(params->super.flags & UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER)) {
         rpriv->md_map &= ~init_params->rkey_config_key->unreachable_md_map;
     }
 
@@ -1072,6 +1073,8 @@ UCS_PROFILE_FUNC(ucs_status_t, ucp_proto_rndv_send_reply,
     ucp_proto_select_param_init(&sel_param, op_id, op_attr_mask, op_flags,
                                 req->send.state.dt_iter.dt_class,
                                 &req->send.state.dt_iter.mem_info, sg_count);
+    ucp_proto_select_param_set_registered(&sel_param, worker->context,
+                                          &req->send.state.dt_iter);
 
     status = UCS_PROFILE_CALL(ucp_proto_request_lookup_proto, worker, ep, req,
                               proto_select, rkey_cfg_index, &sel_param, length);
