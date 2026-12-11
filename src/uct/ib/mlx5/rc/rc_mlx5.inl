@@ -38,6 +38,18 @@ uct_rc_mlx5_base_sgl_zcopy_max_count(uct_rc_mlx5_iface_common_t *iface)
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
+uct_rc_mlx5_base_ep_sgl_zcopy_check_res(uct_rc_mlx5_iface_common_t *iface,
+                                        uct_rc_mlx5_base_ep_t *ep, size_t count)
+{
+    UCT_RC_CHECK_CQE_VALUE_RET(&iface->super, &ep->super, UCS_ERR_NO_RESOURCE,
+                               count - 1);
+    UCT_RC_CHECK_NUM_RDMA_READ_RET(&iface->super, UCS_ERR_NO_RESOURCE);
+    UCT_RC_CHECK_TXQP_VALUE_RET(&iface->super, &ep->super, UCS_ERR_NO_RESOURCE,
+                                count - 1);
+    return UCS_OK;
+}
+
+static UCS_F_ALWAYS_INLINE ucs_status_t
 uct_rc_mlx5_base_ep_sgl_zcopy_check(uct_rc_mlx5_iface_common_t *iface,
                                     uct_rc_mlx5_base_ep_t *ep,
                                     const size_t *lengths, size_t count,
@@ -53,12 +65,15 @@ uct_rc_mlx5_base_ep_sgl_zcopy_check(uct_rc_mlx5_iface_common_t *iface,
         UCT_CHECK_LENGTH(lengths[i], min_length, max_length, name);
     }
 
-    UCT_RC_CHECK_CQE_VALUE_RET(&iface->super, &ep->super, UCS_ERR_NO_RESOURCE,
-                               count - 1);
-    UCT_RC_CHECK_NUM_RDMA_READ_RET(&iface->super, UCS_ERR_NO_RESOURCE);
-    UCT_RC_CHECK_TXQP_VALUE_RET(&iface->super, &ep->super, UCS_ERR_NO_RESOURCE,
-                                count - 1);
-    return UCS_OK;
+    return uct_rc_mlx5_base_ep_sgl_zcopy_check_res(iface, ep, count);
+}
+
+static UCS_F_ALWAYS_INLINE void
+uct_rc_mlx5_ep_sgl_zcopy_reserve(uct_rc_iface_t *iface, uct_rc_ep_t *ep,
+                                 size_t count)
+{
+    uct_rc_ep_reserve_cq_credits(iface, ep, count - 1);
+    uct_rc_ep_reserve_txqp_credits(ep, count - 1);
 }
 
 static UCS_F_ALWAYS_INLINE void
@@ -504,6 +519,54 @@ uct_rc_mlx5_txwq_update_psn(uct_ib_mlx5_txwq_t *txwq, int qp_type,
     }
 }
 
+static UCS_F_ALWAYS_INLINE uint32_t
+uct_rc_mlx5_base_ep_sgl_zcopy_set_wqe(uct_rc_mlx5_base_ep_t *ep,
+                                      struct mlx5_wqe_ctrl_seg *ctrl,
+                                      uint16_t pi, uint8_t opcode,
+                                      uint8_t fm_ce_se, int resolve_atomic_rkey,
+                                      uint64_t remote_addr, uct_rkey_t rkey,
+                                      void *buffer, size_t length,
+                                      uint32_t lkey)
+{
+    uct_ib_mlx5_txwq_t *txwq       = &ep->tx.wq;
+    const size_t non_data_wqe_size = sizeof(struct mlx5_wqe_ctrl_seg) +
+                                     sizeof(struct mlx5_wqe_raddr_seg);
+    const size_t data_wqe_size     = non_data_wqe_size +
+                                     sizeof(struct mlx5_wqe_data_seg);
+    struct mlx5_wqe_raddr_seg *raddr;
+    struct mlx5_wqe_data_seg *dptr;
+    uint32_t num_packets;
+    size_t wqe_size;
+
+    UCS_STATIC_ASSERT(sizeof(struct mlx5_wqe_ctrl_seg) +
+                      sizeof(struct mlx5_wqe_raddr_seg) +
+                      sizeof(struct mlx5_wqe_data_seg) <= MLX5_SEND_WQE_BB);
+
+    if (resolve_atomic_rkey) {
+        rkey = uct_ib_resolve_atomic_rkey(rkey, ep->super.atomic_mr_offset,
+                                          &remote_addr);
+    } else {
+        rkey = uct_ib_md_direct_rkey(rkey);
+    }
+
+    raddr = uct_ib_mlx5_txwq_wrap_none(txwq, ctrl + 1);
+    uct_ib_mlx5_ep_set_rdma_seg(raddr, remote_addr, rkey);
+
+    if (ucs_unlikely(length == 0)) {
+        wqe_size    = non_data_wqe_size;
+        num_packets = 1;
+    } else {
+        dptr        = uct_ib_mlx5_txwq_wrap_none(txwq, raddr + 1);
+        uct_ib_mlx5_set_data_seg(dptr, buffer, length, lkey);
+        wqe_size    = data_wqe_size;
+        num_packets = uct_rc_mlx5_num_packets(txwq, length);
+    }
+
+    uct_ib_mlx5_set_ctrl_seg(ctrl, pi, opcode, 0, txwq->super.qp_num, fm_ce_se,
+                             0, wqe_size);
+    return num_packets;
+}
+
 static UCS_F_ALWAYS_INLINE size_t
 uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
                                    void * const *buffers, const size_t *lengths,
@@ -520,26 +583,18 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
     size_t total                   = 0;
     struct mlx5_wqe_ctrl_seg *ctrl = NULL;
     uint32_t num_packets           = 0;
-    const size_t non_data_wqe_size = sizeof(struct mlx5_wqe_ctrl_seg) +
-                                     sizeof(struct mlx5_wqe_raddr_seg);
-    const size_t data_wqe_size     = non_data_wqe_size +
-                                     sizeof(struct mlx5_wqe_data_seg);
     uct_rc_mlx5_iface_common_t *iface;
-    struct mlx5_wqe_raddr_seg *raddr;
-    struct mlx5_wqe_data_seg *dptr;
-    size_t wqe_size, i;
     uint8_t fm_ce_se;
     uint16_t pi, res_count;
-    uint64_t addr;
-    uct_rkey_t rkey;
+    uint32_t lkey;
     void *curr;
+    size_t i;
 
     ucs_assert(count > 0);
 
     pi = first_pi;
 
     ucs_assert(!(txwq->flags & UCT_IB_MLX5_TXWQ_FLAG_FAILED));
-    ucs_assert(ucs_div_round_up(data_wqe_size, MLX5_SEND_WQE_BB) == 1);
 
     curr = txwq->curr;
 
@@ -548,31 +603,10 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
                    ((i == count - 1) ? MLX5_WQE_CTRL_CQ_UPDATE : 0);
         ctrl     = curr;
 
-        addr = remote_addrs[i];
-        if (resolve_atomic_rkey) {
-            rkey = uct_ib_resolve_atomic_rkey(rkeys[i],
-                                              ep->super.atomic_mr_offset,
-                                              &addr);
-        } else {
-            rkey = uct_ib_md_direct_rkey(rkeys[i]);
-        }
-
-        raddr = uct_ib_mlx5_txwq_wrap_none(txwq, ctrl + 1);
-        uct_ib_mlx5_ep_set_rdma_seg(raddr, addr, rkey);
-
-        if (ucs_unlikely(lengths[i] == 0)) {
-            wqe_size     = non_data_wqe_size;
-            num_packets += 1;
-        } else {
-            dptr         = uct_ib_mlx5_txwq_wrap_none(txwq, raddr + 1);
-            uct_ib_mlx5_set_data_seg(dptr, buffers[i], lengths[i],
-                                     uct_ib_memh_get_lkey(memhs[i]));
-            wqe_size     = data_wqe_size;
-            num_packets += uct_rc_mlx5_num_packets(txwq, lengths[i]);
-        }
-
-        uct_ib_mlx5_set_ctrl_seg(ctrl, pi, opcode, 0, txwq->super.qp_num,
-                                 fm_ce_se, 0, wqe_size);
+        lkey         = (lengths[i] == 0) ? 0 : uct_ib_memh_get_lkey(memhs[i]);
+        num_packets += uct_rc_mlx5_base_ep_sgl_zcopy_set_wqe(
+                ep, ctrl, pi, opcode, fm_ce_se, resolve_atomic_rkey,
+                remote_addrs[i], rkeys[i], buffers[i], lengths[i], lkey);
 
         curr = UCS_PTR_BYTE_OFFSET(ctrl, MLX5_SEND_WQE_BB);
         curr = uct_ib_mlx5_txwq_wrap_exact(txwq, curr);
