@@ -61,7 +61,7 @@ enum {
     /**
      * The memory is registered on all usable memory domains for its memory type.
      */
-    UCP_MEMH_FLAG_ALL_MDS_REG        = UCS_BIT(7)
+    UCP_MEMH_FLAG_FULLY_REGISTERED   = UCS_BIT(7)
 };
 
 
