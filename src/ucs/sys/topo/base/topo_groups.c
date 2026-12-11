@@ -187,6 +187,24 @@ void ucs_topo_release_group(ucs_topo_group_t *group)
     ucs_array_cleanup_dynamic(&group->gpus);
 }
 
+size_t ucs_topo_group_num_nic_functions(const ucs_topo_group_t *group)
+{
+    size_t num_functions = 0;
+    const ucs_topo_group_element_t *nic;
+
+    ucs_assert(group != NULL);
+
+    ucs_array_for_each(nic, &group->nics) {
+        ucs_assertv((nic->num_sys_devs > 0) &&
+                            (nic->num_sys_devs <=
+                             UCS_TOPO_MAX_SYS_DEVS_PER_ELEMENT),
+                    "invalid num_sys_devs: %zu", nic->num_sys_devs);
+        num_functions += nic->num_sys_devs;
+    }
+
+    return num_functions;
+}
+
 static ucs_status_t ucs_topo_groups_inventory_build(
         const ucs_topo_sys_device_info_t *devices, unsigned num_devices,
         const ucs_sys_device_bitmap_t *net_device_filter,

@@ -29,6 +29,7 @@ extern "C" {
 #endif
 }
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -3098,10 +3099,26 @@ protected:
                            UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
     }
 
-    /* Build the assignment of a single topology group */
+    /* Build the assignment of a single topology group of single-function NICs */
     void install_assignment(const std::vector<ucs_sys_device_t> &gpus,
                             const sys_dev_set_t &nics,
                             ucp_gpu_nic_assignment_mode_t mode)
+    {
+        std::vector<std::vector<ucs_sys_device_t>> nic_functions;
+
+        for (auto nic_sys_dev : nics) {
+            nic_functions.push_back({nic_sys_dev});
+        }
+
+        install_function_assignment(gpus, nic_functions, mode);
+    }
+
+    /* Build the assignment of a single topology group, given the functions of
+     * each NIC */
+    void install_function_assignment(
+            const std::vector<ucs_sys_device_t> &gpus,
+            const std::vector<std::vector<ucs_sys_device_t>> &nic_functions,
+            ucp_gpu_nic_assignment_mode_t mode)
     {
         ucs_topo_groups_t groups;
         ucs_topo_group_t *group;
@@ -3128,12 +3145,15 @@ protected:
             gpu->num_sys_devs = 1;
         }
 
-        for (auto nic_sys_dev : nics) {
+        for (const auto &functions : nic_functions) {
+            ASSERT_FALSE(functions.empty());
+            ASSERT_LE(functions.size(), UCS_TOPO_MAX_SYS_DEVS_PER_ELEMENT);
+
             nic = ucs_array_append(&group->nics,
                                    FAIL() << "failed to append topology NIC");
             memset(nic, 0, sizeof(*nic));
-            nic->sys_devs[0]  = nic_sys_dev;
-            nic->num_sys_devs = 1;
+            std::copy(functions.begin(), functions.end(), nic->sys_devs);
+            nic->num_sys_devs = functions.size();
         }
 
         assignment = static_cast<ucp_gpu_nic_assignment_t*>(
@@ -3698,6 +3718,16 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, shared_assignment_spreads_gpus,
 
     expect_direct_candidates(m_gpus[0], {nic(ordinal % num_nics)});
     expect_direct_candidates(m_gpus[1], {nic((ordinal + 1) % num_nics)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, function_assignment_splits_nic)
+{
+    /* Two GPUs on one NIC with two functions: each GPU gets one function */
+    install_function_assignment({m_gpus[0], m_gpus[1]}, {{nic(0), nic(1)}},
+                                UCP_GPU_NIC_ASSIGNMENT_MODE_FLIP);
+
+    expect_direct_candidates(m_gpus[0], {nic(0)});
+    expect_direct_candidates(m_gpus[1], {nic(1)});
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
