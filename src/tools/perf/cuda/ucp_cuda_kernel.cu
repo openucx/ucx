@@ -257,6 +257,10 @@ ucp_perf_cuda_send_async(const ucp_perf_cuda_params &params,
                                      params.remote_mem_list, 0, 0,
                                      params.length + ONESIDED_SIGNAL_SIZE,
                                      channel_id, flags, req);
+    case UCX_PERF_CMD_ADD:
+        return ucp_device_counter_inc<level>(1, params.remote_mem_list, 0,
+                                             params.length, channel_id, flags,
+                                             req);
     default:
         return UCS_ERR_UNSUPPORTED;
     }
@@ -470,7 +474,8 @@ public:
                                      *m_gpu_ctx, params_handler.get_params());
             CUDA_CALL_RET(UCS_ERR_NO_DEVICE, cudaGetLastError);
             wait_for_kernel();
-        } else if (my_index == 0) {
+        } else if ((my_index == 0) &&
+                   (m_perf.params.command != UCX_PERF_CMD_ADD)) {
             ucp_perf_cuda_wait_bw_kernel<<<1, 1>>>(
                     *m_gpu_ctx, params_handler.get_params());
         }
@@ -478,7 +483,40 @@ public:
         CUDA_CALL_RET(UCS_ERR_IO_ERROR, cudaDeviceSynchronize);
         ucx_perf_get_time(&m_perf);
         ucp_perf_barrier(&m_perf);
-        return m_cpu_ctx->status;
+
+        if (m_perf.params.command != UCX_PERF_CMD_ADD) {
+            return m_cpu_ctx->status;
+        }
+
+        /* Only the receiver checks the counter, and both peers must stop
+         * together, for example during the warm-up */
+        const ucs_status_t status =
+                (my_index == 0) ?
+                        check_add_counter(params_handler.get_params()) :
+                        m_cpu_ctx->status;
+        return ucx_perf_test_exchange_status(&m_perf, status);
+    }
+
+private:
+    /*
+     * The adds of the sender completed before the barrier, so the receive
+     * counter is final, and shows an add that was lost or applied twice.
+     * Waiting for the counter instead would hang on a lost add.
+     */
+    ucs_status_t check_add_counter(const ucp_perf_cuda_params &params) const
+    {
+        uint64_t counter;
+
+        CUDA_CALL_RET(UCS_ERR_IO_ERROR, cudaMemcpy, &counter,
+                      params.counter_recv, sizeof(counter),
+                      cudaMemcpyDeviceToHost);
+        if (counter != m_cpu_ctx->expected_sn) {
+            ucs_error("receive counter %" PRIu64 ", expected %" PRIu64, counter,
+                      m_cpu_ctx->expected_sn);
+            return UCS_ERR_IO_ERROR;
+        }
+
+        return UCS_OK;
     }
 };
 
