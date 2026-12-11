@@ -32,6 +32,7 @@
 #include <ucs/type/init_once.h>
 #include <ucs/vfs/base/vfs_cb.h>
 #include <ucs/vfs/base/vfs_obj.h>
+#include <uct/base/uct_component.h>
 #include <string.h>
 #include <dlfcn.h>
 
@@ -1930,7 +1931,6 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
 {
     const ucp_tl_cmpt_t *tl_cmpt = &context->tl_cmpts[cmpt_index];
     size_t avail_mds             = config->max_component_mds;
-    uct_component_attr_t uct_component_attr;
     unsigned num_tl_resources;
     ucs_status_t status;
     const uct_md_attr_v2_t *md_attr;
@@ -1939,17 +1939,6 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
     uint64_t alloc_mem_type_mask;
     unsigned i;
 
-    /* List memory domain resources */
-    uct_component_attr.field_mask   = UCT_COMPONENT_ATTR_FIELD_MD_RESOURCES |
-                                      UCT_COMPONENT_ATTR_FIELD_NAME;
-    uct_component_attr.md_resources =
-                    ucs_alloca(tl_cmpt->attr.md_resource_count *
-                               sizeof(*uct_component_attr.md_resources));
-    status = uct_component_query(tl_cmpt->cmpt, &uct_component_attr);
-    if (status != UCS_OK) {
-        goto out;
-    }
-
     /* Open all memory domains */
     detect_mem_type_mask = UCS_BIT(UCS_MEMORY_TYPE_HOST);
     alloc_mem_type_mask  = UCS_BIT(UCS_MEMORY_TYPE_HOST);
@@ -1957,7 +1946,7 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
         if (avail_mds == 0) {
             ucs_debug("only first %zu domains kept for component %s with %u "
                       "memory domains resources",
-                      config->max_component_mds, uct_component_attr.name,
+                      config->max_component_mds, tl_cmpt->attr.name,
                       tl_cmpt->attr.md_resource_count);
             break;
         }
@@ -1966,7 +1955,7 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
         md_attr  = &context->tl_mds[md_index].attr;
 
         status = ucp_fill_tl_md(context, cmpt_index,
-                                &uct_component_attr.md_resources[i],
+                                &tl_cmpt->attr.md_resources[i],
                                 &context->tl_mds[md_index]);
         if (status != UCS_OK) {
             continue;
@@ -2372,6 +2361,7 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
     ucs_string_set_t avail_devices[UCT_DEVICE_TYPE_LAST];
     ucs_string_set_t avail_tls;
     uct_component_h *uct_components;
+    ucp_tl_cmpt_t *tl_cmpt;
     unsigned i, num_uct_components;
     uct_device_type_t dev_type;
     ucs_memory_type_t mem_type;
@@ -2442,22 +2432,23 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
 
     max_mds = 0;
     for (i = 0; i < context->num_cmpts; ++i) {
-        context->tl_cmpts[i].cmpt = uct_components[i];
-        context->tl_cmpts[i].attr.field_mask =
+        tl_cmpt       = &context->tl_cmpts[i];
+        tl_cmpt->cmpt = uct_components[i];
+        tl_cmpt->attr.field_mask =
                         UCT_COMPONENT_ATTR_FIELD_NAME              |
                         UCT_COMPONENT_ATTR_FIELD_MD_RESOURCE_COUNT |
                         UCT_COMPONENT_ATTR_FIELD_FLAGS;
-        status = uct_component_query(context->tl_cmpts[i].cmpt,
-                                     &context->tl_cmpts[i].attr);
+        status = uct_component_query_internal(tl_cmpt->cmpt, &tl_cmpt->attr,
+                                              &tl_cmpt->attr.md_resources);
         if (status != UCS_OK) {
-            goto err_free_resources;
+            goto out_free_md_resources;
         }
 
-        if (context->tl_cmpts[i].attr.flags & UCT_COMPONENT_FLAG_CM) {
+        if (tl_cmpt->attr.flags & UCT_COMPONENT_FLAG_CM) {
             UCS_STATIC_BITMAP_SET(&context->config.cm_cmpts_bitmap, i);
         }
 
-        max_mds += context->tl_cmpts[i].attr.md_resource_count;
+        max_mds += tl_cmpt->attr.md_resource_count;
     }
 
     /* Allocate actual array of MDs */
@@ -2465,7 +2456,7 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
                                  "ucp_tl_mds");
     if (context->tl_mds == NULL) {
         status = UCS_ERR_NO_MEMORY;
-        goto err_free_resources;
+        goto out_free_md_resources;
     }
 
     /* Collect resources of each component */
@@ -2475,7 +2466,7 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
                                              &tl_cfg_mask, config, &aux_tls,
                                              &all_rscs);
         if (status != UCS_OK) {
-            goto err_free_resources;
+            goto out_free_md_resources;
         }
     }
 
@@ -2511,7 +2502,7 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
     /* Validate context resources */
     status = ucp_check_resources(context, config);
     if (status != UCS_OK) {
-        goto err_free_resources;
+        goto out_free_md_resources;
     }
 
     ucp_fill_sockaddr_prio_list(context, config);
@@ -2519,10 +2510,15 @@ ucp_fill_resources(ucp_context_h context, const ucp_config_t *config)
     ucp_context_log_tl_info(context, &all_rscs);
 
     status = ucp_context_adjust_failover_mode(context);
-    if (status != UCS_OK) {
-        goto err_free_resources;
-    }
 
+out_free_md_resources:
+    for (i = 0; i < context->num_cmpts; ++i) {
+        ucs_free(context->tl_cmpts[i].attr.md_resources);
+        context->tl_cmpts[i].attr.md_resources = NULL;
+    }
+    if (status != UCS_OK) {
+        ucp_free_resources(context);
+    }
 out_release_components:
     ucs_array_cleanup_dynamic(&all_rscs);
     uct_release_component_list(uct_components);
@@ -2534,10 +2530,6 @@ out_cleanup_avail_devices:
     ucs_string_set_cleanup(&avail_tls);
     ucs_string_set_cleanup(&aux_tls);
     return status;
-
-err_free_resources:
-    ucp_free_resources(context);
-    goto out_release_components;
 }
 
 static void ucp_apply_params(ucp_context_h context, const ucp_params_t *params,

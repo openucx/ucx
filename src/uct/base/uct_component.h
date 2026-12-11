@@ -14,6 +14,13 @@
 #include <ucs/datastruct/list.h>
 
 
+/* When resources_p is supplied, return the resource list from the same query.
+ * The caller owns the list and releases it with ucs_free(). */
+ucs_status_t uct_component_query_internal(uct_component_h component,
+                                          uct_component_attr_t *component_attr,
+                                          uct_md_resource_desc_t **resources_p);
+
+
 /* Forward declaration */
 typedef struct uct_component uct_component_t;
 
