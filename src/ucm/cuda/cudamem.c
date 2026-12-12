@@ -316,9 +316,9 @@ static ucm_hook_func_t ucm_cuda_runtime_funcs[] = {
 static ucs_status_t ucm_cudamem_install(int events)
 {
     static pthread_mutex_t install_mutex = PTHREAD_MUTEX_INITIALIZER;
-    static int driver_api_hooks          = 0;
-    static int runtime_api_hooks         = 0;
     ucs_status_t status                  = UCS_OK;
+    static ucm_hook_state_t driver_api_hooks;
+    static ucm_hook_state_t runtime_api_hooks;
 
     if (!(events & (UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE))) {
         goto out;
