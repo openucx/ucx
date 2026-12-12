@@ -15,6 +15,7 @@
 #include "gdaki_ep.h"
 #include "gdaki_topo.h"
 
+#include <ucs/async/async.h>
 #include <ucs/datastruct/string_buffer.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/topo/base/topo.h>
@@ -26,8 +27,17 @@
 
 #include <gpunetio/common/doca_gpunetio_verbs_def.h>
 
+#include <fcntl.h>
 #include <limits.h>
 #include <string.h>
+
+struct uct_rc_gdaki_cq_entry {
+    uct_ib_mlx5_cq_t             *cq;
+    uct_rc_gdaki_channel_block_t *channel_block;
+};
+
+KHASH_IMPL(uct_rc_gdaki_cqs, khint32_t, uct_rc_gdaki_cq_entry_t, 1,
+           kh_int_hash_func, kh_int_hash_equal);
 
 typedef struct {
     uct_rc_iface_common_config_t      super;
@@ -347,6 +357,137 @@ ucs_status_t uct_rc_gdaki_create_cq(uct_ib_iface_t *ib_iface, uct_ib_dir_t dir,
     return UCS_OK;
 }
 
+void uct_rc_gdaki_iface_remove_cq(uct_rc_gdaki_iface_t *iface,
+                                  const uct_ib_mlx5_cq_t *cq)
+{
+    ucs_async_context_t *async = iface->super.super.super.super.worker->async;
+    khiter_t iter;
+
+    UCS_ASYNC_BLOCK(async);
+    iter = kh_get(uct_rc_gdaki_cqs, &iface->cqs, cq->cq_num);
+    ucs_assertv(iter != kh_end(&iface->cqs), "cq 0x%x", cq->cq_num);
+    kh_del(uct_rc_gdaki_cqs, &iface->cqs, iter);
+    UCS_ASYNC_UNBLOCK(async);
+}
+
+/*
+ * The device owns the channel CQs and polls them, so the host learns about a
+ * failed QP from a CQ event. Each channel CQ is subscribed to the iface error
+ * event channel with its CQ number as the cookie.
+ */
+ucs_status_t
+uct_rc_gdaki_iface_subscribe_cq(uct_rc_gdaki_iface_t *iface,
+                                uct_rc_gdaki_channel_block_t *channel_block,
+                                uct_ib_mlx5_cq_t *cq)
+{
+    ucs_async_context_t *async = iface->super.super.super.super.worker->async;
+    uint16_t completion_event_num = 0;
+    ucs_status_t status;
+    khiter_t iter;
+    int ret;
+
+    UCS_ASYNC_BLOCK(async);
+    iter = kh_put(uct_rc_gdaki_cqs, &iface->cqs, cq->cq_num, &ret);
+    if (ret == UCS_KH_PUT_FAILED) {
+        ucs_error("failed to add cq 0x%x to the hash", cq->cq_num);
+        status = UCS_ERR_NO_MEMORY;
+        goto out;
+    }
+
+    ucs_assertv(ret != UCS_KH_PUT_KEY_PRESENT, "cq 0x%x", cq->cq_num);
+    kh_value(&iface->cqs, iter).cq            = cq;
+    kh_value(&iface->cqs, iter).channel_block = channel_block;
+
+    ret = mlx5dv_devx_subscribe_devx_event(iface->err_event_channel,
+                                           cq->devx.obj,
+                                           sizeof(completion_event_num),
+                                           &completion_event_num, cq->cq_num);
+    if (ret != 0) {
+        ucs_error("mlx5dv_devx_subscribe_devx_event(cq 0x%x) failed: %m",
+                  cq->cq_num);
+        kh_del(uct_rc_gdaki_cqs, &iface->cqs, iter);
+        status = UCS_ERR_IO_ERROR;
+    } else {
+        status = UCS_OK;
+    }
+
+out:
+    UCS_ASYNC_UNBLOCK(async);
+    return status;
+}
+
+void uct_rc_gdaki_iface_handle_err_events(uct_rc_gdaki_iface_t *iface)
+{
+    uct_ib_iface_t *ib_iface           = &iface->super.super.super;
+    const uct_base_iface_t *base_iface = &ib_iface->super;
+    const char *dev_name = uct_ib_device_name(uct_ib_iface_device(ib_iface));
+    struct mlx5dv_devx_async_event_hdr event;
+    uct_rc_gdaki_cq_entry_t *entry;
+    uct_rc_gdaki_ep_t *ep;
+    uint32_t cq_num;
+    khiter_t iter;
+    ssize_t ret;
+
+    ucs_assert(ucs_async_is_blocked(base_iface->worker->async));
+
+    for (;;) {
+        ret = mlx5dv_devx_get_event(iface->err_event_channel, &event,
+                                    sizeof(event));
+        if (ret < 0) {
+            if (errno != EAGAIN) {
+                ucs_warn("%s: mlx5dv_devx_get_event() failed: %m", dev_name);
+            }
+            return;
+        }
+
+        cq_num = event.cookie;
+        iter   = kh_get(uct_rc_gdaki_cqs, &iface->cqs, cq_num);
+        if (iter == kh_end(&iface->cqs)) {
+            ucs_debug("%s: ignoring an error event of destroyed cq 0x%x",
+                      dev_name, cq_num);
+            continue;
+        }
+
+        entry = &kh_value(&iface->cqs, iter);
+        ++entry->cq->cq_sn;
+
+        ep = entry->channel_block->ep;
+        if (ep == NULL) {
+            ucs_debug("%s: ignoring an error event of cq 0x%x without an "
+                      "endpoint",
+                      dev_name, cq_num);
+            continue;
+        }
+
+        if (ep->error_scheduled) {
+            ucs_trace("ep %p: error of cq 0x%x is already scheduled", ep,
+                      cq_num);
+            continue;
+        }
+
+        ep->error_scheduled = 1;
+        ucs_callbackq_add_oneshot(&base_iface->worker->super.progress_q, ep,
+                                  uct_rc_gdaki_ep_err_progress, ep);
+
+        /* The user may wait for events, which do not include this channel */
+        if (ib_iface->async_ctx.cb != NULL) {
+            ib_iface->async_ctx.cb(ib_iface->async_ctx.arg, UCT_EVENT_PROGRESS);
+        }
+    }
+}
+
+static void uct_rc_gdaki_iface_err_event_handler(int fd,
+                                                 ucs_event_set_types_t events,
+                                                 void *arg)
+{
+    uct_rc_gdaki_iface_t *iface = arg;
+    ucs_async_context_t *async  = iface->super.super.super.super.worker->async;
+
+    UCS_ASYNC_BLOCK(async);
+    uct_rc_gdaki_iface_handle_err_events(iface);
+    UCS_ASYNC_UNBLOCK(async);
+}
+
 static UCS_CLASS_DECLARE_NEW_FUNC(uct_rc_gdaki_iface_t, uct_iface_t, uct_md_h,
                                   uct_worker_h, const uct_iface_params_t*,
                                   const uct_iface_config_t*);
@@ -363,8 +504,7 @@ static uct_rc_iface_ops_t uct_rc_gdaki_internal_ops = {
                                      ucs_empty_function,
                              .ep_query          = (uct_ep_query_func_t)
                                               ucs_empty_function_return_unsupported,
-                             .ep_invalidate     = (uct_ep_invalidate_func_t)
-                                         ucs_empty_function_return_unsupported,
+                             .ep_invalidate     = uct_rc_gdaki_ep_invalidate,
                              .ep_connect_to_ep_v2 =
                                      uct_rc_gdaki_ep_connect_to_ep_v2,
                              .iface_is_reachable_v2 =
@@ -405,6 +545,54 @@ static uct_iface_ops_t uct_rc_gdaki_iface_tl_ops = {
     .iface_progress         = (uct_iface_progress_func_t)
             ucs_empty_function_return_unsupported,
 };
+
+static ucs_status_t
+uct_rc_gdaki_iface_init_err_events(uct_rc_gdaki_iface_t *iface)
+{
+    const uct_ib_mlx5_md_t *md      = uct_ib_mlx5_iface_md(
+            &iface->super.super.super);
+    const uct_priv_worker_t *worker = iface->super.super.super.super.worker;
+    ucs_status_t status;
+
+    if (worker->async == NULL) {
+        ucs_error("%s: rc_gda iface requires an async context to report "
+                  "device qp errors",
+                  uct_ib_device_name(&md->super.dev));
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    iface->err_event_channel = mlx5dv_devx_create_event_channel(
+            md->super.dev.ibv_context,
+            MLX5_IB_UAPI_DEVX_CR_EV_CH_FLAGS_OMIT_DATA);
+    if (iface->err_event_channel == NULL) {
+        ucs_error("%s: mlx5dv_devx_create_event_channel() failed: %m",
+                  uct_ib_device_name(&md->super.dev));
+        return UCS_ERR_IO_ERROR;
+    }
+
+    status = ucs_sys_fcntl_modfl(iface->err_event_channel->fd, O_NONBLOCK, 0);
+    if (status != UCS_OK) {
+        goto err_destroy_channel;
+    }
+
+    kh_init_inplace(uct_rc_gdaki_cqs, &iface->cqs);
+    status = ucs_async_set_event_handler(worker->async->mode,
+                                         iface->err_event_channel->fd,
+                                         UCS_EVENT_SET_EVREAD,
+                                         uct_rc_gdaki_iface_err_event_handler,
+                                         iface, worker->async);
+    if (status != UCS_OK) {
+        goto err_destroy_cqs;
+    }
+
+    return UCS_OK;
+
+err_destroy_cqs:
+    kh_destroy_inplace(uct_rc_gdaki_cqs, &iface->cqs);
+err_destroy_channel:
+    mlx5dv_devx_destroy_event_channel(iface->err_event_channel);
+    return status;
+}
 
 static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
                            uct_worker_h worker,
@@ -491,6 +679,11 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
         goto err_lock;
     }
 
+    status = uct_rc_gdaki_iface_init_err_events(self);
+    if (status != UCS_OK) {
+        goto err_err_events;
+    }
+
     if (self->ep_alloc_mode == UCT_RC_GDAKI_EP_ALLOC_MODE_POOL) {
         status = uct_rc_gdaki_iface_init_channel_pool(self, config);
         if (status != UCS_OK) {
@@ -506,6 +699,10 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     return UCS_OK;
 
 err_pool:
+    ucs_async_remove_handler(self->err_event_channel->fd, 1);
+    kh_destroy_inplace(uct_rc_gdaki_cqs, &self->cqs);
+    mlx5dv_devx_destroy_event_channel(self->err_event_channel);
+err_err_events:
     pthread_mutex_destroy(&self->ep_init_lock);
 err_lock:
     ibv_dereg_mr(self->atomic_mr);
@@ -516,12 +713,21 @@ err_atomic_buff:
 
 static UCS_CLASS_CLEANUP_FUNC(uct_rc_gdaki_iface_t)
 {
+    ucs_async_remove_handler(self->err_event_channel->fd, 1);
     pthread_mutex_destroy(&self->ep_init_lock);
     ibv_dereg_mr(self->atomic_mr);
     ucs_free(self->atomic_buff);
     if (self->ep_alloc_mode == UCT_RC_GDAKI_EP_ALLOC_MODE_POOL) {
         uct_rc_gdaki_iface_cleanup_channel_pool(self);
     }
+
+    if (kh_size(&self->cqs) != 0) {
+        ucs_warn("iface %p: %u cqs are still subscribed", self,
+                 kh_size(&self->cqs));
+    }
+
+    kh_destroy_inplace(uct_rc_gdaki_cqs, &self->cqs);
+    mlx5dv_devx_destroy_event_channel(self->err_event_channel);
 
     if (self->uar_wrap != NULL) {
         uct_worker_tl_data_put(self->uar_wrap, uct_rc_gdaki_devx_uar_cleanup);

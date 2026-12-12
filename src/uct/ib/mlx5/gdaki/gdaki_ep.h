@@ -10,9 +10,11 @@
 #include "gdaki_channel.h"
 #include "gdaki_iface.h"
 
-typedef struct {
+typedef struct uct_rc_gdaki_ep {
     uct_base_ep_t                    super;
     uint8_t                          dev_ep_init;
+    /* An error event was received, and reporting it was scheduled */
+    uint8_t                          error_scheduled;
     uct_rc_gdaki_channel_block_mem_t mem;
     uct_rc_gdaki_channel_block_t     *channel_block;
 } uct_rc_gdaki_ep_t;
@@ -41,6 +43,14 @@ uct_rc_gdaki_ep_connect_to_ep_v2(uct_ep_h tl_ep,
 
 int uct_rc_gdaki_ep_is_connected(uct_ep_h tl_ep,
                                  const uct_ep_is_connected_params_t *params);
+
+
+ucs_status_t
+uct_rc_gdaki_ep_invalidate(uct_ep_h tl_ep,
+                           const uct_ep_invalidate_params_t *params);
+
+
+unsigned uct_rc_gdaki_ep_err_progress(void *arg);
 
 
 ucs_status_t
