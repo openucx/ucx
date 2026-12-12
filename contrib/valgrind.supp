@@ -352,3 +352,11 @@
    ...
    fun:getlogin
 }
+# The CMA permission probe deliberately passes a NULL iov_base (UCX PR #11720).
+{
+   cma_reachability_probe_local_iov
+   Memcheck:Param
+   process_vm_readv(lvec[...])
+   fun:process_vm_readv
+   fun:uct_cma_iface_is_reachable_v2
+}
