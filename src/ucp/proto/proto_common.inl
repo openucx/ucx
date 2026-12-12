@@ -277,6 +277,14 @@ static UCS_F_ALWAYS_INLINE ucs_status_ptr_t ucp_proto_request_send_op_common(
         return UCS_STATUS_PTR(status);
     }
 
+    /* After a lane failure, a put or get may send its data again on the live
+     * lanes, after a later flush has flushed them */
+    if (ucp_proto_select_check_op(select_param, UCS_BIT(UCP_OP_ID_PUT) |
+                                                UCS_BIT(UCP_OP_ID_GET)) &&
+        ucs_unlikely(ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER))) {
+        ucp_request_pending_rma_add(req);
+    }
+
     UCS_PROFILE_CALL_VOID(ucp_request_send, req);
     if (req->flags & UCP_REQUEST_FLAG_COMPLETED) {
         /* coverity[offset_free] */
