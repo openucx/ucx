@@ -1845,3 +1845,58 @@ UCS_TEST_F(bistro_relocate, rocr_thunk_prologue) {
                                        &src_length, "thunk", &ctx));
 }
 #endif /* __x86_64__ */
+
+#if defined(__aarch64__)
+extern "C" {
+uint64_t bistro_adrp_var;
+uint64_t bistro_adrp_func();
+}
+
+/*
+ * A function which returns the address of 'bistro_adrp_var'. It starts 0x40
+ * bytes after a page boundary, and its first 16 bytes (the size of the bistro
+ * patch) are an ADRP followed by register moves, which bistro can relocate.
+ */
+asm(".section .text.bistro_adrp,\"ax\"\n"
+    ".balign 4096\n"
+    ".skip 0x40\n"
+    ".globl bistro_adrp_func\n"
+    ".type bistro_adrp_func,@function\n"
+    "bistro_adrp_func:\n"
+    "    adrp x0, bistro_adrp_var\n"
+    "    mov  x1, x0\n"
+    "    mov  x2, x1\n"
+    "    mov  x3, x2\n"
+    "    add  x0, x3, :lo12:bistro_adrp_var\n"
+    "    ret\n"
+    ".size bistro_adrp_func, .-bistro_adrp_func\n"
+    ".text\n");
+
+static uint64_t bistro_adrp_hook()
+{
+    return 0;
+}
+
+class bistro_aarch64 : public ucs::test {};
+
+/* ADRP is relative to the page of the instruction, so it must be relocated to
+ * the same address even though the relocated code is at another page offset. */
+UCS_TEST_F(bistro_aarch64, relocate_adrp) {
+    const uint64_t expected = reinterpret_cast<uintptr_t>(&bistro_adrp_var);
+    ucm_bistro_restore_point_t *rp;
+    void *orig_func;
+
+    ASSERT_EQ(0x40u,
+              reinterpret_cast<uintptr_t>(bistro_adrp_func) & UCS_MASK(12));
+    ASSERT_EQ(expected, bistro_adrp_func());
+
+    ASSERT_UCS_OK(ucm_bistro_patch(reinterpret_cast<void*>(bistro_adrp_func),
+                                   reinterpret_cast<void*>(bistro_adrp_hook),
+                                   "bistro_adrp_func", &orig_func, &rp));
+    EXPECT_EQ(0u, bistro_adrp_func());
+    EXPECT_EQ(expected, reinterpret_cast<uint64_t (*)()>(orig_func)());
+
+    ASSERT_UCS_OK(ucm_bistro_restore(rp));
+    EXPECT_EQ(expected, bistro_adrp_func());
+}
+#endif /* __aarch64__ */
