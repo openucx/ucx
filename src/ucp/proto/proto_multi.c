@@ -346,6 +346,13 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     /* Pass 2: collect unique sys_devs among the tied lanes. */
     ucs_for_each_bit(index, lane_map) {
         sys_dev = ucp_proto_common_get_sys_dev(params, lanes[index]);
+        if (sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+            /* PCI ordering requires a known system device for every lane. */
+            selected_index = first_max_bw_lane;
+            tie_break      = "first-max";
+            goto out;
+        }
+
         for (i = 0; i < num_max_bw_devs; ++i) {
             if (sys_dev == sys_devs[i]) {
                 break;
@@ -670,6 +677,42 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
     return UCS_OK;
 }
 
+/* Relax the assignment after a lane on an assigned NIC has failed. The
+ * endpoint and any remote key already constrain the live candidates. */
+static UCS_F_NOINLINE ucp_md_map_t ucp_proto_multi_failover_reg_md_map(
+        const ucp_proto_init_params_t *params,
+        const ucs_sys_device_bitmap_t *assigned_nics, ucs_sys_device_t gpu,
+        ucs_memory_type_t mem_type)
+{
+    const ucp_ep_config_key_t *key = params->ep_config_key;
+    ucp_context_h context          = params->worker->context;
+    ucp_lane_map_t failed_lanes    = ucp_ep_config_get_failed_lanes(key);
+    ucp_lane_index_t lane;
+    ucs_sys_device_t sys_dev;
+    ucp_md_map_t reg_md_map;
+
+    ucs_for_each_bit(lane, failed_lanes) {
+        if (!ucp_proto_common_is_net_dev(params, lane)) {
+            continue;
+        }
+
+        sys_dev = ucp_proto_common_get_sys_dev(params, lane);
+        if (!ucp_gpu_nic_bitmap_get(assigned_nics, sys_dev)) {
+            continue;
+        }
+
+        reg_md_map = context->reg_md_map[mem_type] &
+                     ucp_context_get_net_md_map(context);
+        if (UCP_MEM_IS_GPU(mem_type)) {
+            reg_md_map = ucp_context_select_reg_mds(context, reg_md_map, gpu);
+        }
+
+        return reg_md_map;
+    }
+
+    return 0;
+}
+
 /* Resolve the owner GPU's assignment and apply it to the assignable lanes.
  * Set *max_lanes_p to the maximal number of lanes to select. */
 static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
@@ -682,8 +725,9 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     ucp_lane_index_t num_lanes                 = *num_lanes_p;
     ucp_lane_index_t num_filtered_lanes        = 0;
     ucp_lane_index_t num_bulk_lanes_kept       = 0;
-    ucp_lane_index_t num_assigned_lanes_kept   = 0;
+    ucp_lane_index_t num_gpu_lanes_kept        = 0;
     const ucs_sys_device_bitmap_t *assigned_nic_bitmap;
+    ucp_md_map_t failover_md_map;
     ucp_lane_index_t i, lane, num_removed_lanes;
     ucs_memory_type_t mem_type;
     ucp_lane_type_t lane_type;
@@ -698,7 +742,9 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
         return UCS_OK;
     }
 
-    mem_type = ucp_proto_multi_get_owner_mem_type(params);
+    mem_type        = ucp_proto_multi_get_owner_mem_type(params);
+    failover_md_map = ucp_proto_multi_failover_reg_md_map(
+            init_params, assigned_nic_bitmap, gpu_sys_dev, mem_type);
 
     /* Classify before compaction because index zero has the first-lane role. */
     for (i = 0; i < num_lanes; ++i) {
@@ -740,8 +786,8 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
 
         lane_sys_dev = ucp_proto_common_get_sys_dev(init_params, lane);
 
-        /* Keep only lanes whose local transport function is assigned. */
-        if (!ucp_gpu_nic_bitmap_get(assigned_nic_bitmap, lane_sys_dev)) {
+        if (!ucp_gpu_nic_bitmap_get(assigned_nic_bitmap, lane_sys_dev) &&
+            !UCS_BIT_GET(failover_md_map, md_index)) {
             ucs_trace("assignment removes lane %d on network sys_dev %d", lane,
                       lane_sys_dev);
             continue;
@@ -751,7 +797,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
                   lane_sys_dev);
         lanes[num_filtered_lanes++] = lane;
         ++num_bulk_lanes_kept;
-        ++num_assigned_lanes_kept;
+        ++num_gpu_lanes_kept;
     }
 
     num_removed_lanes = num_lanes - num_filtered_lanes;
@@ -767,7 +813,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     }
 
     *num_lanes_p = num_filtered_lanes;
-    *max_lanes_p = (num_assigned_lanes_kept > 0) ?
+    *max_lanes_p = (num_gpu_lanes_kept > 0) ?
                            params->max_rails.max_assigned_lanes :
                            params->max_rails.max_lanes;
     ucs_trace("assignment retained %u/%u lanes, max_lanes %u",
