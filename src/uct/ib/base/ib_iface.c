@@ -219,7 +219,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
    "It must not be used together with UCX_IB_GID_INDEX.",
    ucs_offsetof(uct_ib_iface_config_t, rocev2_subnet_filter), UCS_CONFIG_TYPE_ALLOW_LIST},
 
-  {"ROCE_REACHABILITY_MODE", "route",
+  {"ROCE_REACHABILITY_MODE", "kernel",
    "The mode used for performing the reachability check\n"
    " - route        - all routable addresses are assumed as reachable\n"
    " - local_subnet - only addresses within the interface's subnet are assumed as reachable.\n"
