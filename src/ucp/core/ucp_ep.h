@@ -552,6 +552,8 @@ typedef struct ucp_ep_recovery_arg {
     /* The next idle round republishes lanes already sent. A new failure
      * clears this and publishes only lanes that have not been sent. */
     uint8_t                 resend;
+    /* A ucp_ep_tf_resume_progress callback is already queued. */
+    uint8_t                 tf_resume_sched;
     /* Highest peer LANES_ADDR request id accepted while this object is
      * alive. 0 means none. Moved into the ext slot when the object is freed. */
     uint16_t                seen_peer_id;
@@ -1275,6 +1277,15 @@ void ucp_ep_tf_save_rx(ucp_ep_h ep, ucp_lane_index_t lane, uint32_t request_id,
 void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
                                        uint32_t request_id, int from_ack,
                                        ucp_lane_map_t release_lanes);
+
+
+/**
+ * Queue a token-failover repost until a live lane can send it.
+ *
+ * The repost request keeps the origin completion. Resume sends it once a lane
+ * is connected. Recovery teardown completes it if no lane appears.
+ */
+void ucp_ep_tf_repost_defer(ucp_request_t *req);
 
 
 /**

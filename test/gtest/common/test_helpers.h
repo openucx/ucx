@@ -1122,6 +1122,11 @@ public:
         m_mock_map.clear();
     }
 
+    bool empty() const
+    {
+        return m_mock_map.empty();
+    }
+
     template<typename Fn> void setup(Fn *orig_ptr, Fn mock)
     {
         func *ptr = reinterpret_cast<func*>(orig_ptr);
