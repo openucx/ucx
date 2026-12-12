@@ -19,6 +19,10 @@
 #define UCP_PROTO_MULTI_WEIGHT_SHIFT 16
 #define UCP_PROTO_MULTI_WEIGHT_MAX   UCS_BIT(UCP_PROTO_MULTI_WEIGHT_SHIFT)
 
+/* Shorter RMA requests are bound by the CPU rather than by the lane, so they
+ * stay on one lane, since alternating lanes costs more than it gains */
+#define UCP_PROTO_RMA_MIN_ROTATE_LENGTH (8 * UCS_KBYTE)
+
 
 /**
  * Helper macro to calculate the size of a protocol private data structure that
@@ -110,8 +114,12 @@ typedef struct {
     size_t                      max_frag_sum; /* 'max_frag' sum of all lanes */
     ucp_lane_map_t              lane_map;     /* Map of used lanes */
     ucp_lane_index_t            num_lanes;    /* Number of lanes to use */
+    uint8_t                     rma_rotate;   /* Whether RMA requests rotate
+                                                 their start lane */
     size_t                      align_thresh; /* Cached value of threshold for
                                                  enabling data split alignment */
+    size_t                      min_chunk;    /* Smallest minimal chunk of the
+                                                 lanes */
     ucp_proto_multi_lane_priv_t lanes[UCP_MAX_LANES]; /* Array of lanes */
 } ucp_proto_multi_priv_t;
 
