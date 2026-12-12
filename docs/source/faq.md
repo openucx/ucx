@@ -83,6 +83,10 @@ be silently disabled.
 * **RDMA support** - requires rdma-core or libibverbs library. UCX >= 1.12.0 requires rdma-core >= 28.0 or MLNX_OFED >= 5.0.
 * **NVIDIA GPU support** - requires CUDA >= 6.0. UCX >= 1.8 requires CUDA with nv_peer_mem support.
 * **AMD GPU support** - requires ROCm version >= 4.0.
+* **Moore Threads device discovery** - use `--with-musa=DIR` for a custom MUSA
+  SDK. Its runtime library directory (`DIR/lib` or `DIR/lib64`) must also be on
+  the system loader path or `LD_LIBRARY_PATH`. This module reports a memory
+  domain, not a data transport.
 
 
 #### Does UCX depend on an external runtime environment?

@@ -49,6 +49,7 @@ extern "C" {
                    cuda_ipc, \
                    rocm_cpy, \
                    rocm_ipc, \
+                   musa_cpy, \
                    ze_cpy, \
                    ib, \
                    ugni, \
