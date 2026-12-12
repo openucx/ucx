@@ -1115,6 +1115,10 @@ test_ucs_dlopen() {
 	echo "==== Running UCS dlopen test with memhooks ===="
 	./test/apps/test_ucs_dlopen
 
+	# Installing memory hooks in reloc mode must not deadlock
+	echo "==== Running UCM event handler test with reloc hooks ===="
+	UCX_MEM_MMAP_HOOK_MODE=reloc timeout 1m ./test/apps/test_ucm_event_handler
+
 	# Test global config list integrity after loading/unloading of UCT
 	echo "==== Running test_dlopen_cfg_print ===="
 	./test/apps/test_dlopen_cfg_print
