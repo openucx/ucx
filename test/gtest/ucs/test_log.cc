@@ -4,10 +4,12 @@
 */
 
 #include <common/test.h>
+#include <ucm/api/ucm.h>
 #include <fstream>
 #include <set>
 #include <vector>
 #include <dirent.h>
+#include <malloc.h>
 
 extern "C" {
 #include <ucs/debug/log.h>
@@ -353,6 +355,55 @@ UCS_MT_TEST_F(log_test_file_size_mt, rotation, 8,
     }
 }
 
+
+class log_test_file_size_mem_event : public log_test_file_size {
+protected:
+    static void *empty_thread(void *arg)
+    {
+        return NULL;
+    }
+
+    /* Log enough to rotate the file from within the memory event */
+    static void
+    unmapped_cb(ucm_event_type_t event_type, ucm_event_t *event, void *arg)
+    {
+        for (unsigned i = 0; i < 200; ++i) {
+            ucs_info("memory unmapped, log entry %u", i);
+        }
+
+        ++*reinterpret_cast<unsigned *>(arg);
+    }
+};
+
+/* malloc_trim() releases pages while holding the allocator lock, so rotating
+ * the log file from the memory event must not use the allocator */
+UCS_TEST_F(log_test_file_size_mem_event, rotation, "LOG_FILE_SIZE=4k",
+           "LOG_FILE_ROTATE=2") {
+    const size_t size = 64 * UCS_KBYTE;
+    unsigned count    = 0;
+    pthread_t thread;
+
+    /* A process which never had a second thread does not take the lock */
+    ASSERT_EQ(0, pthread_create(&thread, NULL, empty_thread, NULL));
+    pthread_join(thread, NULL);
+
+    void *block = malloc(size);
+    void *guard = malloc(size);
+    ASSERT_TRUE((block != NULL) && (guard != NULL));
+
+    /* The first message of a source file allocates a log filter entry */
+    ucs_info("register the memory event handler");
+    ASSERT_UCS_OK(ucm_set_event_handler(UCM_EVENT_VM_UNMAPPED, 0, unmapped_cb,
+                                        &count));
+
+    memset(block, 0, size);
+    free(block);
+    malloc_trim(0);
+
+    ucm_unset_event_handler(UCM_EVENT_VM_UNMAPPED, unmapped_cb, &count);
+    free(guard);
+    EXPECT_GT(count, 0u);
+}
 
 class log_test_backtrace : public log_test {
     virtual void check_log_file() {
