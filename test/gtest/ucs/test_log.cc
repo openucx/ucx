@@ -334,6 +334,25 @@ UCS_TEST_F(log_test_file_size, large_files, "LOG_FILE_SIZE=8k",
     test_log_file_max_size();
 }
 
+class log_test_file_size_mt : public log_test_file_size {
+protected:
+    virtual void check_log_file()
+    {
+        log_test_file_size::check_log_file();
+        /* the file was rotated so many times that all the files exist */
+        EXPECT_EQ(ucs_global_opts.log_file_rotate + 1, m_log_files_set.size());
+    }
+};
+
+UCS_MT_TEST_F(log_test_file_size_mt, rotation, 8,
+              "LOG_FILE_SIZE=" + small_file_size, "LOG_FILE_ROTATE=2") {
+    const unsigned num_entries = 2000;
+
+    for (unsigned i = 0; i < num_entries; ++i) {
+        ucs_info("log entry %u", i);
+    }
+}
+
 
 class log_test_backtrace : public log_test {
     virtual void check_log_file() {
