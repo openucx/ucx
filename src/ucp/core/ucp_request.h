@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2015-2017. ALL RIGHTS RESERVED.
  * Copyright (C) Los Alamos National Security, LLC. 2019 ALL RIGHTS RESERVED.
  *
@@ -347,12 +347,14 @@ struct ucp_request {
                             union {
                                 /* Used by rndv/put and rndv/put/frag */
                                 struct {
+                                    /* Lanes selected to send ATP */
+                                    ucp_lane_map_t   atp_map;
+
                                     /* Next lane to flush is the first set bit
                                        in rpriv->flush_map that's >= flush_lane */
                                     ucp_lane_index_t flush_lane;
 
-                                    /* Next lane to send ATP is the first set bit
-                                       in rpriv->atp_map that's >= atp_lane */
+                                    /* First ATP lane in atp_map >= atp_lane */
                                     ucp_lane_index_t atp_lane;
 
                                     /* Number of ATP messages sent so far */
