@@ -1,17 +1,20 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2012. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
 
 #include <common/test.h>
 extern "C" {
+#include <ucs/config/global_opts.h>
 #include <ucs/debug/debug_int.h>
 #include <ucs/sys/compiler.h>
 #include <ucs/sys/sys.h>
 }
 
 #include <dlfcn.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 extern "C" {
 
@@ -89,4 +92,27 @@ UCS_TEST_SKIP_COND_F(test_debug, print_backtrace, RUNNING_ON_VALGRIND) {
 #endif
 
     free(data);
+}
+
+UCS_TEST_SKIP_COND_F(test_debug, keep_ignored_debug_signal,
+                     ucs_global_opts.debug_signo == 0) {
+    const int signo = ucs_global_opts.debug_signo;
+    pid_t pid       = fork();
+    ASSERT_GE(pid, 0);
+
+    if (pid == 0) {
+        /* Initialize again in a child process, so that the signal handlers of
+         * the test process remain intact */
+        struct sigaction sigact;
+        ucs_debug_cleanup(0);
+        signal(signo, SIG_IGN);
+        ucs_debug_init();
+        sigaction(signo, NULL, &sigact);
+        _exit((sigact.sa_handler == SIG_IGN) ? 0 : 1);
+    }
+
+    int status;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }

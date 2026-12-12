@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -1257,9 +1257,15 @@ void ucs_debug_init()
         struct sigaction sigact, old_action;
         memset(&sigact, 0, sizeof(sigact));
         memset(&old_action, 0, sizeof(old_action));
-        sigact.sa_handler = ucs_debug_signal_handler;
-        sigaction(ucs_global_opts.debug_signo, &sigact, &old_action);
-        ucs_debug_save_original_sighandler(ucs_global_opts.debug_signo, &old_action);
+        sigaction(ucs_global_opts.debug_signo, NULL, &old_action);
+        /* Keep the signal ignored if the process was started this way, for
+         * example by nohup */
+        if (old_action.sa_handler != SIG_IGN) {
+            sigact.sa_handler = ucs_debug_signal_handler;
+            sigaction(ucs_global_opts.debug_signo, &sigact, NULL);
+            ucs_debug_save_original_sighandler(ucs_global_opts.debug_signo,
+                                               &old_action);
+        }
     }
 
 #ifdef HAVE_DETAILED_BACKTRACE

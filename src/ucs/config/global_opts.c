@@ -154,7 +154,8 @@ static ucs_config_field_t ucs_global_opts_table[] = {
   ucs_offsetof(ucs_global_opts_t, gdb_command), UCS_CONFIG_TYPE_STRING},
 
  {"DEBUG_SIGNO", "SIGHUP",
-  "Signal number which causes UCS to enter debug mode. Set to 0 to disable.",
+  "Signal number which causes UCS to enter debug mode. Set to 0 to disable.\n"
+  "A signal which is ignored when UCS is initialized remains ignored.",
   ucs_offsetof(ucs_global_opts_t, debug_signo), UCS_CONFIG_TYPE_SIGNO},
 
  {"LOG_LEVEL_TRIGGER", "fatal",
