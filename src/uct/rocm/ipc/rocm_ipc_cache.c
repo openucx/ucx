@@ -1,6 +1,7 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2018. ALL RIGHTS RESERVED.
  * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Haohui Mai 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -181,8 +182,22 @@ static void uct_rocm_ipc_export_install_handler(void)
     }
 }
 
+static void uct_rocm_ipc_exit_cleanup(void);
+
 void uct_rocm_ipc_export_init(void)
 {
+    static ucs_init_once_t exit_once = UCS_INIT_ONCE_INITIALIZER;
+
+    /* A dlopen()-ed ROCr frees its state in exit() handlers, which run
+     * before UCS_STATIC_CLEANUP. ROCr is loaded by now, so this handler runs
+     * before them. */
+    UCS_INIT_ONCE(&exit_once) {
+        if (atexit(uct_rocm_ipc_exit_cleanup) != 0) {
+            ucs_warn("failed to register rocm ipc exit handler, IPC signals "
+                     "will be released by the library destructor");
+        }
+    }
+
     if (!uct_rocm_ipc_signal_invalidate_enabled()) {
         return;
     }
@@ -965,6 +980,15 @@ void uct_rocm_ipc_destroy_cache(uct_rocm_ipc_cache_t *cache)
     ucs_pgtable_cleanup(&cache->pgtable);
     ucs_free(cache->name);
     ucs_free(cache);
+}
+
+static void uct_rocm_ipc_exit_cleanup(void)
+{
+    uct_rocm_ipc_cache_t *cache;
+
+    uct_rocm_ipc_export_cleanup();
+    kh_foreach_value(&uct_rocm_ipc_remote_cache.hash, cache,
+                     { uct_rocm_ipc_cache_purge(cache); })
 }
 
 UCS_STATIC_INIT
