@@ -161,6 +161,9 @@ ucm_fire_mmap_events_internal(int events, ucm_mmap_test_events_data_t *data,
     size_t sbrk_size;
     int shmid;
     void *p;
+#ifdef SHM_REMAP
+    void *remap_p;
+#endif
 
     if (events & (UCM_EVENT_MMAP|UCM_EVENT_MUNMAP|UCM_EVENT_MREMAP|
                   UCM_EVENT_VM_MAPPED|UCM_EVENT_VM_UNMAPPED)) {
@@ -195,7 +198,12 @@ ucm_fire_mmap_events_internal(int events, ucm_mmap_test_events_data_t *data,
                        data, p = shmat(shmid, NULL, 0));
 #ifdef SHM_REMAP
         UCM_FIRE_EVENT(events, UCM_EVENT_SHMAT|UCM_EVENT_VM_MAPPED|UCM_EVENT_VM_UNMAPPED,
-                       data, p = shmat(shmid, p, SHM_REMAP));
+                       data, remap_p = shmat(shmid, p, SHM_REMAP));
+        /* SHM_REMAP is not supported everywhere (e.g. gVisor); if it fails,
+         * the segment is still attached at the original address */
+        if (remap_p != (void*)-1) {
+            p = remap_p;
+        }
 #endif
         shmctl(shmid, IPC_RMID, NULL);
         UCM_FIRE_EVENT(events, UCM_EVENT_SHMDT|UCM_EVENT_VM_UNMAPPED,
