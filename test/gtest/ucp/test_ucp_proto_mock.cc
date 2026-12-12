@@ -3033,6 +3033,7 @@ public:
 
         m_gpus[0]    = register_mock_gpu(0x11);
         m_gpus[1]    = register_mock_gpu(0x12);
+        m_gpus[2]    = register_mock_gpu(0x13);
         m_absent_nic = register_absent_nic();
 
         test_ucp_proto_mock::init();
@@ -3154,6 +3155,13 @@ protected:
     {
         ASSERT_LT(index, ucs_static_array_size(m_nics));
         m_bandwidth[nic_name(index)] = bandwidth;
+    }
+
+    /* Fraction of the NIC bandwidth that a single path can use */
+    void set_nic_path_ratio(unsigned index, double path_ratio)
+    {
+        ASSERT_LT(index, ucs_static_array_size(m_nics));
+        m_path_ratio[nic_name(index)] = path_ratio;
     }
 
     /* Present a mock NIC as a non-network device, e.g. shared memory */
@@ -3280,6 +3288,36 @@ protected:
                                        protocol_name) != nullptr;
     }
 
+    ucp_lane_map_t direct_lane_map(ucp_operation_id_t op_id,
+                                   ucs_sys_device_t sys_dev)
+    {
+        return query_protocol_candidate(op_id, UCS_MEMORY_TYPE_CUDA,
+                                        UCP_DATATYPE_CONTIG, sys_dev, 1,
+                                        direct_protocol_name(op_id))
+                .lane_map;
+    }
+
+    /* Each GPU uses a different NIC for every rail, and no two GPUs share a
+     * lane */
+    void expect_rails_spread(const std::vector<ucs_sys_device_t> &gpus,
+                             unsigned num_rails)
+    {
+        const ucp_operation_id_t op_ids[] = {UCP_OP_ID_PUT, UCP_OP_ID_GET};
+
+        for (auto op_id : op_ids) {
+            ucp_lane_map_t used_lane_map = 0;
+
+            for (auto gpu : gpus) {
+                const ucp_lane_map_t lane_map = direct_lane_map(op_id, gpu);
+
+                EXPECT_EQ(num_rails, ucs_popcount(lane_map));
+                EXPECT_EQ(num_rails, lane_map_sys_devs(lane_map).size());
+                EXPECT_EQ(0u, used_lane_map & lane_map);
+                used_lane_map |= lane_map;
+            }
+        }
+    }
+
     void
     expect_direct_candidates(ucs_sys_device_t sys_dev,
                              const sys_dev_set_t &expected_nics,
@@ -3386,7 +3424,8 @@ private:
     {
         const std::string dev_name = nic_name(index);
 
-        m_bandwidth[dev_name] = 20e9;
+        m_bandwidth[dev_name]  = 20e9;
+        m_path_ratio[dev_name] = 1.0;
         add_mock_iface(
                 dev_name,
                 [this, dev_name](uct_iface_attr_t &iface_attr) {
@@ -3402,8 +3441,13 @@ private:
                     iface_attr.latency.m           = 0;
                 },
                 [this, dev_name](uct_perf_attr_t &perf_attr) {
+                    const double path_ratio = m_path_ratio.at(dev_name);
+
                     perf_attr.bandwidth.shared = m_bandwidth.at(dev_name);
-                    perf_attr.path_bandwidth   = perf_attr.bandwidth;
+                    perf_attr.path_bandwidth.dedicated =
+                            perf_attr.bandwidth.dedicated * path_ratio;
+                    perf_attr.path_bandwidth.shared =
+                            perf_attr.bandwidth.shared * path_ratio;
                 });
     }
 
@@ -3500,6 +3544,7 @@ private:
     }
 
     std::map<std::string, double> m_bandwidth;
+    std::map<std::string, double> m_path_ratio;
     ucs_sys_device_t m_nics[3] = {
         UCS_SYS_DEVICE_ID_UNKNOWN,
         UCS_SYS_DEVICE_ID_UNKNOWN,
@@ -3698,6 +3743,71 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, shared_assignment_spreads_gpus,
 
     expect_direct_candidates(m_gpus[0], {nic(ordinal % num_nics)});
     expect_direct_candidates(m_gpus[1], {nic((ordinal + 1) % num_nics)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_spreads_rails_over_nics,
+           "IB_NUM_PATHS?=2", "MAX_RMA_RAILS=2")
+{
+    /* The second path of the first selected NIC has the same available
+     * bandwidth as the first path of the other NIC */
+    set_nic_path_ratio(0, 0.5);
+    set_nic_path_ratio(1, 0.5);
+    install_assignment(mapped_gpu(), {nic(0), nic(1)});
+
+    expect_direct_candidates(mapped_gpu(), {nic(0), nic(1)});
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_spreads_gpus_over_paths,
+           "IB_NUM_PATHS?=2", "MAX_RMA_RAILS=2")
+{
+    /* The GPUs share the NICs and have consecutive device ordinals */
+    set_nic_path_ratio(0, 0.5);
+    set_nic_path_ratio(1, 0.5);
+    install_assignment({m_gpus[0], m_gpus[1]}, {nic(0), nic(1)},
+                       UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
+
+    expect_rails_spread({m_gpus[0], m_gpus[1]}, 2);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
+           tie_break_spreads_three_gpus_over_paths, "IB_NUM_PATHS?=2",
+           "MAX_RMA_RAILS=2")
+{
+    /* The rails of every GPU take two of the three NICs, and the six rails
+     * take every path of every NIC */
+    for (unsigned i = 0; i < 3; ++i) {
+        set_nic_path_ratio(i, 0.5);
+    }
+
+    install_assignment({m_gpus[0], m_gpus[1], m_gpus[2]}, endpoint_nics(),
+                       UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
+
+    expect_rails_spread({m_gpus[0], m_gpus[1], m_gpus[2]}, 2);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, tie_break_skips_faster_nic_rails,
+           "IB_NUM_PATHS?=2", "MAX_RMA_RAILS=3")
+{
+    /* Both GPUs take the two paths of the faster NIC outright, and their third
+     * rails spread over the slower NICs */
+    const ucp_operation_id_t op_ids[] = {UCP_OP_ID_PUT, UCP_OP_ID_GET};
+
+    set_nic_bandwidth(0, 40e9);
+    for (unsigned i = 0; i < 3; ++i) {
+        set_nic_path_ratio(i, 0.5);
+    }
+
+    install_assignment({m_gpus[0], m_gpus[1]}, endpoint_nics(),
+                       UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED);
+
+    for (auto op_id : op_ids) {
+        const ucp_lane_map_t lane_map0 = direct_lane_map(op_id, m_gpus[0]);
+        const ucp_lane_map_t lane_map1 = direct_lane_map(op_id, m_gpus[1]);
+
+        EXPECT_EQ(3u, ucs_popcount(lane_map0));
+        EXPECT_EQ(3u, ucs_popcount(lane_map1));
+        EXPECT_EQ(endpoint_nics(), lane_map_sys_devs(lane_map0 | lane_map1));
+    }
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
