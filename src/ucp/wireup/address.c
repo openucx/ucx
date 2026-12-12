@@ -127,10 +127,9 @@ typedef struct {
     float            bandwidth;
     float            lat_ovh;
     uint32_t         prio_cap_flags; /* 8 lsb : prio
-                                      * 22 msb:
-                                      *        - iface flags
-                                      *        - iface event flags
-                                      * 2 hsb :
+                                      * 21 bits: iface and event flags
+                                      * 3 hsb :
+                                      *        - amo64 basic
                                       *        - amo32
                                       *        - amo64 */
 } UCS_S_PACKED ucp_address_packed_iface_attr_t;
@@ -175,6 +174,8 @@ typedef struct {
 UCS_ARRAY_DECLARE_TYPE(ucp_address_remote_device_array_t, unsigned,
                        ucp_address_remote_device_t);
 
+/* Older peers ignore this reserved bit; the address layout is unchanged. */
+#define UCP_ADDRESS_V1_FLAG_ATOMIC64_BASIC UCS_BIT(29)
 #define UCP_ADDRESS_V1_FLAG_ATOMIC32  UCS_BIT(30) /* 32bit atomic operations */
 #define UCP_ADDRESS_V1_FLAG_ATOMIC64  UCS_BIT(31) /* 64bit atomic operations */
 
@@ -752,8 +753,12 @@ ucp_address_pack_iface_attr_v1(const ucp_worker_iface_t *wiface, void *ptr,
         packed->prio_cap_flags |= UCP_ADDRESS_V1_FLAG_ATOMIC64;
     }
 
+    if (atomic_flags & UCP_ADDR_IFACE_FLAG_ATOMIC64_BASIC) {
+        packed->prio_cap_flags |= UCP_ADDRESS_V1_FLAG_ATOMIC64_BASIC;
+    }
+
     ucs_assert_always((ucs_popcount(UCP_ADDRESS_IFACE_FLAGS) +
-                ucs_popcount(UCP_ADDRESS_IFACE_EVENT_FLAGS)) <= 22);
+                ucs_popcount(UCP_ADDRESS_IFACE_EVENT_FLAGS)) <= 21);
 
     return sizeof(*packed);
 }
@@ -847,6 +852,11 @@ static int ucp_address_pack_iface_attr(const ucp_worker_iface_t *wiface,
             ucs_test_all_flags(iface_attr->cap.atomic64.fop_flags,
                                UCP_ATOMIC_FOP_MASK)) {
             atomic_flags |= UCP_ADDR_IFACE_FLAG_ATOMIC64;
+        } else if (ucs_test_all_flags(iface_attr->cap.atomic64.op_flags,
+                                      UCP_ATOMIC64_BASIC_OP_MASK) &&
+                   ucs_test_all_flags(iface_attr->cap.atomic64.fop_flags,
+                                      UCP_ATOMIC64_BASIC_FOP_MASK)) {
+            atomic_flags |= UCP_ADDR_IFACE_FLAG_ATOMIC64_BASIC;
         }
     }
 
@@ -896,6 +906,10 @@ ucp_address_unpack_iface_attr_v1(ucp_worker_t *worker,
 
     if (packed->prio_cap_flags & UCP_ADDRESS_V1_FLAG_ATOMIC64) {
         iface_attr->flags  |= UCP_ADDR_IFACE_FLAG_ATOMIC64;
+    }
+
+    if (packed->prio_cap_flags & UCP_ADDRESS_V1_FLAG_ATOMIC64_BASIC) {
+        iface_attr->flags |= UCP_ADDR_IFACE_FLAG_ATOMIC64_BASIC;
     }
 
     if (packed->bandwidth < 0.0) {
@@ -1010,6 +1024,9 @@ ucp_address_unpack_iface_attr(ucp_worker_t *worker,
     if (iface_attr->flags & UCP_ADDR_IFACE_FLAG_ATOMIC64) {
         iface_attr->atomic.atomic64.op_flags  |= UCP_ATOMIC_OP_MASK;
         iface_attr->atomic.atomic64.fop_flags |= UCP_ATOMIC_FOP_MASK;
+    } else if (iface_attr->flags & UCP_ADDR_IFACE_FLAG_ATOMIC64_BASIC) {
+        iface_attr->atomic.atomic64.op_flags  |= UCP_ATOMIC64_BASIC_OP_MASK;
+        iface_attr->atomic.atomic64.fop_flags |= UCP_ATOMIC64_BASIC_FOP_MASK;
     }
 
     *size_p = iface_attr_len;

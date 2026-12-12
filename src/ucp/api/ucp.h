@@ -168,7 +168,13 @@ enum ucp_feature {
     UCP_FEATURE_EXPORTED_MEMH = UCS_BIT(7),
 
     /** Request device-based communication features */
-    UCP_FEATURE_DEVICE        = UCS_BIT(8)
+    UCP_FEATURE_DEVICE        = UCS_BIT(8),
+
+    /**
+     * Request 64-bit ADD, fetch-and-add and compare-and-swap support.
+     * UCP_FEATURE_AMO64 takes precedence when both features are requested.
+     */
+    UCP_FEATURE_AMO64_BASIC   = UCS_BIT(9)
 };
 
 

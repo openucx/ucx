@@ -1385,8 +1385,7 @@ ucp_wireup_add_amo_lanes(const ucp_wireup_select_params_t *select_params,
     ucp_rsc_index_t rsc_index;
     ucp_tl_bitmap_t tl_bitmap;
 
-    if (!ucs_test_flags(context->config.features, UCP_FEATURE_AMO32,
-                        UCP_FEATURE_AMO64) ||
+    if (!(context->config.features & UCP_FEATURE_AMO) ||
         (ep_init_flags & (UCP_EP_INIT_FLAG_MEM_TYPE |
                           UCP_EP_INIT_CREATE_AM_LANE_ONLY))) {
         return UCS_OK;
@@ -1400,6 +1399,10 @@ ucp_wireup_add_amo_lanes(const ucp_wireup_select_params_t *select_params,
                                  UCT_IFACE_FLAG_PENDING, 0);
     ucp_wireup_fill_peer_err_criteria(&criteria, ep_init_flags);
     ucp_context_uct_atomic_iface_flags(context, &criteria.remote_atomic_flags);
+    if (context->config.features & UCP_FEATURE_AMO64_BASIC) {
+        criteria.local_atomic_flags.atomic64 =
+                criteria.remote_atomic_flags.atomic64;
+    }
 
     /* We can use only non-p2p resources or resources which are explicitly
      * selected for atomics. Otherwise, the remote peer would not be able to

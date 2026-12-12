@@ -22,6 +22,12 @@
 #include <inttypes.h>
 
 
+static UCS_F_ALWAYS_INLINE int ucp_amo_is_basic_opcode(ucp_atomic_op_t opcode)
+{
+    return (opcode == UCP_ATOMIC_OP_ADD) || (opcode == UCP_ATOMIC_OP_CSWAP);
+}
+
+
 #define UCP_AMO_CHECK_PARAM(_context, _remote_addr, _size, _opcode, \
                             _last_opcode, _action) \
     { \
@@ -39,9 +45,11 @@
             _action; \
         } \
         \
-        UCP_CONTEXT_CHECK_FEATURE_FLAGS((_context), ((_size) == 4) ? \
-                                        UCP_FEATURE_AMO32 : UCP_FEATURE_AMO64, \
-                                        _action); \
+        UCP_CONTEXT_CHECK_FEATURE_FLAGS( \
+                (_context), ((_size) == 4) ? UCP_FEATURE_AMO32 : \
+                ucp_amo_is_basic_opcode(_opcode) ? \
+                        (UCP_FEATURE_AMO64 | UCP_FEATURE_AMO64_BASIC) : \
+                        UCP_FEATURE_AMO64, _action); \
         \
         if (ENABLE_PARAMS_CHECK && \
             (ucs_unlikely((_opcode) >= (_last_opcode)))) { \

@@ -1220,7 +1220,7 @@ static uint64_t ucp_worker_get_uct_features(ucp_context_h context)
 
     if (context->config.features &
         (UCP_FEATURE_AM | UCP_FEATURE_TAG | UCP_FEATURE_STREAM |
-         UCP_FEATURE_RMA | UCP_FEATURE_AMO32 | UCP_FEATURE_AMO64)) {
+         UCP_FEATURE_RMA | UCP_FEATURE_AMO)) {
         features |= UCT_IFACE_FEATURE_AM;
     }
 
@@ -1233,7 +1233,8 @@ static uint64_t ucp_worker_get_uct_features(ucp_context_h context)
         features |= UCT_IFACE_FEATURE_AMO32 | UCT_IFACE_FEATURE_FLUSH_REMOTE;
     }
 
-    if (context->config.features & UCP_FEATURE_AMO64) {
+    if (context->config.features &
+        (UCP_FEATURE_AMO64 | UCP_FEATURE_AMO64_BASIC)) {
         features |= UCT_IFACE_FEATURE_AMO64 | UCT_IFACE_FEATURE_FLUSH_REMOTE;
     }
 
