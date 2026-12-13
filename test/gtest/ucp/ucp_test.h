@@ -304,6 +304,7 @@ protected:
                         int poll_timeout = -1, int worker_index = 0);
     int max_connections();
     void configure_peer_failure_settings();
+    void wait_for_ep_recovery(ucp_ep_h ep);
     bool is_proto_enabled() const;
 
     static void mock_ep_flush(ucp_ep_h ep, ucs::mock &mock,

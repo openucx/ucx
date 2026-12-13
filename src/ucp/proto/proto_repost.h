@@ -16,4 +16,8 @@
 ucs_status_t ucp_proto_repost_submit(ucp_ep_h ep,
                                      const uct_ep_op_info_t *op_info);
 
+
+/* Restart the original request after its outstanding operations drain. */
+void ucp_proto_repost_request_completion(uct_completion_t *self);
+
 #endif

@@ -425,6 +425,16 @@ void ucp_test::configure_peer_failure_settings()
     m_env.push_back(new ucs::scoped_setenv("UCX_RC_RETRY_COUNT", "2"));
 }
 
+void ucp_test::wait_for_ep_recovery(ucp_ep_h ep)
+{
+    wait_for_cond([ep]() {
+        return (ucp_ep_get_failed_lanes(ep) == 0) &&
+               (ucp_ep_recovery_arg(ep) == nullptr);
+    }, [this]() { short_progress_loop(); });
+    EXPECT_EQ(0u, ucp_ep_get_failed_lanes(ep));
+    EXPECT_EQ(nullptr, ucp_ep_recovery_arg(ep));
+}
+
 bool ucp_test::is_proto_enabled() const
 {
     return m_ucp_config->ctx.proto_enable;
