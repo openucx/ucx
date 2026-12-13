@@ -27,6 +27,42 @@ std::vector<std::string> test_base::m_first_warns_and_errors;
 std::set<int> test_base::m_prev_open_fds;
 size_t test_base::m_total_fd_increases = 0;
 
+/* Probe both calls before tests that require a working pidfd import path. */
+bool test_base::has_pidfd_getfd()
+{
+#ifdef UCS_SYS_PIDFD_GETFD
+    int pidfd = syscall(UCS_SYS_PIDFD_OPEN, getpid(), 0);
+    int fd, err;
+
+    if (pidfd < 0) {
+        if (errno == ENOSYS) {
+            return false;
+        }
+        if (errno == EPERM) {
+            UCS_TEST_SKIP_R(std::string("pidfd_open: ") + strerror(errno));
+        }
+        UCS_TEST_ABORT("pidfd_open: " << strerror(errno));
+    }
+
+    fd  = syscall(UCS_SYS_PIDFD_GETFD, pidfd, pidfd, 0);
+    err = errno;
+    close(pidfd);
+    if (fd < 0) {
+        if (err == ENOSYS) {
+            return false;
+        }
+        if (err == EPERM) {
+            UCS_TEST_SKIP_R(std::string("pidfd_getfd: ") + strerror(err));
+        }
+        UCS_TEST_ABORT("pidfd_getfd: " << strerror(err));
+    }
+    close(fd);
+    return true;
+#else
+    return false;
+#endif
+}
+
 test_base::test_base() :
     m_state(NEW),
     m_initialized(false),
