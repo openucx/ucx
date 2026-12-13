@@ -217,10 +217,33 @@ AC_CHECK_HEADERS([sys/capability.h],
 AC_CHECK_DECLS([PR_SET_PTRACER], [], [], [#include <sys/prctl.h>])
 
 #
-# Check for pidfd_getfd() system call
+# Old build headers may predate pidfd support on the deployment kernel.
+# Prefer the target headers and only supply known Linux LP64 syscall numbers.
 #
-AC_CHECK_DECLS([SYS_pidfd_getfd], [], [],
-               [[#include <sys/syscall.h>]])
+m4_define([UCX_PIDFD_NUMBER], [
+    AC_COMPUTE_INT([ucs_sys_$1], [SYS_$1], [[
+#include <sys/syscall.h>
+#ifndef SYS_$1
+#  if defined(__NR_$1)
+#    define SYS_$1 __NR_$1
+#  elif defined(__linux__) && defined(__LP64__) && \
+        (defined(__x86_64__) || defined(__aarch64__))
+#    define SYS_$1 $2
+#  endif
+#endif
+    ]], [ucs_sys_$1=])
+])
+UCX_PIDFD_NUMBER([pidfd_open], [434])
+UCX_PIDFD_NUMBER([pidfd_getfd], [438])
+m4_undefine([UCX_PIDFD_NUMBER])
+
+AS_IF([test -n "$ucs_sys_pidfd_open" && test -n "$ucs_sys_pidfd_getfd"],
+      [AC_DEFINE_UNQUOTED([UCS_SYS_PIDFD_OPEN], [$ucs_sys_pidfd_open],
+                          [System call number for pidfd_open])
+       AC_DEFINE_UNQUOTED([UCS_SYS_PIDFD_GETFD], [$ucs_sys_pidfd_getfd],
+                          [System call number for pidfd_getfd])
+       have_pidfd=yes],
+      [have_pidfd=no])
 
 
 #

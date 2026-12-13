@@ -251,7 +251,7 @@ AS_IF([test "x$cuda_checked" != "xyes"],
                         [], [[#include <cuda.h>]])
 
          # POSIX FD export needs both the CUDA driver API and pidfd support.
-         AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_getfd" = xyes &&
+         AS_IF([test "x$have_pidfd" = xyes &&
                 test "x$ac_cv_lib_cuda_cuMemRetainAllocationHandle" = xyes],
                [AC_CHECK_DECL([CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE],
                                [AC_DEFINE([HAVE_CUDA_IPC_POSIX_FD], 1,
