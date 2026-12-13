@@ -3384,69 +3384,6 @@ protected:
         return m_assignment;
     }
 
-    void check_positive_standby_registration_limit()
-    {
-        auto context            = sender().ucph();
-        auto original_mds       = context->tl_mds;
-        auto original_md_count  = context->num_mds;
-        auto original_resources = context->tl_rscs;
-        auto original_reg_map   = context->reg_md_map[UCS_MEMORY_TYPE_CUDA];
-        std::vector<ucp_tl_md_t> mds(original_mds,
-                                     original_mds + original_md_count);
-        std::vector<ucp_tl_resource_desc_t> resources(
-                original_resources, original_resources + context->num_tls);
-        ucp_md_map_t reg_map = 0;
-
-        ASSERT_LE(mds.size() + ucs_static_array_size(m_nics), UCP_MAX_MDS);
-        /* Protocol probing only needs separate local MD indices and attributes.
-         * Reuse the underlying transport MD without opening extra devices. */
-        for (unsigned i = 0; i < ucs_static_array_size(m_nics); ++i) {
-            const auto md_index = mds.size();
-            bool found          = false;
-
-            for (auto &resource : resources) {
-                if ((resource.tl_rsc.sys_device != nic(i)) ||
-                    (strcmp(resource.tl_rsc.tl_name, "rc_mlx5") != 0)) {
-                    continue;
-                }
-
-                if (!found) {
-                    mds.push_back(original_mds[resource.md_index]);
-                    auto &name = mds.back().rsc.md_name;
-                    ucs_snprintf_safe(name, sizeof(name), "mock_md_%u", i);
-                    found = true;
-                }
-
-                resource.md_index = md_index;
-            }
-
-            ASSERT_TRUE(found) << "no resource on mock NIC " << i;
-            reg_map |= UCS_BIT(md_index);
-        }
-
-        const auto restore = [=](ucp_context_h ctx) {
-            ctx->tl_mds                           = original_mds;
-            ctx->num_mds                          = original_md_count;
-            ctx->tl_rscs                          = original_resources;
-            ctx->reg_md_map[UCS_MEMORY_TYPE_CUDA] = original_reg_map;
-        };
-        const std::unique_ptr<ucp_context_t, decltype(restore)> context_guard(
-                context, restore);
-        context->tl_mds                           = mds.data();
-        context->num_mds                          = mds.size();
-        context->tl_rscs                          = resources.data();
-        context->reg_md_map[UCS_MEMORY_TYPE_CUDA] = reg_map;
-
-        /* With the default mock topology all distances tie, so the MD names
-         * put NICs 0 and 1 inside the registration limit. */
-        ASSERT_EQ(UCS_BIT(original_md_count) | UCS_BIT(original_md_count + 1),
-                  ucp_context_select_reg_mds(context, reg_map, mapped_gpu()));
-        install_assignment(mapped_gpu(), {nic(0)});
-        set_nic_bandwidth(2, 30e9);
-        set_failed_lanes({0});
-        expect_direct_candidates(mapped_gpu(), {nic(1)});
-    }
-
     void set_failed_lanes(std::initializer_list<unsigned> failed)
     {
         auto ep              = sender().ep();
@@ -3896,7 +3833,66 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_registration_limit,
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_positive_registration_limit,
            "MAX_HCA_PER_GPU=2", "MULTI_LANE_MAX_RATIO=4")
 {
-    check_positive_standby_registration_limit();
+    const ucs_sys_device_t nics[] = {nic(0), nic(1), nic(2)};
+    auto context                  = sender().ucph();
+    auto original_mds             = context->tl_mds;
+    auto original_md_count        = context->num_mds;
+    auto original_resources       = context->tl_rscs;
+    auto original_reg_map         = context->reg_md_map[UCS_MEMORY_TYPE_CUDA];
+    std::vector<ucp_tl_md_t> mds(original_mds,
+                                 original_mds + original_md_count);
+    std::vector<ucp_tl_resource_desc_t> resources(
+            original_resources, original_resources + context->num_tls);
+    ucp_md_map_t reg_map = 0;
+
+    ASSERT_LE(mds.size() + ucs_static_array_size(nics), UCP_MAX_MDS);
+    /* Protocol probing only needs separate local MD indices and attributes.
+     * Reuse the underlying transport MD without opening extra devices. */
+    for (unsigned i = 0; i < ucs_static_array_size(nics); ++i) {
+        const auto md_index = mds.size();
+        bool found          = false;
+
+        for (auto &resource : resources) {
+            if ((resource.tl_rsc.sys_device != nics[i]) ||
+                (strcmp(resource.tl_rsc.tl_name, "rc_mlx5") != 0)) {
+                continue;
+            }
+
+            if (!found) {
+                mds.push_back(original_mds[resource.md_index]);
+                auto &name = mds.back().rsc.md_name;
+                ucs_snprintf_safe(name, sizeof(name), "mock_md_%u", i);
+                found = true;
+            }
+
+            resource.md_index = md_index;
+        }
+
+        ASSERT_TRUE(found) << "no resource on mock NIC " << i;
+        reg_map |= UCS_BIT(md_index);
+    }
+
+    const auto restore = [=](ucp_context_h ctx) {
+        ctx->tl_mds                           = original_mds;
+        ctx->num_mds                          = original_md_count;
+        ctx->tl_rscs                          = original_resources;
+        ctx->reg_md_map[UCS_MEMORY_TYPE_CUDA] = original_reg_map;
+    };
+    const std::unique_ptr<ucp_context_t, decltype(restore)> context_guard(
+            context, restore);
+    context->tl_mds                           = mds.data();
+    context->num_mds                          = mds.size();
+    context->tl_rscs                          = resources.data();
+    context->reg_md_map[UCS_MEMORY_TYPE_CUDA] = reg_map;
+
+    /* With the default mock topology all distances tie, so the MD names
+     * put NICs 0 and 1 inside the registration limit. */
+    ASSERT_EQ(UCS_BIT(original_md_count) | UCS_BIT(original_md_count + 1),
+              ucp_context_select_reg_mds(context, reg_map, mapped_gpu()));
+    install_assignment(mapped_gpu(), {nics[0]});
+    set_nic_bandwidth(2, 30e9);
+    set_failed_lanes({0});
+    expect_direct_candidates(mapped_gpu(), {nics[1]});
 }
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
