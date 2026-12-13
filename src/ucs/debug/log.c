@@ -245,6 +245,8 @@ static void ucs_log_file_set_buffer()
  * release memory. */
 static void ucs_log_handle_file_max_size(int log_entry_len)
 {
+    FILE *stream;
+
     /* check if it is necessary to find a new storage for logs */
     if ((log_entry_len + ftell(ucs_log_file)) < ucs_global_opts.log_file_size) {
         return;
@@ -257,7 +259,8 @@ static void ucs_log_handle_file_max_size(int log_entry_len)
     }
 
     /* Unlike fclose() and fopen(), freopen() keeps the FILE object */
-    if (freopen(ucs_log_file_base_name, "w", ucs_log_file) == NULL) {
+    stream = freopen(ucs_log_file_base_name, "w", ucs_log_file);
+    if (stream == NULL) {
         ucs_log_file       = stderr;
         ucs_log_file_close = 0;
         ucs_fatal("failed to open '%s' for writing: %m",

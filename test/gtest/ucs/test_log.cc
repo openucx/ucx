@@ -375,33 +375,41 @@ protected:
     }
 };
 
-/* malloc_trim() releases pages while holding the allocator lock, so rotating
- * the log file from the memory event must not use the allocator */
+/* The allocator holds its lock while releasing memory, so rotating the log
+ * file from the memory event must not use the allocator */
 UCS_TEST_F(log_test_file_size_mem_event, rotation, "LOG_FILE_SIZE=4k",
            "LOG_FILE_ROTATE=2") {
-    const size_t size = 64 * UCS_KBYTE;
-    unsigned count    = 0;
+    const size_t size       = 64 * UCS_KBYTE;
+    const size_t large_size = 64 * UCS_MBYTE; /* always allocated by mmap */
+    unsigned count          = 0;
     pthread_t thread;
 
     /* A process which never had a second thread does not take the lock */
     ASSERT_EQ(0, pthread_create(&thread, NULL, empty_thread, NULL));
     pthread_join(thread, NULL);
 
-    void *block = malloc(size);
-    void *guard = malloc(size);
-    ASSERT_TRUE((block != NULL) && (guard != NULL));
-
     /* The first message of a source file allocates a log filter entry */
     ucs_info("register the memory event handler");
     ASSERT_UCS_OK(ucm_set_event_handler(UCM_EVENT_VM_UNMAPPED, 0, unmapped_cb,
                                         &count));
 
-    memset(block, 0, size);
+    /* Allocate only now: with relocation hooks, setting the handler replaces
+     * the allocator, which does not release blocks allocated before */
+    void *block = malloc(size);
+    void *large = malloc(large_size);
+    EXPECT_TRUE((block != NULL) && (large != NULL));
+    if (block != NULL) {
+        memset(block, 0, size);
+    }
+
+    /* The events have to be raised with the allocator lock held. glibc does
+     * that when releasing the small block, and the allocator of the relocation
+     * hooks when unmapping the large one */
+    free(large);
     free(block);
     malloc_trim(0);
 
     ucm_unset_event_handler(UCM_EVENT_VM_UNMAPPED, unmapped_cb, &count);
-    free(guard);
     EXPECT_GT(count, 0u);
 }
 
