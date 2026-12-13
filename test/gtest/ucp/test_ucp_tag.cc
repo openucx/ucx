@@ -884,14 +884,16 @@ UCS_TEST_P(test_ucp_tag_nbx, rndv_zcopy, "ZCOPY_THRESH=0", "RNDV_THRESH=0")
     test_recv_send(64 * UCS_KBYTE);
 }
 
-UCS_TEST_P(test_ucp_tag_nbx, fallback, "ZCOPY_THRESH=inf", "PROTO_ENABLE=n")
+UCS_TEST_P(test_ucp_tag_nbx, fallback, "ZCOPY_THRESH=inf", "PROTO_ENABLE=n",
+           "REG_NONBLOCK_MEM_TYPES=")
 {
     if (!disable_proto() || prereg()) {
         UCS_TEST_SKIP_R(
                 "protoV2/prereg are not supported for partial md reg failure");
     }
 
-    /* allocate read-only pages - it force ibv_reg_mr() failure */
+    /* ODP can defer the expected registration failure until the transfer.
+     * Use blocking registration so these read-only pages exercise fallback. */
     void *send_buffer = mmap(NULL, MSG_SIZE, PROT_READ,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ASSERT_NE(send_buffer, MAP_FAILED);
