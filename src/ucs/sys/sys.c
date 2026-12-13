@@ -991,20 +991,21 @@ int ucs_sys_ptrace_enable_peers()
 ucs_status_t
 ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p)
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#ifdef UCS_SYS_PIDFD_GETFD
     ucs_status_t status;
     int pidfd, local_fd;
 
-    pidfd = syscall(SYS_pidfd_open, pid, 0);
+    pidfd = syscall(UCS_SYS_PIDFD_OPEN, pid, 0);
     if (pidfd < 0) {
+        status = (errno == ENOSYS) ? UCS_ERR_UNSUPPORTED : UCS_ERR_IO_ERROR;
         ucs_log(err_level, "pidfd_open(pid %d) failed: %m", pid);
-        return UCS_ERR_IO_ERROR;
+        return status;
     }
 
-    local_fd = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
+    local_fd = syscall(UCS_SYS_PIDFD_GETFD, pidfd, fd, 0);
     if (local_fd < 0) {
+        status = (errno == ENOSYS) ? UCS_ERR_UNSUPPORTED : UCS_ERR_IO_ERROR;
         ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) failed: %m", pid, fd);
-        status = UCS_ERR_IO_ERROR;
         goto out_close_pidfd;
     }
 
@@ -1023,7 +1024,7 @@ out_close_pidfd:
 
 void ucs_sys_pidfd_enable_peers()
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#ifdef UCS_SYS_PIDFD_GETFD
     ucs_sys_ptrace_enable_peers();
 #endif
 }

@@ -112,29 +112,6 @@ protected:
         ucs_memunits_to_str(cache, memunits, sizeof(memunits));
         UCS_TEST_MESSAGE << name << " cache: " << memunits;
     }
-
-    /* The kernel or a seccomp filter can reject the system calls at runtime */
-    static void skip_if_no_pidfd_getfd()
-    {
-#if HAVE_DECL_SYS_PIDFD_GETFD
-        int pidfd, fd, err;
-
-        pidfd = syscall(SYS_pidfd_open, getpid(), 0);
-        if ((pidfd < 0) && ((errno == ENOSYS) || (errno == EPERM))) {
-            UCS_TEST_SKIP_R(std::string("pidfd_open: ") + strerror(errno));
-        }
-        ASSERT_GE(pidfd, 0) << "pidfd_open: " << strerror(errno);
-
-        fd  = syscall(SYS_pidfd_getfd, pidfd, pidfd, 0);
-        err = errno;
-        close(pidfd);
-        if ((fd < 0) && ((err == ENOSYS) || (err == EPERM))) {
-            UCS_TEST_SKIP_R(std::string("pidfd_getfd: ") + strerror(err));
-        }
-        ASSERT_GE(fd, 0) << "pidfd_getfd: " << strerror(err);
-        close(fd);
-#endif
-    }
 };
 
 UCS_TEST_F(test_sys, read_file_number) {
@@ -236,12 +213,10 @@ UCS_TEST_F(test_sys, fcntl) {
 }
 
 UCS_TEST_F(test_sys, pidfd_getfd) {
-    const bool supported = HAVE_DECL_SYS_PIDFD_GETFD;
+    const bool supported = has_pidfd_getfd();
     struct stat st = {}, dup_st = {};
     int pipefd[2], fd;
     ucs_status_t status;
-
-    skip_if_no_pidfd_getfd();
 
     EXPECT_EQ(supported ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
               ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));

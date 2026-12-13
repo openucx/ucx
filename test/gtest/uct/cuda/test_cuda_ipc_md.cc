@@ -1327,6 +1327,10 @@ UCS_TEST_P(test_cuda_ipc_md, nvml_peer_unresolved)
 UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
 {
 #if HAVE_CUDA_IPC_POSIX_FD
+    if (!has_pidfd_getfd()) {
+        UCS_TEST_SKIP_R("pidfd import unavailable");
+    }
+
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     size_t size = buf.size();
     uct_mem_h memh;

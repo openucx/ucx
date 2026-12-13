@@ -60,6 +60,8 @@ public:
     void stats_activate();
     void stats_restore();
 protected:
+    static bool has_pidfd_getfd();
+
     class scoped_log_handler {
     public:
         scoped_log_handler(ucs_log_func_t handler) {

@@ -94,7 +94,26 @@ build_docs() {
 #
 build_no_verbs() {
 	echo "==== Build without IB verbs ===="
-	${WORKSPACE}/contrib/configure-release --prefix=$ucx_inst --without-verbs
+	# Exercise the old-header path even on builders with recent Linux headers.
+	mkdir -p old-headers/sys
+	cat >old-headers/sys/syscall.h <<'EOF'
+#include_next <sys/syscall.h>
+#undef SYS_pidfd_open
+#undef SYS_pidfd_getfd
+#undef __NR_pidfd_open
+#undef __NR_pidfd_getfd
+EOF
+	${WORKSPACE}/contrib/configure-release --prefix=$ucx_inst --without-verbs \
+		CPPFLAGS="-I$PWD/old-headers ${CPPFLAGS:-}"
+	${CC:-cc} ${CFLAGS:-} -E -x c - >/dev/null <<'EOF'
+#include "config.h"
+#if defined(__linux__) && defined(__LP64__) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#  if (UCS_SYS_PIDFD_OPEN != 434) || (UCS_SYS_PIDFD_GETFD != 438)
+#    error Missing pidfd fallback for old Linux headers
+#  endif
+#endif
+EOF
 	$MAKEP
 }
 
