@@ -5357,6 +5357,67 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_speed_change, rma_get,
     }, UCP_OP_ID_GET);
 }
 
+/* Each element of the SGL has its own remote key. After a port speed change,
+ * the put moves only the first remote key to a configuration for the new
+ * endpoint configuration, and the others keep their configuration. */
+UCS_TEST_P(test_ucp_proto_mock_rcx_speed_change, rma_put_sgl,
+           "IB_NUM_PATHS?=1", "MAX_RMA_RAILS=2", "ZCOPY_THRESH=0")
+{
+    const size_t num_elems = 4;
+    const size_t length    = 16 * UCS_KBYTE;
+    ucs::ptr_vector<mapped_buffer> rbufs;
+    ucs::ptr_vector<mem_buffer> lbufs;
+    std::vector<ucs::handle<ucp_rkey_h>> rkey_handles;
+    std::vector<ucp_rkey_h> rkeys;
+    std::vector<void*> buffers;
+    std::vector<size_t> lengths(num_elems, length);
+    std::vector<uint64_t> remote_addrs;
+    ucp_dt_local_sgl_t local   = {};
+    ucp_dt_remote_sgl_t remote = {};
+    ucp_request_param_t param  = {};
+
+    for (size_t i = 0; i < num_elems; ++i) {
+        rbufs.push_back(new mapped_buffer(length, receiver()));
+        lbufs.push_back(new mem_buffer(length, UCS_MEMORY_TYPE_HOST, i + 1));
+        rkey_handles.push_back(rbufs.at(i).rkey(sender()));
+        rkeys.push_back(rkey_handles.back());
+        buffers.push_back(lbufs.at(i).ptr());
+        remote_addrs.push_back((uint64_t)rbufs.at(i).ptr());
+    }
+
+    local.field_mask      = UCP_DT_LOCAL_SGL_FIELD_BUFFERS |
+                            UCP_DT_LOCAL_SGL_FIELD_LENGTHS;
+    local.buffers         = buffers.data();
+    local.lengths         = lengths.data();
+    remote.field_mask     = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS |
+                            UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
+                            UCP_DT_REMOTE_SGL_FIELD_RKEYS;
+    remote.remote_addrs   = remote_addrs.data();
+    remote.lengths        = lengths.data();
+    remote.rkeys          = rkeys.data();
+    param.op_attr_mask    = UCP_OP_ATTR_FIELD_DATATYPE |
+                            UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
+                            UCP_OP_ATTR_FIELD_REMOTE;
+    param.datatype        = ucp_dt_make_sgl();
+    param.remote_datatype = ucp_dt_make_sgl();
+    param.remote          = &remote;
+
+    /* The remote keys have a configuration for the current endpoint
+     * configuration since their unpack */
+    ucp_worker_cfg_index_t rkey_cfg_index = rkeys[0]->cfg_index;
+
+    set_port_speed("mock_0:1", 14e9);
+    ASSERT_UCS_OK(request_wait(ucp_put_nbx(sender().ep(), &local, num_elems,
+                                           UCP_REMOTE_ADDR_INVALID,
+                                           UCP_RKEY_INVALID, &param)));
+    EXPECT_NE(rkey_cfg_index, rkeys[0]->cfg_index);
+
+    flush_ep(sender());
+    for (size_t i = 0; i < num_elems; ++i) {
+        rbufs.at(i).pattern_check(i + 1);
+    }
+}
+
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_speed_change, rcx, "rc_x")
 
 #ifdef ENABLE_STATS
