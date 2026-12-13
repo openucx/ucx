@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -185,8 +185,8 @@ ucp_stream_ordered_missing_mem_flags(unsigned mem_flags)
 }
 
 static UCS_F_ALWAYS_INLINE int
-ucp_cuda_async_mem_flags_match(const uct_md_attr_v2_t *md_attr,
-                               unsigned mem_flags)
+ucp_stream_ordered_mem_flags_match(const uct_md_attr_v2_t *md_attr,
+                                   unsigned mem_flags)
 {
     return !(md_attr->required_mem_flags &
              ucp_stream_ordered_missing_mem_flags(mem_flags));

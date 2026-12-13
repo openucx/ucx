@@ -1060,7 +1060,13 @@ bool mem_buffer::is_async_supported(ucs_memory_type_t mem_type)
     }
 
     if (mem_type == UCS_MEMORY_TYPE_CUDA) {
-        return true;
+        int device, pools_supported;
+
+        return (cudaGetDevice(&device) == cudaSuccess) &&
+               (cudaDeviceGetAttribute(&pools_supported,
+                                       cudaDevAttrMemoryPoolsSupported,
+                                       device) == cudaSuccess) &&
+               (pools_supported != 0);
     }
 
 #if CUDART_VERSION >= 13000
