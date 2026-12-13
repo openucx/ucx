@@ -1,5 +1,6 @@
 #
 # Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+# Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
 
 # Define CUDA language
@@ -248,6 +249,14 @@ AS_IF([test "x$cuda_checked" != "xyes"],
          AC_CHECK_DECLS([CU_MEM_HANDLE_TYPE_FABRIC],
                         [AC_DEFINE([HAVE_CUDA_FABRIC], 1, [Enable CUDA fabric handle support])],
                         [], [[#include <cuda.h>]])
+
+         # POSIX FD export needs both the CUDA driver API and pidfd support.
+         AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_getfd" = xyes &&
+                test "x$ac_cv_lib_cuda_cuMemRetainAllocationHandle" = xyes],
+               [AC_CHECK_DECL([CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE],
+                               [AC_DEFINE([HAVE_CUDA_IPC_POSIX_FD], 1,
+                                          [Enable CUDA POSIX FD IPC])],
+                               [], [[#include <cuda.h>]])])
 
          AC_CHECK_DECLS([CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED],
                         [], [], [[#include <cuda.h>]])
