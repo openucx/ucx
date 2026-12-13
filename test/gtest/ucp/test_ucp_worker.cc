@@ -1233,7 +1233,7 @@ private:
     unsigned m_cpu = 0;
 };
 
-UCS_TEST_P(test_worker_cpu_mask, all_cpus)
+UCS_TEST_SKIP_COND_P(test_worker_cpu_mask, all_cpus, RUNNING_ON_VALGRIND)
 {
     /* Leave half the descriptor budget for process and startup overhead. */
     const rlim_t max_workers = std::max<rlim_t>(
