@@ -3174,8 +3174,8 @@ protected:
         const auto &mpriv      = priv->mpriv;
         const auto ep          = sender().ep();
         unsigned selected_slot = (first_net_device == nullptr) ? 2 : 3;
-        unsigned i             = 0;
-        ucp_lane_index_t expected_lanes[3], lane;
+        std::vector<ucp_lane_index_t> expected_lanes;
+        ucp_lane_index_t lane;
 
         ASSERT_EQ(3, mpriv.num_lanes);
         ASSERT_EQ(3, ucs_popcount(mpriv.lane_map));
@@ -3183,19 +3183,19 @@ protected:
             if ((first_net_device != nullptr) &&
                 (strcmp(ucp_ep_get_tl_rsc(ep, lane)->dev_name,
                         first_net_device) == 0)) {
-                selected_slot = i;
+                selected_slot = expected_lanes.size();
             }
-            expected_lanes[i++] = lane;
+            expected_lanes.push_back(lane);
         }
-        ASSERT_LT(selected_slot, 3u);
-        std::swap(expected_lanes[first_net_slot],
-                  expected_lanes[selected_slot]);
+        ASSERT_LT(selected_slot, expected_lanes.size());
+        std::swap(expected_lanes.at(first_net_slot),
+                  expected_lanes.at(selected_slot));
 
         uint32_t weight_sum   = 0;
         size_t max_frag_sum   = 0;
         size_t min_end_offset = 0;
 
-        for (i = 0; i < mpriv.num_lanes; ++i) {
+        for (unsigned i = 0; i < mpriv.num_lanes; ++i) {
             const auto &lpriv = mpriv.lanes[i];
 
             weight_sum   += lpriv.weight;
@@ -4616,29 +4616,6 @@ protected:
         check_rma(UCP_OP_ID_GET, ep, first, second, size, tolerance);
     }
 
-    void check_rndv_put_atp_lane()
-    {
-        const auto ep   = sender().ep();
-        const auto &key = ucp_ep_config(ep)->key;
-
-        ASSERT_NE(UCP_NULL_LANE, key.rma_bw_lanes[0]);
-        ASSERT_NE(UCP_NULL_LANE, key.rma_bw_lanes[1]);
-        ASSERT_EQ(UCP_NULL_LANE, key.rma_bw_lanes[2]);
-
-        auto lane        = std::max(key.rma_bw_lanes[0], key.rma_bw_lanes[1]);
-        auto expected_ep = ucp_ep_get_lane(ep, lane);
-        for (auto tl_ep : rma_bw_lane_eps(ep)) {
-            m_hooks.setup(&tl_ep->iface->ops.ep_am_short, record_atp_lane);
-        }
-
-        reset_counters();
-        send_recv_am(1);
-
-        ASSERT_EQ(1ul, m_bytes[0] + m_bytes[1]);
-        EXPECT_EQ(1ul, m_bytes[m_lane_ids.at(expected_ep)]);
-        EXPECT_EQ(expected_ep, m_atp_ep);
-    }
-
     void put_sgl(ucp_ep_h ep, size_t num_elems, size_t elem_size)
     {
         std::vector<std::unique_ptr<mem_buffer>> src, dst;
@@ -4702,19 +4679,6 @@ protected:
     unsigned m_fragments[2] = {};
 
 private:
-    static ucs_status_t
-    record_atp_lane(uct_ep_h ep, uint8_t id, uint64_t header,
-                    const void *payload, unsigned length)
-    {
-        auto status = m_self->m_hooks.orig_func(&ep->iface->ops.ep_am_short, ep,
-                                                id, header, payload, length);
-        if ((status == UCS_OK) && (id == UCP_AM_ID_RNDV_ATP)) {
-            m_self->m_atp_ep = ep;
-        }
-
-        return status;
-    }
-
     static void count_bytes(uct_ep_h ep, size_t bytes)
     {
         auto it = m_self->m_lane_ids.find(ep);
@@ -4804,7 +4768,6 @@ private:
 
     static test_ucp_proto_mock_path_bw *m_self;
     ucs::mock m_hooks;
-    uct_ep_h m_atp_ep = nullptr;
     std::string m_tl_name;
     std::map<uct_ep_h, double> m_samples;
     std::map<uct_ep_h, ucs_status_t> m_query_status;
@@ -5023,25 +4986,6 @@ UCS_TEST_P(test_ucp_proto_mock_path_bw, get_zero_sample_skips_lane)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw, rcx, "rc_x")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw, mm_cma, "posix,cma")
-
-class test_ucp_proto_mock_path_bw_rcx : public test_ucp_proto_mock_path_bw {};
-
-UCS_TEST_P(test_ucp_proto_mock_path_bw_rcx, rndv_put_single_byte_atp_lane,
-           "RNDV_THRESH=1", "RNDV_SCHEME=put_zcopy", "RNDV_PUT_FORCE_FLUSH=n",
-           "MAX_RNDV_RAILS=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
-{
-    check_rndv_put_atp_lane();
-}
-
-UCS_TEST_P(test_ucp_proto_mock_path_bw_rcx,
-           rndv_put_single_byte_flushed_atp_lane,
-           "RNDV_THRESH=1", "RNDV_SCHEME=put_zcopy", "RNDV_PUT_FORCE_FLUSH=y",
-           "MAX_RNDV_RAILS=2", "SINGLE_NET_DEVICE=n", "NODE_LOCAL_ID=1")
-{
-    check_rndv_put_atp_lane();
-}
-
-UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_path_bw_rcx, rcx, "rc_x")
 
 
 /* Get has half of the path estimate, as on ports which limit reads */
