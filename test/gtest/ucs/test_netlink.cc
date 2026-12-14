@@ -687,6 +687,9 @@ UCS_TEST_F(test_netlink, is_host_addr) {
     struct sockaddr_in sin = {};
     struct ifaddrs *ifaddrs, *ifa;
 
+    /* Read the addresses again, after an earlier test cached them */
+    modify_config("NETLINK_ROUTE_CACHE_TTL", "0");
+
     ASSERT_EQ(0, getifaddrs(&ifaddrs));
 
     for (ifa = ifaddrs; ifa != NULL; ifa = ifa->ifa_next) {

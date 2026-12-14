@@ -117,9 +117,13 @@ static khash_t(ucs_netlink_vrf_cache) ucs_netlink_vrf_master_cache;
 UCS_ARRAY_DECLARE_TYPE(ucs_netlink_host_addrs_t, unsigned,
                        struct sockaddr_storage);
 
-/* Addresses of all network interfaces, in all routing domains */
+/* Addresses of all network interfaces, in all routing domains, and the time
+ * they were last read from the kernel */
 static ucs_netlink_host_addrs_t ucs_netlink_host_addrs =
         UCS_ARRAY_DYNAMIC_INITIALIZER;
+static ucs_time_t ucs_netlink_host_addrs_time;
+static int ucs_netlink_host_addrs_read;
+static pthread_mutex_t ucs_netlink_host_addrs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Look up an initialized VRF cache */
 static int ucs_netlink_vrf_master_lookup(int if_index)
@@ -1004,8 +1008,9 @@ ucs_status_t ucs_netlink_kernel_route_matches(int if_index,
 static ucs_status_t
 ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
 {
-    const struct ifaddrmsg *ifa_msg = NLMSG_DATA(nlh);
-    const void *in_addr             = NULL;
+    ucs_netlink_host_addrs_t *host_addrs = arg;
+    const struct ifaddrmsg *ifa_msg      = NLMSG_DATA(nlh);
+    const void *in_addr                  = NULL;
     struct sockaddr_storage *addr;
     const struct rtattr *rta;
     int len;
@@ -1030,47 +1035,68 @@ ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
         return UCS_INPROGRESS;
     }
 
-    addr = ucs_array_append(&ucs_netlink_host_addrs,
+    addr = ucs_array_append(host_addrs,
                             ucs_error("could not allocate host address");
                             return UCS_ERR_NO_MEMORY);
 
     memset(addr, 0, sizeof(*addr));
     addr->ss_family = ifa_msg->ifa_family;
     if (ucs_sockaddr_set_inet_addr((struct sockaddr*)addr, in_addr) != UCS_OK) {
-        ucs_array_pop_back(&ucs_netlink_host_addrs);
+        ucs_array_pop_back(host_addrs);
         return UCS_ERR_IO_ERROR;
     }
 
     return UCS_INPROGRESS;
 }
 
-static void ucs_netlink_init_host_addrs(void)
+/* Read the host addresses again when they are older than the route cache TTL.
+ * A failed read keeps the previous addresses until the next TTL, so that the
+ * failure is not logged at every call. */
+static void ucs_netlink_update_host_addrs(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    struct ifaddrmsg ifa_msg         = {.ifa_family = AF_UNSPEC};
+    ucs_netlink_host_addrs_t host_addrs = UCS_ARRAY_DYNAMIC_INITIALIZER;
+    struct ifaddrmsg ifa_msg            = {.ifa_family = AF_UNSPEC};
+    ucs_time_t now                      = ucs_get_time();
+    ucs_status_t status;
 
-    UCS_INIT_ONCE(&init_once) {
-        ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR, NLM_F_DUMP,
-                                 &ifa_msg, sizeof(ifa_msg),
-                                 ucs_netlink_parse_host_addr_cb, NULL,
-                                 UCS_LOG_LEVEL_ERROR);
+    if (ucs_netlink_host_addrs_read &&
+        (ucs_time_to_sec(now - ucs_netlink_host_addrs_time) <
+         ucs_global_opts.netlink_route_cache_ttl)) {
+        return;
     }
+
+    status = ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR, NLM_F_DUMP,
+                                      &ifa_msg, sizeof(ifa_msg),
+                                      ucs_netlink_parse_host_addr_cb,
+                                      &host_addrs, UCS_LOG_LEVEL_ERROR);
+    if (status == UCS_OK) {
+        ucs_array_cleanup_dynamic(&ucs_netlink_host_addrs);
+        ucs_netlink_host_addrs = host_addrs;
+    } else {
+        ucs_array_cleanup_dynamic(&host_addrs);
+    }
+
+    ucs_netlink_host_addrs_read = 1;
+    ucs_netlink_host_addrs_time = now;
 }
 
 int ucs_netlink_is_host_addr(const struct sockaddr *sa)
 {
     const struct sockaddr_storage *addr;
+    int found = 0;
 
-    ucs_netlink_init_host_addrs();
-
+    pthread_mutex_lock(&ucs_netlink_host_addrs_lock);
+    ucs_netlink_update_host_addrs();
     ucs_array_for_each(addr, &ucs_netlink_host_addrs) {
         if ((addr->ss_family == sa->sa_family) &&
             !ucs_sockaddr_ip_cmp((const struct sockaddr*)addr, sa)) {
-            return 1;
+            found = 1;
+            break;
         }
     }
+    pthread_mutex_unlock(&ucs_netlink_host_addrs_lock);
 
-    return 0;
+    return found;
 }
 
 static int ucs_netlink_is_vrf_kind(const struct rtattr *rta)
