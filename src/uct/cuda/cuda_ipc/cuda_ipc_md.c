@@ -455,6 +455,13 @@ legacy_path:
     }
 
 common_path:
+#if HAVE_CUDA_FABRIC
+    if ((key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY) ||
+        (key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC)) {
+        key->ph.system_id = ucs_get_system_id();
+    }
+#endif
+
     ucs_list_add_tail(&memh->list, &key->link);
     ucs_trace("registered addr:%p/%p length:%zd type:%u dev_num:%d "
               "buffer_id:%llu",
@@ -743,6 +750,24 @@ err:
     return status;
 }
 
+/* Machine outside which the memory of the key cannot be accessed, or 0 if it
+ * is not limited to one machine or the machine is unknown */
+static uint64_t
+uct_cuda_ipc_rkey_handle_system_id(const uct_cuda_ipc_rkey_t *rkey)
+{
+    switch (rkey->ph.handle_type) {
+#if HAVE_CUDA_FABRIC
+    case UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY:
+    case UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC:
+        return rkey->ph.system_id;
+#endif
+    case UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD:
+        return rkey->ph.handle.posix_fd.system_id;
+    default:
+        return 0;
+    }
+}
+
 UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
                  (component, rkey_buffer, params, rkey_p, handle_p),
                  uct_component_t *component, const void *rkey_buffer,
@@ -760,10 +785,22 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
     CUdevice avail_cuda_device;
     ucs_status_t status;
     const uct_cuda_ipc_extended_rkey_t *ext_rkey;
+    uint64_t system_id;
 
     sys_dev = UCS_PARAM_VALUE(UCT_RKEY_UNPACK_FIELD, params, sys_device,
                               SYS_DEVICE, UCS_SYS_DEVICE_ID_UNKNOWN);
     flags   = UCS_PARAM_VALUE(UCT_RKEY_UNPACK_FIELD, params, flags, FLAGS, 0);
+
+    /* Only this buffer is not accessible: the peer device may still be
+     * reachable, e.g. over multi-node NVLINK with fabric handles */
+    system_id = uct_cuda_ipc_rkey_handle_system_id(packed);
+    if ((system_id != 0) && (system_id != ucs_get_system_id())) {
+        ucs_debug("remote memory addr %p len %zu handle type %u is accessible "
+                  "only on machine 0x%" PRIx64,
+                  (void*)packed->d_bptr, packed->b_len,
+                  packed->ph.handle_type, system_id);
+        return UCS_ERR_UNSUPPORTED;
+    }
 
 #if HAVE_CUDA_FABRIC
     if ((packed->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) &&

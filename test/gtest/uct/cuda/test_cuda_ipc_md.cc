@@ -317,6 +317,41 @@ protected:
         uuid64[1]       = value1;
     }
 
+#if HAVE_CUDA_FABRIC
+    /* Check that the key of a buffer with the given handle type is accessible
+     * only on the machine which packed it */
+    void test_unpack_system_id_mismatch(mem_buffer &buf,
+                                        uct_cuda_ipc_key_handle_t handle_type)
+    {
+        uct_rkey_unpack_params_t unpack_params = {0};
+        uct_cuda_ipc_extended_rkey_t rkey;
+        uct_mem_h memh;
+
+        ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL,
+                                         &memh));
+        ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(),
+                                           NULL, &rkey));
+        ASSERT_EQ(handle_type, rkey.super.ph.handle_type);
+        EXPECT_EQ(ucs_get_system_id(), rkey.super.ph.system_id);
+
+        /* Tamper UUID to bypass same-process shortcut */
+        tamper_rkey_uuid(&rkey.super, 0xDEADLL, 0xBEEFLL);
+
+        rkey.super.ph.system_id ^= 0xDEADBEEFDEADBEEFULL;
+        EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+                  uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params,
+                                     NULL));
+
+        /* Older peers do not send the machine, so NVML and the handle decide */
+        rkey.super.ph.system_id = 0;
+        EXPECT_EQ(UCS_ERR_UNREACHABLE,
+                  uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params,
+                                     NULL));
+
+        mem_dereg(memh);
+    }
+#endif
+
 #if HAVE_DECL_SYS_PIDFD_GETFD
     ucs_status_t pack_posix_fd_key(cuda_posix_fd_mem_buffer &buf, size_t size,
                                    uct_mem_h *memh, uct_cuda_ipc_rkey_t *rkey)
@@ -512,8 +547,9 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
     /* Tamper UUID to bypass same-process shortcut */
     tamper_rkey_uuid(&rkey, 0xDEADLL, 0xBEEFLL);
 
+    /* Only this buffer is not accessible, not the peer device */
     uct_rkey_unpack_params_t unpack_params = {0};
-    EXPECT_EQ(UCS_ERR_UNREACHABLE,
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
               uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params, NULL));
 
     uct_md_mem_dereg_params_t dereg_params;
@@ -522,6 +558,37 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
     EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
 #else
     UCS_TEST_SKIP_R("built without pidfd support");
+#endif
+}
+
+/*
+ * A legacy IPC handle can only be opened on the machine which exported it, so
+ * its key from another machine (e.g. over multi-node NVLINK) means that only
+ * this buffer is not accessible, and the rkey unpack must return
+ * UCS_ERR_UNSUPPORTED.
+ */
+UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_system_id_mismatch)
+{
+#if HAVE_CUDA_FABRIC
+    mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
+    test_unpack_system_id_mismatch(buf, UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
+#endif
+}
+
+/*
+ * Memory without an IPC handle cannot be accessed from another machine either,
+ * even if NVML cannot resolve the remote device, which is always the case for
+ * a device of another machine.
+ */
+UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_system_id_mismatch)
+{
+#if HAVE_CUDA_FABRIC
+    mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
+    test_unpack_system_id_mismatch(buf, UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
 #endif
 }
 

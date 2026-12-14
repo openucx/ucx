@@ -67,6 +67,8 @@ typedef struct uct_cuda_ipc_md_handle {
     union {
         CUmemPoolPtrExportData        ptr;
         uct_cuda_ipc_vmm_multi_info_t vmm_multi;
+        /* Machine of a LEGACY or NO_IPC key, 0 if sent by an older peer */
+        uint64_t                      system_id;
     };
     CUmemoryPool              pool;
 #endif
