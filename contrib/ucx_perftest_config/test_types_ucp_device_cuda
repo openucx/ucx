@@ -12,7 +12,9 @@ ucp_device_cuda_add_bw_1thread               -t ucp_add -m cuda -s 8 -n 10000
 ucp_device_cuda_bw_1k_32threads              -t ucp_put_bw -m cuda -s 1024 -n 10000 -T 32
 ucp_device_cuda_lat_1k_32threads             -t ucp_put_lat -m cuda -s 1024 -n 10000 -T 32
 ucp_device_cuda_add_bw_32threads             -t ucp_add -m cuda -s 8 -n 10000 -T 32
+ucp_device_cuda_add_bw_32threads_2blocks     -t ucp_add -m cuda -s 8 -n 10000 -T 32:2
 
 ucp_device_cuda_bw_1k_1warp                -t ucp_put_bw -m cuda -s 1024 -n 10000 -T 32 -L warp
 ucp_device_cuda_lat_1k_1warp               -t ucp_put_lat -m cuda -s 1024 -n 10000 -T 32 -L warp
 ucp_device_cuda_add_bw_1warp               -t ucp_add -m cuda -s 8 -n 10000 -T 32 -L warp
+ucp_device_cuda_add_bw_1warp_2blocks       -t ucp_add -m cuda -s 8 -n 10000 -T 32:2 -L warp

@@ -23,7 +23,7 @@ struct ucx_perf_cuda_context {
     unsigned                device_fc_window;
     ucx_perf_counter_t      max_iters;
     /* Final value of the receive counter */
-    ucx_perf_counter_t      expected_sn;
+    ucx_perf_counter_t      expected_counter;
     ucx_perf_cuda_time_t    report_interval_ns;
     ucx_perf_counter_t      completed_iters;
     ucs_status_t            status;
@@ -168,7 +168,7 @@ public:
         m_cpu_ctx->max_outstanding    = perf.params.max_outstanding;
         m_cpu_ctx->device_fc_window   = perf.params.device_fc_window;
         m_cpu_ctx->max_iters          = perf.max_iter;
-        m_cpu_ctx->expected_sn        = perf.max_iter;
+        m_cpu_ctx->expected_counter   = perf.max_iter;
         m_cpu_ctx->completed_iters    = 0;
         m_cpu_ctx->report_interval_ns = (perf.report_interval == ULONG_MAX) ?
                                         ULONG_MAX :
@@ -181,8 +181,8 @@ public:
                                   UCX_PERF_THREAD_INDEX_SET,
                                   perf.params.device_thread_count,
                                   msgs_per_iter);
-            m_cpu_ctx->expected_sn = perf.max_iter * msgs_per_iter *
-                                     perf.params.device_block_count;
+            m_cpu_ctx->expected_counter = perf.max_iter * msgs_per_iter *
+                                          perf.params.device_block_count;
         }
     }
 

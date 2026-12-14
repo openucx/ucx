@@ -421,7 +421,7 @@ ucp_perf_cuda_wait_bw_kernel(ucx_perf_cuda_context &ctx,
                              ucp_perf_cuda_params params)
 {
     volatile uint64_t *sn = params.counter_recv;
-    while (*sn < ctx.max_iters) {
+    while (*sn < ctx.expected_counter) {
         __nanosleep(100000); // 100us
     }
 
@@ -510,9 +510,9 @@ private:
         CUDA_CALL_RET(UCS_ERR_IO_ERROR, cudaMemcpy, &counter,
                       params.counter_recv, sizeof(counter),
                       cudaMemcpyDeviceToHost);
-        if (counter != m_cpu_ctx->expected_sn) {
+        if (counter != m_cpu_ctx->expected_counter) {
             ucs_error("receive counter %" PRIu64 ", expected %" PRIu64, counter,
-                      m_cpu_ctx->expected_sn);
+                      m_cpu_ctx->expected_counter);
             return UCS_ERR_IO_ERROR;
         }
 
