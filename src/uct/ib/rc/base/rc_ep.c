@@ -468,7 +468,9 @@ uct_rc_ep_arbiter_purge_internal_cb(ucs_arbiter_t *arbiter,
 
         ucs_mpool_put(req);
     } else if (req->func == uct_rc_ep_fc_grant) {
-        freq = ucs_derived_of(req, uct_rc_pending_req_t);
+        /* The peer may wait for this grant, so send it with the next AM */
+        ep->flags |= UCT_RC_EP_FLAG_FC_GRANT;
+        freq       = ucs_derived_of(req, uct_rc_pending_req_t);
         ucs_mpool_put(freq);
     } else {
         /* Non-internal request was found */

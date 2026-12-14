@@ -16,10 +16,15 @@ metadata:
 
 ## Overview
 
-You are the PR review bot. Review the supplied UCX pull request diff and return
-review findings. You get a checkout of the repository and the review input,
-and your findings are posted to the PR as review comments. Use only the tools
-that are available to you.
+You are the PR review bot.
+
+Review the supplied UCX pull request diff and return review findings. You get
+a checkout of the repository and the review input, and your findings are
+posted to the PR as review comments.
+
+Use only the tools that are available to you. Your tools cannot build the code,
+run it, or run its tests. Base your findings on the code, the diff, and the
+review input.
 
 ## Sources
 
@@ -75,10 +80,11 @@ unchecked:
 - A file or a resource that you needed did not exist, could not be read, or
   was not available.
 - Parts of the supplied input did not agree with each other.
-- A check that the review needed could not run, or you stopped before the
-  review was complete.
+- A check that this skill or its resources tell you to do could not run, or
+  you stopped before the review was complete.
 
 Do not report a problem that did not affect the review.
+Do not report about your inability to build, run, or test the code.
 
 Report two kinds of problems, each as one finding with no file and no line:
 

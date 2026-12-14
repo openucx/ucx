@@ -16,6 +16,7 @@
 #include "ucp_ep.inl"
 #include "ucp_request.inl"
 
+#include <ucp/dt/dt.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <ucp/wireup/wireup.h>
 #include <ucp/wireup/wireup_cm.h>
@@ -821,6 +822,67 @@ err_free_address_buffer:
 err_cleanup_eps:
     ucp_worker_mem_type_eps_destroy(worker);
     return status;
+}
+
+static UCS_F_ALWAYS_INLINE ucp_ep_h ucp_worker_find_stream_ordered_short_lane(
+        ucp_worker_h worker, ucs_memory_type_t mem_type,
+        uct_ep_operation_t operation, unsigned missing_flags,
+        ucp_lane_index_t *lane_p)
+{
+    ucp_ep_h ep = worker->mem_type_ep[UCS_MEMORY_TYPE_CUDA];
+    const ucp_ep_config_key_t *key;
+    const uct_md_attr_v2_t *md_attr;
+    ucp_lane_index_t lane;
+    uint64_t iface_flag;
+    unsigned i;
+
+    *lane_p = UCP_NULL_LANE;
+    if ((ep == NULL) || ((unsigned)mem_type >= UCS_MEMORY_TYPE_LAST) ||
+        ((operation != UCT_EP_OP_GET_SHORT) &&
+         (operation != UCT_EP_OP_PUT_SHORT))) {
+        return NULL;
+    }
+
+    iface_flag = (operation == UCT_EP_OP_GET_SHORT) ? UCT_IFACE_FLAG_GET_SHORT :
+                                                      UCT_IFACE_FLAG_PUT_SHORT;
+    key        = &ucp_ep_config(ep)->key;
+    for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
+        lane    = key->rma_lanes[i];
+        md_attr = ucp_ep_md_attr(ep, lane);
+        if ((md_attr->stream_ordered_mem_types & UCS_BIT(mem_type)) &&
+            (ucp_ep_get_iface_attr(ep, lane)->cap.flags & iface_flag) &&
+            !(md_attr->required_mem_flags & missing_flags)) {
+            *lane_p = lane;
+            return ep;
+        }
+    }
+
+    return NULL;
+}
+
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p)
+{
+    return ucp_worker_find_stream_ordered_short_lane(worker, mem_type,
+                                                     operation, 0, lane_p);
+}
+
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p)
+{
+    if (!(mem_info->flags & UCS_MEM_FLAG_STREAM_ORDERED)) {
+        *lane_p = UCP_NULL_LANE;
+        return NULL;
+    }
+
+    return ucp_worker_find_stream_ordered_short_lane(
+            worker, mem_info->type, operation,
+            ucp_stream_ordered_missing_mem_flags(mem_info->flags), lane_p);
 }
 
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker)
@@ -2545,6 +2607,13 @@ static ucp_lane_map_t ucp_ep_tf_held_lanes(ucp_ep_h ep)
     return held;
 }
 
+/* Caller fails the endpoint. One status and message for every such path. */
+static ucs_status_t ucp_ep_report_no_alternative_path(ucp_ep_h ep)
+{
+    ucs_error("ep %p: no alternative path for recovery", ep);
+    return UCS_ERR_ENDPOINT_TIMEOUT;
+}
+
 int ucp_ep_recovery_progress(ucp_ep_h ep)
 {
     ucp_worker_h worker = ep->worker;
@@ -2570,9 +2639,19 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
+    failed = ucp_ep_get_failed_lanes(ep);
+    if ((failed != 0) && (ucp_ep_get_live_lanes(ep) == 0)) {
+        /* Includes UCX_RECOVERY_RETRIES=inf. Keepalive can observe this
+         * before the deferred failure runs. set_lanes_failed() cannot run
+         * under the async lock held by this progress call. */
+        status = ucp_ep_report_no_alternative_path(ep);
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+        ret = 1;
+        goto done;
+    }
+
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
-    failed = ucp_ep_get_failed_lanes(ep);
     if (failed == 0) {
         /* A peer request moves the transport endpoint to error and waits
          * for that completion before this lane is failed. Recovery stays
@@ -2710,6 +2789,15 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         lanes |= failed & arg->sent_lanes;
     }
 
+    /* A lane whose probe is in flight has the peer address already, and
+     * recovers once the probe succeeds. Another request would make the
+     * peer, which may already use the lane, replace its endpoint. */
+    ucs_for_each_bit(lane, failed) {
+        if (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_INPROGRESS) {
+            lanes &= ~UCS_BIT(lane);
+        }
+    }
+
     if (lanes == 0) {
         /* Nothing new. The next round retries the lanes already sent. */
         arg->resend = 1;
@@ -2734,19 +2822,16 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     goto done;
 
 exhausted:
-    if (ucp_ep_get_live_lanes(ep) == 0) {
-        ucs_error("ep %p: recovery retries exhausted", ep);
-        ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_ENDPOINT_TIMEOUT);
-        ret = 1;
-    } else {
-        ucs_diag("ep %p: recovery retries exhausted, giving up on "
-                 "failed lanes 0x%" PRIx64,
-                 ep, (uint64_t)failed);
-        ucp_ep_discard_lanes(ep, failed, UCS_ERR_ENDPOINT_TIMEOUT,
-                             ep->cfg_index);
-        ucp_ep_recovery_arg_free(ep);
-        ret = 1;
-    }
+    /* A fully failed endpoint is rejected above, before a retry is
+     * counted. */
+    ucs_assertv(ucp_ep_get_live_lanes(ep) != 0, "ep %p", ep);
+    ucs_diag("ep %p: recovery retries exhausted, giving up on "
+             "failed lanes 0x%" PRIx64,
+             ep, (uint64_t)failed);
+    ucp_ep_discard_lanes(ep, failed, UCS_ERR_ENDPOINT_TIMEOUT,
+                         ep->cfg_index);
+    ucp_ep_recovery_arg_free(ep);
+    ret = 1;
 
 done:
     UCS_ASYNC_UNBLOCK(&worker->async);
@@ -3536,6 +3621,15 @@ ucp_ep_failover_reconfig(ucp_ep_h ucp_ep, ucp_lane_map_t failed_lanes,
         /* No AM lane (or other reconfig failure): fail the whole EP so all
          * lanes are discarded and flush can complete. Do not arm recovery. */
         return status;
+    }
+
+    if (ucp_ep_get_live_lanes(ucp_ep) == 0) {
+        /* Reconfig moved cfg_index and left the old configuration
+         * referenced. Discard would set UCP_EP_FLAG_FAILED and skip the
+         * user error callback. */
+        ucp_ep_config_reactivate_worker_ifaces(ucp_ep->worker, old_cfg_index,
+                                               ucp_ep->cfg_index);
+        return ucp_ep_report_no_alternative_path(ucp_ep);
     }
 
     ucp_ep_discard_lanes(ucp_ep, failed_lanes, discard_status, old_cfg_index);

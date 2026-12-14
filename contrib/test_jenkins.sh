@@ -1048,8 +1048,13 @@ run_mpi_tests() {
 						./test/mpi/test_mpi_cuda
 			fi
 
-			# test_rma_cuda and test_ucp_rkey_destroy are not run: they fail
-			# on the CI GPU hosts
+			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_rma_cuda ]
+			then
+				echo "==== Running RMA CUDA tests ===="
+				${MPIRUN_COMMON} -np 2 ./test/mpi/test_rma_cuda
+			fi
+
+			# test_ucp_rkey_destroy are not run: they fail on the CI GPU hosts
 
 			# Restore LD_LIBRARY_PATH so subsequent tests will not take UCX libs
 			# from installation directory
@@ -1145,9 +1150,14 @@ test_ucp_dlopen() {
 
 test_ucm_hooks() {
     total=30
+    # Leave a CPU to the patching thread: with more threads than CPUs, a thread
+    # preempted inside the patched code may not run again before the bistro
+    # grace period ends
+    num_cpus=$((NPROC < $(nproc) ? NPROC : $(nproc)))
+    max_threads=$((num_cpus > 1 ? num_cpus - 1 : 1))
     echo "==== Running UCM Bistro hook test ===="
     for i in $(seq 1 $total); do
-        threads=$(((RANDOM % (2 * ${NPROC})) + 1))
+        threads=$(((RANDOM % max_threads) + 1))
 
         echo "iteration $i/$total: $threads threads"
         timeout 10 ./test/apps/test_hooks -n $threads >test_hooks.log 2>&1 || \
@@ -1326,22 +1336,6 @@ run_malloc_hook_gtest() {
 			make -C test/gtest test
 }
 
-run_rc_verbs_nosrq_gtest_filter() {
-	local gtest_filter=$1
-	local rnr_timeout=$2
-
-	# Use finite RNR retries so that persistent RNR fails with an explicit
-	# retry-exceeded error instead of hanging until the watchdog aborts.
-	$TIMEOUT env \
-		UCX_RC_VERBS_SRQ_ENABLE=n \
-		UCX_RC_VERBS_RX_CQ_LEN=262144 \
-		UCX_RC_VERBS_RX_MAX_WR=64 \
-		UCX_RC_VERBS_RNR_RETRY_COUNT=6 \
-		UCX_RC_VERBS_RNR_TIMEOUT=$rnr_timeout \
-		GTEST_FILTER="$gtest_filter" \
-		make -C test/gtest test
-}
-
 run_rc_verbs_nosrq_gtest() {
 	gtest_filter='rc_verbs/test_rc*'
 	gtest_filter+=':rc_verbs/test_uct_peer_failure*'
@@ -1349,18 +1343,20 @@ run_rc_verbs_nosrq_gtest() {
 	gtest_filter+=':rc_verbs/uct_flush_test*'
 	gtest_filter+=':rc_verbs/uct_p2p_am_test*'
 	gtest_filter+=':rc/test_ucp_peer_failure*'
+	gtest_filter+=':rc/test_ucp_tag_match*'
 	gtest_filter+=':rc/test_ucp_wireup*'
 	gtest_filter+=':-*test_rc_no_srq*:*test_rc_srq_select*'
 
 	echo "==== Running rc_verbs gtest with SRQ disabled ===="
-	run_rc_verbs_nosrq_gtest_filter "$gtest_filter" 1ms
-
-	# Without an SRQ, flow control can over-commit the few receive WRs of a QP,
-	# and the receiver of bidirectional tag matching traffic may not repost
-	# them within the default RNR timer. Tests which hit RNR on purpose would
-	# slow down with a longer RNR timer, so use it only here.
-	echo "==== Running tag matching gtest with SRQ disabled ===="
-	run_rc_verbs_nosrq_gtest_filter 'rc/test_ucp_tag_match*' 30ms
+	# Use finite RNR retries so that persistent RNR fails with an explicit
+	# retry-exceeded error instead of hanging until the watchdog aborts.
+	$TIMEOUT env \
+		UCX_RC_VERBS_SRQ_ENABLE=n \
+		UCX_RC_VERBS_RX_CQ_LEN=262144 \
+		UCX_RC_VERBS_RX_MAX_WR=64 \
+		UCX_RC_VERBS_RNR_RETRY_COUNT=6 \
+		GTEST_FILTER="$gtest_filter" \
+		make -C test/gtest test
 }
 
 set_gtest_common_test_flags() {

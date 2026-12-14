@@ -79,6 +79,7 @@ typedef struct ucp_rkey_config_key    ucp_rkey_config_key_t;
 typedef struct ucp_proto              ucp_proto_t;
 typedef struct ucp_mem_desc           ucp_mem_desc_t;
 typedef struct ucp_gpu_nic_assignment ucp_gpu_nic_assignment_t;
+typedef struct ucp_memory_info        ucp_memory_info_t;
 
 
 /**
@@ -274,6 +275,16 @@ typedef enum {
     UCP_FENCE_MODE_EP_BASED, /* Use EP-based fence mode */
     UCP_FENCE_MODE_LAST
 } ucp_fence_mode_t;
+
+
+/**
+ * Active-message lane mode.
+ */
+typedef enum {
+    UCP_AM_LANE_MODE_AUTO,      /* Separate based on transport capabilities */
+    UCP_AM_LANE_MODE_DEDICATED, /* Always separate from high-bandwidth RMA */
+    UCP_AM_LANE_MODE_LAST
+} ucp_am_lane_mode_t;
 
 
 /**

@@ -22,6 +22,8 @@ export UCXX_PACKAGE_VERSION
 
 # Creates and exports $RATTLER_CHANNELS
 source rapids-rattler-channel-string
+# UCX CI serves the RAPIDS channel from its image.
+RATTLER_CHANNELS=("${RATTLER_CHANNELS[@]/#rapidsai-nightly/${UCXX_RAPIDS_CHANNEL:-rapidsai-nightly}}")
 
 # --no-build-id allows for caching with `sccache`
 # more info is available at
