@@ -239,23 +239,21 @@ static ucs_status_t uct_rc_gdaki_ep_err_status(uct_rc_gdaki_iface_t *iface,
                                                uct_rc_gdaki_ep_t *ep,
                                                ucs_string_buffer_t *strb)
 {
-    const unsigned n = iface->num_channels;
+    const unsigned ch = ep->err_channel;
     ucs_status_t status;
-    unsigned ch, state;
+    unsigned state;
 
-    for (ch = 0; ch < n; ++ch) {
-        status = uct_rc_gdaki_channel_query_state(
-                &ep->channel_block->channels[ch], &state);
-        if (status != UCS_OK) {
-            return status;
-        }
-
-        if (state == UCT_IB_MLX5_QPC_STATE_ERR) {
-            return uct_rc_gdaki_channel_err_status(iface, ep, ch, strb);
-        }
+    status = uct_rc_gdaki_channel_query_state(&ep->channel_block->channels[ch],
+                                              &state);
+    if (status != UCS_OK) {
+        return status;
     }
 
-    return UCS_OK;
+    if (state != UCT_IB_MLX5_QPC_STATE_ERR) {
+        return UCS_OK;
+    }
+
+    return uct_rc_gdaki_channel_err_status(iface, ep, ch, strb);
 }
 
 /* Report a device QP error from the progress context, where the iface error

@@ -422,6 +422,7 @@ void uct_rc_gdaki_iface_handle_err_events(uct_rc_gdaki_iface_t *iface)
     const uct_base_iface_t *base_iface = &ib_iface->super;
     const char *dev_name = uct_ib_device_name(uct_ib_iface_device(ib_iface));
     struct mlx5dv_devx_async_event_hdr event;
+    const uct_rc_gdaki_channel_t *channel;
     uct_rc_gdaki_cq_entry_t *entry;
     uct_rc_gdaki_ep_t *ep;
     uint32_t cq_num;
@@ -458,6 +459,12 @@ void uct_rc_gdaki_iface_handle_err_events(uct_rc_gdaki_iface_t *iface)
                       dev_name, cq_num);
             continue;
         }
+
+        /* Set even if the error is scheduled, since a stale event of a
+         * previous endpoint may have scheduled it */
+        channel         = ucs_container_of(entry->cq, uct_rc_gdaki_channel_t,
+                                           cq);
+        ep->err_channel = channel - entry->channel_block->channels;
 
         if (ep->error_scheduled) {
             ucs_trace("ep %p: error of cq 0x%x is already scheduled", ep,
