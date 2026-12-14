@@ -47,6 +47,41 @@ void test_uct_ib::cleanup_entities()
     m_e2 = NULL;
 }
 
+void test_uct_ib::get_device_address(entity *e, std::vector<uint8_t> &dev_addr)
+{
+    dev_addr.resize(e->iface_attr().device_addr_len);
+    ASSERT_UCS_OK(uct_iface_get_device_address(
+            e->iface(), (uct_device_addr_t*)&dev_addr[0]));
+}
+
+int test_uct_ib::check_is_reachable(entity *from, entity *to, std::string &info)
+{
+    /* The buffer must stay valid even for a zero-length iface address */
+    std::vector<uint8_t> iface_addr(to->iface_attr().iface_addr_len + 1);
+    std::vector<uint8_t> dev_addr;
+    uct_iface_is_reachable_params_t params;
+    char info_str[256];
+    int reachable;
+
+    get_device_address(to, dev_addr);
+    EXPECT_UCS_OK(uct_iface_get_address(to->iface(),
+                                        (uct_iface_addr_t*)&iface_addr[0]));
+
+    info_str[0]       = '\0';
+    params.field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
+                        UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
+                        UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
+                        UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH;
+    params.device_addr        = (const uct_device_addr_t*)&dev_addr[0];
+    params.iface_addr         = (const uct_iface_addr_t*)&iface_addr[0];
+    params.info_string        = info_str;
+    params.info_string_length = sizeof(info_str);
+
+    reachable = uct_iface_is_reachable_v2(from->iface(), &params);
+    info      = info_str;
+    return reachable;
+}
+
 ucs_status_t test_uct_ib::ib_am_handler(void *arg, void *data,
                                         size_t length, unsigned flags) {
     recv_desc_t *my_desc  = (recv_desc_t *) arg;
@@ -360,39 +395,6 @@ protected:
         modify_config("IB_FABRIC_ID", fabric_id2);
         m_e2 = uct_test::create_entity(0);
         m_entities.push_back(m_e2);
-    }
-
-    void get_device_address(entity *e, std::vector<uint8_t> &dev_addr) {
-        dev_addr.resize(e->iface_attr().device_addr_len);
-        ASSERT_UCS_OK(uct_iface_get_device_address(
-                e->iface(), (uct_device_addr_t*)&dev_addr[0]));
-    }
-
-    int check_is_reachable(entity *from, entity *to, std::string &info) {
-        /* The buffer must stay valid even for a zero-length iface address */
-        std::vector<uint8_t> iface_addr(to->iface_attr().iface_addr_len + 1);
-        std::vector<uint8_t> dev_addr;
-        uct_iface_is_reachable_params_t params;
-        char info_str[256];
-        int reachable;
-
-        get_device_address(to, dev_addr);
-        EXPECT_UCS_OK(uct_iface_get_address(to->iface(),
-                                            (uct_iface_addr_t*)&iface_addr[0]));
-
-        info_str[0]       = '\0';
-        params.field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
-                            UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
-                            UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
-                            UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH;
-        params.device_addr        = (const uct_device_addr_t*)&dev_addr[0];
-        params.iface_addr         = (const uct_iface_addr_t*)&iface_addr[0];
-        params.info_string        = info_str;
-        params.info_string_length = sizeof(info_str);
-
-        reachable = uct_iface_is_reachable_v2(from->iface(), &params);
-        info      = info_str;
-        return reachable;
     }
 
     void check_unreachable(entity *from, entity *to,
@@ -757,6 +759,10 @@ UCS_TEST_P(test_uct_ib_roce, local_subnet_only,
 }
 
 UCS_TEST_P(test_uct_ib_roce, route, "IB_ROCE_REACHABILITY_MODE=route") {
+    std::string info;
+
+    EXPECT_TRUE(check_is_reachable(m_e1, m_e2, info)) << info;
+    EXPECT_TRUE(check_is_reachable(m_e2, m_e1, info)) << info;
     send_recv_short();
 }
 
