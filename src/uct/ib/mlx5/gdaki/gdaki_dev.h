@@ -11,6 +11,7 @@
 typedef struct {
     uint8_t                      cq_buff[64];
 
+    uint8_t                      reserved[8];
     uint32_t                     qp_dbrec[2];
 
     uint64_t                     sq_rsvd_index;
@@ -20,7 +21,7 @@ typedef struct {
 
     uint64_t                     *sq_db;
     uint32_t                     qpn_ds;
-    uint8_t                      pad[20];
+    uint8_t                      pad[12];
 } uct_rc_gdaki_dev_qp_t;
 
 
