@@ -461,8 +461,8 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     ucp_lane_index_t index, selected_index, first_max_bw_lane;
     const ucp_proto_common_tl_perf_t *lane_perf;
     const char *UCS_V_UNUSED tie_break;
-    ucp_lane_map_t least_used_map, group_map;
     unsigned num_group_rails, rail;
+    ucp_lane_map_t group_map;
     double avail_bw;
     int cmp;
 
@@ -500,12 +500,12 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
      * of at most 1/2, another path of a selected device has the same available
      * bandwidth as the first path of an unselected device, and the rails must
      * spread over the devices before adding paths. */
-    least_used_map    = ucp_proto_multi_least_used_dev_lanes(params, lanes,
+    lane_map          = ucp_proto_multi_least_used_dev_lanes(params, lanes,
                                                              selection,
                                                              lane_map);
-    first_max_bw_lane = ucs_ffs64(least_used_map);
+    first_max_bw_lane = ucs_ffs64(lane_map);
 
-    if (ucs_popcount(least_used_map) == 1) {
+    if (ucs_popcount(lane_map) == 1) {
         selected_index = first_max_bw_lane;
         tie_break      = "least-used";
         goto out;
@@ -520,9 +520,9 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     /* Pass 3: return the index in the rail slot of the owner if it is tied, so
      * owners that share devices use different paths of them, e.g. different
      * ports of a RoCE LAG device. */
-    group_map = ucp_proto_multi_rail_group(params, lanes, lanes_perf,
-                                           least_used_map, index_map, rail_map,
-                                           num_rails, &num_group_rails, &rail);
+    group_map = ucp_proto_multi_rail_group(params, lanes, lanes_perf, lane_map,
+                                           index_map, rail_map, num_rails,
+                                           &num_group_rails, &rail);
     if (ucp_proto_multi_sys_dev_lanes(params, lanes, group_map,
                                       UCS_SYS_DEVICE_ID_UNKNOWN) != 0) {
         /* PCI ordering requires a known system device for every lane. */
@@ -534,15 +534,14 @@ static ucp_lane_index_t ucp_proto_multi_find_max_avail_bw_lane(
     selected_index = ucp_proto_multi_rail_slot_lane(params, lanes, group_map,
                                                     num_group_rails, rail,
                                                     owner_sys_dev_ord);
-    if (least_used_map & UCS_BIT(selected_index)) {
+    if (lane_map & UCS_BIT(selected_index)) {
         tie_break = "rail-slot";
         goto out;
     }
 
     /* Pass 4: otherwise, spread a single rail over the tied lanes */
-    selected_index = ucp_proto_multi_rail_slot_lane(params, lanes,
-                                                    least_used_map, 1, 0,
-                                                    owner_sys_dev_ord);
+    selected_index = ucp_proto_multi_rail_slot_lane(params, lanes, lane_map, 1,
+                                                    0, owner_sys_dev_ord);
     tie_break      = "tied-slot";
 out:
     ucs_trace("max avail bw lane: proto %s num_selected %u tie-break %s "
