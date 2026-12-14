@@ -380,7 +380,7 @@ static void uct_rc_gdaki_ep_arm_err_events(uct_rc_gdaki_iface_t *iface,
               ep);
     uct_rc_gdaki_iface_handle_err_events(iface);
     for (i = 0; i < n; ++i) {
-        uct_ib_mlx5dv_arm_cq_doorbell(&ep->channel_block->channels[i].cq, 1);
+        uct_ib_mlx5dv_arm_cq(&ep->channel_block->channels[i].cq, 1);
     }
     UCS_ASYNC_UNBLOCK(async);
 }

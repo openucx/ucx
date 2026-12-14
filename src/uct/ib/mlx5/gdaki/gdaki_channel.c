@@ -190,6 +190,7 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
             uct_ib_mlx5_qp_mmio_cleanup(&channel->qp.super, channel->qp.reg);
             uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
             uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
+            uct_ib_mlx5_put_dbrec(channel->cq.devx.dbrec);
         }
     }
 }
@@ -200,6 +201,8 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                                 size_t dev_ep_size, ucs_mpool_t *mp,
                                 void *elems, unsigned num_elems)
 {
+    uct_ib_mlx5_md_t *md               = uct_ib_mlx5_iface_md(
+            &iface->super.super.super);
     uct_ib_iface_init_attr_t init_attr = {};
     uct_ib_mlx5_cq_attr_t cq_attr      = {};
     uct_ib_mlx5_qp_attr_t qp_attr      = {};
@@ -245,15 +248,18 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
             channel->cq.devx.mem.mem       = mem->umem;
             channel->qp.super.devx.mem.mem = mem->umem;
 
-            cq_attr.umem_offset    = ep_offset + ep_qp_offset + ch_cq_offset;
-            dbrec.offset           = cq_attr.umem_offset +
-                                     ucs_offsetof(uct_rc_gdaki_dev_qp_t, cq_dbrec);
-            channel->cq.devx.dbrec = &dbrec;
+            channel->cq.devx.dbrec = uct_ib_mlx5_get_dbrec(md);
+            if (channel->cq.devx.dbrec == NULL) {
+                status = UCS_ERR_NO_MEMORY;
+                goto err_cleanup;
+            }
+
+            cq_attr.umem_offset = ep_offset + ep_qp_offset + ch_cq_offset;
             status = uct_ib_mlx5_devx_create_cq_common(&iface->super.super.super,
                                                        UCT_IB_DIR_TX, &cq_attr,
                                                        &channel->cq, 0, 0);
             if (status != UCS_OK) {
-                goto err_cleanup;
+                goto err_put_cq_dbrec;
             }
 
             status = uct_rc_gdaki_iface_subscribe_cq(iface, channel_block,
@@ -281,6 +287,8 @@ err_remove_cq:
     uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
 err_destroy_cq:
     uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
+err_put_cq_dbrec:
+    uct_ib_mlx5_put_dbrec(channel->cq.devx.dbrec);
 err_cleanup:
     uct_rc_gdaki_chunk_channels_destroy(iface, mp, elems, num_elems, ep_index,
                                         channel_index);
