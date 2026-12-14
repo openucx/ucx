@@ -22,7 +22,7 @@ void UCS_F_NOINLINE my_cool_function(unsigned *lineno) { *lineno = __LINE__; };
 
 }
 
-class test_debug : public ucs::test {
+class test_debug : private ucs::clear_dontcopy_regions, public ucs::test {
 };
 
 std::string __basename(const std::string& path) {
