@@ -170,15 +170,28 @@ bool uct_p2p_test::is_md_mem_type_supported(ucs_memory_type_t mem_type,
 }
 
 void uct_p2p_test::test_xfer_multi(send_func_t send, size_t min_length,
-                                   size_t max_length, unsigned flags)
+                                   size_t max_length, unsigned flags,
+                                   mem_buffer::alloc_mode alloc_mode)
 {
+    bool vmm   = (alloc_mode == mem_buffer::alloc_mode::VMM);
+    bool tested = false;
+
+    m_alloc_mode = alloc_mode;
     for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (vmm && !mem_buffer::is_vmm_supported(mem_type)) {
+            continue;
+        }
         if (!is_md_mem_type_supported(mem_type, flags)) {
             continue;
         }
 
         test_xfer_multi_mem_type(send, min_length, max_length, flags,
                                  (ucs_memory_type_t) mem_type);
+        tested = true;
+    }
+
+    if (vmm && !tested) {
+        UCS_TEST_SKIP_R("no VMM memory type supported");
     }
 }
 

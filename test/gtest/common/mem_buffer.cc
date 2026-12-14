@@ -108,15 +108,31 @@ static void *mem_buffer_rocm_vmm_alloc_mem(size_t size)
 
     ROCM_CALL(hipMemGetAllocationGranularity(&granularity, &prop,
                                              hipMemAllocationGranularityMinimum));
-    padded = ((size + granularity - 1) / granularity) * granularity;
+    padded = ucs_align_up(size, granularity);
 
     ROCM_CALL(hipMemCreate(&handle, padded, &prop, 0));
-    ROCM_CALL(hipMemAddressReserve(&ptr, padded, 0, 0, 0));
-    ROCM_CALL(hipMemMap(ptr, padded, 0, handle, 0));
+
+    /* Unwind acquired resources on failure: UCS_TEST_ABORT throws rather than
+     * exiting, so a leaked mapping would accumulate across tests. */
+    if (hipMemAddressReserve(&ptr, padded, 0, 0, 0) != hipSuccess) {
+        hipMemRelease(handle);
+        UCS_TEST_ABORT("hipMemAddressReserve failed");
+    }
+
+    if (hipMemMap(ptr, padded, 0, handle, 0) != hipSuccess) {
+        hipMemAddressFree(ptr, padded);
+        hipMemRelease(handle);
+        UCS_TEST_ABORT("hipMemMap failed");
+    }
 
     access.location = prop.location;
     access.flags    = hipMemAccessFlagsProtReadWrite;
-    ROCM_CALL(hipMemSetAccess(ptr, padded, &access, 1));
+    if (hipMemSetAccess(ptr, padded, &access, 1) != hipSuccess) {
+        hipMemUnmap(ptr, padded);
+        hipMemAddressFree(ptr, padded);
+        hipMemRelease(handle);
+        UCS_TEST_ABORT("hipMemSetAccess failed");
+    }
 
     /* Keep the create ref; free_mem reclaims it with the retained ref. */
     return ptr;

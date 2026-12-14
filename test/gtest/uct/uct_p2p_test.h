@@ -53,7 +53,8 @@ protected:
                            ucs_memory_type_t mem_type);
     bool is_md_mem_type_supported(ucs_memory_type_t mem_type, unsigned flags);
     void test_xfer_multi(send_func_t send, size_t min_length, size_t max_length,
-                         unsigned flags);
+                         unsigned flags, mem_buffer::alloc_mode alloc_mode =
+                                 mem_buffer::alloc_mode::DEFAULT);
     void test_xfer_multi_mem_type(send_func_t send, size_t min_length, size_t max_length,
                                   unsigned flags, ucs_memory_type_t mem_type);
     void blocking_send(send_func_t send, uct_ep_h ep, const mapped_buffer &sendbuf,
@@ -64,6 +65,9 @@ protected:
     entity& receiver();
     uct_completion_t *comp();
     void disable_comp();
+
+    /* Allocation mode for buffers in test_xfer; set by test_xfer_multi(). */
+    mem_buffer::alloc_mode m_alloc_mode = mem_buffer::alloc_mode::DEFAULT;
 
 private:
     template <typename O>
