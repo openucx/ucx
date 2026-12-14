@@ -301,6 +301,13 @@ gtest_SOURCES += \
 	uct/cuda/test_kernels.cu \
 	ucp/cuda/test_kernels.cu
 
+if HAVE_GDA
+gtest_SOURCES += \
+	uct/cuda/test_gda_device.cc \
+	uct/cuda/test_gda_kernels.cu \
+	uct/cuda/test_gda_kernels.h
+endif
+
 endif
 
 gtest_CPPFLAGS += \

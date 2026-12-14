@@ -27,11 +27,6 @@ UCS_F_DEVICE ucs_status_t uct_ib_d2p_post_desc(uct_ib_d2p_gpu_ep_t *ep,
     ucs_status_t status = UCS_INPROGRESS;
     unsigned lane_id, num_lanes;
 
-    /* A grid-wide descriptor status broadcast is not implemented. */
-    if (level == UCS_DEVICE_LEVEL_GRID) {
-        return UCS_ERR_UNSUPPORTED;
-    }
-
     uct_dev_exec_init<level>(lane_id, num_lanes);
 
     if (lane_id == 0) {
@@ -95,6 +90,14 @@ UCS_F_DEVICE ucs_status_t uct_ib_d2p_post_desc(uct_ib_d2p_gpu_ep_t *ep,
 
     return static_cast<ucs_status_t>(
             uct_dev_bcast<level>(static_cast<int>(status), lane_id));
+}
+
+template<>
+ucs_status_t uct_ib_d2p_post_desc<UCS_DEVICE_LEVEL_GRID>(
+        uct_ib_d2p_gpu_ep_t*, unsigned, uint8_t, uint32_t, uint32_t, uint64_t,
+        uint32_t, uint64_t, uint64_t, uint16_t, uct_device_completion_t*)
+{
+    return UCS_ERR_UNSUPPORTED;
 }
 
 template<ucs_device_level_t level>

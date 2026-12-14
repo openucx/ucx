@@ -268,11 +268,6 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
     unsigned lane_id;
     unsigned num_lanes;
 
-    /* A grid-wide reservation broadcast is not implemented. */
-    if (level == UCS_DEVICE_LEVEL_GRID) {
-        return UCS_ERR_UNSUPPORTED;
-    }
-
     uct_dev_exec_init<level>(lane_id, num_lanes);
     uct_rc_mlx5_gda_reserv_wqe<level>(ep, cid, 1, lane_id, wqe_base);
     if (wqe_base == UCT_RC_GDA_RESV_WQE_NO_RESOURCE) {
@@ -304,6 +299,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
 
     uct_dev_sync<level>();
     return UCS_INPROGRESS;
+}
+
+template<>
+ucs_status_t uct_rc_mlx5_gda_ep_single<UCS_DEVICE_LEVEL_GRID>(
+        uct_rc_gdaki_dev_ep_t*, const uct_device_mem_elem_t*, const void*,
+        uint32_t, uint64_t, uint32_t, size_t, unsigned, uint64_t,
+        uct_device_completion_t*, uint32_t, bool, uint64_t)
+{
+    return UCS_ERR_UNSUPPORTED;
 }
 
 template<ucs_device_level_t level>
@@ -409,18 +413,13 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
                                                    unsigned channel_id,
                                                    uint64_t flags)
 {
-    auto ep = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
-    unsigned cid;
+    auto ep  = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
+    auto cid = channel_id & ep->channel_mask;
     ucs_status_t status = UCS_INPROGRESS;
     uint64_t wqe_base;
     unsigned lane_id;
     unsigned num_lanes;
 
-    if (level == UCS_DEVICE_LEVEL_GRID) {
-        return UCS_ERR_UNSUPPORTED;
-    }
-
-    cid = channel_id & ep->channel_mask;
     uct_dev_exec_init<level>(lane_id, num_lanes);
 
     if (lane_id == 0) {
@@ -453,6 +452,13 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
 
     return static_cast<ucs_status_t>(
             uct_dev_bcast<level>(static_cast<int>(status), lane_id));
+}
+
+template<>
+ucs_status_t uct_rc_mlx5_gda_ep_flush<UCS_DEVICE_LEVEL_GRID>(
+        uct_device_ep_h, unsigned, uint64_t)
+{
+    return UCS_ERR_UNSUPPORTED;
 }
 
 #endif /* UCT_GDAKI_CUH_H */

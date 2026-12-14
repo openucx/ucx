@@ -13,6 +13,7 @@
 #include <cuda.h>              /* TODO add to gpunetio */
 #include "gpunetio/device/doca_gpunetio_dev_verbs_common.cuh"
 #include <cooperative_groups.h>
+#include <type_traits>
 
 
 template<ucs_device_level_t level>
@@ -58,6 +59,11 @@ template<ucs_device_level_t level> UCS_F_DEVICE void uct_dev_sync(void)
 template<ucs_device_level_t level, typename T>
 UCS_F_DEVICE T uct_dev_bcast(T value, unsigned lane_id)
 {
+    static_assert(std::is_integral<T>::value && (sizeof(T) <= sizeof(uint64_t)),
+                  "broadcast value must be an integer of up to 64 bits");
+    static_assert(level != UCS_DEVICE_LEVEL_GRID,
+                  "grid-wide broadcast is not supported");
+
     switch (level) {
     case UCS_DEVICE_LEVEL_WARP:
         return __shfl_sync(0xffffffff, value, 0);
@@ -72,7 +78,6 @@ UCS_F_DEVICE T uct_dev_bcast(T value, unsigned lane_id)
         return value;
     }
     case UCS_DEVICE_LEVEL_THREAD:
-    case UCS_DEVICE_LEVEL_GRID: /* No grid broadcast; callers must reject GRID. */
     default:
         return value;
     }
