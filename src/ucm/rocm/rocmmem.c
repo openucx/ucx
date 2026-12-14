@@ -112,7 +112,7 @@ static ucs_status_t ucm_rocmmem_install(int events)
 {
     static pthread_mutex_t install_mutex = PTHREAD_MUTEX_INITIALIZER;
     ucs_status_t status                  = UCS_OK;
-    static ucm_hook_state_t installed_hooks;
+    static ucm_hook_state_t hook_state;
     ucs_status_t bistro_status, reloc_status;
 
     if (!(events & (UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE))) {
@@ -133,7 +133,7 @@ static ucs_status_t ucm_rocmmem_install(int events)
     bistro_status = ucm_install_hooks(ucm_rocm_funcs, "rocm",
                                       UCM_MMAP_HOOK_BISTRO,
                                       ucm_global_opts.rocm_hook_modes,
-                                      &installed_hooks);
+                                      &hook_state);
     if (bistro_status != UCS_OK) {
         ucm_debug("failed to install rocm bistro hooks");
     }
@@ -144,13 +144,13 @@ static ucs_status_t ucm_rocmmem_install(int events)
     reloc_status = ucm_install_hooks(ucm_rocm_funcs, "rocm",
                                      UCM_MMAP_HOOK_RELOC,
                                      ucm_global_opts.rocm_hook_modes,
-                                     &installed_hooks);
+                                     &hook_state);
     if (reloc_status != UCS_OK) {
         ucm_debug("failed to install rocm reloc hooks");
     }
 
     /* Success as long as at least one hooking mode was installed. */
-    if (installed_hooks.installed_modes & UCM_GPU_HOOK_MODES_MASK) {
+    if (hook_state.installed_modes & UCM_GPU_HOOK_MODES_MASK) {
         status = UCS_OK;
         if ((bistro_status != UCS_OK) || (reloc_status != UCS_OK)) {
             ucm_warn("rocm hooks installed with one mechanism only (bistro: %d, "

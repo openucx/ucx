@@ -154,7 +154,7 @@ typedef ucs_status_t (*ucm_hook_patch_func_t)(ucm_hook_func_t *func,
                                               ucm_mmap_hook_mode_t mode);
 
 
-static UCS_F_MAYBE_UNUSED ucs_status_t ucm_hook_func_patch(
+static UCS_F_MAYBE_UNUSED ucs_status_t ucm_hook_patch_default(
         ucm_hook_func_t *func, void *func_ptr, ucm_mmap_hook_mode_t mode)
 {
     if (mode == UCM_MMAP_HOOK_BISTRO) {
@@ -204,7 +204,7 @@ static UCS_F_MAYBE_UNUSED ucs_status_t ucm_install_hooks_patch(
 
         status = patch_func(func, func_ptr, mode);
         if (status != UCS_OK) {
-            ucm_diag("failed to install %s hook for '%s' after %d other hooks",
+            ucm_diag("failed to install %s hook for '%s', %d already installed",
                      ucm_mmap_hook_modes[mode], func->patch.symbol, count);
             state->status[mode] = status;
             return status;
@@ -232,7 +232,7 @@ static UCS_F_MAYBE_UNUSED ucs_status_t ucm_install_hooks(
         uint64_t hook_modes, ucm_hook_state_t *state)
 {
     return ucm_install_hooks_patch(funcs, name, mode, hook_modes, state,
-                                   ucm_hook_func_patch);
+                                   ucm_hook_patch_default);
 }
 
 #endif
