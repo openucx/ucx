@@ -2150,15 +2150,13 @@ int uct_ib_iface_prepare_rx_wrs(uct_ib_iface_t *iface, ucs_mpool_t *mp,
     return count;
 }
 
-static uct_ppn_bandwidth_t
-uct_ib_iface_get_bandwidth(uct_ib_iface_t *iface, double wire_speed)
+static double
+uct_ib_iface_payload_bandwidth(uct_ib_iface_t *iface, double wire_speed)
 {
-    uct_ib_md_t *md    = uct_ib_iface_md(iface);
     uint8_t active_mtu = uct_ib_iface_port_attr(iface)->active_mtu;
     size_t mtu         = ucs_min(uct_ib_mtu_value((enum ibv_mtu)active_mtu),
                                  iface->config.seg_size);
     size_t extra_pkt_len;
-    uct_ppn_bandwidth_t bandwidth;
 
     extra_pkt_len = UCT_IB_BTH_LEN + iface->config.xport_hdr_len +
                     UCT_IB_ICRC_LEN + UCT_IB_VCRC_LEN + UCT_IB_DELIM_LEN;
@@ -2169,24 +2167,18 @@ uct_ib_iface_get_bandwidth(uct_ib_iface_t *iface, double wire_speed)
         extra_pkt_len += UCT_IB_LRH_LEN;
     }
 
-    bandwidth.shared    = ucs_min((wire_speed * mtu) / (mtu + extra_pkt_len),
-                                  md->pci_bw);
-    bandwidth.dedicated = 0;
-    return bandwidth;
+    return (wire_speed * mtu) / (mtu + extra_pkt_len);
 }
 
-ucs_status_t uct_ib_iface_query(uct_ib_iface_t *iface,
-                                uct_iface_attr_t *iface_attr)
+static double
+uct_ib_iface_wire_speed(uct_ib_iface_t *iface, double *link_layer_latency_p)
 {
     static const uint8_t ib_port_widths[] =
             {[1] = 1, [2] = 4, [4] = 8, [8] = 12, [16] = 2};
-    uct_ib_device_t *dev                 = uct_ib_iface_device(iface);
     uint8_t active_width, width;
     uint32_t active_speed;
-    double encoding, signal_rate, wire_speed;
+    double encoding, signal_rate;
     unsigned num_path;
-
-    uct_base_iface_query(&iface->super, iface_attr);
 
     active_width = uct_ib_iface_port_attr(iface)->active_width;
     active_speed = uct_ib_iface_port_active_speed(iface);
@@ -2205,26 +2197,23 @@ ucs_status_t uct_ib_iface_query(uct_ib_iface_t *iface,
         width = ib_port_widths[active_width];
     }
 
-    iface_attr->device_addr_len = iface->addr_size;
-    iface_attr->dev_num_paths   = iface->num_paths;
-
     switch (active_speed) {
     default:
         ucs_diag("unknown active_speed on " UCT_IB_IFACE_FMT ": %d, fallback to SDR",
                  UCT_IB_IFACE_ARG(iface), active_speed);
         /* Fall through */
     case UCT_IB_SPEED_SDR:
-        iface_attr->latency.c = 5000e-9;
+        *link_layer_latency_p = 5000e-9;
         signal_rate           = 2.5e9;
         encoding              = 8.0/10.0;
         break;
     case UCT_IB_SPEED_DDR:
-        iface_attr->latency.c = 2500e-9;
+        *link_layer_latency_p = 2500e-9;
         signal_rate           = 5.0e9;
         encoding              = 8.0/10.0;
         break;
     case UCT_IB_SPEED_QDR:
-        iface_attr->latency.c = 1300e-9;
+        *link_layer_latency_p = 1300e-9;
         if (uct_ib_iface_is_roce(iface)) {
             /* 10/40g Eth  */
             signal_rate       = 10.3125e9;
@@ -2236,61 +2225,75 @@ ucs_status_t uct_ib_iface_query(uct_ib_iface_t *iface,
         }
         break;
     case UCT_IB_SPEED_FDR10:
-        iface_attr->latency.c = 700e-9;
+        *link_layer_latency_p = 700e-9;
         signal_rate           = 10.3125e9;
         encoding              = 64.0/66.0;
         break;
     case UCT_IB_SPEED_FDR:
-        iface_attr->latency.c = 700e-9;
+        *link_layer_latency_p = 700e-9;
         signal_rate           = 14.0625e9;
         encoding              = 64.0/66.0;
         break;
     case UCT_IB_SPEED_EDR:
-        iface_attr->latency.c = 600e-9;
+        *link_layer_latency_p = 600e-9;
         signal_rate           = 25.78125e9;
         encoding              = 64.0/66.0;
         break;
     case UCT_IB_SPEED_HDR:
-        iface_attr->latency.c = 600e-9;
+        *link_layer_latency_p = 600e-9;
         signal_rate           = 25.78125e9 * 2;
         encoding              = 64.0/66.0;
         break;
     case UCT_IB_SPEED_NDR:
-        iface_attr->latency.c = 600e-9;
+        *link_layer_latency_p = 600e-9;
         signal_rate           = 100e9;
         encoding              = 64.0/66.0;
         break;
     case UCT_IB_SPEED_XDR:
-        iface_attr->latency.c = 600e-9;
+        *link_layer_latency_p = 600e-9;
         signal_rate           = 200e9;
         encoding              = 64.0/66.0;
         break;
     }
 
-    iface_attr->latency.m  = 0;
     if (uct_ib_iface_is_roce(iface)) {
-        iface_attr->latency.c += 200e-9;
+        *link_layer_latency_p += 200e-9;
     }
 
     /* Wire speed calculation: Width * SignalRate * Encoding * Num_paths */
-    num_path              = uct_ib_iface_is_roce(iface) ?
-                            uct_ib_iface_roce_lag_level(iface) : 1;
-    wire_speed            = (width * signal_rate * encoding * num_path) / 8.0;
-    iface_attr->bandwidth = uct_ib_iface_get_bandwidth(iface, wire_speed);
-    iface_attr->priority  = uct_ib_device_spec(dev)->priority;
+    num_path = uct_ib_iface_is_roce(iface) ?
+               uct_ib_iface_roce_lag_level(iface) : 1;
+    return (width * signal_rate * encoding * num_path) / 8.0;
+}
+
+ucs_status_t uct_ib_iface_query(uct_ib_iface_t *iface,
+                                uct_iface_attr_t *iface_attr)
+{
+    uct_ib_device_t *dev = uct_ib_iface_device(iface);
+    double wire_speed;
+
+    uct_base_iface_query(&iface->super, iface_attr);
+    wire_speed = uct_ib_iface_wire_speed(iface, &iface_attr->latency.c);
+
+    iface_attr->latency.m           = 0;
+    iface_attr->device_addr_len     = iface->addr_size;
+    iface_attr->dev_num_paths       = iface->num_paths;
+    iface_attr->bandwidth.dedicated = 0;
+    iface_attr->bandwidth.shared    = ucs_min(
+            uct_ib_iface_payload_bandwidth(iface, wire_speed),
+            uct_ib_iface_md(iface)->pci_bw);
+    iface_attr->priority            = uct_ib_device_spec(dev)->priority;
 
     return UCS_OK;
 }
 
 static double
 uct_ib_iface_estimate_path_bw(uct_ib_iface_t *iface,
-                              uct_iface_attr_t *iface_attr,
-                              uct_perf_attr_t *perf_attr)
+                              const uct_iface_attr_t *iface_attr,
+                              uct_ep_operation_t op, double bandwidth)
 {
     double max_path_bandwidth = DBL_MAX;
     double path_ratio         = 1.0;
-    uct_ep_operation_t op     = UCT_ATTR_VALUE(PERF, perf_attr, operation,
-                                               OPERATION, UCT_EP_OP_LAST);
     const int roce_lag        = uct_ib_iface_is_roce(iface) &&
                                 (uct_ib_iface_roce_lag_level(iface) > 1);
 
@@ -2312,22 +2315,70 @@ uct_ib_iface_estimate_path_bw(uct_ib_iface_t *iface,
         }
     }
 
-    return ucs_min(iface_attr->bandwidth.shared * path_ratio, max_path_bandwidth);
+    return ucs_min(bandwidth * path_ratio, max_path_bandwidth);
 }
 
-static uct_ppn_bandwidth_t
+static void
 uct_ib_iface_estimate_bandwidth(uct_ib_iface_t *iface,
-                                const uct_iface_attr_t *iface_attr)
+                                const uct_iface_attr_t *iface_attr,
+                                uct_perf_attr_t *perf_attr,
+                                uct_ep_operation_t op)
 {
-    const double port_speed_gbps =
-            uct_ib_iface_query_port_speed_gbps(iface);
+    const double pci_bw = uct_ib_iface_md(iface)->pci_bw;
+    double port_speed, wire_speed, link_bw, path_bw, latency, max_bw;
 
-    if (port_speed_gbps == 0.0) {
-        return iface_attr->bandwidth;
+    if (!uct_perf_attr_has_bandwidth(perf_attr->field_mask)) {
+        return;
     }
 
-    return uct_ib_iface_get_bandwidth(iface,
-                                      port_speed_gbps * 1e9 / 8.0);
+    if (uct_ep_op_is_get(op) && !uct_ib_iface_is_roce(iface) &&
+        uct_ib_iface_port_is_xdr(iface)) {
+        port_speed = uct_ib_iface_query_port_speed_gbps(iface);
+        wire_speed = (port_speed == 0.0) ?
+                     uct_ib_iface_wire_speed(iface, &latency) :
+                     port_speed * 1e9 / 8.0;
+        link_bw    = uct_ib_iface_payload_bandwidth(iface, wire_speed);
+        /* XDR's single-QP limit applies to the link. All QPs share PCIe. */
+        path_bw = uct_ib_iface_estimate_path_bw(iface, iface_attr, op, link_bw);
+        if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_BANDWIDTH) {
+            max_bw                         = ucs_min(link_bw, pci_bw);
+            perf_attr->bandwidth.dedicated = 0;
+            perf_attr->bandwidth.shared    = ucs_min(max_bw,
+                    iface_attr->dev_num_paths * path_bw);
+        }
+
+        if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH) {
+            perf_attr->path_bandwidth.dedicated = 0;
+            perf_attr->path_bandwidth.shared    = ucs_min(path_bw, pci_bw);
+        }
+
+        return;
+    }
+
+    if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_BANDWIDTH) {
+        port_speed           = uct_ib_iface_query_port_speed_gbps(iface);
+        perf_attr->bandwidth = iface_attr->bandwidth;
+        if (port_speed != 0.0) {
+            wire_speed = port_speed * 1e9 / 8.0;
+            link_bw    = uct_ib_iface_payload_bandwidth(iface, wire_speed);
+            perf_attr->bandwidth.shared = ucs_min(link_bw, pci_bw);
+        }
+
+        if (uct_ep_op_is_get(op) &&
+            (uct_ib_iface_port_is_xdr(iface) ||
+             uct_ib_iface_is_multiplane_xdr_bw(iface))) {
+            max_bw = perf_attr->bandwidth.shared * iface_attr->dev_num_paths *
+                     UCT_IB_XDR_READ_PATH_RATIO;
+            perf_attr->bandwidth.shared = ucs_min(perf_attr->bandwidth.shared,
+                                                  max_bw);
+        }
+    }
+
+    if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH) {
+        perf_attr->path_bandwidth.dedicated = 0;
+        perf_attr->path_bandwidth.shared    = uct_ib_iface_estimate_path_bw(
+                iface, iface_attr, op, iface_attr->bandwidth.shared);
+    }
 }
 
 ucs_status_t
@@ -2339,7 +2390,6 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
     const uct_ib_iface_send_overhead_t *send_overhead =
             &ib_iface->config.send_overhead;
     uct_iface_attr_t iface_attr;
-    double max_bandwidth;
     ucs_status_t status;
 
     status = uct_iface_query(iface, &iface_attr);
@@ -2365,24 +2415,7 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
         perf_attr->recv_overhead = iface_attr.overhead;
     }
 
-    if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_BANDWIDTH) {
-        perf_attr->bandwidth = uct_ib_iface_estimate_bandwidth(ib_iface,
-                                                               &iface_attr);
-        if (uct_ep_op_is_get(op) &&
-            (uct_ib_iface_port_is_xdr(ib_iface) ||
-             uct_ib_iface_is_multiplane_xdr_bw(ib_iface))) {
-            max_bandwidth = perf_attr->bandwidth.shared *
-                            iface_attr.dev_num_paths * UCT_IB_XDR_READ_PATH_RATIO;
-            perf_attr->bandwidth.shared = ucs_min(perf_attr->bandwidth.shared,
-                                                  max_bandwidth);
-        }
-    }
-
-    if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH) {
-        perf_attr->path_bandwidth.dedicated = 0;
-        perf_attr->path_bandwidth.shared    = uct_ib_iface_estimate_path_bw(
-                                              ib_iface, &iface_attr, perf_attr);
-    }
+    uct_ib_iface_estimate_bandwidth(ib_iface, &iface_attr, perf_attr, op);
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_LATENCY) {
         perf_attr->latency = iface_attr.latency;

@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
@@ -144,7 +144,23 @@ protected:
         const double put_bw       = put_perf.bandwidth.shared;
         double expected_get_bw    = put_bw;
 
-        if (xdr_port || multiplane_xdr) {
+        if (xdr_port && !uct_ib_iface_is_roce(iface)) {
+            /* Query the link without the shared PCIe bottleneck. */
+            uct_ib_md_t *md      = uct_ib_iface_md(iface);
+            const double pci_bw  = md->pci_bw;
+            uct_perf_attr_t link = init_perf_attr(UCT_EP_OP_PUT_ZCOPY);
+            ucs_status_t status;
+
+            md->pci_bw = std::numeric_limits<double>::max();
+            status     = uct_iface_estimate_perf(m_e1->iface(), &link);
+            md->pci_bw = pci_bw;
+            ASSERT_UCS_OK(status);
+
+            const double path_bw = ucs_min(35e9, 0.4 * link.bandwidth.shared);
+            EXPECT_DOUBLE_EQ(ucs_min(put_bw, path_bw),
+                             get_perf.path_bandwidth.shared);
+            expected_get_bw = ucs_min(put_bw, num_paths * path_bw);
+        } else if (xdr_port || multiplane_xdr) {
             const double xdr_read_ratio = 0.4;
 
             if (!expect_equal_bandwidth) {
@@ -188,6 +204,29 @@ UCS_TEST_P(test_uct_ib_perf, get_path_bandwidth_explicit_num_paths,
            "IB_NUM_PATHS=4")
 {
     check_get_put_bandwidth(true);
+}
+
+UCS_TEST_P(test_uct_ib_perf, xdr_read_pci_limit, "IB_NUM_PATHS=1")
+{
+    uct_ib_iface_t *iface    = ucs_derived_of(m_e1->iface(), uct_ib_iface_t);
+    uct_ib_md_t *md          = uct_ib_iface_md(iface);
+    const double pci_bw      = md->pci_bw;
+    const double pci_limit   = 1e9;
+    uct_perf_attr_t get_perf = init_perf_attr(UCT_EP_OP_GET_ZCOPY);
+    ucs_status_t status;
+
+    if (uct_ib_iface_is_roce(iface) || !uct_ib_iface_port_is_xdr(iface) ||
+        !(m_e1->iface_attr().cap.flags & UCT_IFACE_FLAG_GET_ZCOPY)) {
+        UCS_TEST_SKIP_R("requires native XDR with GET zcopy");
+    }
+
+    /* PCIe is slower than a single READ path in this configuration. */
+    md->pci_bw = pci_limit;
+    status     = uct_iface_estimate_perf(m_e1->iface(), &get_perf);
+    md->pci_bw = pci_bw;
+    ASSERT_UCS_OK(status);
+    EXPECT_DOUBLE_EQ(pci_limit, get_perf.bandwidth.shared);
+    EXPECT_DOUBLE_EQ(pci_limit, get_perf.path_bandwidth.shared);
 }
 
 UCT_INSTANTIATE_IB_TEST_CASE(test_uct_ib_perf);
