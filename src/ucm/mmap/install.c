@@ -214,9 +214,11 @@ ucm_fire_mmap_events_internal(int events, ucm_mmap_test_events_data_t *data,
         }
         if (events & (UCM_EVENT_SBRK|UCM_EVENT_VM_MAPPED|UCM_EVENT_VM_UNMAPPED)) {
             UCM_FIRE_EVENT(events, UCM_EVENT_SBRK|UCM_EVENT_VM_MAPPED,
-                           data, (void)sbrk(sbrk_size));
-            UCM_FIRE_EVENT(events, UCM_EVENT_SBRK|UCM_EVENT_VM_UNMAPPED,
-                           data, (void)sbrk(-sbrk_size));
+                           data, p = sbrk(sbrk_size));
+            if (p != MAP_FAILED) {
+                UCM_FIRE_EVENT(events, UCM_EVENT_SBRK|UCM_EVENT_VM_UNMAPPED,
+                               data, (void)sbrk(-sbrk_size));
+            }
         }
 #endif
     } else {
