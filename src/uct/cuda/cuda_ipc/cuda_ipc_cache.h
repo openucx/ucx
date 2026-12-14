@@ -169,4 +169,12 @@ void uct_cuda_ipc_unmap_unused_view(const uct_cuda_ipc_extended_rkey_t *key,
 void uct_cuda_ipc_cache_set_global_limits(unsigned long max_regions,
                                           size_t max_size);
 
+
+/**
+ * @brief Unmap and remove all entries of the remote caches
+ *
+ * The caches stay usable, and the global limits return to unlimited.
+ */
+void uct_cuda_ipc_cache_release_all(void);
+
 #endif

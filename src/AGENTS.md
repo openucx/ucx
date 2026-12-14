@@ -58,6 +58,16 @@ layer boundaries below.
   `ucs_offsetof`. User-facing config environment names use the `UCX_` prefix.
 - Preserve symmetry: create/destroy, init/cleanup, pack/unpack, and
   enable/disable pairs should be named and implemented consistently.
+- Process-wide state must not outlive its last user. Release or reset global
+  and static caches, `UCS_INIT_ONCE` results, cached system values such as boot
+  id, namespace ids, or routes, threads, file descriptors, and init/shutdown
+  pairs of other libraries such as `nvmlInit`/`nvmlShutdown` from a
+  `ucs_global_users_handler_t` (`ucs/sys/global_users.h`), which runs when the
+  last UCP context is destroyed. Initialize the state again on the next use.
+  Do not rely only on `UCS_STATIC_CLEANUP` or a library destructor:
+  applications can keep UCX loaded after `ucp_cleanup()`, for example with
+  `RTLD_NODELETE`, and leftover state breaks a new initialization and process
+  checkpoint/restore.
 - Keep memory-type handling explicit; do not assume host memory in data paths.
 - Treat wire formats, endpoint configuration, request layout, and public struct
   layout as compatibility-sensitive.

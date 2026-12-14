@@ -14,7 +14,7 @@ libuct_cuda_la_LDFLAGS  = $(CUDA_LDFLAGS) -version-info $(SOVERSION) \
                           $(UCX_LT_RELEASE)
 libuct_cuda_la_LIBADD   = $(top_builddir)/src/ucs/libucs.la \
                           $(top_builddir)/src/uct/libuct.la \
-                          $(CUDA_LIBS) $(NVML_LIBS)
+                          $(CUDA_LIBS)
 libuct_cuda_ladir       = $(includedir)/uct/cuda
 
 nobase_dist_libuct_cuda_la_HEADERS = \

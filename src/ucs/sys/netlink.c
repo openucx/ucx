@@ -15,6 +15,7 @@
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/sys/compiler.h>
+#include <ucs/sys/global_users.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
 #include <ucs/time/time.h>
@@ -120,6 +121,20 @@ UCS_ARRAY_DECLARE_TYPE(ucs_netlink_host_addrs_t, unsigned,
 /* Addresses of all network interfaces, in all routing domains */
 static ucs_netlink_host_addrs_t ucs_netlink_host_addrs =
         UCS_ARRAY_DYNAMIC_INITIALIZER;
+
+/* Initialization of the caches above, done again after the last UCX user */
+static struct {
+    ucs_init_once_t routing_table_once;
+    ucs_init_once_t fib_match_once;
+    int             fib_match_supported;
+    ucs_init_once_t host_addrs_once;
+    ucs_init_once_t vrf_master_once;
+} ucs_netlink_global = {
+    .routing_table_once = UCS_INIT_ONCE_INITIALIZER,
+    .fib_match_once     = UCS_INIT_ONCE_INITIALIZER,
+    .host_addrs_once    = UCS_INIT_ONCE_INITIALIZER,
+    .vrf_master_once    = UCS_INIT_ONCE_INITIALIZER
+};
 
 /* Look up an initialized VRF cache */
 static int ucs_netlink_vrf_master_lookup(int if_index)
@@ -496,10 +511,9 @@ ucs_netlink_lookup_in_iface_rules(const struct sockaddr *sa_remote,
 
 static void ucs_netlink_init_routing_table_cache(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    struct rtmsg rtm                 = {0};
+    struct rtmsg rtm = {0};
 
-    UCS_INIT_ONCE(&init_once) {
+    UCS_INIT_ONCE(&ucs_netlink_global.routing_table_once) {
         rtm.rtm_table  = RT_TABLE_UNSPEC; /* fetch all the tables */
         rtm.rtm_family = AF_INET;
         ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETROUTE, NLM_F_DUMP, &rtm,
@@ -850,16 +864,13 @@ static int ucs_netlink_probe_fib_match(void)
 
 static int ucs_netlink_is_fib_match_supported(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    static int supported;
-
-    UCS_INIT_ONCE(&init_once) {
-        supported = ucs_netlink_probe_fib_match();
+    UCS_INIT_ONCE(&ucs_netlink_global.fib_match_once) {
+        ucs_netlink_global.fib_match_supported = ucs_netlink_probe_fib_match();
         ucs_debug("netlink route lookup by fib match is %ssupported",
-                  supported ? "" : "not ");
+                  ucs_netlink_global.fib_match_supported ? "" : "not ");
     }
 
-    return supported;
+    return ucs_netlink_global.fib_match_supported;
 }
 
 ucs_status_t ucs_netlink_route_get(const struct sockaddr *sa_remote,
@@ -1046,10 +1057,9 @@ ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
 
 static void ucs_netlink_init_host_addrs(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    struct ifaddrmsg ifa_msg         = {.ifa_family = AF_UNSPEC};
+    struct ifaddrmsg ifa_msg = {.ifa_family = AF_UNSPEC};
 
-    UCS_INIT_ONCE(&init_once) {
+    UCS_INIT_ONCE(&ucs_netlink_global.host_addrs_once) {
         ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR, NLM_F_DUMP,
                                  &ifa_msg, sizeof(ifa_msg),
                                  ucs_netlink_parse_host_addr_cb, NULL,
@@ -1132,10 +1142,9 @@ ucs_netlink_parse_vrf_master_cb(const struct nlmsghdr *nlh, void *arg)
 
 static void ucs_netlink_init_vrf_master_cache(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    struct ifinfomsg ifi_msg         = {.ifi_family = AF_UNSPEC};
+    struct ifinfomsg ifi_msg = {.ifi_family = AF_UNSPEC};
 
-    UCS_INIT_ONCE(&init_once) {
+    UCS_INIT_ONCE(&ucs_netlink_global.vrf_master_once) {
         ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETLINK, NLM_F_DUMP,
                                  &ifi_msg, sizeof(ifi_msg),
                                  ucs_netlink_parse_vrf_master_cb, NULL,
@@ -1169,4 +1178,52 @@ void ucs_netlink_foreach_route(int if_index, ucs_netlink_route_cb_t cb,
         cb((const struct sockaddr*)&entry->dest, entry->subnet_prefix_len,
            entry->route_type, arg);
     }
+}
+
+static void ucs_netlink_global_cleanup(void)
+{
+    khiter_t iter;
+
+    pthread_mutex_lock(&ucs_netlink_route_cache_lock);
+    kh_destroy_inplace(ucs_netlink_route_cache, &ucs_netlink_route_cache);
+    kh_init_inplace(ucs_netlink_route_cache, &ucs_netlink_route_cache);
+    pthread_mutex_unlock(&ucs_netlink_route_cache_lock);
+
+    UCS_CLEANUP_ONCE(&ucs_netlink_global.routing_table_once) {
+        for (iter = kh_begin(&ucs_netlink_routing_table_cache);
+             iter != kh_end(&ucs_netlink_routing_table_cache); ++iter) {
+            if (kh_exist(&ucs_netlink_routing_table_cache, iter)) {
+                ucs_array_cleanup_dynamic(
+                        &kh_val(&ucs_netlink_routing_table_cache, iter));
+            }
+        }
+        kh_destroy_inplace(ucs_netlink_rt_cache,
+                           &ucs_netlink_routing_table_cache);
+        kh_init_inplace(ucs_netlink_rt_cache, &ucs_netlink_routing_table_cache);
+    }
+
+    UCS_CLEANUP_ONCE(&ucs_netlink_global.fib_match_once) {
+    }
+
+    UCS_CLEANUP_ONCE(&ucs_netlink_global.host_addrs_once) {
+        ucs_array_cleanup_dynamic(&ucs_netlink_host_addrs);
+        ucs_array_init_dynamic(&ucs_netlink_host_addrs);
+    }
+
+    UCS_CLEANUP_ONCE(&ucs_netlink_global.vrf_master_once) {
+        kh_destroy_inplace(ucs_netlink_vrf_cache, &ucs_netlink_vrf_master_cache);
+        kh_init_inplace(ucs_netlink_vrf_cache, &ucs_netlink_vrf_master_cache);
+    }
+}
+
+static ucs_global_users_handler_t ucs_netlink_global_users_handler = {
+    .cleanup = ucs_netlink_global_cleanup
+};
+
+UCS_STATIC_INIT {
+    ucs_global_users_handler_add(&ucs_netlink_global_users_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_global_users_handler_remove(&ucs_netlink_global_users_handler);
 }

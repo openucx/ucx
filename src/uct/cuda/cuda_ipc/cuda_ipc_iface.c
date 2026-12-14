@@ -324,9 +324,16 @@ static double uct_cuda_ipc_iface_get_bw()
     }
 }
 
+/* NVLinks of the first GPU, -1 until read */
+static int uct_cuda_ipc_num_nvlinks = -1;
+
+void uct_cuda_ipc_iface_global_cleanup(void)
+{
+    uct_cuda_ipc_num_nvlinks = -1;
+}
+
 static int uct_cuda_ipc_get_device_nvlinks(unsigned ordinal)
 {
-    static int num_nvlinks = -1;
     nvmlFieldValue_t value = {0};
     unsigned num_detected_nvlinks;
     unsigned link;
@@ -334,8 +341,8 @@ static int uct_cuda_ipc_get_device_nvlinks(unsigned ordinal)
     nvmlPciInfo_t pci;
     ucs_status_t status;
 
-    if (num_nvlinks != -1) {
-        return num_nvlinks;
+    if (uct_cuda_ipc_num_nvlinks != -1) {
+        return uct_cuda_ipc_num_nvlinks;
     }
 
     status = UCT_CUDA_NVML_WRAP_CALL(nvmlDeviceGetHandleByIndex, ordinal,
@@ -368,8 +375,8 @@ static int uct_cuda_ipc_get_device_nvlinks(unsigned ordinal)
         }
     }
 
-    num_nvlinks = num_detected_nvlinks;
-    return num_nvlinks;
+    uct_cuda_ipc_num_nvlinks = num_detected_nvlinks;
+    return uct_cuda_ipc_num_nvlinks;
 
 err:
     return 0;

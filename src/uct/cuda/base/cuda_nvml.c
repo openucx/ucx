@@ -12,6 +12,7 @@
 
 #include <ucs/debug/assert.h>
 #include <ucs/debug/log_def.h>
+#include <ucs/sys/global_users.h>
 #include <ucs/sys/lib.h>
 #include <ucs/sys/preprocessor.h>
 
@@ -78,7 +79,8 @@
         } else { \
             ucs_debug("%s failed: %s", UCS_PP_MAKE_STRING(_func), \
                       (_nvml_fptr_call_ret != NVML_ERROR_DRIVER_NOT_LOADED) ? \
-                              nvmlErrorString(_nvml_fptr_call_ret) : \
+                              UCT_CUDA_NVML_FPTR(nvmlErrorString)( \
+                                      _nvml_fptr_call_ret) : \
                               "nvml is a stub library"); \
             _nvml_call_status = UCS_ERR_IO_ERROR; \
         } \
@@ -107,6 +109,7 @@ static ucs_status_t uct_cuda_nvml_init_status = UCS_ERR_LAST;
 static void *lib_handle                       = NULL;
 
 UCT_CUDA_NVML_FOR_EACH_EXT(UCT_CUDA_NVML_FPTR_DECL);
+static const char *(*UCT_CUDA_NVML_FPTR(nvmlErrorString))(nvmlReturn_t);
 
 #if HAVE_NVML_FABRIC_INFO
 UCT_CUDA_NVML_FOR_EACH_GET_FABRIC_INFO(UCT_CUDA_NVML_FPTR_DECL);
@@ -152,6 +155,7 @@ static ucs_status_t uct_cuda_nvml_init()
     }
 
     UCT_CUDA_NVML_FOR_EACH_ACTION(UCT_CUDA_NVML_FPTR_LOAD, goto err_dlclose);
+    UCT_CUDA_NVML_FPTR_LOAD(nvmlErrorString, goto err_dlclose);
 
 #if HAVE_NVML_FABRIC_INFO
     UCT_CUDA_NVML_FPTR_LOAD(nvmlDeviceGetGpuFabricInfoV, {
@@ -188,10 +192,31 @@ UCT_CUDA_NVML_WRAP_IMPL(nvmlDeviceGetGpuFabricInfoV, nvmlDevice_t,
                         nvmlGpuFabricInfoV_t*)
 #endif
 
-UCS_STATIC_CLEANUP
+static void uct_cuda_nvml_cleanup()
 {
+    pthread_mutex_lock(&uct_cuda_nvml_mutex);
     if (uct_cuda_nvml_init_status == UCS_OK) {
         UCT_CUDA_NVML_CALL_DEBUG(nvmlShutdown);
         dlclose(lib_handle);
+        lib_handle = NULL;
     }
+
+    /* The next call loads and initializes the library again */
+    uct_cuda_nvml_init_status = UCS_ERR_LAST;
+    pthread_mutex_unlock(&uct_cuda_nvml_mutex);
+}
+
+static ucs_global_users_handler_t uct_cuda_nvml_global_users_handler = {
+    .cleanup = uct_cuda_nvml_cleanup
+};
+
+UCS_STATIC_INIT
+{
+    ucs_global_users_handler_add(&uct_cuda_nvml_global_users_handler);
+}
+
+UCS_STATIC_CLEANUP
+{
+    ucs_global_users_handler_remove(&uct_cuda_nvml_global_users_handler);
+    uct_cuda_nvml_cleanup();
 }

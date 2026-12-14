@@ -95,4 +95,8 @@ typedef struct {
     uct_cuda_queue_desc_t queue_desc[UCT_CUDA_IPC_MAX_PEERS];
 } uct_cuda_ipc_ctx_rsc_t;
 
+
+/* Forget the cached NVLink state of the node */
+void uct_cuda_ipc_iface_global_cleanup(void);
+
 #endif

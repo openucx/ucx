@@ -12,6 +12,7 @@
 #include <ucs/vfs/sock/vfs_sock.h>
 #include <ucs/vfs/base/vfs_obj.h>
 #include <ucs/sys/compiler.h>
+#include <ucs/sys/global_users.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/debug/log.h>
@@ -532,29 +533,57 @@ static void ucs_fuse_thread_stop()
     signal(SIGUSR1, orig_handler);
 }
 
-static void ucs_vfs_fuse_atfork_child()
+static void ucs_vfs_fuse_reset_context()
 {
-    /* Reset thread context at fork, since doing inotify_rm_watch() from child
-       will prevent doing it later from the parent */
     ucs_vfs_fuse_context.thread_id  = -1;
     ucs_vfs_fuse_context.fuse       = NULL;
     ucs_vfs_fuse_context.fuse_fd    = -1;
+    ucs_vfs_fuse_context.stop       = 0;
     ucs_vfs_fuse_context.inotify_fd = -1;
     ucs_vfs_fuse_context.watch_desc = -1;
 }
 
-void UCS_F_CTOR ucs_vfs_fuse_init()
+static void ucs_vfs_fuse_atfork_child()
 {
-    if (ucs_global_opts.vfs_enable) {
-        pthread_atfork(NULL, NULL, ucs_vfs_fuse_atfork_child);
+    /* Reset thread context at fork, since doing inotify_rm_watch() from child
+       will prevent doing it later from the parent */
+    ucs_vfs_fuse_reset_context();
+}
+
+static void ucs_vfs_fuse_thread_start()
+{
+    if (ucs_vfs_fuse_context.thread_id == -1) {
         ucs_pthread_create(&ucs_vfs_fuse_context.thread_id,
                            ucs_vfs_fuse_thread_func, NULL, "fuse");
     }
 }
 
-void UCS_F_DTOR ucs_vfs_fuse_cleanup()
+static void ucs_vfs_fuse_thread_cleanup()
 {
     if (ucs_vfs_fuse_context.thread_id != -1) {
         ucs_fuse_thread_stop();
+        ucs_vfs_fuse_reset_context();
     }
+}
+
+/* The thread runs only while there are UCP contexts */
+static ucs_global_users_handler_t ucs_vfs_fuse_global_users_handler = {
+    .init    = ucs_vfs_fuse_thread_start,
+    .cleanup = ucs_vfs_fuse_thread_cleanup
+};
+
+void UCS_F_CTOR ucs_vfs_fuse_init()
+{
+    if (ucs_global_opts.vfs_enable) {
+        pthread_atfork(NULL, NULL, ucs_vfs_fuse_atfork_child);
+        ucs_global_users_handler_add(&ucs_vfs_fuse_global_users_handler);
+    }
+}
+
+void UCS_F_DTOR ucs_vfs_fuse_cleanup()
+{
+    if (ucs_global_opts.vfs_enable) {
+        ucs_global_users_handler_remove(&ucs_vfs_fuse_global_users_handler);
+    }
+    ucs_vfs_fuse_thread_cleanup();
 }
