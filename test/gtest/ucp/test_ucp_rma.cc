@@ -3069,10 +3069,11 @@ protected:
         ASSERT_UCS_OK(request_wait(sptr));
     }
 
-    /* A single SGL request must post one fragment on every lane, from the
-     * first one, and keep the offset. With UCP_OP_ATTR_FLAG_MULTI_SEND, an SGL
-     * request of one fragment must be posted on the lane which owns the
-     * offset, and move it by the smallest minimal chunk. */
+    /* A single SGL request of many elements must post one fragment on every
+     * lane, from the first one, and keep the offset. With
+     * UCP_OP_ATTR_FLAG_MULTI_SEND, or with a few elements, an SGL request of
+     * one fragment must be posted on the lane which owns the offset, and move
+     * it by the smallest minimal chunk. */
     void check_sgl_split(ucs_status_ptr_t sptr, size_t size,
                          size_t lane_offset)
     {
@@ -3103,7 +3104,9 @@ protected:
             }
         }
 
-        if (!(m_sgl_op_attr & UCP_OP_ATTR_FLAG_MULTI_SEND)) {
+        if (!(m_sgl_op_attr & UCP_OP_ATTR_FLAG_MULTI_SEND) &&
+            (m_sgl_elems >=
+             (UCP_PROTO_RMA_SGL_SPREAD_ELEMS * mpriv->num_lanes))) {
             EXPECT_EQ(mpriv->num_lanes - 1,
                       static_cast<int>(req->send.multi_lane_idx))
                     << "size " << size << " elements " << m_sgl_elems;
@@ -3335,6 +3338,17 @@ UCS_TEST_P(test_ucp_rma_split, sgl_single_all_lanes)
 {
     sgl_split_test(32 * UCS_KBYTE, 32, 0);
     sgl_split_test(256 * UCS_KBYTE, 64, 0);
+
+    if (m_num_checked == 0) {
+        UCS_TEST_SKIP_R("no multi-lane SGL zcopy protocol");
+    }
+}
+
+/* A single SGL request of a few elements takes the lanes in turn, like a
+ * contiguous one */
+UCS_TEST_P(test_ucp_rma_split, sgl_single_few_elems_rotating_lane)
+{
+    sgl_split_test(32 * UCS_KBYTE, 2, 0);
 
     if (m_num_checked == 0) {
         UCS_TEST_SKIP_R("no multi-lane SGL zcopy protocol");

@@ -408,11 +408,15 @@ ucp_proto_rma_length(const ucp_request_t *req)
 
 /* Without UCP_OP_ATTR_FLAG_MULTI_SEND, an SGL request is not expected to have
  * others in flight to take the other lanes, and it completes with its last
- * element, so it is split on all lanes rather than kept on one */
+ * element, so if it has many elements, it is split on all lanes rather than
+ * kept on one */
 static UCS_F_ALWAYS_INLINE int
-ucp_proto_rma_sgl_is_single(const ucp_request_t *req)
+ucp_proto_rma_sgl_is_spread(const ucp_request_t *req,
+                            const ucp_proto_multi_priv_t *mpriv)
 {
     return (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL) &&
+           (req->send.state.dt_iter.length >=
+            (UCP_PROTO_RMA_SGL_SPREAD_ELEMS * mpriv->num_lanes)) &&
            !(req->send.proto_config->select_param.op_attr &
              ucp_proto_select_op_attr_pack(UCP_OP_ATTR_FLAG_MULTI_SEND,
                                            UCP_PROTO_SELECT_OP_ATTR_MASK));
@@ -513,8 +517,9 @@ ucp_proto_rma_max_payload(ucp_request_t *req,
  * one lane, and moving further would skip the next one. Several fragments
  * move it to the end of their last lane, so that the next request starts on
  * the following lane. A request shorter than UCP_PROTO_RMA_MIN_ROTATE_LENGTH,
- * a single SGL request, or a request as long as the ring, which is split over
- * all lanes anyway, starts on the first lane, and keeps the offset. */
+ * an SGL request split on all lanes, or a request as long as the ring, which is
+ * split over all lanes anyway, starts on the first lane, and keeps the
+ * offset. */
 static UCS_F_ALWAYS_INLINE void
 ucp_proto_rma_start_lane(ucp_request_t *req,
                          const ucp_proto_multi_priv_t *mpriv)
@@ -527,7 +532,7 @@ ucp_proto_rma_start_lane(ucp_request_t *req,
     ucp_lane_index_t last_idx;
 
     if ((length < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) ||
-        (length >= ring_length) || ucp_proto_rma_sgl_is_single(req)) {
+        (length >= ring_length) || ucp_proto_rma_sgl_is_spread(req, mpriv)) {
         req->send.multi_lane_idx = 0;
         return;
     }
@@ -571,9 +576,9 @@ ucp_proto_multi_rma_init_func(ucp_request_t *req)
 }
 
 /* Split the SGL by its total length, like a multi-lane contiguous message, or a
- * single SGL request on all lanes by their weights. The lanes do not take the
- * remainder below their minimal end offset, which would leave the others
- * idle. */
+ * single SGL request of many elements on all lanes by their weights. The lanes
+ * do not take the remainder below their minimal end offset, which would leave
+ * the others idle. */
 static UCS_F_ALWAYS_INLINE size_t
 ucp_proto_rma_sgl_max_payload(const ucp_request_t *req,
                               const ucp_proto_multi_lane_priv_t *lpriv)
@@ -583,7 +588,7 @@ ucp_proto_rma_sgl_max_payload(const ucp_request_t *req,
 
     if (ucs_likely(!(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED))) {
         if ((length >= UCP_PROTO_RMA_MIN_ROTATE_LENGTH) &&
-            ucp_proto_rma_sgl_is_single(req)) {
+            ucp_proto_rma_sgl_is_spread(req, mpriv)) {
             return ucs_min(
                     ucs_max(ucp_proto_multi_scaled_length(lpriv->weight,
                                                           length), 1),

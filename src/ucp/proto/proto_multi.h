@@ -23,6 +23,12 @@
  * stay on one lane, since alternating lanes costs more than it gains */
 #define UCP_PROTO_RMA_MIN_ROTATE_LENGTH (8 * UCS_KBYTE)
 
+/* An SGL request sent without UCP_OP_ATTR_FLAG_MULTI_SEND is split on all lanes
+ * if it has at least this number of elements per lane: posting many short
+ * elements is bound by the CPU, while splitting a few long ones only adds
+ * fragments */
+#define UCP_PROTO_RMA_SGL_SPREAD_ELEMS  8
+
 
 /**
  * Helper macro to calculate the size of a protocol private data structure that
