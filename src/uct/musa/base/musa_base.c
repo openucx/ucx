@@ -15,7 +15,7 @@
 #include <ucs/debug/log.h>
 #include <ucs/type/init_once.h>
 
-static unsigned uct_musa_base_init(void)
+static unsigned uct_musa_base_init_devices(void)
 {
     static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
     static unsigned num_devices      = 0;
@@ -25,7 +25,8 @@ static unsigned uct_musa_base_init(void)
     UCS_INIT_ONCE(&init_once) {
         error = musaGetDeviceCount(&count);
         if (error != musaSuccess) {
-            ucs_debug("musaGetDeviceCount() failed: %d", error);
+            ucs_debug("musaGetDeviceCount() failed: %s",
+                      musaGetErrorString(error));
         } else if (count > 0) {
             num_devices = count;
         }
@@ -39,7 +40,7 @@ uct_musa_base_query_md_resources(uct_component_h component,
                                  uct_md_resource_desc_t **resources_p,
                                  unsigned *num_resources_p)
 {
-    if (uct_musa_base_init() == 0) {
+    if (uct_musa_base_init_devices() == 0) {
         return uct_md_query_empty_md_resource(resources_p, num_resources_p);
     }
 

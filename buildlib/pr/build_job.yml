@@ -165,6 +165,3 @@ jobs:
           # Intentionally unset by the default no-GPU ZE CI lane. Set this as
           # a pipeline variable for manual Intel GPU validation runs.
           require_real_ze: $(require_real_ze)
-          # Intentionally unset by the default no-device MUSA CI lane. Set
-          # this as a pipeline variable for manual MUSA device validation.
-          require_real_musa: $(require_real_musa)

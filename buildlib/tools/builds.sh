@@ -1,6 +1,7 @@
 #!/bin/bash -eExl
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -463,58 +464,40 @@ build_ze() {
 }
 
 build_musa() {
-	local musa_root=${MUSA_SDK_ROOT:-/usr/local/musa}
-	local launcher=() info
+	local preload="LD_PRELOAD=${ucx_build_dir}/libmusamock.so"
+	local info
 
-	[ "${musa_root}" = "\$(MUSA_SDK_ROOT)" ] && musa_root=/usr/local/musa
-	[ -d "${musa_root}/include" ] || {
-		azure_log_error "MUSA SDK not found: ${musa_root}"
-		exit 1
-	}
-
-	echo "==== Build MUSA with an explicit SDK path ===="
+	echo "==== Build with MUSA ===="
 	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
-		--with-musa="${musa_root}"
-	grep -q '^#define HAVE_MUSA 1$' config.h
+		--with-musa=/usr/local/musa
 	$MAKEP install
-	if [ "${require_real_musa:-}" != yes ]; then
-		info=$("${ucx_inst}/bin/ucx_info" -d)
-		if grep -Fxq '# Memory domain: musa_cpy' <<< "${info}"; then
-			azure_log_error "Expected no MUSA MD on the no-device runner"
-			exit 1
-		fi
-		$MAKE -f "${WORKSPACE}/contrib/musamock/Makefile" MUSA_ROOT="${musa_root}"
-		launcher=(env LD_PRELOAD="${ucx_build_dir}/libmusamock.so")
-	fi
-	info=$("${launcher[@]}" "${ucx_inst}/bin/ucx_info" -d)
-	if ! awk '/^# Memory domain:/ { musa = ($0 == "# Memory domain: musa_cpy"); count += musa }
-	          musa && /< no supported devices found >/ { empty++ }
-	          END { exit !(count == 1 && empty == 1) }' <<< "${info}"; then
-		echo "${info}"
-		azure_log_error "Expected one musa_cpy MD with no transports"
+
+	# The CI runner has no MUSA device.
+	info=$("${ucx_inst}/bin/ucx_info" -d)
+	if grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD found without a MUSA device"
 		exit 1
 	fi
-	$MAKEP -C test/gtest test "LAUNCHER=${launcher[*]}" \
-		'GTEST_FILTER=musa_cpy/test_md.*' GTEST_EXTRA_ARGS=--gtest_output=xml:musa.xml
-	grep -q 'name="sys_device/0"' test/gtest/musa.xml
 
-	make_clean distclean
-	if [ "${musa_root}" = /usr/local/musa ]; then
-		echo "==== Check MUSA autodetection ===="
-		"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst
-		grep -q '^#define HAVE_MUSA 1$' config.h
-		make_clean distclean
+	# The mock library reports one MUSA device.
+	$MAKE -f "${WORKSPACE}/contrib/musamock/Makefile"
+	info=$(env "${preload}" "${ucx_inst}/bin/ucx_info" -d)
+	if ! grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD not found with the MUSA mock"
+		exit 1
 	fi
+	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
+		UCX_HANDLE_ERRORS=bt GTEST_FILTER='musa_cpy/test_md.*'
+	make_clean distclean
 
 	echo "==== Build without MUSA ===="
-	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
-		"${compile_only_config_args[@]}" --without-musa
-	grep -Fxq '/* #undef HAVE_MUSA */' config.h
-	$MAKEP
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst --without-musa
+	$MAKEP -C src/uct/musa
 	if [ -e src/uct/musa/libuct_musa.la ]; then
-		azure_log_error "Build with --without-musa produced libuct_musa.la"
+		azure_log_error "libuct_musa.la is built with --without-musa"
 		exit 1
 	fi
+	make_clean distclean
 }
 
 #

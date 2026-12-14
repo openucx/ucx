@@ -11,7 +11,7 @@
 
 BEGIN_C_DECLS
 
-extern uct_component_t uct_musa_component;
+extern uct_component_t uct_musa_copy_component;
 
 END_C_DECLS
 

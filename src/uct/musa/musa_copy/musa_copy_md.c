@@ -19,23 +19,23 @@
 
 typedef struct {
     uct_md_t super;
-} uct_musa_md_t;
+} uct_musa_copy_md_t;
 
-static ucs_status_t uct_musa_md_query(uct_md_h md,
-                                      uct_md_attr_v2_t *md_attr)
+static ucs_status_t uct_musa_copy_md_query(uct_md_h md,
+                                           uct_md_attr_v2_t *md_attr)
 {
     uct_md_base_md_query(md_attr);
     return UCS_OK;
 }
 
-static void uct_musa_md_close(uct_md_h md)
+static void uct_musa_copy_md_close(uct_md_h md)
 {
-    ucs_free(ucs_derived_of(md, uct_musa_md_t));
+    ucs_free(ucs_derived_of(md, uct_musa_copy_md_t));
 }
 
-static uct_md_ops_t uct_musa_md_ops = {
-    .close              = uct_musa_md_close,
-    .query              = uct_musa_md_query,
+static uct_md_ops_t uct_musa_copy_md_ops = {
+    .close              = uct_musa_copy_md_close,
+    .query              = uct_musa_copy_md_query,
     .mem_alloc          = (uct_md_mem_alloc_func_t)
                           ucs_empty_function_return_unsupported,
     .mem_free           = (uct_md_mem_free_func_t)
@@ -61,26 +61,26 @@ static uct_md_ops_t uct_musa_md_ops = {
 };
 
 static ucs_status_t
-uct_musa_md_open(uct_component_h component, const char *md_name,
-                 const uct_md_config_t *config, uct_md_h *md_p)
+uct_musa_copy_md_open(uct_component_h component, const char *md_name,
+                      const uct_md_config_t *config, uct_md_h *md_p)
 {
-    uct_musa_md_t *md;
+    uct_musa_copy_md_t *md;
 
-    md = ucs_malloc(sizeof(*md), "musa md");
+    md = ucs_malloc(sizeof(*md), "musa copy md");
     if (md == NULL) {
-        ucs_error("failed to allocate MUSA memory domain");
+        ucs_error("failed to allocate MUSA copy memory domain");
         return UCS_ERR_NO_MEMORY;
     }
 
-    md->super.ops       = &uct_musa_md_ops;
+    md->super.ops       = &uct_musa_copy_md_ops;
     md->super.component = component;
     *md_p               = &md->super;
     return UCS_OK;
 }
 
-uct_component_t uct_musa_component = {
+uct_component_t uct_musa_copy_component = {
     .query_md_resources = uct_musa_base_query_md_resources,
-    .md_open            = uct_musa_md_open,
+    .md_open            = uct_musa_copy_md_open,
     .cm_open            = (uct_component_cm_open_func_t)
                           ucs_empty_function_return_unsupported,
     .rkey_unpack        = uct_md_stub_rkey_unpack,
@@ -91,17 +91,17 @@ uct_component_t uct_musa_component = {
     .rkey_compare       = uct_base_rkey_compare,
     .name               = "musa_cpy",
     .md_config          = {
-        .name   = "MUSA memory domain",
+        .name   = "MUSA copy memory domain",
         .prefix = "MUSA_COPY_",
         .table  = uct_md_config_table,
         .size   = sizeof(uct_md_config_t)
     },
     .cm_config          = UCS_CONFIG_EMPTY_GLOBAL_LIST_ENTRY,
     .tl_list            =
-        UCT_COMPONENT_TL_LIST_INITIALIZER(&uct_musa_component),
+        UCT_COMPONENT_TL_LIST_INITIALIZER(&uct_musa_copy_component),
     .flags              = 0,
     .md_vfs_init        = (uct_component_md_vfs_init_func_t)
                           ucs_empty_function
 };
 
-UCT_COMPONENT_REGISTER(&uct_musa_component);
+UCT_COMPONENT_REGISTER(&uct_musa_copy_component);
