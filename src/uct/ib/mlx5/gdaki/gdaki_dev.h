@@ -44,6 +44,7 @@ typedef struct {
 typedef struct {
     uint64_t wqe_idx;
     unsigned channel_id;
+    uint8_t  is_read; /* RDMA read: acquire the data on completion */
 } uct_rc_gda_completion_t;
 
 #endif /* UCT_GDAKI_DEV_H */
