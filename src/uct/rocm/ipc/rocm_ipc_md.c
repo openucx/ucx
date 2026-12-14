@@ -102,44 +102,47 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
         size_t vmm_size;
         uint64_t vmm_reg_id;
 
+        /* A VMM buffer that cannot be exported is registered without an IPC
+         * handle, and the peer drops rocm_ipc for it in rkey_unpack(), so UCP
+         * uses another transport for this buffer instead of failing the
+         * whole registration. */
+        key->vmm.fd = -1;
+
         /* hsa_amd_pointer_info() reports agentBaseAddress as the queried pointer
          * for VMEM, not the hsa_amd_vmem_map() base that
          * hsa_amd_vmem_retain_alloc_handle() requires. Resolve the true base
          * (and a stable per-live-mapping reg_id) from the vmm registry; a miss
-         * means the mapping base is unknown, so fall back to staging. */
+         * means the mapping base is unknown. */
         if (uct_rocm_base_vmm_lookup_base(address, &vmm_base, &vmm_size,
                                           &vmm_reg_id) != UCS_OK) {
-            ucs_debug("VMM buffer %p not in registry; falling back from "
-                      "rocm_ipc", address);
-            return UCS_ERR_INVALID_ADDR;
-        }
-
-        /* A buffer that straddles a vmem_map boundary (e.g. a pool allocator
-         * that maps a large reservation in adjacent chunks) cannot be described
-         * by a single exported handle. Reject so UCP falls back to the staging
-         * pipeline instead of transferring past the mapping. */
-        if (((uintptr_t)address + length) > ((uintptr_t)vmm_base + vmm_size)) {
+            ucs_debug("VMM buffer %p not in registry; registering it without "
+                      "an IPC handle", address);
+        } else if (((uintptr_t)address + length) >
+                   ((uintptr_t)vmm_base + vmm_size)) {
+            /* A buffer that straddles a vmem_map boundary (e.g. a pool
+             * allocator that maps a large reservation in adjacent chunks)
+             * cannot be described by a single exported handle. */
             ucs_debug("VMM buffer [%p, +0x%zx) straddles mapping "
-                      "[%p, +0x%zx); falling back from rocm_ipc", address,
-                      length, vmm_base, vmm_size);
-            return UCS_ERR_INVALID_ADDR;
-        }
-        /* Importing a pooled buffer's many chunks over IPC starts failing past
-         * a point, so stage it and keep IPC for standalone mappings. */
-        if (uct_rocm_base_vmm_is_pooled(vmm_base, vmm_size)) {
-            ucs_debug("VMM buffer [%p, +0x%zx) is a pooled chunk; falling "
-                      "back from rocm_ipc", address, length);
-            return UCS_ERR_INVALID_ADDR;
+                      "[%p, +0x%zx); registering it without an IPC handle",
+                      address, length, vmm_base, vmm_size);
+        } else if (uct_rocm_base_vmm_is_pooled(vmm_base, vmm_size)) {
+            /* Importing a pooled buffer's many chunks over IPC starts failing
+             * past a point, so keep IPC for standalone mappings. */
+            ucs_debug("VMM buffer [%p, +0x%zx) is a pooled chunk; registering "
+                      "it without an IPC handle", address, length);
+        } else if (uct_rocm_base_vmm_export_fd(vmm_base, &key->vmm.fd) !=
+                   UCS_OK) {
+            key->vmm.fd = -1;
+        } else {
+            key->vmm.reg_id = vmm_reg_id;
+            base_ptr        = vmm_base;
+            size            = vmm_size;
         }
 
-        status = uct_rocm_base_vmm_export_fd(vmm_base, &key->vmm.fd);
-        if (status != UCS_OK) {
-            return UCS_ERR_INVALID_ADDR;
+        if (key->vmm.fd < 0) {
+            base_ptr = address;
+            size     = length;
         }
-
-        key->vmm.reg_id = vmm_reg_id;
-        base_ptr        = vmm_base;
-        size            = vmm_size;
     } else {
         hsa_status = hsa_amd_ipc_memory_create(base_ptr, size, &key->ipc);
         if (hsa_status != HSA_STATUS_SUCCESS) {
@@ -157,6 +160,10 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
 
     /* One IPC signal per allocation; every importer of this key watches it. */
     memset(&key->ipc_signal, 0, sizeof(key->ipc_signal));
+    if (!uct_rocm_ipc_key_has_handle(key)) {
+        return UCS_OK;
+    }
+
     status = uct_rocm_ipc_export_add(key->address, key->length,
                                      &key->ipc_signal);
     if (status != UCS_OK) {
@@ -204,7 +211,7 @@ uct_rocm_ipc_mem_dereg(uct_md_h md,
     /* The IPC signal is owned by the export table and stays until free. */
     mem_hndl = params->memh;
     /* The exported dmabuf fd is owned by this registration. */
-    if (mem_hndl->is_vmm) {
+    if (mem_hndl->is_vmm && uct_rocm_ipc_key_has_handle(mem_hndl)) {
         close(mem_hndl->vmm.fd);
     }
     ucs_free(mem_hndl);
@@ -309,6 +316,12 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
      * restore pid before it is used as a cache key / for pidfd_open. */
     unpacked->super.is_vmm = !!(unpacked->super.pid & UCT_ROCM_IPC_RKEY_FLAG_VMM);
     unpacked->super.pid   &= ~UCT_ROCM_IPC_RKEY_FLAG_VMM;
+
+    if (!uct_rocm_ipc_key_has_handle(&unpacked->super)) {
+        /* Only this remote buffer is not accessible over rocm_ipc */
+        ucs_free(unpacked);
+        return UCS_ERR_UNSUPPORTED;
+    }
 
     /* Map eagerly so an import failure drops the rocm_ipc lane here and UCP
      * falls back, instead of failing the put/get later. */

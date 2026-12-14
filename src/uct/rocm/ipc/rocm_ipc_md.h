@@ -50,4 +50,11 @@ typedef struct uct_rocm_ipc_key {
  * which a real PID never sets, and the receiver derives is_vmm from it. */
 #define UCT_ROCM_IPC_RKEY_FLAG_VMM UCS_BIT(31)
 
+/* A VMM key without an exported handle has vmm.fd < 0 */
+static UCS_F_ALWAYS_INLINE int
+uct_rocm_ipc_key_has_handle(const uct_rocm_ipc_key_t *key)
+{
+    return !key->is_vmm || (key->vmm.fd >= 0);
+}
+
 #endif

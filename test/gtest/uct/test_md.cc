@@ -30,6 +30,9 @@ extern "C" {
 #include <cuda.h>
 #endif
 }
+#if HAVE_ROCM_VMM_TYPE
+#include <hip_runtime.h>
+#endif
 #include <sys/resource.h>
 #include <dlfcn.h>
 #include <net/if_arp.h>
@@ -1451,6 +1454,67 @@ UCS_TEST_P(test_rocm_copy, dmabuf_disable, "ROCM_COPY_DMABUF=no")
 }
 
 _UCT_MD_INSTANTIATE_TEST_CASE(test_rocm_copy, rocm_cpy)
+
+#if HAVE_ROCM_VMM_TYPE
+class test_rocm_ipc : public test_md {
+};
+
+/* A VMM buffer spanning two hipMemMap() mappings has no single exportable
+ * handle. It must still register, and the peer must skip rocm_ipc for it. */
+UCS_TEST_P(test_rocm_ipc, vmm_straddling_buffer)
+{
+    if (!mem_buffer::is_rocm_vmm_supported()) {
+        UCS_TEST_SKIP_R("ROCm VMM is not supported");
+    }
+
+    hipMemGenericAllocationHandle_t handles[2];
+    hipMemAllocationProp prop = {};
+    hipMemAccessDesc access   = {};
+    size_t chunk;
+    void *base;
+    int dev;
+
+    ASSERT_EQ(hipSuccess, hipGetDevice(&dev));
+    prop.type          = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id   = dev;
+    ASSERT_EQ(hipSuccess,
+              hipMemGetAllocationGranularity(&chunk, &prop,
+                                             hipMemAllocationGranularityMinimum));
+    ASSERT_EQ(hipSuccess, hipMemAddressReserve(&base, 2 * chunk, 0, 0, 0));
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(hipSuccess, hipMemCreate(&handles[i], chunk, &prop, 0));
+        ASSERT_EQ(hipSuccess,
+                  hipMemMap(UCS_PTR_BYTE_OFFSET(base, i * chunk), chunk, 0,
+                            handles[i], 0));
+    }
+    access.location = prop.location;
+    access.flags    = hipMemAccessFlagsProtReadWrite;
+    ASSERT_EQ(hipSuccess, hipMemSetAccess(base, 2 * chunk, &access, 1));
+
+    std::vector<uint8_t> rkey_buffer(md_attr().rkey_packed_size);
+    uct_md_mkey_pack_params_t params = {};
+    uct_rkey_bundle_t rkey_bundle;
+    uct_mem_h memh;
+
+    ASSERT_UCS_OK(reg_mem(UCT_MD_MEM_ACCESS_ALL, base, 2 * chunk, &memh,
+                          UCS_MEMORY_TYPE_ROCM));
+    ASSERT_UCS_OK(uct_md_mkey_pack_v2(md(), memh, base, 2 * chunk, &params,
+                                      rkey_buffer.data()));
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+              uct_rkey_unpack(GetParam().component, rkey_buffer.data(),
+                              &rkey_bundle));
+    ASSERT_UCS_OK(uct_md_mem_dereg(md(), memh));
+
+    ASSERT_EQ(hipSuccess, hipMemUnmap(base, 2 * chunk));
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(hipSuccess, hipMemRelease(handles[i]));
+    }
+    ASSERT_EQ(hipSuccess, hipMemAddressFree(base, 2 * chunk));
+}
+
+_UCT_MD_INSTANTIATE_TEST_CASE(test_rocm_ipc, rocm_ipc)
+#endif
 
 class test_cuda : public test_md
 {
