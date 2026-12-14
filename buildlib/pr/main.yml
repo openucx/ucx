@@ -484,13 +484,16 @@ stages:
         name: MLNX
         demands: ucx_docker
       steps:
-      - checkout: none
+      - checkout: self
+        fetchDepth: 1
+        retryCountOnTaskFailure: 5
       - download: current
-        patterns: '*.cov'
+        patterns: '**/*.cov'
         displayName: Download partial reports
       - bash: |
           set -xe
           source ./buildlib/az-helpers.sh
+          az_init_modules
           az_module_load tools/bullseyecov-9.14.2
 
           # Merge all .cov files

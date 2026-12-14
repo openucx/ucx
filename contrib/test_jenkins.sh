@@ -1482,6 +1482,8 @@ run_gtest_bullseye() {
 		echo "=== Enable Bullseye instrumentation ==="
 		export COVFILE="$BUILD_ARTIFACTSTAGINGDIRECTORY/coverage_${SYSTEM_STAGENAME}_${SYSTEM_JOBID}.cov"
 		export COVBUILDZONE="${BUILD_NUMBER:-$$}_${worker:-0}"
+		# The auto-save thread keeps reopening COVFILE, which fails the gtest fd leak check
+		export COVAUTOSAVE=0
 		cov01 --on
 		covselect --import "${WORKSPACE}/buildlib/BullseyeCoverageExclusions"
 	else
