@@ -390,7 +390,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_read_notif(uct_device_ep_h tl_ep,
     if ((opown & 1) != !!(cq_index & depth)) {
         return UCS_INPROGRESS;
     }
-    asm volatile("fence.acquire.sys;" ::: "memory");
+    doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
 
     const unsigned opcode  = opown >> 4;
     const uint32_t cqe_qpn = doca_gpu_dev_verbs_bswap32(
