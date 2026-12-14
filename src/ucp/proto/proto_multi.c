@@ -370,14 +370,17 @@ ucp_proto_multi_lane_at(ucp_lane_map_t lane_map, unsigned pos)
     return ucs_ffs64(lane_map);
 }
 
-/* Return the index in the slot of the rail of the owner, over the lanes. The
- * owners take consecutive slots, one per rail, over the lanes numbered
- * path-major: the first path of every device, then the second path of every
- * device, and so on. So the rails of an owner spread over the devices before
- * adding paths, and the owners together spread over all the paths.
- * The owner ordinal is the device's BDF ordinal: it is the device's rank among
- * all devices of the same class ordered by bus id, so the ordinals of
- * neighboring devices are consecutive as the algorithm requires (e.g GPU0 and
+/* Return the index of the lane that the rail of the owner takes. The lanes of
+ * lane_map are numbered path-major over the devices sorted by bus id: the first
+ * path of every device, then the second path, and so on. The owners take
+ * consecutive slots, one per rail:
+ *   slot   = owner_sys_dev_ord * min(num_rails, num_lanes) + rail
+ *   device = sys_devs[slot % num_devs]
+ *   path   = slot / num_devs, modulo the number of lanes of the device
+ * So the rails of an owner spread over the devices before adding paths, and the
+ * owners together spread over all the paths. The owner ordinal is the rank of
+ * the device among the devices of its class ordered by bus id, so neighboring
+ * devices have consecutive ordinals as the algorithm requires (e.g GPU0 and
  * GPU1). */
 static ucp_lane_index_t
 ucp_proto_multi_rail_slot_lane(const ucp_proto_init_params_t *params,
