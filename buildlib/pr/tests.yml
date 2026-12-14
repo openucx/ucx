@@ -11,6 +11,7 @@ parameters:
   # container jobs: the build tree holds absolute paths and the container
   # workspace path is the same on every agent.
   prebuild: no
+  run_bullseye: no
 
 jobs:
   - ${{ if eq(parameters.prebuild, 'yes') }}:
@@ -97,6 +98,12 @@ jobs:
           TEST_PERF: ${{ parameters.test_perf }}
           ASAN_CHECK: ${{ parameters.asan_check }}
           VALGRIND_CHECK: ${{ parameters.valgrind_check }}
+          RUN_BULLSEYE: ${{ parameters.run_bullseye }}
           RUNNING_IN_AZURE: yes
           ${{ if eq(parameters.prebuild, 'yes') }}:
             PREBUILT_TARBALL: $(Pipeline.Workspace)/prebuilt/ucx-build.tar
+
+      - ${{ if eq(parameters.run_bullseye, 'yes') }}:
+        - publish: $(Build.ArtifactStagingDirectory)
+          artifact: Bullseye_partial_${{ parameters.name }}_$(worker_id)
+          displayName: Publish Bullseye coverage files
