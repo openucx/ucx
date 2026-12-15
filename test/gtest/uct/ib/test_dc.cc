@@ -173,6 +173,20 @@ int test_dc::m_purge_count      = 0;
 uint32_t test_dc::m_am_rx_count = 0;
 
 
+UCS_TEST_P(test_dc, fixed_dest, "DC_FULL_HANDSHAKE_LATENCY=1us")
+{
+    auto params = m_e1->iface_params();
+
+    EXPECT_DOUBLE_EQ(1e-6, dc_iface(m_e1)->tx.fhs_latency);
+
+    params.field_mask |= UCT_IFACE_PARAM_FIELD_PERF_HINTS;
+    params.perf_hints  = UCT_IFACE_PERF_HINT_FIXED_DEST;
+
+    entity *fixed = uct_test::create_entity(params);
+    m_entities.push_back(fixed);
+    EXPECT_DOUBLE_EQ(0.0, dc_iface(fixed)->tx.fhs_latency);
+}
+
 UCS_TEST_P(test_dc, relaxed_order_required_unreachable_without_flush_rkey,
            "IB_PCI_RELAXED_ORDERING=yes")
 {
