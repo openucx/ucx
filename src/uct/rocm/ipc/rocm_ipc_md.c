@@ -10,6 +10,7 @@
 
 #include "rocm_ipc_md.h"
 #include "rocm_ipc_cache.h"
+#include "rocm_ipc_iface.h"
 
 #include <uct/rocm/base/rocm_base.h>
 #include <uct/api/v2/uct_v2.h>
@@ -294,6 +295,7 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
 {
     uct_rocm_ipc_key_t *packed = (uct_rocm_ipc_key_t *)rkey_buffer;
     uct_rocm_ipc_unpacked_rkey_t *unpacked;
+    ucs_status_t status;
 
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_rocm_ipc_unpacked_rkey_t");
     if (NULL == unpacked) {
@@ -313,8 +315,13 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
     /* Map eagerly so an import failure drops the rocm_ipc lane here and UCP
      * falls back, instead of failing the put/get later. */
     if (unpacked->super.is_vmm) {
-        ucs_status_t status = uct_rocm_ipc_cache_map_memhandle(
-                &unpacked->super, &unpacked->mapped_addr, &unpacked->region);
+        status = uct_rocm_ipc_vmm_cache_enabled() ?
+                 uct_rocm_ipc_cache_map_memhandle(&unpacked->super,
+                                                  &unpacked->mapped_addr,
+                                                  &unpacked->region) :
+                 uct_rocm_ipc_cache_map_private(&unpacked->super,
+                                                &unpacked->mapped_addr,
+                                                &unpacked->region);
         if (status != UCS_OK) {
             ucs_free(unpacked);
             return UCS_ERR_UNREACHABLE;

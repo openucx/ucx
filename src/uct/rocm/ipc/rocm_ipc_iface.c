@@ -33,7 +33,8 @@ static ucs_config_field_t uct_rocm_ipc_iface_config_table[] = {
 
     {"CACHE_IPC_HANDLES", "y",
      "Enable caching IPC handles (Note: caching is always enabled for device "
-     "initiated communication and for VMM buffers)",
+     "initiated communication; VMM buffers read this setting from the "
+     "environment only)",
      ucs_offsetof(uct_rocm_ipc_iface_config_t, params.enable_ipc_handle_cache),
      UCS_CONFIG_TYPE_BOOL},
 
@@ -274,10 +275,15 @@ UCT_TL_DEFINE(&uct_rocm_ipc_component.super, rocm_ipc,
               uct_rocm_base_query_devices, uct_rocm_ipc_iface_t, "ROCM_IPC_",
               uct_rocm_ipc_iface_config_table, uct_rocm_ipc_iface_config_t);
 
-int uct_rocm_ipc_signal_invalidate_enabled(void)
+/* Options also needed outside an iface (rkey unpack, md open). */
+static const uct_rocm_ipc_iface_config_params_t *
+uct_rocm_ipc_global_params(void)
 {
     static ucs_init_once_t once = UCS_INIT_ONCE_INITIALIZER;
-    static int enabled         = 1;
+    static uct_rocm_ipc_iface_config_params_t params = {
+        .enable_ipc_handle_cache = 1,
+        .signal_invalidate       = 1
+    };
 
     UCS_INIT_ONCE(&once) {
         uct_rocm_ipc_iface_config_t config;
@@ -286,14 +292,24 @@ int uct_rocm_ipc_signal_invalidate_enabled(void)
         status = ucs_config_parser_fill_opts(&config, &uct_rocm_ipc_tl.config,
                                              UCS_DEFAULT_ENV_PREFIX, 0);
         if (status == UCS_OK) {
-            enabled = config.params.signal_invalidate;
+            params = config.params;
             ucs_config_parser_release_opts(&config,
                                            uct_rocm_ipc_iface_config_table);
         }
-        if (!enabled) {
+        if (!params.signal_invalidate) {
             ucs_diag("rocm ipc signal invalidation is disabled");
         }
     }
 
-    return enabled;
+    return &params;
+}
+
+int uct_rocm_ipc_signal_invalidate_enabled(void)
+{
+    return uct_rocm_ipc_global_params()->signal_invalidate;
+}
+
+int uct_rocm_ipc_vmm_cache_enabled(void)
+{
+    return uct_rocm_ipc_global_params()->enable_ipc_handle_cache;
 }

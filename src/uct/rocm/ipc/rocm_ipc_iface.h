@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Advanced Micro Devices, Inc. 2019-2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -34,5 +34,7 @@ typedef struct uct_rocm_ipc_iface_config {
 } uct_rocm_ipc_iface_config_t;
 
 int uct_rocm_ipc_signal_invalidate_enabled(void);
+
+int uct_rocm_ipc_vmm_cache_enabled(void);
 
 #endif
