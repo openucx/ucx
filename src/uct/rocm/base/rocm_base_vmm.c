@@ -391,16 +391,16 @@ ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p)
 
     status = hsa_amd_vmem_retain_alloc_handle(&vmem_handle, base);
     if (status != HSA_STATUS_SUCCESS) {
-        ucs_error("hsa_amd_vmem_retain_alloc_handle(%p) failed: %d", base,
-                  status);
+        ucs_diag("hsa_amd_vmem_retain_alloc_handle(%p) failed: %d", base,
+                 status);
         return UCS_ERR_INVALID_ADDR;
     }
 
     status = hsa_amd_vmem_export_shareable_handle(fd_p, vmem_handle, 0);
     hsa_amd_vmem_handle_release(vmem_handle);
     if (status != HSA_STATUS_SUCCESS) {
-        ucs_error("hsa_amd_vmem_export_shareable_handle(%p) failed: %d", base,
-                  status);
+        ucs_diag("hsa_amd_vmem_export_shareable_handle(%p) failed: %d", base,
+                 status);
         return UCS_ERR_INVALID_ADDR;
     }
 
