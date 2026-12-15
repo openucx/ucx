@@ -681,11 +681,14 @@ uct_gdr_copy_md_open(uct_component_t *component, const char *md_name,
              md_config->enable_rcache) {
             ucs_error("inconsistent gdr_copy rcache enable param");
             status = UCS_ERR_INVALID_PARAM;
-        } else if (uct_gdr_copy_context.md->cuda_async !=
-                   md_config->cuda_async) {
-            ucs_error("inconsistent gdr_copy CUDA_ASYNC param");
-            status = UCS_ERR_INVALID_PARAM;
         } else {
+            if (uct_gdr_copy_context.md->cuda_async != md_config->cuda_async) {
+                ucs_debug("gdr_copy shared MD keeps CUDA_ASYNC %s "
+                          "(requested %s)",
+                          uct_gdr_copy_context.md->cuda_async ? "yes" : "no",
+                          md_config->cuda_async ? "yes" : "no");
+            }
+
             status = uct_gdr_copy_use_pcie_params_get(md_config->use_pcie,
                                                       &new_pin_flags,
                                                       &new_pin_fallback);
