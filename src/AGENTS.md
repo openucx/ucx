@@ -63,7 +63,9 @@ layer boundaries below.
   id, namespace ids, or routes, threads, file descriptors, and init/shutdown
   pairs of other libraries such as `nvmlInit`/`nvmlShutdown` from a
   `ucs_global_users_handler_t` (`ucs/sys/global_users.h`), which runs when the
-  last UCP context is destroyed. Initialize the state again on the next use.
+  last UCP context, UCT memory domain, or remote key holding such state is
+  destroyed. Objects which can outlive their memory domain and hold such state
+  must be users too. Initialize the state again on the next use.
   Do not rely only on `UCS_STATIC_CLEANUP` or a library destructor:
   applications can keep UCX loaded after `ucp_cleanup()`, for example with
   `RTLD_NODELETE`, and leftover state breaks a new initialization and process

@@ -13,7 +13,6 @@
 #include "cuda_ipc_md.h"
 #include "cuda_ipc_vmm_multi.h"
 
-#include <ucs/arch/atomic.h>
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/profile/profile.h>
@@ -64,9 +63,6 @@ typedef struct {
 /* The first memory domain sets whether the remote cache is enabled */
 static ucs_init_once_t uct_cuda_ipc_enable_remote_cache_once =
         UCS_INIT_ONCE_INITIALIZER;
-
-/* Unpacked remote keys, which can hold regions of the remote caches */
-static volatile uint32_t uct_cuda_ipc_num_rkeys = 0;
 
 static ucs_config_field_t uct_cuda_ipc_md_config_table[] = {
     {"", "", NULL,
@@ -786,8 +782,9 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
     }
 #endif
 
-    /* Before mapping, so that the remote caches are not released meanwhile */
-    ucs_atomic_add32(&uct_cuda_ipc_num_rkeys, 1);
+    /* Remote keys can outlive the memory domains, and hold regions of the
+     * remote caches */
+    ucs_global_users_add();
 
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_cuda_ipc_unpacked_rkey_t");
     if (NULL == unpacked) {
@@ -841,7 +838,7 @@ err_free_rkey_handle:
 err_free_key:
     ucs_free(unpacked);
 err:
-    ucs_atomic_sub32(&uct_cuda_ipc_num_rkeys, 1);
+    ucs_global_users_remove();
     return status;
 }
 
@@ -888,7 +885,7 @@ static ucs_status_t uct_cuda_ipc_rkey_release(uct_component_t *component,
     uct_cuda_ipc_rkey_release_unmap_memhandle(rkey, handle);
     ucs_free(handle);
     ucs_free((void *)rkey);
-    ucs_atomic_sub32(&uct_cuda_ipc_num_rkeys, 1);
+    ucs_global_users_remove();
     return UCS_OK;
 }
 
@@ -1277,15 +1274,7 @@ static void uct_cuda_ipc_global_cleanup(void)
 {
     uct_cuda_ipc_dev_cache_t *cache;
 
-    /* Remote keys belong to the component and can outlive the memory
-     * domains; their regions are released at exit, as before */
-    if (uct_cuda_ipc_num_rkeys == 0) {
-        uct_cuda_ipc_cache_release_all();
-    } else {
-        ucs_debug("keeping the cuda_ipc remote caches of %u remote keys",
-                  uct_cuda_ipc_num_rkeys);
-    }
-
+    uct_cuda_ipc_cache_release_all();
     uct_cuda_ipc_iface_global_cleanup();
 #if HAVE_NVML_FABRIC_INFO
     uct_cuda_ipc_mnnvl_supported = -1;

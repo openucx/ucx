@@ -171,7 +171,8 @@ Focused checks:
   matching keys, or unrelated live users.
 - When a PR adds or changes process-wide state, check that the cleanup of its
   last user releases or resets it, as the process-wide state rule in
-  `src/AGENTS.md` requires. Look for global or static variables, caches,
+  `src/AGENTS.md` requires, and that no object which is not a user can still
+  use it after the cleanup. Look for global or static variables, caches,
   `UCS_INIT_ONCE` blocks, `UCS_STATIC_INIT` and `UCS_STATIC_CLEANUP`, threads,
   file descriptors, and init/shutdown calls of other libraries such as NVML.
 - When a change marks, initializes, validates, or reclassifies an object/state,

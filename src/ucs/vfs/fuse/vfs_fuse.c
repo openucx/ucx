@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -533,26 +533,25 @@ static void ucs_fuse_thread_stop()
     signal(SIGUSR1, orig_handler);
 }
 
-static void ucs_vfs_fuse_reset_context()
-{
-    ucs_vfs_fuse_context.thread_id  = -1;
-    ucs_vfs_fuse_context.fuse       = NULL;
-    ucs_vfs_fuse_context.fuse_fd    = -1;
-    ucs_vfs_fuse_context.stop       = 0;
-    ucs_vfs_fuse_context.inotify_fd = -1;
-    ucs_vfs_fuse_context.watch_desc = -1;
-}
-
 static void ucs_vfs_fuse_atfork_child()
 {
     /* Reset thread context at fork, since doing inotify_rm_watch() from child
        will prevent doing it later from the parent */
-    ucs_vfs_fuse_reset_context();
+    ucs_vfs_fuse_context.thread_id  = -1;
+    ucs_vfs_fuse_context.fuse       = NULL;
+    ucs_vfs_fuse_context.fuse_fd    = -1;
+    ucs_vfs_fuse_context.inotify_fd = -1;
+    ucs_vfs_fuse_context.watch_desc = -1;
 }
 
 static void ucs_vfs_fuse_thread_start()
 {
     if (ucs_vfs_fuse_context.thread_id == -1) {
+        /* A stopped thread leaves the stop flag set */
+        pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
+        ucs_vfs_fuse_context.stop = 0;
+        pthread_mutex_unlock(&ucs_vfs_fuse_context.mutex);
+
         ucs_pthread_create(&ucs_vfs_fuse_context.thread_id,
                            ucs_vfs_fuse_thread_func, NULL, "fuse");
     }
@@ -562,11 +561,11 @@ static void ucs_vfs_fuse_thread_cleanup()
 {
     if (ucs_vfs_fuse_context.thread_id != -1) {
         ucs_fuse_thread_stop();
-        ucs_vfs_fuse_reset_context();
+        ucs_vfs_fuse_context.thread_id = -1;
     }
 }
 
-/* The thread runs only while there are UCP contexts */
+/* The thread runs only while there are users */
 static ucs_global_users_handler_t ucs_vfs_fuse_global_users_handler = {
     .init    = ucs_vfs_fuse_thread_start,
     .cleanup = ucs_vfs_fuse_thread_cleanup

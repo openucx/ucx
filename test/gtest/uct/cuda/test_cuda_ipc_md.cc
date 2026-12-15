@@ -28,6 +28,7 @@ extern "C" {
 #include <uct/cuda/base/cuda_util.h>
 #include <ucs/datastruct/pgtable.h>
 #include <ucs/debug/memtrack_int.h>
+#include <ucs/sys/global_users.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/sys.h>
 }
@@ -470,6 +471,51 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
               uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params, NULL));
 
     mem_dereg(memh);
+#else
+    UCS_TEST_SKIP_R("built without fabric or pidfd support");
+#endif
+}
+
+static unsigned test_cuda_ipc_md_num_global_cleanups;
+
+static void test_cuda_ipc_md_global_cleanup()
+{
+    ++test_cuda_ipc_md_num_global_cleanups;
+}
+
+/* A remote key can outlive its memory domain, and keeps the remote caches and
+ * other process-wide state until it is released */
+UCS_TEST_P(test_cuda_ipc_md, rkey_outlives_md)
+{
+#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
+    mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
+    ucs_global_users_handler_t handler     = {NULL,
+                                              test_cuda_ipc_md_global_cleanup,
+                                              {}};
+    uct_rkey_unpack_params_t unpack_params = {0};
+    uct_component_h component              = md()->component;
+    uct_cuda_ipc_extended_rkey_t rkey;
+    uct_rkey_bundle_t rkey_bundle;
+    uct_mem_h memh;
+
+    ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL,
+                                     &memh));
+    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(),
+                                       NULL, &rkey));
+    ASSERT_UCS_OK(uct_rkey_unpack_v2(component, &rkey, &unpack_params,
+                                     &rkey_bundle));
+    mem_dereg(memh);
+
+    test_cuda_ipc_md_num_global_cleanups = 0;
+    ucs_global_users_handler_add(&handler);
+
+    m_md.reset();
+    EXPECT_EQ(0u, test_cuda_ipc_md_num_global_cleanups);
+
+    uct_rkey_release(component, &rkey_bundle);
+    EXPECT_EQ(1u, test_cuda_ipc_md_num_global_cleanups);
+
+    ucs_global_users_handler_remove(&handler);
 #else
     UCS_TEST_SKIP_R("built without fabric or pidfd support");
 #endif

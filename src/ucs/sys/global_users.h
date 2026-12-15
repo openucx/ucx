@@ -15,11 +15,13 @@ BEGIN_C_DECLS
 /**
  * Handler of process-wide state that must not outlive the users of UCX.
  *
- * A user is a UCP context. When the first user arrives, @a init is called, and
- * when the last user is gone, @a cleanup is called. State that is initialized
- * on first use must be initialized again on the next use after @a cleanup.
- * Both callbacks run with the users lock held, so they must not call the
- * functions in this file.
+ * A user is a UCP context, a UCT memory domain, or a UCT remote key which can
+ * outlive its memory domain and hold process-wide state. When the first user
+ * arrives, @a init is called, and when the last user is gone, @a cleanup is
+ * called. State that is initialized on first use must be initialized again on
+ * the next use after @a cleanup. Both callbacks run with the users lock held,
+ * so they must not call the functions in this file, nor dlopen() or dlclose(),
+ * since library constructors register handlers with the loader lock held.
  */
 typedef struct ucs_global_users_handler {
     void            (*init)(void);    /**< First user arrived, may be NULL */

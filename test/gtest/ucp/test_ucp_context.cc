@@ -48,7 +48,7 @@ UCS_TEST_F(test_ucp_global_users, last_context) {
     ucs_global_users_handler_add(&handler);
     if (m_num_init != 0) {
         ucs_global_users_handler_remove(&handler);
-        UCS_TEST_SKIP_R("the process has UCP contexts");
+        UCS_TEST_SKIP_R("the process has UCX users");
     }
 
     params.field_mask = UCP_PARAM_FIELD_FEATURES;

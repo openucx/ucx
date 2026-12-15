@@ -7,33 +7,43 @@
 #include <common/test.h>
 extern "C" {
 #include <ucs/sys/global_users.h>
-#include <ucs/sys/netlink.h>
-#include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/uid.h>
 }
 
-#include <arpa/inet.h>
+#include <sched.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
 
-class test_global_users : public ucs::test {
+class test_global_users : private ucs::clear_dontcopy_regions,
+                          public ucs::test {
 protected:
+    /* Exit code of the child process when the test cannot run */
+    static const int CHILD_SKIP = 77;
+
     void init() override
     {
         ucs::test::init();
         m_events.clear();
     }
 
-    /* Add a handler and check that the process has no other UCX users */
-    void add_handler(ucs_global_users_handler_t *handler)
+    /* Whether the process has UCX users, which keep the process-wide state */
+    static bool has_users()
     {
-        size_t num_events = m_events.size();
+        ucs_global_users_handler_t handler = {init_a, NULL, {}};
+        size_t num_events                  = m_events.size();
 
-        ucs_global_users_handler_add(handler);
-        if (m_events.size() != num_events) {
-            ucs_global_users_handler_remove(handler);
+        ucs_global_users_handler_add(&handler);
+        ucs_global_users_handler_remove(&handler);
+        return m_events.size() != num_events;
+    }
+
+    void skip_if_users()
+    {
+        if (has_users()) {
             UCS_TEST_SKIP_R("the process has UCX users");
         }
     }
@@ -43,6 +53,59 @@ protected:
     {
         ucs_global_users_add();
         ucs_global_users_remove();
+    }
+
+    static int child_error(const std::string &msg)
+    {
+        UCS_TEST_MESSAGE << msg;
+        return 1;
+    }
+
+    /* The last user discards the cached host name and namespaces */
+    static int identity_change_child()
+    {
+        const std::string new_host_name = "ucx-global-users";
+        std::string host_name;
+        ucs_sys_ns_t user_ns, uts_ns;
+
+        if (has_users()) {
+            return CHILD_SKIP;
+        }
+
+        host_name = ucs_get_host_name();
+        user_ns   = ucs_sys_get_ns(UCS_SYS_NS_TYPE_USER);
+        uts_ns    = ucs_sys_get_ns(UCS_SYS_NS_TYPE_UTS);
+
+        /* The process gets the capabilities of the new user namespace, which
+         * owns the new UTS namespace */
+        if (unshare(CLONE_NEWUSER | CLONE_NEWUTS) != 0) {
+            return CHILD_SKIP;
+        }
+
+        if (sethostname(new_host_name.c_str(), new_host_name.size()) != 0) {
+            return child_error(std::string("failed to set the host name: ") +
+                               strerror(errno));
+        }
+
+        if ((ucs_get_host_name() != host_name) ||
+            (ucs_sys_get_ns(UCS_SYS_NS_TYPE_USER) != user_ns) ||
+            (ucs_sys_get_ns(UCS_SYS_NS_TYPE_UTS) != uts_ns)) {
+            return child_error("the identity was read again");
+        }
+
+        cycle_users();
+
+        if (ucs_get_host_name() != new_host_name) {
+            return child_error(std::string("host name after the last user: ") +
+                               ucs_get_host_name());
+        }
+
+        if ((ucs_sys_get_ns(UCS_SYS_NS_TYPE_USER) == user_ns) ||
+            (ucs_sys_get_ns(UCS_SYS_NS_TYPE_UTS) == uts_ns)) {
+            return child_error("namespaces after the last user");
+        }
+
+        return 0;
     }
 
     static void init_a()
@@ -74,7 +137,8 @@ std::vector<std::string> test_global_users::m_events;
 UCS_TEST_F(test_global_users, first_and_last_user) {
     ucs_global_users_handler_t handler = {init_a, cleanup_a, {}};
 
-    add_handler(&handler);
+    skip_if_users();
+    ucs_global_users_handler_add(&handler);
 
     ucs_global_users_add();
     ucs_global_users_add();
@@ -97,8 +161,9 @@ UCS_TEST_F(test_global_users, order) {
     ucs_global_users_handler_t handler_a = {init_a, cleanup_a, {}};
     ucs_global_users_handler_t handler_b = {init_b, cleanup_b, {}};
 
-    add_handler(&handler_a);
-    add_handler(&handler_b);
+    skip_if_users();
+    ucs_global_users_handler_add(&handler_a);
+    ucs_global_users_handler_add(&handler_b);
 
     cycle_users();
     EXPECT_EQ(std::vector<std::string>(
@@ -113,7 +178,8 @@ UCS_TEST_F(test_global_users, add_handler_with_users) {
     ucs_global_users_handler_t handler_a = {init_a, cleanup_a, {}};
     ucs_global_users_handler_t handler_b = {init_b, cleanup_b, {}};
 
-    add_handler(&handler_a);
+    skip_if_users();
+    ucs_global_users_handler_add(&handler_a);
 
     ucs_global_users_add();
     ucs_global_users_handler_add(&handler_b);
@@ -129,12 +195,10 @@ UCS_TEST_F(test_global_users, add_handler_with_users) {
 }
 
 UCS_TEST_F(test_global_users, identity_is_read_again) {
-    ucs_global_users_handler_t handler = {init_a, cleanup_a, {}};
     unsigned lo_index, lo_index_after;
     ucs_status_t status, status_after;
 
-    add_handler(&handler);
-    ucs_global_users_handler_remove(&handler);
+    skip_if_users();
 
     uint64_t system_id    = ucs_get_system_id();
     uint64_t machine_guid = ucs_machine_guid();
@@ -160,21 +224,21 @@ UCS_TEST_F(test_global_users, identity_is_read_again) {
     }
 }
 
-UCS_TEST_F(test_global_users, netlink_is_read_again) {
-    ucs_global_users_handler_t handler = {init_a, cleanup_a, {}};
-    struct sockaddr_in sin             = {};
+UCS_TEST_F(test_global_users, identity_change) {
+    int status;
+    pid_t pid;
 
-    add_handler(&handler);
-    ucs_global_users_handler_remove(&handler);
+    pid = fork();
+    ASSERT_NE(-1, pid) << strerror(errno);
+    if (pid == 0) {
+        _exit(identity_change_child());
+    }
 
-    sin.sin_family = AF_INET;
-    ASSERT_EQ(1, inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr));
-    int is_host_addr = ucs_netlink_is_host_addr((struct sockaddr*)&sin);
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status)) << ucs::exit_status_info(status);
+    if (WEXITSTATUS(status) == CHILD_SKIP) {
+        UCS_TEST_SKIP_R("UCX users exist, or cannot create namespaces");
+    }
 
-    cycle_users();
-    EXPECT_EQ(is_host_addr, ucs_netlink_is_host_addr((struct sockaddr*)&sin));
-
-    /* Twice, to check that the caches were emptied and filled again */
-    cycle_users();
-    EXPECT_EQ(is_host_addr, ucs_netlink_is_host_addr((struct sockaddr*)&sin));
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }
