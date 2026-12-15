@@ -71,6 +71,15 @@ protected:
         return rkey;
     }
 
+    static std::vector<uint8_t> read_device(const void *ptr, size_t length)
+    {
+        std::vector<uint8_t> data(length);
+
+        EXPECT_EQ(CUDA_SUCCESS,
+                  cuMemcpyDtoH(data.data(), (CUdeviceptr)ptr, length));
+        return data;
+    }
+
 #if HAVE_CUDA_FABRIC
     static void alloc_mempool(CUdeviceptr *ptr, CUmemoryPool *mpool,
                               CUstream *cu_stream, size_t size)
@@ -203,15 +212,6 @@ protected:
 
         EXPECT_EQ(CUDA_SUCCESS, cuMemRelease(handle));
         return true;
-    }
-
-    static std::vector<uint8_t> read_device(const void *ptr, size_t length)
-    {
-        std::vector<uint8_t> data(length);
-
-        EXPECT_EQ(CUDA_SUCCESS,
-                  cuMemcpyDtoH(data.data(), (CUdeviceptr)ptr, length));
-        return data;
     }
 
     /* Fill the buffer with bytes tagged by their chunk, so that a chunk mapped
@@ -1460,13 +1460,15 @@ UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
                 << "key " << i;
     }
 
+    /* Release the rkeys first, so that unmapping with cache disabled drops the
+     * last reference and the mapping does not outlive the test */
     for (int i = 0; i < 2; i++) {
         uct_cuda_ipc_mapping_t mapping;
 
         uct_cuda_ipc_mapping_init(&mapping, &unpacked[i]->super, mapped[i],
                                   regions[i]);
-        uct_cuda_ipc_unmap_memhandle(&mapping, cu_dev, 0);
         EXPECT_UCS_OK(uct_rkey_release(md()->component, &bundles[i]));
+        uct_cuda_ipc_unmap_memhandle(&mapping, cu_dev, 0);
     }
 
     for (int i = 0; i < 2; i++) {

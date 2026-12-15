@@ -612,7 +612,7 @@ uct_cuda_ipc_nvml_peer_accessible(CUdevice cu_dev, const CUuuid *remote_uuid)
         return UCS_TRY;
     }
 
-    if (memcmp(&local_uuid, remote_uuid, sizeof(local_uuid)) == 0) {
+    if (uct_cuda_ipc_uuid_is_equal(&local_uuid, remote_uuid)) {
         return UCS_YES;
     }
 

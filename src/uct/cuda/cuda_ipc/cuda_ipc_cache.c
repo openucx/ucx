@@ -24,17 +24,18 @@
 #include <ucs/type/rwlock.h>
 #include <uct/cuda/base/cuda_ctx.inl>
 
-/*
- * pid and pid_ns identify an exporter only within one host. Over MNNVL two live
- * exporters on different hosts can share both, so the UUID of the GPU holding
- * the exported memory is part of the key as well.
- */
 typedef struct uct_cuda_ipc_cache_hash_key {
     pid_t        pid;
     ucs_sys_ns_t pid_ns;
     CUdevice     cu_device;
+    /* Exporter GPU, as pid + pid_ns are unique only per host */
     CUuuid       uuid;
 } uct_cuda_ipc_cache_hash_key_t;
+
+#define UCT_CUDA_IPC_CACHE_KEY_FMT "%d:%u:%d:%" PRIx64
+#define UCT_CUDA_IPC_CACHE_KEY_ARG(_key) \
+    (_key)->pid, (_key)->pid_ns, (_key)->cu_device, \
+    uct_cuda_ipc_uuid_hash(&(_key)->uuid)
 
 static UCS_F_ALWAYS_INLINE int
 uct_cuda_ipc_cache_hash_equal(uct_cuda_ipc_cache_hash_key_t key1,
@@ -42,8 +43,7 @@ uct_cuda_ipc_cache_hash_equal(uct_cuda_ipc_cache_hash_key_t key1,
 {
     return (key1.pid == key2.pid) && (key1.cu_device == key2.cu_device) &&
            (key1.pid_ns == key2.pid_ns) &&
-           (memcmp(key1.uuid.bytes, key2.uuid.bytes,
-                   sizeof(key1.uuid.bytes)) == 0);
+           uct_cuda_ipc_uuid_is_equal(&key1.uuid, &key2.uuid);
 }
 
 static UCS_F_ALWAYS_INLINE khint32_t
@@ -51,12 +51,8 @@ uct_cuda_ipc_cache_hash_func(uct_cuda_ipc_cache_hash_key_t key)
 {
     uint64_t value = key.pid ^ ((uint64_t)key.pid_ns << 32) ^
                      ((uint32_t)key.cu_device << 24);
-    uint64_t uuid_low, uuid_high;
 
-    /* uuid is not 8-byte aligned inside the key */
-    memcpy(&uuid_low, key.uuid.bytes, sizeof(uuid_low));
-    memcpy(&uuid_high, key.uuid.bytes + sizeof(uuid_low), sizeof(uuid_high));
-    return kh_int64_hash_func(value ^ uuid_low ^ uuid_high);
+    return kh_int64_hash_func(value ^ uct_cuda_ipc_uuid_hash(&key.uuid));
 }
 
 KHASH_INIT(cuda_ipc_rem_cache, uct_cuda_ipc_cache_hash_key_t,
@@ -788,14 +784,16 @@ uct_cuda_ipc_remote_cache_put(uct_cuda_ipc_cache_hash_key_t key,
         return UCS_ERR_NO_MEMORY;
     }
 
-    ucs_assertv_always(ret != UCS_KH_PUT_KEY_PRESENT, "key %d:%u:%d is present",
-                       key.pid, key.pid_ns, key.cu_device);
+    ucs_assertv_always(ret != UCS_KH_PUT_KEY_PRESENT,
+                       "key " UCT_CUDA_IPC_CACHE_KEY_FMT " is present",
+                       UCT_CUDA_IPC_CACHE_KEY_ARG(&key));
     ucs_assertv_always((ret == UCS_KH_PUT_BUCKET_EMPTY) ||
                                (ret == UCS_KH_PUT_BUCKET_CLEAR),
                        "invalid return value: %d", ret);
 
-    ucs_snprintf_safe(target_name, sizeof(target_name), "dest:%d:%u:%d",
-                      key.pid, key.pid_ns, key.cu_device);
+    ucs_snprintf_safe(target_name, sizeof(target_name),
+                      "dest:" UCT_CUDA_IPC_CACHE_KEY_FMT,
+                      UCT_CUDA_IPC_CACHE_KEY_ARG(&key));
     status = uct_cuda_ipc_create_cache(&cache, target_name);
     if (status != UCS_OK) {
         kh_del(cuda_ipc_rem_cache, &uct_cuda_ipc_remote_cache.hash, it);
@@ -893,8 +891,8 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
     ucs_rw_spinlock_read_lock(&uct_cuda_ipc_remote_cache.lock);
     cache = uct_cuda_ipc_remote_cache_get(key);
     if (cache == NULL) {
-        ucs_debug("no remote cache found for key: %d:%u:%d", mapping->pid,
-                  mapping->pid_ns, cu_dev);
+        ucs_debug("no remote cache found for key: " UCT_CUDA_IPC_CACHE_KEY_FMT,
+                  UCT_CUDA_IPC_CACHE_KEY_ARG(&key));
         goto out;
     }
 
@@ -1193,7 +1191,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_map_memhandle,
             return status;
         }
 
-        if (memcmp(uuid.bytes, key->uuid.bytes, sizeof(uuid.bytes)) == 0) {
+        if (uct_cuda_ipc_uuid_is_equal(&uuid, &key->uuid)) {
             /* TODO: added for test purpose to enable cuda_ipc tests in gtest
              * mapped addrr is set to be same as d_bptr avoiding any calls to
              * uct_cuda_ipc_open_memhandle which would fail with invalid
