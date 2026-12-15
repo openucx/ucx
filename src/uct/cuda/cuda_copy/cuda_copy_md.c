@@ -10,7 +10,7 @@
 #include "cuda_copy_md.h"
 
 #include <ucs/debug/log.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
 #include <ucs/debug/memtrack_int.h>
@@ -1205,14 +1205,14 @@ static void uct_cuda_copy_md_global_cleanup(void)
     pthread_mutex_unlock(&uct_cuda_copy_md_dev_mem.lock);
 }
 
-static ucs_global_users_handler_t uct_cuda_copy_md_global_users_handler = {
+static ucs_process_state_handler_t uct_cuda_copy_md_process_state_handler = {
     .cleanup = uct_cuda_copy_md_global_cleanup
 };
 
 UCS_STATIC_INIT {
-    ucs_global_users_handler_add(&uct_cuda_copy_md_global_users_handler);
+    ucs_process_state_register(&uct_cuda_copy_md_process_state_handler);
 }
 
 UCS_STATIC_CLEANUP {
-    ucs_global_users_handler_remove(&uct_cuda_copy_md_global_users_handler);
+    ucs_process_state_unregister(&uct_cuda_copy_md_process_state_handler);
 }

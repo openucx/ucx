@@ -12,14 +12,14 @@
 extern "C" {
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_mm.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sys.h>
 }
 
 class test_ucp_lib_query : public ucs::test {
 };
 
-class test_ucp_global_users : public ucs::test {
+class test_ucp_process_state : public ucs::test {
 protected:
     static void init_cb()
     {
@@ -35,19 +35,19 @@ protected:
     static unsigned m_num_cleanup;
 };
 
-unsigned test_ucp_global_users::m_num_init    = 0;
-unsigned test_ucp_global_users::m_num_cleanup = 0;
+unsigned test_ucp_process_state::m_num_init    = 0;
+unsigned test_ucp_process_state::m_num_cleanup = 0;
 
-UCS_TEST_F(test_ucp_global_users, last_context) {
-    ucs_global_users_handler_t handler = {init_cb, cleanup_cb, {}};
-    ucp_params_t params                = {};
+UCS_TEST_F(test_ucp_process_state, last_context) {
+    ucs_process_state_handler_t handler = {init_cb, cleanup_cb, {}};
+    ucp_params_t params                 = {};
     ucp_context_h context;
 
     m_num_init    = 0;
     m_num_cleanup = 0;
-    ucs_global_users_handler_add(&handler);
+    ucs_process_state_register(&handler);
     if (m_num_init != 0) {
-        ucs_global_users_handler_remove(&handler);
+        ucs_process_state_unregister(&handler);
         UCS_TEST_SKIP_R("the process has UCX users");
     }
 
@@ -62,7 +62,7 @@ UCS_TEST_F(test_ucp_global_users, last_context) {
         EXPECT_EQ(i, m_num_cleanup);
     }
 
-    ucs_global_users_handler_remove(&handler);
+    ucs_process_state_unregister(&handler);
 }
 
 UCS_TEST_F(test_ucp_lib_query, test_max_thread_support) {

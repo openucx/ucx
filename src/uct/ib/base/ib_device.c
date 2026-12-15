@@ -17,7 +17,7 @@
 #include <ucs/debug/log.h>
 #include <ucs/async/async.h>
 #include <ucs/sys/compiler.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/netlink.h>
 #include <ucs/sys/sock.h>
@@ -1779,14 +1779,14 @@ static void uct_ib_device_global_cleanup(void)
     pthread_mutex_unlock(&uct_ib_device_to_ndev_cache_lock);
 }
 
-static ucs_global_users_handler_t uct_ib_device_global_users_handler = {
+static ucs_process_state_handler_t uct_ib_device_process_state_handler = {
     .cleanup = uct_ib_device_global_cleanup
 };
 
 UCS_STATIC_INIT {
-    ucs_global_users_handler_add(&uct_ib_device_global_users_handler);
+    ucs_process_state_register(&uct_ib_device_process_state_handler);
 }
 
 UCS_STATIC_CLEANUP {
-    ucs_global_users_handler_remove(&uct_ib_device_global_users_handler);
+    ucs_process_state_unregister(&uct_ib_device_process_state_handler);
 }

@@ -12,7 +12,7 @@
 #include <ucs/vfs/sock/vfs_sock.h>
 #include <ucs/vfs/base/vfs_obj.h>
 #include <ucs/sys/compiler.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/debug/log.h>
@@ -566,7 +566,7 @@ static void ucs_vfs_fuse_thread_cleanup()
 }
 
 /* The thread runs only while there are users */
-static ucs_global_users_handler_t ucs_vfs_fuse_global_users_handler = {
+static ucs_process_state_handler_t ucs_vfs_fuse_process_state_handler = {
     .init    = ucs_vfs_fuse_thread_start,
     .cleanup = ucs_vfs_fuse_thread_cleanup
 };
@@ -575,14 +575,14 @@ void UCS_F_CTOR ucs_vfs_fuse_init()
 {
     if (ucs_global_opts.vfs_enable) {
         pthread_atfork(NULL, NULL, ucs_vfs_fuse_atfork_child);
-        ucs_global_users_handler_add(&ucs_vfs_fuse_global_users_handler);
+        ucs_process_state_register(&ucs_vfs_fuse_process_state_handler);
     }
 }
 
 void UCS_F_DTOR ucs_vfs_fuse_cleanup()
 {
     if (ucs_global_opts.vfs_enable) {
-        ucs_global_users_handler_remove(&ucs_vfs_fuse_global_users_handler);
+        ucs_process_state_unregister(&ucs_vfs_fuse_process_state_handler);
     }
     ucs_vfs_fuse_thread_cleanup();
 }

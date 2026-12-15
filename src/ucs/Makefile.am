@@ -134,10 +134,10 @@ noinst_HEADERS = \
 	stats/stats.h \
 	sys/checker.h \
 	sys/compiler.h \
-	sys/global_users.h \
 	sys/lib.h \
 	sys/module.h \
 	sys/module_int.h \
+	sys/process_state.h \
 	sys/sys.h \
 	sys/topo/base/topo_int.h \
 	sys/topo/base/topo_groups.h \
@@ -216,8 +216,8 @@ libucs_la_SOURCES = \
 	sys/event_set.c \
 	sys/init.c \
 	sys/math.c \
-	sys/global_users.c \
 	sys/module.c \
+	sys/process_state.c \
 	sys/string.c \
 	sys/sys.c \
 	sys/iovec.c \

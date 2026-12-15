@@ -21,8 +21,8 @@
 #include <ucs/memory/memtype_cache.h>
 #include <ucs/memory/rcache.h>
 #include <ucs/type/class.h>
-#include <ucs/sys/global_users.h>
 #include <ucs/sys/module.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/time/time.h>
 #include <ucs/arch/cpu.h>
@@ -60,11 +60,11 @@ ucs_status_t uct_md_open(uct_component_h component, const char *md_name,
     ucs_status_t status;
     uct_md_h md;
 
-    ucs_global_users_add();
+    ucs_process_state_hold();
 
     status = component->md_open(component, md_name, config, &md);
     if (status != UCS_OK) {
-        ucs_global_users_remove();
+        ucs_process_state_release();
         return status;
     }
 
@@ -79,7 +79,7 @@ void uct_md_close(uct_md_h md)
 {
     ucs_vfs_obj_remove(md);
     md->ops->close(md);
-    ucs_global_users_remove();
+    ucs_process_state_release();
 }
 
 ucs_status_t uct_md_query_tl_resources(uct_md_h md,

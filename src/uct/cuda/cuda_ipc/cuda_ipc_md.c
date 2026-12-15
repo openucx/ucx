@@ -16,7 +16,7 @@
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/profile/profile.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/uid.h>
@@ -784,7 +784,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
 
     /* Remote keys can outlive the memory domains, and hold regions of the
      * remote caches */
-    ucs_global_users_add();
+    ucs_process_state_hold();
 
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_cuda_ipc_unpacked_rkey_t");
     if (NULL == unpacked) {
@@ -838,7 +838,7 @@ err_free_rkey_handle:
 err_free_key:
     ucs_free(unpacked);
 err:
-    ucs_global_users_remove();
+    ucs_process_state_release();
     return status;
 }
 
@@ -885,7 +885,7 @@ static ucs_status_t uct_cuda_ipc_rkey_release(uct_component_t *component,
     uct_cuda_ipc_rkey_release_unmap_memhandle(rkey, handle);
     ucs_free(handle);
     ucs_free((void *)rkey);
-    ucs_global_users_remove();
+    ucs_process_state_release();
     return UCS_OK;
 }
 
@@ -1293,18 +1293,18 @@ static void uct_cuda_ipc_global_cleanup(void)
     }
 }
 
-static ucs_global_users_handler_t uct_cuda_ipc_global_users_handler = {
+static ucs_process_state_handler_t uct_cuda_ipc_process_state_handler = {
     .cleanup = uct_cuda_ipc_global_cleanup
 };
 
 UCS_STATIC_INIT {
-    ucs_global_users_handler_add(&uct_cuda_ipc_global_users_handler);
+    ucs_process_state_register(&uct_cuda_ipc_process_state_handler);
 }
 
 UCS_STATIC_CLEANUP {
     uct_cuda_ipc_dev_cache_t *cache;
 
-    ucs_global_users_handler_remove(&uct_cuda_ipc_global_users_handler);
+    ucs_process_state_unregister(&uct_cuda_ipc_process_state_handler);
     kh_foreach_value(&uct_cuda_ipc_component.uuid_hash, cache, {
         ucs_free(cache);
     })

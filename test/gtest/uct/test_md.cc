@@ -17,7 +17,7 @@
 #include <uct/api/v2/uct_v2.h>
 extern "C" {
 #include <ucs/time/time.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/string.h>
@@ -663,25 +663,25 @@ UCS_TEST_P(test_md, query_stream_ordered_mem_types) {
               attr.stream_ordered_mem_types);
 }
 
-static unsigned test_md_num_global_cleanups;
+static unsigned test_md_num_state_cleanups;
 
-static void test_md_global_cleanup()
+static void test_md_state_cleanup()
 {
-    ++test_md_num_global_cleanups;
+    ++test_md_num_state_cleanups;
 }
 
-UCS_TEST_P(test_md, global_user) {
-    ucs_global_users_handler_t handler = {NULL, test_md_global_cleanup, {}};
+UCS_TEST_P(test_md, process_state) {
+    ucs_process_state_handler_t handler = {NULL, test_md_state_cleanup, {}};
 
-    test_md_num_global_cleanups = 0;
-    ucs_global_users_handler_add(&handler);
+    test_md_num_state_cleanups = 0;
+    ucs_process_state_register(&handler);
 
-    /* The memory domain keeps the process-wide state */
-    ucs_global_users_add();
-    ucs_global_users_remove();
-    EXPECT_EQ(0u, test_md_num_global_cleanups);
+    /* The memory domain holds the process state */
+    ucs_process_state_hold();
+    ucs_process_state_release();
+    EXPECT_EQ(0u, test_md_num_state_cleanups);
 
-    ucs_global_users_handler_remove(&handler);
+    ucs_process_state_unregister(&handler);
 }
 
 UCS_TEST_P(test_md, mem_query) {

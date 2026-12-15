@@ -28,7 +28,7 @@ extern "C" {
 #include <uct/cuda/base/cuda_util.h>
 #include <ucs/datastruct/pgtable.h>
 #include <ucs/debug/memtrack_int.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/sys.h>
 }
@@ -476,21 +476,21 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 #endif
 }
 
-static unsigned test_cuda_ipc_md_num_global_cleanups;
+static unsigned test_cuda_ipc_md_num_state_cleanups;
 
-static void test_cuda_ipc_md_global_cleanup()
+static void test_cuda_ipc_md_state_cleanup()
 {
-    ++test_cuda_ipc_md_num_global_cleanups;
+    ++test_cuda_ipc_md_num_state_cleanups;
 }
 
-/* A remote key can outlive its memory domain, and keeps the remote caches and
- * other process-wide state until it is released */
+/* A remote key can outlive its memory domain, and holds the process state,
+ * including the remote caches, until it is released */
 UCS_TEST_P(test_cuda_ipc_md, rkey_outlives_md)
 {
 #if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
-    ucs_global_users_handler_t handler     = {NULL,
-                                              test_cuda_ipc_md_global_cleanup,
+    ucs_process_state_handler_t handler    = {NULL,
+                                              test_cuda_ipc_md_state_cleanup,
                                               {}};
     uct_rkey_unpack_params_t unpack_params = {0};
     uct_component_h component              = md()->component;
@@ -506,16 +506,16 @@ UCS_TEST_P(test_cuda_ipc_md, rkey_outlives_md)
                                      &rkey_bundle));
     mem_dereg(memh);
 
-    test_cuda_ipc_md_num_global_cleanups = 0;
-    ucs_global_users_handler_add(&handler);
+    test_cuda_ipc_md_num_state_cleanups = 0;
+    ucs_process_state_register(&handler);
 
     m_md.reset();
-    EXPECT_EQ(0u, test_cuda_ipc_md_num_global_cleanups);
+    EXPECT_EQ(0u, test_cuda_ipc_md_num_state_cleanups);
 
     uct_rkey_release(component, &rkey_bundle);
-    EXPECT_EQ(1u, test_cuda_ipc_md_num_global_cleanups);
+    EXPECT_EQ(1u, test_cuda_ipc_md_num_state_cleanups);
 
-    ucs_global_users_handler_remove(&handler);
+    ucs_process_state_unregister(&handler);
 #else
     UCS_TEST_SKIP_R("built without fabric or pidfd support");
 #endif

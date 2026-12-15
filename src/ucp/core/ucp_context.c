@@ -26,8 +26,8 @@
 #include <ucs/debug/log.h>
 #include <ucs/debug/debug_int.h>
 #include <ucs/sys/compiler.h>
-#include <ucs/sys/global_users.h>
 #include <ucs/sys/math.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/topo/base/topo.h>
 #include <ucs/type/init_once.h>
@@ -3242,7 +3242,7 @@ ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_ver
     }
 
     /* Keep process-wide state until the context is destroyed */
-    ucs_global_users_add();
+    ucs_process_state_hold();
 
     ucs_list_head_init(&context->cached_key_list);
 
@@ -3310,7 +3310,7 @@ err_thread_lock_finalize:
     ucp_free_config(context);
 err_free_ctx:
     ucs_free(context);
-    ucs_global_users_remove();
+    ucs_process_state_release();
 err_release_dfl_config:
     if (dfl_config != NULL) {
         ucp_config_release(dfl_config);
@@ -3328,7 +3328,7 @@ void ucp_cleanup(ucp_context_h context)
     ucp_free_config(context);
     UCP_THREAD_LOCK_FINALIZE(&context->mt_lock);
     ucs_free(context);
-    ucs_global_users_remove();
+    ucs_process_state_release();
 }
 
 void ucp_dump_payload(ucp_context_h context, char *buffer, size_t max,

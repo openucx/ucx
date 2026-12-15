@@ -6,7 +6,7 @@
 
 #include <common/test.h>
 extern "C" {
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/uid.h>
 }
@@ -18,7 +18,7 @@ extern "C" {
 #include <vector>
 
 
-class test_global_users : private ucs::clear_dontcopy_regions,
+class test_process_state : private ucs::clear_dontcopy_regions,
                           public ucs::test {
 protected:
     /* Exit code of the child process when the test cannot run */
@@ -33,11 +33,11 @@ protected:
     /* Whether the process has UCX users, which keep the process-wide state */
     static bool has_users()
     {
-        ucs_global_users_handler_t handler = {init_a, NULL, {}};
-        size_t num_events                  = m_events.size();
+        ucs_process_state_handler_t handler = {init_a, NULL, {}};
+        size_t num_events                   = m_events.size();
 
-        ucs_global_users_handler_add(&handler);
-        ucs_global_users_handler_remove(&handler);
+        ucs_process_state_register(&handler);
+        ucs_process_state_unregister(&handler);
         return m_events.size() != num_events;
     }
 
@@ -48,11 +48,11 @@ protected:
         }
     }
 
-    /* Add and remove a user, which releases process-wide state */
+    /* Hold and release the process state, which releases it */
     static void cycle_users()
     {
-        ucs_global_users_add();
-        ucs_global_users_remove();
+        ucs_process_state_hold();
+        ucs_process_state_release();
     }
 
     static int child_error(const std::string &msg)
@@ -64,7 +64,7 @@ protected:
     /* The last user discards the cached host name and namespaces */
     static int identity_change_child()
     {
-        const std::string new_host_name = "ucx-global-users";
+        const std::string new_host_name = "ucx-process-state";
         std::string host_name;
         ucs_sys_ns_t user_ns, uts_ns;
 
@@ -131,21 +131,21 @@ protected:
     static std::vector<std::string> m_events;
 };
 
-std::vector<std::string> test_global_users::m_events;
+std::vector<std::string> test_process_state::m_events;
 
 
-UCS_TEST_F(test_global_users, first_and_last_user) {
-    ucs_global_users_handler_t handler = {init_a, cleanup_a, {}};
+UCS_TEST_F(test_process_state, first_and_last_user) {
+    ucs_process_state_handler_t handler = {init_a, cleanup_a, {}};
 
     skip_if_users();
-    ucs_global_users_handler_add(&handler);
+    ucs_process_state_register(&handler);
 
-    ucs_global_users_add();
-    ucs_global_users_add();
-    ucs_global_users_remove();
+    ucs_process_state_hold();
+    ucs_process_state_hold();
+    ucs_process_state_release();
     EXPECT_EQ(std::vector<std::string>({"init_a"}), m_events);
 
-    ucs_global_users_remove();
+    ucs_process_state_release();
     EXPECT_EQ(std::vector<std::string>({"init_a", "cleanup_a"}), m_events);
 
     /* The next user initializes the state again */
@@ -154,47 +154,47 @@ UCS_TEST_F(test_global_users, first_and_last_user) {
                       {"init_a", "cleanup_a", "init_a", "cleanup_a"}),
               m_events);
 
-    ucs_global_users_handler_remove(&handler);
+    ucs_process_state_unregister(&handler);
 }
 
-UCS_TEST_F(test_global_users, order) {
-    ucs_global_users_handler_t handler_a = {init_a, cleanup_a, {}};
-    ucs_global_users_handler_t handler_b = {init_b, cleanup_b, {}};
+UCS_TEST_F(test_process_state, order) {
+    ucs_process_state_handler_t handler_a = {init_a, cleanup_a, {}};
+    ucs_process_state_handler_t handler_b = {init_b, cleanup_b, {}};
 
     skip_if_users();
-    ucs_global_users_handler_add(&handler_a);
-    ucs_global_users_handler_add(&handler_b);
+    ucs_process_state_register(&handler_a);
+    ucs_process_state_register(&handler_b);
 
     cycle_users();
     EXPECT_EQ(std::vector<std::string>(
                       {"init_a", "init_b", "cleanup_b", "cleanup_a"}),
               m_events);
 
-    ucs_global_users_handler_remove(&handler_b);
-    ucs_global_users_handler_remove(&handler_a);
+    ucs_process_state_unregister(&handler_b);
+    ucs_process_state_unregister(&handler_a);
 }
 
-UCS_TEST_F(test_global_users, add_handler_with_users) {
-    ucs_global_users_handler_t handler_a = {init_a, cleanup_a, {}};
-    ucs_global_users_handler_t handler_b = {init_b, cleanup_b, {}};
+UCS_TEST_F(test_process_state, register_with_users) {
+    ucs_process_state_handler_t handler_a = {init_a, cleanup_a, {}};
+    ucs_process_state_handler_t handler_b = {init_b, cleanup_b, {}};
 
     skip_if_users();
-    ucs_global_users_handler_add(&handler_a);
+    ucs_process_state_register(&handler_a);
 
-    ucs_global_users_add();
-    ucs_global_users_handler_add(&handler_b);
+    ucs_process_state_hold();
+    ucs_process_state_register(&handler_b);
     EXPECT_EQ(std::vector<std::string>({"init_a", "init_b"}), m_events);
 
     /* A removed handler is not called anymore */
-    ucs_global_users_handler_remove(&handler_b);
-    ucs_global_users_remove();
+    ucs_process_state_unregister(&handler_b);
+    ucs_process_state_release();
     EXPECT_EQ(std::vector<std::string>({"init_a", "init_b", "cleanup_a"}),
               m_events);
 
-    ucs_global_users_handler_remove(&handler_a);
+    ucs_process_state_unregister(&handler_a);
 }
 
-UCS_TEST_F(test_global_users, identity_is_read_again) {
+UCS_TEST_F(test_process_state, identity_is_read_again) {
     unsigned lo_index, lo_index_after;
     ucs_status_t status, status_after;
 
@@ -224,7 +224,7 @@ UCS_TEST_F(test_global_users, identity_is_read_again) {
     }
 }
 
-UCS_TEST_F(test_global_users, identity_change) {
+UCS_TEST_F(test_process_state, identity_change) {
     int status;
     pid_t pid;
 

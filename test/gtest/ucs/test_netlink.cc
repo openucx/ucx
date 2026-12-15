@@ -7,8 +7,8 @@
 #include <common/test.h>
 extern "C" {
 #include <ucs/config/global_opts.h>
-#include <ucs/sys/global_users.h>
 #include <ucs/sys/netlink.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sock.h>
 }
 
@@ -511,11 +511,11 @@ protected:
     /* Users of UCX keep the cached routes */
     static bool has_users()
     {
-        ucs_global_users_handler_t handler = {set_has_users, NULL, {}};
+        ucs_process_state_handler_t handler = {set_has_users, NULL, {}};
 
         m_has_users = false;
-        ucs_global_users_handler_add(&handler);
-        ucs_global_users_handler_remove(&handler);
+        ucs_process_state_register(&handler);
+        ucs_process_state_unregister(&handler);
         return m_has_users;
     }
 
@@ -556,8 +556,8 @@ protected:
             return child_error("the routing table was read again");
         }
 
-        ucs_global_users_add();
-        ucs_global_users_remove();
+        ucs_process_state_hold();
+        ucs_process_state_release();
 
         status = route_get("inf", addr, lo_index, &route);
         if ((status != UCS_OK) || (route.prefix_len != 24)) {

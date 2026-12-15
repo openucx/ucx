@@ -14,7 +14,7 @@
 
 #include <ucs/algorithm/crc.h>
 #include <ucs/sys/checker.h>
-#include <ucs/sys/global_users.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sock.h>
@@ -2018,14 +2018,14 @@ static void ucs_sys_global_cleanup(void)
     ucs_sys_host_name[0]   = '\0';
 }
 
-static ucs_global_users_handler_t ucs_sys_global_users_handler = {
+static ucs_process_state_handler_t ucs_sys_process_state_handler = {
     .cleanup = ucs_sys_global_cleanup
 };
 
 UCS_STATIC_INIT {
-    ucs_global_users_handler_add(&ucs_sys_global_users_handler);
+    ucs_process_state_register(&ucs_sys_process_state_handler);
 }
 
 UCS_STATIC_CLEANUP {
-    ucs_global_users_handler_remove(&ucs_sys_global_users_handler);
+    ucs_process_state_unregister(&ucs_sys_process_state_handler);
 }
