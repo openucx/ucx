@@ -122,7 +122,19 @@ build_release_pkg() {
 		fi
 	fi
 
-	if [[ "$rpm_based" == "no" && -x /usr/bin/dpkg-buildpackage ]]; then
+	if [ -f /etc/alpine-release ]; then
+		echo "==== Build APK ===="
+		(
+			export ABUILD_USERDIR=$PWD/abuild REPODEST=$PWD/apk-dist
+			tarball=$(ls -t ucx-*.tar.gz | head -n1)
+			tar xzf $tarball
+			cd ${tarball%.tar.gz}/alpine
+			abuild-keygen -a -n
+			abuild -F prepare build check rootpkg
+		)
+		echo "==== Test install APK (dry-run) ===="
+		apk add --simulate --allow-untrusted apk-dist/*/*/*.apk
+	elif [[ "$rpm_based" == "no" && -x /usr/bin/dpkg-buildpackage ]]; then
 		echo "==== Build debian package ===="
 		(
 			tarball=$(ls -t ucx-*.tar.gz | head -n1)
