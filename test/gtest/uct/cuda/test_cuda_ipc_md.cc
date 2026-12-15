@@ -351,8 +351,8 @@ protected:
         uct_cuda_ipc_extended_rkey_t rkey;
         uct_mem_h memh;
 
-        ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL,
-                                         &memh));
+        ASSERT_UCS_OK(
+                md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL, &memh));
         ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(),
                                            NULL, &rkey));
         ASSERT_EQ(handle_type, rkey.super.ph.handle_type);
@@ -527,16 +527,14 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
  * memory of the peer may still be accessible through fabric handles. The
  * process which exported the handle cannot open it either, which emulates it.
  */
-UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_handle_not_opened)
-{
+UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_handle_not_opened) {
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_cuda_ipc_extended_rkey_t rkey;
     uct_mem_h memh;
 
-    ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL,
-                                     &memh));
-    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(),
-                                       NULL, &rkey));
+    ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL, &memh));
+    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(), NULL,
+                                       &rkey));
     ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY, rkey.super.ph.handle_type);
 
     test_unpack_handle_not_opened(&rkey);
@@ -550,8 +548,7 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_handle_not_opened)
  * still be accessible through fabric handles. pidfd_getfd() fails for the
  * pretended peer process, which emulates it.
  */
-UCS_TEST_P(test_cuda_ipc_md, unpack_posix_fd_handle_not_opened)
-{
+UCS_TEST_P(test_cuda_ipc_md, unpack_posix_fd_handle_not_opened) {
 #if HAVE_DECL_SYS_PIDFD_GETFD
     cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     uct_cuda_ipc_extended_rkey_t rkey = {};
@@ -625,8 +622,7 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
  * this buffer is not accessible, and the rkey unpack must return
  * UCS_ERR_UNSUPPORTED.
  */
-UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_system_id_mismatch)
-{
+UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_system_id_mismatch) {
 #if HAVE_CUDA_FABRIC
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
     test_unpack_system_id_mismatch(buf, UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY);
@@ -640,8 +636,7 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_system_id_mismatch)
  * even if NVML cannot resolve the remote device, which is always the case for
  * a device of another machine.
  */
-UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_system_id_mismatch)
-{
+UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_system_id_mismatch) {
 #if HAVE_CUDA_FABRIC
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
     test_unpack_system_id_mismatch(buf, UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC);
