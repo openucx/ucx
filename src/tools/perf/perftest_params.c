@@ -23,6 +23,7 @@ const struct option TEST_PARAMS_ARGS_LONG[] =
     {"daemon-remote", required_argument, 0, 'G'},
     {"device-api",    no_argument,       0, 'a'},
     {"buffer-count",  required_argument, 0, 'u'},
+    {"checkpoint",    no_argument,       0, 'Z'},
     {0, 0, 0, 0}
 };
 
@@ -113,11 +114,20 @@ static void usage(const struct perftest_context *ctx, const char *program)
     printf("     -l             use loopback connection\n");
     printf("                    in this case, the process will communicate with itself,\n");
     printf("                    so passing server hostname is not allowed\n");
+    printf("     --checkpoint   read tests from the batch file, stdin by default, and\n");
+    printf("                    close the connection while waiting for the next test,\n");
+    printf("                    when no UCP context exists, so the process can be\n");
+    printf("                    checkpointed and restored, e.g. with CRIU. The server\n");
+    printf("                    has to read its next test first. A batch line\n");
+    printf("                    '@<host>' sets the server the client connects to next.\n");
+    printf("                    With MPI support, a stdin which is not a terminal\n");
+    printf("                    enables MPI: use -b or -P 0\n");
     printf("     -o             do not progress the responder in one-sided tests\n");
     printf("     -B             register memory with NONBLOCK flag\n");
-    printf("     -b <file>      read and execute tests from a batch file: every line in the\n");
-    printf("                    file is a test to run. The first word is a user-defined\n");
-    printf("                    test name, followed by command-line arguments, for example:\n");
+    printf("     -b <file>      read and execute tests from a batch file, '-' for stdin:\n");
+    printf("                    every line in the file is a test to run. The first word\n");
+    printf("                    is a user-defined test name, followed by command-line\n");
+    printf("                    arguments, for example:\n");
     printf("\n");
     printf("                        test_tag_bandwidth_64k -t tag_bw -s 65536 -n 10000\n");
     printf("\n");
@@ -1020,6 +1030,9 @@ ucs_status_t parse_opts(struct perftest_context *ctx, int mpi_initialized,
     ctx->flags           = 0;
     ctx->mpi             = mpi_initialized;
     ctx->mad_port        = NULL;
+    ctx->checkpoint      = 0;
+    ctx->num_tests       = 0;
+    ctx->identity_test   = 0;
 
     optind = 1;
     while ((c = getopt_long(argc, argv,
@@ -1083,6 +1096,9 @@ ucs_status_t parse_opts(struct perftest_context *ctx, int mpi_initialized,
                 goto err;
             }
             break;
+        case 'Z': /* checkpoint long option */
+            ctx->checkpoint = 1;
+            break;
         case 'h':
             usage(ctx, ucs_basename(argv[0]));
             status = UCS_ERR_CANCELED;
@@ -1101,6 +1117,19 @@ ucs_status_t parse_opts(struct perftest_context *ctx, int mpi_initialized,
         ucs_error("conflicting arguments: cannot use MPI and IB RTE at the "
                   "same time (mpirun and -K)");
         status = UCS_ERR_INVALID_PARAM;
+        goto err;
+    }
+
+    if (ctx->checkpoint && (ctx->num_batch_files == 0)) {
+        ctx->batch_files[ctx->num_batch_files++] = (char*)"-";
+    }
+
+    if (ctx->checkpoint &&
+        ((ctx->mpi != 0) || (ctx->mad_port != NULL) ||
+         (ctx->num_batch_files != 1))) {
+        ucs_error("--checkpoint requires at most one batch file and no MPI or "
+                  "IB (-K) RTE");
+        status = UCS_ERR_UNSUPPORTED;
         goto err;
     }
 

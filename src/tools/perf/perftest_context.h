@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2024. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2024-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -56,6 +56,10 @@ struct perftest_context {
     char                         *batch_files[MAX_BATCH_FILES];
     char                         *test_names[MAX_BATCH_FILES];
     const char                   *mad_port;
+    int                          checkpoint;
+    char                         checkpoint_server[256];
+    unsigned                     num_tests;
+    unsigned                     identity_test;
 
     sock_rte_group_t             sock_rte_group;
 };

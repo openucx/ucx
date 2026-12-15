@@ -30,6 +30,11 @@ when to use which.
 - `check_inst_headers.sh`, `check_qps.sh`, `test_namespace.sh`,
   `test_jenkins.sh`, `test_efa.sh` — test/CI helpers, mostly invoked from
   `buildlib/azure-pipelines*.yml`.
+- `test_checkpoint.sh` — CRIU checkpoint/restore of
+  `ucx_perftest --checkpoint` across the nodes of a Slurm allocation (sbatch
+  or salloc), checking the identity UCX reports after every restore. Run
+  manually, needs CRIU with root or capabilities and, for CUDA,
+  `cuda-checkpoint`.
 - `upload_docs.sh` — publishes generated docs (used by the docs CI job).
 - `valgrind.supp`, `lsan.supp` — suppression files referenced from
   `test/gtest/Makefile.am`.

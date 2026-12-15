@@ -1,0 +1,12 @@
+#
+# UCP tests for ucx_perftest --checkpoint, the process can be checkpointed
+# between every two of them, see contrib/test_checkpoint.sh. Every CUDA test
+# runs twice in a row, so on two nodes: with 2 or 3 nodes, once with the
+# server on the node of the client.
+#
+put_bw_host    -t ucp_put_bw -m host -s 1048576 -n 2000
+put_bw_cuda_1  -t ucp_put_bw -m cuda -s 1048576 -n 2000
+put_bw_cuda_2  -t ucp_put_bw -m cuda -s 1048576 -n 2000
+tag_lat_host   -t tag_lat    -m host -s 8       -n 10000
+tag_lat_cuda_1 -t tag_lat    -m cuda -s 8       -n 10000
+tag_lat_cuda_2 -t tag_lat    -m cuda -s 8       -n 10000

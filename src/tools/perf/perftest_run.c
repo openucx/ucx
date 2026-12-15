@@ -13,12 +13,35 @@
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/sock.h>
+#include <ucs/sys/uid.h>
 #include <ucs/debug/log.h>
 
 #include <getopt.h>
 #include <string.h>
 #include <locale.h>
+#include <inttypes.h>
+#include <unistd.h>
 
+
+/* Printed while the test holds its UCP context, so UCS releases the identity it
+ * caches with the context, before a checkpoint */
+static void checkpoint_print_identity(struct perftest_context *ctx)
+{
+    uint64_t boot_id_high = 0, boot_id_low = 0;
+
+    if (!ctx->checkpoint ||
+        (ctx->identity_test == ctx->num_tests)) {
+        return;
+    }
+
+    ctx->identity_test = ctx->num_tests;
+    ucs_sys_get_boot_id(&boot_id_high, &boot_id_low);
+    printf("CHECKPOINT IDENTITY pid=%d seq=%u host=%s system_id=0x%" PRIx64
+           " boot_id=%016" PRIx64 "%016" PRIx64 " netns=%u\n", getpid(),
+           ctx->num_tests - 1, ucs_get_host_name(), ucs_get_system_id(),
+           boot_id_high, boot_id_low, ucs_sys_get_ns(UCS_SYS_NS_TYPE_NET));
+    fflush(stdout);
+}
 
 void print_progress(void *UCS_V_UNUSED rte_group,
                     const ucx_perf_result_t *result, void *arg,
@@ -32,6 +55,10 @@ void print_progress(void *UCS_V_UNUSED rte_group,
     static const char *fmt_numeric;
     static const char *fmt_plain;
     unsigned i;
+
+    if (final) {
+        checkpoint_print_identity(ctx);
+    }
 
     if (!(ctx->flags & TEST_FLAG_PRINT_RESULTS) ||
         (!final && (ctx->flags & TEST_FLAG_PRINT_FINAL)))
@@ -257,6 +284,12 @@ static ucs_status_t read_batch_file(FILE *batch_file, const char *file_name,
         argv[argc] = NULL;
     } while ((argc == 0) || (argv[0][0] == '#'));
 
+    /* New server host for --checkpoint, not a test */
+    if (argv[0][0] == '@') {
+        *test_name_p = strdup(argv[0]);
+        return UCS_OK;
+    }
+
     ucs_snprintf_safe(error_prefix, sizeof(error_prefix),
                       "in batch file '%s' line %d: ", file_name, *line_num);
 
@@ -280,11 +313,68 @@ static ucs_status_t read_batch_file(FILE *batch_file, const char *file_name,
     return UCS_OK;
 }
 
+static int checkpoint_loopback(const struct perftest_context *ctx)
+{
+    return ctx->params.super.flags & UCX_PERF_TEST_FLAG_LOOPBACK;
+}
+
+static void checkpoint_print(const struct perftest_context *ctx,
+                             const char *event)
+{
+    printf("CHECKPOINT %s pid=%d seq=%u", event, getpid(), ctx->num_tests);
+    if (ctx->server_addr != NULL) {
+        printf(" server=%s:%u", ctx->server_addr, ctx->port);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+/* No UCP context exists while waiting for the next test, the process can be
+ * checkpointed without its connection to the peer */
+static void checkpoint_pause(struct perftest_context *ctx)
+{
+    if (!checkpoint_loopback(ctx)) {
+        ctx->params.super.rte->cleanup(ctx);
+        ctx->sock_rte_group.sendfd = -1;
+        ctx->sock_rte_group.recvfd = -1;
+    }
+
+    checkpoint_print(ctx, "READY");
+}
+
+static ucs_status_t checkpoint_resume(struct perftest_context *ctx)
+{
+    ucs_status_t status;
+
+    checkpoint_print(ctx, "RESUMED");
+    if (checkpoint_loopback(ctx)) {
+        return UCS_OK;
+    }
+
+    status = ctx->params.super.rte->setup(ctx);
+
+    /* The server merged the client parameters, including the report argument */
+    ctx->params.super.report_func = print_progress;
+    ctx->params.super.report_arg  = ctx;
+    return status;
+}
+
+static void checkpoint_set_server(struct perftest_context *ctx,
+                                  const char *server)
+{
+    if (ctx->server_addr != NULL) {
+        ucs_strncpy_safe(ctx->checkpoint_server, server,
+                         sizeof(ctx->checkpoint_server));
+        ctx->server_addr = ctx->checkpoint_server;
+    }
+}
+
 static ucs_status_t run_test_recurs(struct perftest_context *ctx,
                                     perftest_params_t *parent_params,
                                     unsigned depth)
 {
     ucs_status_t batch_status = UCS_OK;
+    int paused                = 0;
     perftest_params_t params;
     ucx_perf_result_t result;
     ucs_status_t status, test_status;
@@ -300,10 +390,15 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
             return status;
         }
 
+        ++ctx->num_tests;
         return ucx_perf_run(&parent_params->super, &result);
     }
 
-    batch_file = fopen(ctx->batch_files[depth], "r");
+    if (!strcmp(ctx->batch_files[depth], "-")) {
+        batch_file = stdin;
+    } else {
+        batch_file = fopen(ctx->batch_files[depth], "r");
+    }
     if (batch_file == NULL) {
         ucs_error("Failed to open batch file '%s': %m", ctx->batch_files[depth]);
         return UCS_ERR_IO_ERROR;
@@ -316,11 +411,28 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
             goto out;
         }
 
+        if (ctx->checkpoint && (ctx->num_tests > 0) && !paused) {
+            checkpoint_pause(ctx);
+            paused = 1;
+        }
+
         status = read_batch_file(batch_file, ctx->batch_files[depth],
                                  &line_num, &params,
                                  &ctx->test_names[depth]);
         if (status == UCS_OK) {
-            test_status = run_test_recurs(ctx, &params, depth + 1);
+            if (ctx->test_names[depth][0] == '@') {
+                checkpoint_set_server(ctx, ctx->test_names[depth] + 1);
+                test_status = UCS_OK;
+            } else {
+                test_status = paused ? checkpoint_resume(ctx) : UCS_OK;
+                paused      = 0;
+                if (test_status == UCS_OK) {
+                    test_status = run_test_recurs(ctx, &params, depth + 1);
+                } else {
+                    status = test_status; /* No connection to the peer */
+                }
+            }
+
             /* Batch files cross all tests and sizes, some are unsupported */
             if ((test_status != UCS_OK) &&
                 (test_status != UCS_ERR_UNSUPPORTED) &&
@@ -341,7 +453,9 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
     }
 
 out:
-    fclose(batch_file);
+    if (batch_file != stdin) {
+        fclose(batch_file);
+    }
     return status;
 }
 
