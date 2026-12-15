@@ -137,6 +137,7 @@ noinst_HEADERS = \
 	sys/lib.h \
 	sys/module.h \
 	sys/module_int.h \
+	sys/process_state.h \
 	sys/sys.h \
 	sys/topo/base/topo_int.h \
 	sys/topo/base/topo_groups.h \
@@ -216,6 +217,7 @@ libucs_la_SOURCES = \
 	sys/init.c \
 	sys/math.c \
 	sys/module.c \
+	sys/process_state.c \
 	sys/string.c \
 	sys/sys.c \
 	sys/iovec.c \

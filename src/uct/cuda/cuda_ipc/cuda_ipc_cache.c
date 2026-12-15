@@ -1298,19 +1298,20 @@ UCS_STATIC_INIT {
 #endif
 }
 
-UCS_STATIC_CLEANUP {
+void uct_cuda_ipc_cache_release_all(void)
+{
     uct_cuda_ipc_cache_t *rem_cache;
     int num_devices, close_handles;
 
 #if HAVE_CUDA_FABRIC
     CUmemoryPool mpool;
 
+    pthread_rwlock_wrlock(&uct_cuda_ipc_rem_mpool_cache.lock);
     kh_foreach_value(&uct_cuda_ipc_rem_mpool_cache.hash, mpool, {
         cuMemPoolDestroy(mpool);
     });
-    kh_destroy_inplace(cuda_ipc_rem_mpool_cache,
-                       &uct_cuda_ipc_rem_mpool_cache.hash);
-    pthread_rwlock_destroy(&uct_cuda_ipc_rem_mpool_cache.lock);
+    kh_clear(cuda_ipc_rem_mpool_cache, &uct_cuda_ipc_rem_mpool_cache.hash);
+    pthread_rwlock_unlock(&uct_cuda_ipc_rem_mpool_cache.lock);
 #endif
 
     /* There is no guarantee that this cleanup happens before the CUDA driver
@@ -1319,9 +1320,25 @@ UCS_STATIC_CLEANUP {
      * releases all the mappings anyway. */
     close_handles = (cuDeviceGetCount(&num_devices) != CUDA_ERROR_DEINITIALIZED);
 
+    ucs_rw_spinlock_write_lock(&uct_cuda_ipc_remote_cache.lock);
     kh_foreach_value(&uct_cuda_ipc_remote_cache.hash, rem_cache, {
         uct_cuda_ipc_destroy_cache(rem_cache, close_handles);
     })
+    kh_clear(cuda_ipc_rem_cache, &uct_cuda_ipc_remote_cache.hash);
+
+    /* Memory domains opened later set the limits again */
+    uct_cuda_ipc_remote_cache.max_regions = ULONG_MAX;
+    uct_cuda_ipc_remote_cache.max_size    = SIZE_MAX;
+    ucs_rw_spinlock_write_unlock(&uct_cuda_ipc_remote_cache.lock);
+}
+
+UCS_STATIC_CLEANUP {
+    uct_cuda_ipc_cache_release_all();
+#if HAVE_CUDA_FABRIC
+    kh_destroy_inplace(cuda_ipc_rem_mpool_cache,
+                       &uct_cuda_ipc_rem_mpool_cache.hash);
+    pthread_rwlock_destroy(&uct_cuda_ipc_rem_mpool_cache.lock);
+#endif
     kh_destroy_inplace(cuda_ipc_rem_cache, &uct_cuda_ipc_remote_cache.hash);
     ucs_rw_spinlock_cleanup(&uct_cuda_ipc_remote_cache.lock);
 }

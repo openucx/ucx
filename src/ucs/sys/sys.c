@@ -14,6 +14,7 @@
 
 #include <ucs/algorithm/crc.h>
 #include <ucs/sys/checker.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sock.h>
@@ -81,6 +82,28 @@ struct {
     UCS_NS_INFO_ITEM(UCS_SYS_NS_TYPE_UTS,  "uts",  UCS_PROCESS_NS_FIRST - 2)
 };
 
+/* Node identity, read again on the next use after the last UCP context */
+static char ucs_sys_host_name[UCS_HOST_NAME_MAX];
+
+static uint64_t ucs_sys_mac_address;
+
+static struct {
+    unsigned     index;
+    ucs_status_t status;
+} ucs_sys_lo_ndev = {UINT_MAX, UCS_ERR_LAST};
+
+static struct {
+    ucs_init_once_t init_once;
+    ucs_status_t    status;
+    uint64_t        high;
+    uint64_t        low;
+} ucs_sys_boot_id = {UCS_INIT_ONCE_INITIALIZER, UCS_ERR_IO_ERROR, 0, 0};
+
+static struct {
+    ucs_init_once_t init_once;
+    char            name[128];
+} ucs_sys_dmi_product = {UCS_INIT_ONCE_INITIALIZER, {0}};
+
 typedef struct {
     void                     *ctx;
     ucs_sys_enum_threads_cb_t cb;
@@ -104,13 +127,16 @@ const char *ucs_get_tmpdir()
 
 const char *ucs_get_host_name()
 {
-    static char hostname[UCS_HOST_NAME_MAX] = {0};
+    char host_name[UCS_HOST_NAME_MAX] = {0};
 
-    if (*hostname == 0) {
-        gethostname(hostname, sizeof(hostname));
-        strtok(hostname, ".");
+    /* Truncate before publishing, since readers do not take a lock */
+    if (*ucs_sys_host_name == 0) {
+        gethostname(host_name, sizeof(host_name) - 1);
+        strtok(host_name, ".");
+        ucs_strncpy_zero(ucs_sys_host_name, host_name,
+                         sizeof(ucs_sys_host_name));
     }
-    return hostname;
+    return ucs_sys_host_name;
 }
 
 const char *ucs_get_user_name()
@@ -205,25 +231,23 @@ ucs_ndev_index_to_ifname(unsigned ndev_index, char *ndev_name, size_t max)
 
 ucs_status_t ucs_get_loopback_ndev_index(unsigned *ndev_index_p)
 {
-    static unsigned lo_ndev_index   = UINT_MAX;
-    static ucs_status_t init_status = UCS_ERR_LAST;
-
-    if ((init_status == UCS_ERR_LAST) && (lo_ndev_index == UINT_MAX)) {
-        init_status = ucs_ifname_to_ndev_index("lo", &lo_ndev_index);
+    if ((ucs_sys_lo_ndev.status == UCS_ERR_LAST) &&
+        (ucs_sys_lo_ndev.index == UINT_MAX)) {
+        ucs_sys_lo_ndev.status = ucs_ifname_to_ndev_index(
+                "lo", &ucs_sys_lo_ndev.index);
     }
 
-    *ndev_index_p = lo_ndev_index;
-    return init_status;
+    *ndev_index_p = ucs_sys_lo_ndev.index;
+    return ucs_sys_lo_ndev.status;
 }
 
 #if defined(__FreeBSD__)
 static uint64_t ucs_get_mac_address()
 {
-    static uint64_t mac_address = 0;
     struct ifaddrs *ifap = NULL, *ifa;
 
-    if (mac_address != 0) {
-        return mac_address;
+    if (ucs_sys_mac_address != 0) {
+        return ucs_sys_mac_address;
     }
 
     if (getifaddrs(&ifap) != 0) {
@@ -253,26 +277,25 @@ static uint64_t ucs_get_mac_address()
          * Copy first 6 bytes (MAC). Keep same semantics as Linux code:
          * store into low bytes of uint64_t.
          */
-        mac_address = 0;
-        memcpy(&mac_address, lladdr, 6);
+        ucs_sys_mac_address = 0;
+        memcpy(&ucs_sys_mac_address, lladdr, 6);
         break;
     }
 
     freeifaddrs(ifap);
 
-    ucs_trace("MAC address is 0x%012"PRIX64, mac_address);
-    return mac_address;
+    ucs_trace("MAC address is 0x%012"PRIX64, ucs_sys_mac_address);
+    return ucs_sys_mac_address;
 }
 #else
 static uint64_t ucs_get_mac_address()
 {
-    static uint64_t mac_address = 0;
     struct ifreq ifr, *it, *end;
     struct ifconf ifc;
     char buf[1024];
     int sock;
 
-    if (mac_address == 0) {
+    if (ucs_sys_mac_address == 0) {
         sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
         if (sock == -1) {
             ucs_error("failed to create socket: %m");
@@ -304,16 +327,16 @@ static uint64_t ucs_get_mac_address()
                     return 0;
                 }
 
-                memcpy(&mac_address, ifr.ifr_hwaddr.sa_data, 6);
+                memcpy(&ucs_sys_mac_address, ifr.ifr_hwaddr.sa_data, 6);
                 break;
             }
         }
 
         close(sock);
-        ucs_trace("MAC address is 0x%012"PRIX64, mac_address);
+        ucs_trace("MAC address is 0x%012"PRIX64, ucs_sys_mac_address);
     }
 
-    return mac_address;
+    return ucs_sys_mac_address;
 }
 #endif
 
@@ -1685,6 +1708,7 @@ ucs_sys_ns_t ucs_sys_get_ns(ucs_sys_namespace_type_t ns)
     char filename[MAXPATHLEN];
     char link_target[64];
     ssize_t symlink_len;
+    ucs_sys_ns_t value;
     char *p;
 
     if (ns >= UCS_SYS_NS_TYPE_LAST) {
@@ -1692,6 +1716,7 @@ ucs_sys_ns_t ucs_sys_get_ns(ucs_sys_namespace_type_t ns)
     }
 
     UCS_INIT_ONCE(&ucs_sys_namespace_info[ns].init_once) {
+        value = ucs_sys_namespace_info[ns].dflt;
         snprintf(filename, sizeof(filename), "%s/%s", UCS_PROCESS_NS_DIR,
                  ucs_sys_namespace_info[ns].name);
 
@@ -1702,14 +1727,13 @@ ucs_sys_ns_t ucs_sys_get_ns(ucs_sys_namespace_type_t ns)
             link_target[symlink_len] = '\0';
             p                        = strchr(link_target, '[');
             if (p != NULL) {
-                ucs_sys_namespace_info[ns].value = (ucs_sys_ns_t)strtoul(p + 1,
-                                                                         NULL,
-                                                                         10);
+                value = (ucs_sys_ns_t)strtoul(p + 1, NULL, 10);
             } else {
                 ucs_debug("failed to parse link target for %s: %s", filename,
                           link_target);
             }
         }
+        ucs_sys_namespace_info[ns].value = value;
     }
 
     return ucs_sys_namespace_info[ns].value;
@@ -1720,15 +1744,8 @@ int ucs_sys_ns_is_default(ucs_sys_namespace_type_t ns)
     return ucs_sys_get_ns(ns) == ucs_sys_get_default_ns(ns);
 }
 
-ucs_status_t ucs_sys_get_boot_id(uint64_t *high, uint64_t *low)
+static ucs_status_t ucs_sys_read_boot_id(uint64_t *high, uint64_t *low)
 {
-    static struct {
-        uint64_t     high;
-        uint64_t     low;
-    } boot_id                        = {0, 0};
-
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    static ucs_status_t status       = UCS_ERR_IO_ERROR;
     char bootid_str[256];
     ssize_t size;
     uint32_t v1;
@@ -1739,34 +1756,47 @@ ucs_status_t ucs_sys_get_boot_id(uint64_t *high, uint64_t *low)
     int res;
     int i;
 
-    UCS_INIT_ONCE(&init_once) {
-        size = ucs_read_file_str(bootid_str, sizeof(bootid_str), 1,
-                                 "%s", UCS_PROCESS_BOOTID_FILE);
-        if (size <= 0) {
-            continue; /* jump out of INIT_ONCE section */
-        }
-
-        res = sscanf(bootid_str, UCS_PROCESS_BOOTID_FMT,
-                     &v1, &v2, &v3, &v4,
-                     &v5[0], &v5[1], &v5[2],
-                     &v5[3], &v5[4], &v5[5]);
-        if (res == 10) { /* 10 values should be scanned */
-            status       = UCS_OK;
-            boot_id.low  = ((uint64_t)v1) | ((uint64_t)v2 << 32) |
-                           ((uint64_t)v3 << 48);
-            boot_id.high = v4;
-            for (i = 0; i < ucs_static_array_size(v5); i++) {
-                boot_id.high |= (uint64_t)v5[i] << (16 + (i * 8));
-            }
-        }
+    size = ucs_read_file_str(bootid_str, sizeof(bootid_str), 1, "%s",
+                             UCS_PROCESS_BOOTID_FILE);
+    if (size <= 0) {
+        return UCS_ERR_IO_ERROR;
     }
 
-    if (status == UCS_OK) {
-        *high = boot_id.high;
-        *low  = boot_id.low;
+    res = sscanf(bootid_str, UCS_PROCESS_BOOTID_FMT, &v1, &v2, &v3, &v4,
+                 &v5[0], &v5[1], &v5[2], &v5[3], &v5[4], &v5[5]);
+    if (res != 10) { /* 10 values should be scanned */
+        return UCS_ERR_IO_ERROR;
     }
 
-    return status;
+    *low  = ((uint64_t)v1) | ((uint64_t)v2 << 32) | ((uint64_t)v3 << 48);
+    *high = v4;
+    for (i = 0; i < ucs_static_array_size(v5); i++) {
+        *high |= (uint64_t)v5[i] << (16 + (i * 8));
+    }
+
+    return UCS_OK;
+}
+
+ucs_status_t ucs_sys_get_boot_id(uint64_t *high, uint64_t *low)
+{
+    uint64_t boot_id_high, boot_id_low;
+    ucs_status_t status;
+
+    UCS_INIT_ONCE(&ucs_sys_boot_id.init_once) {
+        status = ucs_sys_read_boot_id(&boot_id_high, &boot_id_low);
+        if (status == UCS_OK) {
+            ucs_sys_boot_id.high = boot_id_high;
+            ucs_sys_boot_id.low  = boot_id_low;
+        }
+        ucs_sys_boot_id.status = status;
+    }
+
+    if (ucs_sys_boot_id.status == UCS_OK) {
+        *high = ucs_sys_boot_id.high;
+        *low  = ucs_sys_boot_id.low;
+    }
+
+    return ucs_sys_boot_id.status;
 }
 
 ucs_status_t ucs_sys_readdir(const char *path, ucs_sys_readdir_cb_t cb, void *ctx)
@@ -1950,20 +1980,52 @@ ucs_status_t ucs_sys_read_sysfs_file(const char *dev_name,
 
 const char *ucs_sys_dmi_product_name()
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    static char product_name[128];
     ssize_t nread;
 
-    UCS_INIT_ONCE(&init_once) {
-        nread = ucs_read_file_str(product_name, sizeof(product_name), 1,
+    UCS_INIT_ONCE(&ucs_sys_dmi_product.init_once) {
+        nread = ucs_read_file_str(ucs_sys_dmi_product.name,
+                                  sizeof(ucs_sys_dmi_product.name), 1,
                                   UCS_DMI_PRODUCT_NAME_FILE);
         if (nread >= 0) {
-            ucs_strtrim(product_name);
+            ucs_strtrim(ucs_sys_dmi_product.name);
         } else {
-            ucs_strncpy_zero(product_name, UCS_VALUE_UNKNOWN_STR,
-                             sizeof(product_name));
+            ucs_strncpy_zero(ucs_sys_dmi_product.name, UCS_VALUE_UNKNOWN_STR,
+                             sizeof(ucs_sys_dmi_product.name));
         }
     }
 
-    return product_name;
+    return ucs_sys_dmi_product.name;
+}
+
+static void ucs_sys_global_cleanup(void)
+{
+    int ns;
+
+    for (ns = 0; ns < UCS_SYS_NS_TYPE_LAST; ++ns) {
+        UCS_CLEANUP_ONCE(&ucs_sys_namespace_info[ns].init_once) {
+        }
+    }
+
+    UCS_CLEANUP_ONCE(&ucs_sys_boot_id.init_once) {
+    }
+
+    UCS_CLEANUP_ONCE(&ucs_sys_dmi_product.init_once) {
+    }
+
+    ucs_sys_lo_ndev.index  = UINT_MAX;
+    ucs_sys_lo_ndev.status = UCS_ERR_LAST;
+    ucs_sys_mac_address    = 0;
+    ucs_sys_host_name[0]   = '\0';
+}
+
+static ucs_process_state_handler_t ucs_sys_process_state_handler = {
+    .cleanup = ucs_sys_global_cleanup
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&ucs_sys_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&ucs_sys_process_state_handler);
 }

@@ -8,6 +8,7 @@
 extern "C" {
 #include <ucs/config/global_opts.h>
 #include <ucs/sys/netlink.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sock.h>
 }
 
@@ -502,7 +503,77 @@ protected:
         return 0;
     }
 
-    static int route_change_child()
+    static void set_has_users()
+    {
+        m_has_users = true;
+    }
+
+    /* Users of UCX keep the cached routes */
+    static bool has_users()
+    {
+        ucs_process_state_handler_t handler = {set_has_users, NULL, {}};
+
+        m_has_users = false;
+        ucs_process_state_register(&handler);
+        ucs_process_state_unregister(&handler);
+        return m_has_users;
+    }
+
+    /* The last user discards the cached routes, which are not expired */
+    static int check_route_change_after_last_user(int fd)
+    {
+        const char *addr       = "198.51.100.3";
+        unsigned lo_index      = if_nametoindex("lo");
+        struct sockaddr_in sin = {};
+        ucs_netlink_route_t route;
+        ucs_status_t status;
+
+        sin.sin_family = AF_INET;
+        inet_pton(AF_INET, addr, &sin.sin_addr);
+
+        status = route_get("inf", addr, lo_index, &route);
+        if (status == UCS_ERR_UNSUPPORTED) {
+            return CHILD_SKIP;
+        } else if (status != UCS_ERR_UNREACHABLE) {
+            return child_error("lookup without a route: " + status_str(status));
+        }
+
+        if (ucs_netlink_route_exists(lo_index, (struct sockaddr*)&sin, NULL)) {
+            return child_error("route exists before adding it");
+        }
+
+        if (!change_test_net_2_route(fd, SIOCADDRT)) {
+            return child_error(std::string("failed to add a route: ") +
+                               strerror(errno));
+        }
+
+        status = route_get("inf", addr, lo_index, &route);
+        if (status != UCS_ERR_UNREACHABLE) {
+            return child_error("cached lookup: " + status_str(status));
+        }
+
+        if (ucs_netlink_route_exists(lo_index, (struct sockaddr*)&sin, NULL)) {
+            return child_error("the routing table was read again");
+        }
+
+        ucs_process_state_hold();
+        ucs_process_state_release();
+
+        status = route_get("inf", addr, lo_index, &route);
+        if ((status != UCS_OK) || (route.prefix_len != 24)) {
+            return child_error("lookup after the last user: " +
+                               status_str(status));
+        }
+
+        if (!ucs_netlink_route_exists(lo_index, (struct sockaddr*)&sin, NULL)) {
+            return child_error("no route in the routing table after the last "
+                               "user");
+        }
+
+        return 0;
+    }
+
+    static int in_new_net_ns(int (*check)(int fd))
     {
         int fd, ret;
 
@@ -519,9 +590,23 @@ protected:
         }
 
         /* The loopback device of a new network namespace is down */
-        ret = set_lo_up(fd) ? check_route_change(fd) : CHILD_SKIP;
+        ret = set_lo_up(fd) ? check(fd) : CHILD_SKIP;
         close(fd);
         return ret;
+    }
+
+    static int route_change_child()
+    {
+        return in_new_net_ns(check_route_change);
+    }
+
+    static int route_change_after_last_user_child()
+    {
+        if (has_users()) {
+            return CHILD_SKIP;
+        }
+
+        return in_new_net_ns(check_route_change_after_last_user);
     }
 
     /* A lookup which reaches the kernel fails to create a netlink socket, and
@@ -666,11 +751,21 @@ protected:
 
         return 0;
     }
+
+    static bool m_has_users;
 };
+
+bool test_netlink_route_cache::m_has_users = false;
 
 UCS_TEST_F(test_netlink_route_cache, route_change) {
     run_in_child(route_change_child,
                  "cannot change routes in a new network namespace");
+}
+
+UCS_TEST_F(test_netlink_route_cache, route_change_after_last_user) {
+    run_in_child(route_change_after_last_user_child,
+                 "UCX users exist, or cannot change routes in a new network "
+                 "namespace");
 }
 
 UCS_TEST_F(test_netlink_route_cache, failed_lookup) {

@@ -17,6 +17,7 @@
 #include <uct/api/v2/uct_v2.h>
 extern "C" {
 #include <ucs/time/time.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/string.h>
@@ -660,6 +661,27 @@ UCS_TEST_P(test_md, query_stream_ordered_mem_types) {
     ASSERT_UCS_OK(uct_md_query_v2(md(), &attr));
     EXPECT_EQ(md_attr().stream_ordered_mem_types,
               attr.stream_ordered_mem_types);
+}
+
+static unsigned test_md_num_state_cleanups;
+
+static void test_md_state_cleanup()
+{
+    ++test_md_num_state_cleanups;
+}
+
+UCS_TEST_P(test_md, process_state) {
+    ucs_process_state_handler_t handler = {NULL, test_md_state_cleanup, {}};
+
+    test_md_num_state_cleanups = 0;
+    ucs_process_state_register(&handler);
+
+    /* The memory domain holds the process state */
+    ucs_process_state_hold();
+    ucs_process_state_release();
+    EXPECT_EQ(0u, test_md_num_state_cleanups);
+
+    ucs_process_state_unregister(&handler);
 }
 
 UCS_TEST_P(test_md, mem_query) {

@@ -14,13 +14,13 @@
 #include <ucs/debug/log_def.h>
 #include <ucs/sys/lib.h>
 #include <ucs/sys/preprocessor.h>
+#include <ucs/sys/process_state.h>
 
 #include <stddef.h>
-#include <dlfcn.h>
 #include <pthread.h>
 
+/* Linked to this library, so it stays loaded */
 #define UCT_CUDA_NVML_LIB_NAME "libnvidia-ml.so.1"
-#define UCT_CUDA_NVML_LIB_MODE RTLD_NOW
 
 #define UCT_CUDA_NVML_FOR_EACH_EXT(_macro) \
     _macro(nvmlInit_v2); \
@@ -40,8 +40,8 @@
 
 #define UCT_CUDA_NVML_FPTR_LOAD(_func, _fail_action) \
     do { \
-        UCT_CUDA_NVML_FPTR(_func) = ucs_sys_dlsym(lib_handle, \
-                                                  UCS_PP_MAKE_STRING(_func)); \
+        UCT_CUDA_NVML_FPTR(_func) = ucs_sys_soname_dlsym( \
+                UCT_CUDA_NVML_LIB_NAME, UCS_PP_MAKE_STRING(_func)); \
         if (UCT_CUDA_NVML_FPTR(_func) == NULL) { \
             _fail_action; \
         } \
@@ -104,7 +104,6 @@
 
 static pthread_mutex_t uct_cuda_nvml_mutex    = PTHREAD_MUTEX_INITIALIZER;
 static ucs_status_t uct_cuda_nvml_init_status = UCS_ERR_LAST;
-static void *lib_handle                       = NULL;
 
 UCT_CUDA_NVML_FOR_EACH_EXT(UCT_CUDA_NVML_FPTR_DECL);
 
@@ -137,21 +136,11 @@ nvmlDeviceGetGpuFabricInfoV_proxy(nvmlDevice_t device,
 
 static ucs_status_t uct_cuda_nvml_init()
 {
-    const char *error;
-
     if (uct_cuda_nvml_init_status != UCS_ERR_LAST) {
         goto out;
     }
 
-    lib_handle = dlopen(UCT_CUDA_NVML_LIB_NAME, UCT_CUDA_NVML_LIB_MODE);
-    if (lib_handle == NULL) {
-        error = dlerror();
-        ucs_debug("dlopen('%s', mode=0x%x) failed: %s", UCT_CUDA_NVML_LIB_NAME,
-                  UCT_CUDA_NVML_LIB_MODE, error ? error : "unknown error");
-        goto err;
-    }
-
-    UCT_CUDA_NVML_FOR_EACH_ACTION(UCT_CUDA_NVML_FPTR_LOAD, goto err_dlclose);
+    UCT_CUDA_NVML_FOR_EACH_ACTION(UCT_CUDA_NVML_FPTR_LOAD, goto err);
 
 #if HAVE_NVML_FABRIC_INFO
     UCT_CUDA_NVML_FPTR_LOAD(nvmlDeviceGetGpuFabricInfoV, {
@@ -160,7 +149,7 @@ static ucs_status_t uct_cuda_nvml_init()
          * is used to ensure compatibility of the UCX. Thus, UCX built with CUDA
          * 12.4.0 or newer can be used on a system with older CUDA 12 versions.
          */
-        UCT_CUDA_NVML_FPTR_LOAD(nvmlDeviceGetGpuFabricInfo, goto err_dlclose);
+        UCT_CUDA_NVML_FPTR_LOAD(nvmlDeviceGetGpuFabricInfo, goto err);
 
         UCT_CUDA_NVML_FPTR(nvmlDeviceGetGpuFabricInfoV) =
                 nvmlDeviceGetGpuFabricInfoV_proxy;
@@ -172,8 +161,6 @@ static ucs_status_t uct_cuda_nvml_init()
         goto out;
     }
 
-err_dlclose:
-    dlclose(lib_handle);
 err:
     uct_cuda_nvml_init_status = UCS_ERR_IO_ERROR;
     ucs_diag("failed to initialize nvml");
@@ -188,10 +175,29 @@ UCT_CUDA_NVML_WRAP_IMPL(nvmlDeviceGetGpuFabricInfoV, nvmlDevice_t,
                         nvmlGpuFabricInfoV_t*)
 #endif
 
-UCS_STATIC_CLEANUP
+static void uct_cuda_nvml_shutdown()
 {
+    pthread_mutex_lock(&uct_cuda_nvml_mutex);
     if (uct_cuda_nvml_init_status == UCS_OK) {
         UCT_CUDA_NVML_CALL_DEBUG(nvmlShutdown);
-        dlclose(lib_handle);
     }
+
+    /* The next call initializes the library again */
+    uct_cuda_nvml_init_status = UCS_ERR_LAST;
+    pthread_mutex_unlock(&uct_cuda_nvml_mutex);
+}
+
+static ucs_process_state_handler_t uct_cuda_nvml_process_state_handler = {
+    .cleanup = uct_cuda_nvml_shutdown
+};
+
+UCS_STATIC_INIT
+{
+    ucs_process_state_register(&uct_cuda_nvml_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP
+{
+    ucs_process_state_unregister(&uct_cuda_nvml_process_state_handler);
+    uct_cuda_nvml_shutdown();
 }

@@ -15,6 +15,7 @@
 #include <uct/sm/mm/base/mm_iface.h>
 #include <ucs/datastruct/khash.h>
 #include <ucs/debug/memtrack_int.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/type/init_once.h>
 #include <ucs/type/spinlock.h>
 #include <ucs/memory/rcache.h>
@@ -587,15 +588,39 @@ static uct_mm_md_mapper_ops_t uct_xpmem_md_ops = {
     .is_reachable      = (uct_mm_mapper_is_reachable_func_t)ucs_empty_function_return_one_int
 };
 
+static void uct_xpmem_process_state_cleanup()
+{
+    UCS_CLEANUP_ONCE(&uct_xpmem_global_seg_init_once) {
+        if ((uct_xpmem_global_xsegid >= 0) &&
+            (xpmem_remove(uct_xpmem_global_xsegid) < 0)) {
+            ucs_warn("xpmem_remove(segid=0x%lx) failed: %m",
+                     (unsigned long)uct_xpmem_global_xsegid);
+        }
+        uct_xpmem_global_xsegid = -1;
+    }
+
+    /* Memory domains opened later set the limit again */
+    ucs_recursive_spin_lock(&uct_xpmem_remote_mem_lock);
+    uct_xpmem_remote_mem_max_regions = ULONG_MAX;
+    ucs_recursive_spin_unlock(&uct_xpmem_remote_mem_lock);
+}
+
+static ucs_process_state_handler_t uct_xpmem_process_state_handler = {
+    .cleanup = uct_xpmem_process_state_cleanup
+};
+
 static void uct_xpmem_global_init()
 {
     ucs_recursive_spinlock_init(&uct_xpmem_remote_mem_lock, 0);
+    ucs_process_state_register(&uct_xpmem_process_state_handler);
 }
 
 static void uct_xpmem_global_cleanup()
 {
     unsigned long num_leaked_segments;
     uct_xpmem_remote_mem_t *rmem;
+
+    ucs_process_state_unregister(&uct_xpmem_process_state_handler);
 
     num_leaked_segments = 0;
     kh_foreach_value(&uct_xpmem_remote_mem_hash, rmem, {

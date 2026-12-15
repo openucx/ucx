@@ -10,6 +10,7 @@
 #include "cuda_copy_md.h"
 
 #include <ucs/debug/log.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
 #include <ucs/debug/memtrack_int.h>
@@ -421,15 +422,20 @@ static void uct_cuda_copy_md_close(uct_md_h uct_md) {
     ucs_free(md);
 }
 
+/* Memory size of each visible device, 0 until read */
+static struct {
+    pthread_mutex_t lock;
+    size_t          total_bytes[UCT_CUDA_MAX_DEVICES];
+} uct_cuda_copy_md_dev_mem = {PTHREAD_MUTEX_INITIALIZER, {0}};
+
 static size_t uct_cuda_copy_md_get_total_device_mem(CUdevice cuda_device)
 {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static size_t total_bytes[UCT_CUDA_MAX_DEVICES];
+    size_t *total_bytes = uct_cuda_copy_md_dev_mem.total_bytes;
     char dev_name[UCT_CUDA_DEV_NAME_MAX_LEN];
 
     ucs_assert(cuda_device < UCT_CUDA_MAX_DEVICES);
 
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&uct_cuda_copy_md_dev_mem.lock);
 
     if (!total_bytes[cuda_device]) {
         if (UCT_CUDADRV_FUNC_LOG_ERR(cuDeviceTotalMem(&total_bytes[cuda_device],
@@ -448,11 +454,11 @@ static size_t uct_cuda_copy_md_get_total_device_mem(CUdevice cuda_device)
         }
     }
 
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&uct_cuda_copy_md_dev_mem.lock);
     return total_bytes[cuda_device];
 
 err:
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&uct_cuda_copy_md_dev_mem.lock);
     return 1; /* return 1 byte to avoid division by zero */
 }
 
@@ -1190,3 +1196,23 @@ uct_component_t uct_cuda_copy_component = {
     .md_vfs_init        = (uct_component_md_vfs_init_func_t)ucs_empty_function
 };
 UCT_COMPONENT_REGISTER(&uct_cuda_copy_component);
+
+static void uct_cuda_copy_md_global_cleanup(void)
+{
+    pthread_mutex_lock(&uct_cuda_copy_md_dev_mem.lock);
+    memset(uct_cuda_copy_md_dev_mem.total_bytes, 0,
+           sizeof(uct_cuda_copy_md_dev_mem.total_bytes));
+    pthread_mutex_unlock(&uct_cuda_copy_md_dev_mem.lock);
+}
+
+static ucs_process_state_handler_t uct_cuda_copy_md_process_state_handler = {
+    .cleanup = uct_cuda_copy_md_global_cleanup
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_cuda_copy_md_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_cuda_copy_md_process_state_handler);
+}

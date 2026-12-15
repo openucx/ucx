@@ -9,16 +9,19 @@
 
 #include "cuda_ipc.inl"
 #include "cuda_ipc_cache.h"
+#include "cuda_ipc_iface.h"
 #include "cuda_ipc_md.h"
 #include "cuda_ipc_vmm_multi.h"
 
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/profile/profile.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/uid.h>
 #include <ucs/type/class.h>
+#include <ucs/type/init_once.h>
 #include <uct/api/v2/uct_v2.h>
 #include <uct/cuda/base/cuda_nvml.h>
 #include <uct/cuda/base/cuda_util.h>
@@ -56,6 +59,10 @@ typedef struct {
     uct_cuda_ipc_mapping_t mapping;
     CUdevice               cu_dev;
 } uct_cuda_ipc_mem_elem_release_handle_t;
+
+/* The first memory domain sets whether the remote cache is enabled */
+static ucs_init_once_t uct_cuda_ipc_enable_remote_cache_once =
+        UCS_INIT_ONCE_INITIALIZER;
 
 static ucs_config_field_t uct_cuda_ipc_md_config_table[] = {
     {"", "", NULL,
@@ -775,6 +782,10 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
     }
 #endif
 
+    /* Remote keys can outlive the memory domains, and hold regions of the
+     * remote caches */
+    ucs_process_state_hold();
+
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_cuda_ipc_unpacked_rkey_t");
     if (NULL == unpacked) {
         ucs_error("failed to allocate memory for uct_cuda_ipc_unpacked_rkey_t");
@@ -827,6 +838,7 @@ err_free_rkey_handle:
 err_free_key:
     ucs_free(unpacked);
 err:
+    ucs_process_state_release();
     return status;
 }
 
@@ -873,6 +885,7 @@ static ucs_status_t uct_cuda_ipc_rkey_release(uct_component_t *component,
     uct_cuda_ipc_rkey_release_unmap_memhandle(rkey, handle);
     ucs_free(handle);
     ucs_free((void *)rkey);
+    ucs_process_state_release();
     return UCS_OK;
 }
 
@@ -926,22 +939,27 @@ uct_cuda_ipc_mem_dereg(uct_md_h md, const uct_md_mem_dereg_params_t *params)
     return UCS_OK;
 }
 
+#if HAVE_NVML_FABRIC_INFO
+/* MNNVL support and NVLink domain of the node, -1 until read */
+static int uct_cuda_ipc_mnnvl_supported = -1;
+static uint64_t uct_cuda_ipc_nvlink_domain;
+#endif
+
 /* Set MNNVL support and the NVLink domain of the MD from the GPU fabric info */
 static void uct_cuda_ipc_md_init_mnnvl(uct_cuda_ipc_md_t *md,
                                        ucs_ternary_auto_value_t mnnvl_enable)
 {
 #if !HAVE_NVML_FABRIC_INFO
-    static int mnnvl_supported = 0;
+    int mnnvl_supported = 0;
 #else
-    static int mnnvl_supported = -1;
-    static uint64_t nvlink_domain;
     nvmlGpuFabricInfoV_t fabric_info;
     nvmlDevice_t device;
     ucs_status_t status;
     char buf[64];
     uint64_t cluster_uuid[2];
+    int mnnvl_supported;
 
-    if (mnnvl_supported != -1) {
+    if (uct_cuda_ipc_mnnvl_supported != -1) {
         goto out;
     }
 
@@ -973,16 +991,17 @@ static void uct_cuda_ipc_md_init_mnnvl(uct_cuda_ipc_md_t *md,
         /* Fold the cluster UUID and clique ID into 64 bits, to keep the device
          * address short. Peers compare the folded values, so the formula is
          * part of the wire protocol and must not change between versions. */
-        nvlink_domain = cluster_uuid[0] ^ cluster_uuid[1] ^
-                        fabric_info.cliqueId;
-        mnnvl_supported = 1;
+        uct_cuda_ipc_nvlink_domain   = cluster_uuid[0] ^ cluster_uuid[1] ^
+                                       fabric_info.cliqueId;
+        uct_cuda_ipc_mnnvl_supported = 1;
         goto out;
     }
 
 out_not_supported:
-    mnnvl_supported = 0;
+    uct_cuda_ipc_mnnvl_supported = 0;
 out:
-    md->nvlink_domain = nvlink_domain;
+    mnnvl_supported   = uct_cuda_ipc_mnnvl_supported;
+    md->nvlink_domain = uct_cuda_ipc_nvlink_domain;
 #endif
     md->enable_mnnvl = mnnvl_supported;
     if ((mnnvl_enable == UCS_YES) && !mnnvl_supported) {
@@ -1143,11 +1162,10 @@ uct_cuda_ipc_md_open(uct_component_t *component, const char *md_name,
     };
     uct_cuda_ipc_md_config_t *ipc_config = ucs_derived_of(config,
                                                           uct_cuda_ipc_md_config_t);
-    static ucs_init_once_t init_enable_remote_cache = UCS_INIT_ONCE_INITIALIZER;
     uct_cuda_ipc_md_t* md;
     ucs_status_t status;
 
-    UCS_INIT_ONCE(&init_enable_remote_cache) {
+    UCS_INIT_ONCE(&uct_cuda_ipc_enable_remote_cache_once) {
         uct_cuda_ipc_component.enable_remote_cache =
                 ipc_config->enable_remote_cache;
     }
@@ -1252,9 +1270,41 @@ uct_cuda_ipc_component_t uct_cuda_ipc_component = {
 };
 UCT_COMPONENT_REGISTER(&uct_cuda_ipc_component.super);
 
+static void uct_cuda_ipc_global_cleanup(void)
+{
+    uct_cuda_ipc_dev_cache_t *cache;
+
+    uct_cuda_ipc_cache_release_all();
+    uct_cuda_ipc_iface_global_cleanup();
+#if HAVE_NVML_FABRIC_INFO
+    uct_cuda_ipc_mnnvl_supported = -1;
+    uct_cuda_ipc_nvlink_domain   = 0;
+#endif
+
+    pthread_mutex_lock(&uct_cuda_ipc_component.lock);
+    kh_foreach_value(&uct_cuda_ipc_component.uuid_hash, cache, {
+        ucs_free(cache);
+    })
+    kh_clear(cuda_ipc_uuid_hash, &uct_cuda_ipc_component.uuid_hash);
+    pthread_mutex_unlock(&uct_cuda_ipc_component.lock);
+
+    /* Memory domains opened later read the configuration again */
+    UCS_CLEANUP_ONCE(&uct_cuda_ipc_enable_remote_cache_once) {
+    }
+}
+
+static ucs_process_state_handler_t uct_cuda_ipc_process_state_handler = {
+    .cleanup = uct_cuda_ipc_global_cleanup
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_cuda_ipc_process_state_handler);
+}
+
 UCS_STATIC_CLEANUP {
     uct_cuda_ipc_dev_cache_t *cache;
 
+    ucs_process_state_unregister(&uct_cuda_ipc_process_state_handler);
     kh_foreach_value(&uct_cuda_ipc_component.uuid_hash, cache, {
         ucs_free(cache);
     })
