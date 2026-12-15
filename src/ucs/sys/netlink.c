@@ -1051,7 +1051,8 @@ ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
 
 /* Read the host addresses again when they are older than the route cache TTL.
  * A failed read keeps the previous addresses until the next TTL, so that the
- * failure is not logged at every call. */
+ * failure is not logged at every call. The TTL starts when the read finishes,
+ * since a timed out read can take longer than the TTL. */
 static void ucs_netlink_update_host_addrs(void)
 {
     ucs_netlink_host_addrs_t host_addrs = UCS_ARRAY_DYNAMIC_INITIALIZER;
@@ -1077,7 +1078,7 @@ static void ucs_netlink_update_host_addrs(void)
     }
 
     ucs_netlink_host_addrs_read = 1;
-    ucs_netlink_host_addrs_time = now;
+    ucs_netlink_host_addrs_time = ucs_get_time();
 }
 
 int ucs_netlink_is_host_addr(const struct sockaddr *sa)

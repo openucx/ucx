@@ -502,7 +502,7 @@ protected:
         return 0;
     }
 
-    static int route_change_child()
+    static int run_in_new_netns(int (*check)(int fd))
     {
         int fd, ret;
 
@@ -519,9 +519,99 @@ protected:
         }
 
         /* The loopback device of a new network namespace is down */
-        ret = set_lo_up(fd) ? check_route_change(fd) : CHILD_SKIP;
+        ret = set_lo_up(fd) ? check(fd) : CHILD_SKIP;
         close(fd);
         return ret;
+    }
+
+    static int route_change_child()
+    {
+        return run_in_new_netns(check_route_change);
+    }
+
+    static int is_host_addr(const char *ttl, const char *addr)
+    {
+        struct sockaddr_in sin = {};
+
+        if (ucs_global_opts_set_value("NETLINK_ROUTE_CACHE_TTL", ttl) !=
+            UCS_OK) {
+            return -1;
+        }
+
+        sin.sin_family = AF_INET;
+        inet_pton(AF_INET, addr, &sin.sin_addr);
+        return ucs_netlink_is_host_addr((struct sockaddr*)&sin);
+    }
+
+    static bool add_lo_alias_addr(int fd, const char *addr)
+    {
+        struct ifreq ifr = {};
+        struct sockaddr_in *sin;
+
+        strncpy(ifr.ifr_name, "lo:1", sizeof(ifr.ifr_name) - 1);
+        sin             = reinterpret_cast<sockaddr_in*>(&ifr.ifr_addr);
+        sin->sin_family = AF_INET;
+        inet_pton(AF_INET, addr, &sin->sin_addr);
+        return ioctl(fd, SIOCSIFADDR, &ifr) == 0;
+    }
+
+    /* Setting an alias down deletes its address */
+    static bool del_lo_alias_addr(int fd)
+    {
+        struct ifreq ifr = {};
+
+        strncpy(ifr.ifr_name, "lo:1", sizeof(ifr.ifr_name) - 1);
+        if (ioctl(fd, SIOCGIFFLAGS, &ifr) != 0) {
+            return false;
+        }
+
+        ifr.ifr_flags &= ~IFF_UP;
+        return ioctl(fd, SIOCSIFFLAGS, &ifr) == 0;
+    }
+
+    static int check_host_addr_change(int fd)
+    {
+        /* TEST-NET-2 address, which is not assigned in the parent process */
+        const char *addr = "198.51.100.3";
+
+        if (is_host_addr("inf", addr) != 0) {
+            return child_error("host address before adding it");
+        }
+
+        if (!add_lo_alias_addr(fd, addr)) {
+            return child_error(std::string("failed to add an address: ") +
+                               strerror(errno));
+        }
+
+        if (is_host_addr("inf", addr) != 0) {
+            return child_error("cached host addresses after adding one");
+        }
+
+        usleep(20000);
+        if (is_host_addr("10ms", addr) != 1) {
+            return child_error("host addresses read after adding one");
+        }
+
+        if (!del_lo_alias_addr(fd)) {
+            return child_error(std::string("failed to delete an address: ") +
+                               strerror(errno));
+        }
+
+        if (is_host_addr("inf", addr) != 1) {
+            return child_error("cached host addresses after deleting one");
+        }
+
+        usleep(20000);
+        if (is_host_addr("10ms", addr) != 0) {
+            return child_error("host addresses read after deleting one");
+        }
+
+        return 0;
+    }
+
+    static int host_addr_change_child()
+    {
+        return run_in_new_netns(check_host_addr_change);
     }
 
     /* A lookup which reaches the kernel fails to create a netlink socket, and
@@ -671,6 +761,11 @@ protected:
 UCS_TEST_F(test_netlink_route_cache, route_change) {
     run_in_child(route_change_child,
                  "cannot change routes in a new network namespace");
+}
+
+UCS_TEST_F(test_netlink_route_cache, host_addr_change) {
+    run_in_child(host_addr_change_child,
+                 "cannot change addresses in a new network namespace");
 }
 
 UCS_TEST_F(test_netlink_route_cache, failed_lookup) {
