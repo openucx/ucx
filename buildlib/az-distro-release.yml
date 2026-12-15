@@ -102,12 +102,17 @@ jobs:
           # Build
           ./autogen.sh
           ./contrib/configure-release --with-cuda --with-java=no
+          # Build the xpmem package only when configure found xpmem
+          profiles=cuda
+          if grep -q '^build_modules=.*:xpmem' contrib/rpmdef.sh; then
+              profiles+=,xpmem
+          fi
           make dist
           tarball=$(echo ucx*.tar.gz)
           tar -xzvf ${tarball}              # extract the sources in a subdirectory
           cd $(tar tf ${tarball} | head -1) # go to extracted tarball directory
           echo 10 > debian/compat   # https://www.debian.org/doc/manuals/maint-guide/dother.en.htmdpl#compat
-          dpkg-buildpackage -us -uc -Pcuda,xpmem
+          dpkg-buildpackage -us -uc -P${profiles}
           cd ..                             # Move back to the working directory
 
           # Rename DEB files          
