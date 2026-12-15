@@ -160,14 +160,6 @@ static const char *ucp_rndv_modes[] = {
     [UCP_RNDV_MODE_LAST]         = NULL,
 };
 
-static const char *ucp_rma_lane_rotations[] = {
-    [UCP_RMA_LANE_ROTATION_NO]   = "n",
-    [UCP_RMA_LANE_ROTATION_YES]  = "y",
-    [UCP_RMA_LANE_ROTATION_GPU]  = "gpu",
-    [UCP_RMA_LANE_ROTATION_AUTO] = "auto",
-    [UCP_RMA_LANE_ROTATION_LAST] = NULL
-};
-
 static size_t ucp_rndv_frag_default_sizes[] = {
     [UCS_MEMORY_TYPE_HOST]         = 512 * UCS_KBYTE,
     [UCS_MEMORY_TYPE_CUDA]         = 4 * UCS_MBYTE,
@@ -304,20 +296,18 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"MIN_RMA_CHUNK_SIZE", "8k",
    "Minimum chunk size to split the message sent with RMA protocol on\n"
-   "multiple rails. Must be greater than 0.",
-   ucs_offsetof(ucp_context_config_t, min_rma_chunk_size), UCS_CONFIG_TYPE_MEMUNITS},
-
-  {"RMA_LANE_ROTATION", "auto",
-   "Rotate the start lane between multi-lane RMA requests, so that the lanes\n"
-   "take the requests in turn:\n"
-   " y    - rotate all requests.\n"
-   " n    - start every request on the first lane.\n"
-   " gpu  - rotate the requests which write GPU memory.\n"
-   " auto - rotate unless the requests write host memory over lanes of more\n"
-   "        than one device, since devices writing the same host memory at once\n"
-   "        slow each other down on some platforms.",
-   ucs_offsetof(ucp_context_config_t, rma_lane_rotation),
-   UCS_CONFIG_TYPE_ENUM(ucp_rma_lane_rotations)},
+   "multiple rails. Must be greater than 0.", 0,
+    UCS_CONFIG_TYPE_KEY_VALUE(UCS_CONFIG_TYPE_MEMUNITS,
+        {"default", "minimum chunk of each lane, scaled by its bandwidth",
+         ucs_offsetof(ucp_context_config_t, min_rma_chunk_size)},
+        {"rotate", "minimum chunk of requests which rotate their start lane, so "
+         "that lanes of nearly the same bandwidth take them in turn; such a "
+         "request is split into equal fragments of at least this size, and "
+         "inf rotates whole requests. It applies only if larger than "
+         "'default', so a plain size disables the rotation",
+         ucs_offsetof(ucp_context_config_t, rma_rotate_chunk_size)},
+        {NULL}
+  )},
 
   {"RMA_ZCOPY_MAX_SEG_SIZE", "auto",
    "Max size of a segment for rma/rndv zcopy.",
@@ -2780,6 +2770,20 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
                   " than 0");
         status = UCS_ERR_INVALID_PARAM;
         goto err_free_config_ext;
+    }
+
+    /* A plain size sets the same rotate chunk, which disables the rotation */
+    if ((context->config.ext.rma_rotate_chunk_size != 0) &&
+        (context->config.ext.rma_rotate_chunk_size <
+         context->config.ext.min_rma_chunk_size)) {
+        ucs_warn("%sMIN_RMA_CHUNK_SIZE: rotate chunk %zu is smaller than the "
+                 "default chunk %zu, the rotation is disabled",
+                 config->env_prefix, context->config.ext.rma_rotate_chunk_size,
+                 context->config.ext.min_rma_chunk_size);
+    }
+    if (context->config.ext.rma_rotate_chunk_size <=
+        context->config.ext.min_rma_chunk_size) {
+        context->config.ext.rma_rotate_chunk_size = 0;
     }
 
     if (!ucp_max_rails_config_valid(config->env_prefix, "MAX_EAGER_RAILS",

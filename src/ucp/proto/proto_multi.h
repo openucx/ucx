@@ -124,8 +124,9 @@ typedef struct {
                                                  their start lane */
     size_t                      align_thresh; /* Cached value of threshold for
                                                  enabling data split alignment */
-    size_t                      min_chunk;    /* Smallest minimal chunk of the
-                                                 lanes */
+    size_t                      min_chunk;    /* Minimal chunk of RMA requests
+                                                 which rotate their start
+                                                 lane */
     ucp_proto_multi_lane_priv_t lanes[UCP_MAX_LANES]; /* Array of lanes */
 } ucp_proto_multi_priv_t;
 

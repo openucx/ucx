@@ -578,6 +578,8 @@ typedef struct ucp_ep_ext {
     void                          *user_data;    /* User data associated with ep */
     ucs_list_link_t               ep_list;       /* List entry in worker's all eps list */
     ucp_rsc_index_t               cm_idx;        /* CM index */
+    ucp_lane_index_t              rma_lane;      /* Start lane of the next
+                                                    multi-lane RMA */
     /* TODO: tf_request_id and lane_generation could be reused. */
     /* LANES_ADDR request id this endpoint sends. Kept across recovery so the
      * next failure does not restart at 1. */
@@ -635,8 +637,6 @@ typedef struct ucp_ep_ext {
 
     ucp_lane_map_t                unflushed_lanes; /* Bitmap of lanes which have
                                                       unflushed operations */
-    size_t                        rma_lane_offset; /* Offset in the lane ring of
-                                                      the next multi-lane RMA */
     uint64_t                      fence_seq;       /* Sequence number for fence
                                                       detection */
 

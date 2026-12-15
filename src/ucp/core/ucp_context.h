@@ -187,8 +187,9 @@ typedef struct ucp_context_config {
     /** Minimum allowed chunk size when splitting rma message over multiple
      *  lanes */
     size_t                                 min_rma_chunk_size;
-    /** Rotation of the start lane between multi-lane RMA requests */
-    ucp_rma_lane_rotation_t                rma_lane_rotation;
+    /** Minimal chunk of multi-lane RMA requests which rotate their start
+     *  lane, 0 if the rotation is disabled */
+    size_t                                 rma_rotate_chunk_size;
     /** Estimated number of endpoints */
     size_t                                 estimated_num_eps;
     /** Estimated number of processes per node */
