@@ -1272,6 +1272,50 @@ protected:
                                         UCS_MEMORY_TYPE_CUDA));
     }
 
+    void test_async_short_copy(ucs_memory_type_t type, bool enabled)
+    {
+        if (!mem_buffer::is_async_supported(UCS_MEMORY_TYPE_CUDA)) {
+            UCS_TEST_SKIP_R("CUDA async allocation is unavailable");
+        }
+
+        ucp_ep_h cuda_ep, managed_ep;
+        ucp_lane_index_t cuda_lane, managed_lane;
+
+        get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+        const auto *gdr_attr = ucp_ep_md_attr(cuda_ep, cuda_lane);
+        if (enabled && !(gdr_attr->stream_ordered_mem_types & UCS_BIT(type))) {
+            UCS_TEST_SKIP_R("Async GDRCopy is unavailable");
+        }
+
+        constexpr size_t length = 1024;
+        scoped_async_cuda_buffer buffer(length);
+        ucp_memory_info_t mem_info;
+
+        ucp_memory_detect(context(), buffer.ptr(), length, &mem_info);
+        ASSERT_EQ(type, mem_info.type);
+        ASSERT_TRUE(mem_info.flags & UCS_MEM_FLAG_STREAM_ORDERED);
+        if (type == UCS_MEMORY_TYPE_CUDA_MANAGED) {
+            EXPECT_FALSE(mem_info.flags &
+                         (UCS_MEM_FLAG_REGISTRABLE | UCS_MEM_FLAG_GDR_CAPABLE));
+        }
+
+        std::vector<char> source(length), result(length);
+        mem_buffer::pattern_fill(source.data(), length, 0x12345);
+
+        scoped_short_copy_counter counter(
+                ucp_ep_get_lane(cuda_ep, cuda_lane)->iface);
+        ucp_mem_type_unpack(worker(), buffer.ptr(), source.data(), length, type,
+                            &mem_info);
+        EXPECT_EQ(enabled ? 1u : 0u, counter.count());
+        EXPECT_TRUE(mem_buffer::compare(source.data(), buffer.ptr(), length,
+                                        UCS_MEMORY_TYPE_CUDA));
+
+        ucp_mem_type_pack(worker(), result.data(), buffer.ptr(), length, type,
+                          nullptr);
+        EXPECT_EQ(enabled ? 2u : 0u, counter.count());
+        EXPECT_EQ(0, std::memcmp(source.data(), result.data(), length));
+    }
+
     void test_short_copy_perf(const ucp_memory_info_t &remote_mem_info,
                               unsigned expected_cuda_count,
                               unsigned expected_managed_count)
@@ -1477,6 +1521,24 @@ UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_perf) {
     test_short_copy_perf(info, 1, 0);
     info.flags = 0;
     test_short_copy_perf(info, 0, 1);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_copy,
+           "CUDA_COPY_ASYNC_MEM_TYPE?=cuda-managed",
+           "GDR_COPY_CUDA_ASYNC?=yes") {
+    test_async_short_copy(UCS_MEMORY_TYPE_CUDA_MANAGED, true);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_copy_explicit_cuda,
+           "CUDA_COPY_ASYNC_MEM_TYPE?=cuda", "GDR_COPY_RCACHE?=no",
+           "GDR_COPY_CUDA_ASYNC?=yes") {
+    test_async_short_copy(UCS_MEMORY_TYPE_CUDA, true);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_copy_disabled,
+           "CUDA_COPY_ASYNC_MEM_TYPE?=cuda-managed",
+           "GDR_COPY_CUDA_ASYNC?=no") {
+    test_async_short_copy(UCS_MEMORY_TYPE_CUDA_MANAGED, false);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_cuda_async_short, tcp_gdr_short,

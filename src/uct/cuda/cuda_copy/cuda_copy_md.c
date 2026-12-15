@@ -932,6 +932,10 @@ uct_cuda_copy_md_detect_mem_flags(uct_cuda_copy_md_t *md,
         mem_flags |= UCS_MEM_FLAG_GDR_CAPABLE;
     }
 
+    if (props->is_async_managed || props->is_pool) {
+        mem_flags |= UCS_MEM_FLAG_STREAM_ORDERED;
+    }
+
     return mem_flags | uct_cuda_copy_md_detect_memtype_copy_flags(mem_info);
 }
 
