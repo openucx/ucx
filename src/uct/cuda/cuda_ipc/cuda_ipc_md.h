@@ -120,8 +120,9 @@ typedef enum {
     UCT_CUDA_IPC_ACCESS_UNKNOWN = 0,
     /* Remote memory handles can be mapped */
     UCT_CUDA_IPC_ACCESS_OK,
-    /* NVML reports P2P access, but the remote buffer has no IPC handle, so
-     * other memory of the same peer may still be accessible, and vice versa */
+    /* NVML reports P2P access, but the remote buffer has no IPC handle, or it
+     * cannot be passed from the peer process, so other memory of the same peer
+     * may still be accessible, and vice versa */
     UCT_CUDA_IPC_ACCESS_NO_HANDLE,
     /* The remote device is not accessible: NVML reports no native P2P access,
      * or mapping a remote memory handle failed */
