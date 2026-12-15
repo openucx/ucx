@@ -1818,6 +1818,11 @@ ucs_status_t ucp_worker_iface_open(ucp_worker_h worker, ucp_rsc_index_t tl_id,
     iface_params.field_mask |= UCT_IFACE_PARAM_FIELD_FEATURES;
     iface_params.features    = ucp_worker_get_uct_features(context);
 
+    if (context->config.ext.fixed_dest) {
+        iface_params.field_mask |= UCT_IFACE_PARAM_FIELD_PERF_HINTS;
+        iface_params.perf_hints  = UCT_IFACE_PERF_HINT_FIXED_DEST;
+    }
+
     /* Open UCT interface */
     status = uct_iface_open(md, worker->uct, &iface_params, iface_config,
                             &wiface->iface);

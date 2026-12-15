@@ -153,6 +153,44 @@ UCS_TEST_P(test_ucp_tl, check_ucp_tl_exceeds_limit)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_tl, self, "self");
 
+class test_ucp_dc_latency : public test_ucp_tl {
+};
+
+UCS_TEST_P(test_ucp_dc_latency, fixed_dest, "FIXED_DEST=n",
+           "DC_MLX5_DCI_FULL_HANDSHAKE?=auto")
+{
+    const char *key = "DC_MLX5_FULL_HANDSHAKE_LATENCY";
+    bool has_fhs    = false;
+
+    ASSERT_UCS_OK(ucp_config_modify(m_ucp_config, key, "0ns"));
+    const auto baseline = create_entity()->worker();
+
+    ASSERT_UCS_OK(ucp_config_modify(m_ucp_config, key, "1us"));
+    const auto regular = create_entity()->worker();
+
+    modify_config("FIXED_DEST", "y");
+    const auto fixed = create_entity()->worker();
+
+    ASSERT_EQ(baseline->num_ifaces, regular->num_ifaces);
+    ASSERT_EQ(baseline->num_ifaces, fixed->num_ifaces);
+    for (unsigned i = 0; i < baseline->num_ifaces; ++i) {
+        const double base_latency    = baseline->ifaces[i]->attr.latency.c;
+        const double regular_latency = regular->ifaces[i]->attr.latency.c;
+
+        EXPECT_DOUBLE_EQ(base_latency, fixed->ifaces[i]->attr.latency.c);
+        if (regular_latency != base_latency) {
+            EXPECT_DOUBLE_EQ(base_latency + 1e-6, regular_latency);
+            has_fhs = true;
+        }
+    }
+
+    if (!has_fhs) {
+        UCS_TEST_SKIP_R("No DC interface uses full handshake");
+    }
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_dc_latency, dc_mlx5, "dc_mlx5")
+
 class test_ucp_tl_bitmap : public ucs::test {
 protected:
     virtual void init()

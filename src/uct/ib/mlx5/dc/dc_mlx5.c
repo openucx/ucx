@@ -1671,6 +1671,8 @@ static UCS_CLASS_INIT_FUNC(uct_dc_mlx5_iface_t, uct_md_h tl_md, uct_worker_h wor
                                                         uct_ib_mlx5_md_t);
     uct_ib_iface_init_attr_t init_attr = {};
     unsigned tx_queue_len              = config->super.super.tx.queue_len;
+    const uint64_t perf_hints          = UCT_IFACE_PARAM_VALUE(
+            params, perf_hints, PERF_HINTS, 0);
     size_t sq_length;
     ucs_status_t status;
     unsigned tx_cq_size;
@@ -1760,8 +1762,11 @@ static UCS_CLASS_INIT_FUNC(uct_dc_mlx5_iface_t, uct_md_h tl_md, uct_worker_h wor
     self->tx.fc_hard_req_progress_cb_id = UCS_CALLBACKQ_ID_NULL;
     self->tx.num_dci_pools              = 0;
     self->flags                         = 0;
-    self->tx.fhs_latency                = config->fhs_latency;
     self->tx.av_fl_mlid = self->super.super.super.path_bits[0] & 0x7f;
+
+    /* Consecutive sends to the same peer amortize the full handshake. */
+    self->tx.fhs_latency = (perf_hints & UCT_IFACE_PERF_HINT_FIXED_DEST) ?
+                           0.0 : config->fhs_latency;
 
     kh_init_inplace(uct_dc_mlx5_fc_hash, &self->tx.fc_hash);
     kh_init_inplace(uct_dc_mlx5_config_hash, &self->dc_config_hash);

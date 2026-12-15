@@ -692,7 +692,10 @@ enum uct_iface_params_field {
     UCT_IFACE_PARAM_FIELD_AM_ALIGN_OFFSET    = UCS_BIT(17),
 
     /** Enables @ref uct_iface_params_t::features */
-    UCT_IFACE_PARAM_FIELD_FEATURES           = UCS_BIT(18)
+    UCT_IFACE_PARAM_FIELD_FEATURES           = UCS_BIT(18),
+
+    /** Enables @ref uct_iface_params_t::perf_hints */
+    UCT_IFACE_PARAM_FIELD_PERF_HINTS         = UCS_BIT(19)
 };
 
 /**
@@ -1046,6 +1049,17 @@ enum uct_iface_feature {
     UCT_IFACE_FEATURE_LAST         = UCS_BIT(7)
 };
 
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Traffic patterns used for interface performance estimation.
+ */
+enum uct_iface_perf_hint {
+    /** Consecutive sends usually target the same peer. */
+    UCT_IFACE_PERF_HINT_FIXED_DEST = UCS_BIT(0)
+};
+
+
 /*
  * @ingroup UCT_RESOURCE
  * @brief Process Per Node (PPN) bandwidth specification: f(ppn) = dedicated + shared / ppn
@@ -1317,6 +1331,12 @@ struct uct_iface_params {
      * initialization.
      */
     uint64_t                                     features;
+
+    /**
+     * Bit mask of @ref uct_iface_perf_hint values. These hints affect only
+     * performance estimates. By default no hints are set.
+     */
+    uint64_t                                     perf_hints;
 };
 
 

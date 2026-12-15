@@ -431,6 +431,11 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "and the resulting performance.",
    ucs_offsetof(ucp_context_config_t, estimated_num_ppn), UCS_CONFIG_TYPE_ULUNITS},
 
+  {"FIXED_DEST", "n",
+   "Assume that consecutive sends usually target the same peer. This hint\n"
+   "affects performance estimates and does not restrict destinations.",
+   ucs_offsetof(ucp_context_config_t, fixed_dest), UCS_CONFIG_TYPE_BOOL},
+
   {"RNDV_FRAG_MEM_TYPE", NULL, "",
    ucs_offsetof(ucp_context_config_t, rndv_frag_mem_types),
    UCS_CONFIG_TYPE_BITMAP(ucs_memory_type_names)},
