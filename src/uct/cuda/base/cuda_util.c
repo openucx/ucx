@@ -10,6 +10,7 @@
 
 #include "cuda_util.h"
 #include "cuda_nvml.h"
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/debug/assert.h>
 #include <ucs/type/init_once.h>
@@ -349,7 +350,11 @@ unsigned uct_cuda_init_devices(void)
     static unsigned num_visible_gpus;
 
     UCS_INIT_ONCE(&init_once) {
+        /* Querying the resources of a component does not require a memory
+         * domain, and NVML device handles must stay valid meanwhile */
+        ucs_process_state_hold();
         num_visible_gpus = uct_cuda_init_devices_internal();
+        ucs_process_state_release();
     }
 
     return num_visible_gpus;
