@@ -1412,9 +1412,16 @@ UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
     cuda_posix_fd_mem_buffer buf_b(size, UCS_MEMORY_TYPE_CUDA);
     cuda_posix_fd_mem_buffer *bufs[]      = {&buf_a, &buf_b};
     /* Packing writes pid_ns past the base rkey in a non-default pid ns */
-    uct_cuda_ipc_extended_rkey_t rkeys[2] = {};
+    uct_cuda_ipc_extended_rkey_t rkeys[2]  = {};
+    uct_rkey_unpack_params_t unpack_params = {};
+    uct_rkey_bundle_t bundles[2]           = {};
+    uct_cuda_ipc_unpacked_rkey_t *unpacked[2];
+    uct_cuda_ipc_cache_region_t *regions[2];
     uct_mem_h memhs[2];
+    void *mapped[2];
+    CUdevice cu_dev;
 
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxGetDevice(&cu_dev));
     for (int i = 0; i < 2; i++) {
         ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8((CUdeviceptr)bufs[i]->ptr(),
                                            patterns[i], size));
@@ -1432,74 +1439,38 @@ UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
     tamper_rkey_uuid(&rkeys[0].super, 0x1234LL, 0x5678LL);
     tamper_rkey_uuid(&rkeys[1].super, 0x1234LL, 0x9abcLL);
 
-    uct_component_t *component = md()->component;
-    std::exception_ptr thread_exception;
-    std::thread([&]() {
-        try {
-            uct_rkey_unpack_params_t unpack_params = {};
-            uct_rkey_bundle_t bundles[2]           = {};
-            uct_cuda_ipc_cache_region_t *regions[2];
-            void *mapped[2];
-            CUcontext ctx;
-            CUdevice dev;
+    for (int i = 0; i < 2; i++) {
+        ASSERT_UCS_OK(uct_rkey_unpack_v2(md()->component, &rkeys[i],
+                                         &unpack_params, &bundles[i]));
+    }
 
-            ASSERT_EQ(CUDA_SUCCESS, cuDeviceGet(&dev, 0));
-            ASSERT_EQ(CUDA_SUCCESS,
-                      uct_test_cuda_ctx_create_compat(&ctx, 0, dev));
+    /* Map both before unmapping either, as a consumer holding both peers'
+     * rkeys does */
+    for (int i = 0; i < 2; i++) {
+        unpacked[i] = (uct_cuda_ipc_unpacked_rkey_t*)bundles[i].rkey;
+        ASSERT_UCS_OK(uct_cuda_ipc_map_memhandle(&unpacked[i]->super, cu_dev,
+                                                 &mapped[i], &regions[i],
+                                                 UCS_LOG_LEVEL_ERROR));
+    }
 
-            for (int i = 0; i < 2; i++) {
-                ASSERT_UCS_OK(uct_rkey_unpack_v2(component, &rkeys[i],
-                                                 &unpack_params, &bundles[i]));
-            }
-
-            /* Map both before unmapping either, as a consumer holding both
-             * peers' rkeys does */
-            for (int i = 0; i < 2; i++) {
-                uct_cuda_ipc_unpacked_rkey_t *unpacked =
-                        (uct_cuda_ipc_unpacked_rkey_t*)bundles[i].rkey;
-                ASSERT_UCS_OK(uct_cuda_ipc_map_memhandle(
-                        &unpacked->super, dev, &mapped[i], &regions[i],
-                        UCS_LOG_LEVEL_ERROR));
-            }
-
-            EXPECT_NE(mapped[0], mapped[1]);
-            for (int i = 0; i < 2; i++) {
-                std::vector<uint8_t> host_buf(size);
-                ASSERT_EQ(CUDA_SUCCESS,
-                          cuMemcpyDtoH(host_buf.data(), (CUdeviceptr)mapped[i],
-                                       size));
-                for (size_t j = 0; j < size; j++) {
-                    ASSERT_EQ(patterns[i], host_buf[j])
-                            << "key " << i << " byte " << j;
-                }
-            }
-
-            for (int i = 0; i < 2; i++) {
-                uct_cuda_ipc_unpacked_rkey_t *unpacked =
-                        (uct_cuda_ipc_unpacked_rkey_t*)bundles[i].rkey;
-                uct_cuda_ipc_mapping_t mapping;
-
-                uct_cuda_ipc_mapping_init(&mapping, &unpacked->super,
-                                          mapped[i], regions[i]);
-                uct_cuda_ipc_unmap_memhandle(&mapping, dev, 0);
-                EXPECT_UCS_OK(uct_rkey_release(component, &bundles[i]));
-            }
-
-            EXPECT_EQ(cuCtxDestroy(ctx), CUDA_SUCCESS);
-        } catch (...) {
-            thread_exception = std::current_exception();
-        }
-    }).join();
-
-    if (thread_exception) {
-        std::rethrow_exception(thread_exception);
+    EXPECT_NE(mapped[0], mapped[1]);
+    for (int i = 0; i < 2; i++) {
+        EXPECT_EQ(std::vector<uint8_t>(size, patterns[i]),
+                  read_device(mapped[i], size))
+                << "key " << i;
     }
 
     for (int i = 0; i < 2; i++) {
-        uct_md_mem_dereg_params_t dereg_params;
-        dereg_params.field_mask = UCT_MD_MEM_DEREG_FIELD_MEMH;
-        dereg_params.memh       = memhs[i];
-        EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
+        uct_cuda_ipc_mapping_t mapping;
+
+        uct_cuda_ipc_mapping_init(&mapping, &unpacked[i]->super, mapped[i],
+                                  regions[i]);
+        uct_cuda_ipc_unmap_memhandle(&mapping, cu_dev, 0);
+        EXPECT_UCS_OK(uct_rkey_release(md()->component, &bundles[i]));
+    }
+
+    for (int i = 0; i < 2; i++) {
+        mem_dereg(memhs[i]);
     }
 #else
     UCS_TEST_SKIP_R("built without pidfd support");

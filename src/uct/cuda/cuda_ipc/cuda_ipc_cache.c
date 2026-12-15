@@ -68,7 +68,7 @@ KHASH_INIT(cuda_ipc_rem_cache, uct_cuda_ipc_cache_hash_key_t,
  *
  * The cache limits (max_regions, max_size) are configured via MD config
  * (uct_cuda_ipc_md_config_t), which is transient and not accessible after
- * md_open returns. Per-peer caches are created on-demand in
+ * md_open returns. Remote caches are created on-demand in
  * uct_cuda_ipc_get_remote_cache(), which has no access to the MD. Therefore
  * the limits are stored here as globals and read directly by the eviction loop.
  * Each md_open tightens the limits to min(current, configured), so the most

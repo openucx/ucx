@@ -185,7 +185,7 @@ typedef struct uct_cuda_ipc_md_config {
     ucs_ternary_auto_value_t enable_mnnvl;
     /** Emulated NVLink domain and host, "<domain>[:<host>]" or "auto" */
     char                     *nvlink_domain;
-    unsigned long            cache_max_regions; /**< Max cached IPC regions per peer */
+    unsigned long            cache_max_regions; /**< Max cached IPC regions per cache */
     size_t                   cache_max_size;    /**< Max total cached IPC mapping size */
     /** Enable remote IPC memory handle mapping cache */
     int                      enable_remote_cache;
