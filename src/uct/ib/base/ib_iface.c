@@ -1127,6 +1127,33 @@ static int uct_ib_iface_dev_addr_is_reachable(
     }
 }
 
+/* The affinity of RoCEv2 peers is the number of leading GID bits they have in
+ * common, so a peer on the same rail subnet gets a larger one */
+static void
+uct_ib_iface_roce_affinity(const uct_ib_iface_t *iface,
+                           const uct_ib_address_t *ib_addr,
+                           unsigned *affinity_p)
+{
+    const union ibv_gid *local_gid = &iface->gid_info.gid;
+    uct_ib_address_pack_params_t params;
+    uint64_t prefix_diff, id_diff;
+
+    if ((iface->gid_info.roce_info.ver != UCT_IB_DEVICE_ROCE_V2) ||
+        (uct_ib_address_flags_get_roce_version(ib_addr->flags) !=
+         UCT_IB_DEVICE_ROCE_V2) ||
+        (uct_ib_address_unpack(ib_addr, &params) != UCS_OK)) {
+        return;
+    }
+
+    prefix_diff = be64toh(local_gid->global.subnet_prefix ^
+                          params.gid.global.subnet_prefix);
+    id_diff     = be64toh(local_gid->global.interface_id ^
+                          params.gid.global.interface_id);
+    *affinity_p = (prefix_diff != 0) ?
+                          ucs_count_leading_zero_bits(prefix_diff) :
+                          64 + ucs_count_leading_zero_bits(id_diff);
+}
+
 int uct_ib_iface_is_reachable_v2(const uct_iface_h tl_iface,
                                  const uct_iface_is_reachable_params_t *params)
 {
@@ -1160,6 +1187,11 @@ int uct_ib_iface_is_reachable_v2(const uct_iface_h tl_iface,
         uct_iface_fill_info_str_buf(
                 params, "same device is expected in device reachability scope");
         return 0;
+    }
+
+    if ((params->field_mask & UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY) &&
+        uct_ib_iface_is_roce(iface)) {
+        uct_ib_iface_roce_affinity(iface, device_addr, params->affinity);
     }
 
     return 1;

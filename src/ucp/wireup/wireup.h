@@ -194,6 +194,7 @@ typedef struct {
     unsigned        path_index;
     ucp_rsc_index_t rsc_index;
     uint8_t         priority;
+    unsigned        affinity;
 } ucp_wireup_select_info_t;
 
 
@@ -245,7 +246,8 @@ int ucp_wireup_msg_ack_cb_pred(const ucs_callbackq_elem_t *elem, void *arg);
 int ucp_wireup_is_reachable(ucp_ep_h ep, unsigned ep_init_flags,
                             ucp_rsc_index_t rsc_index,
                             const ucp_address_entry_t *ae,
-                            char *info_str, size_t info_str_size);
+                            char *info_str, size_t info_str_size,
+                            unsigned *affinity_p);
 
 ucs_status_t ucp_wireup_init_lanes(ucp_ep_h ep, unsigned ep_init_flags,
                                    const ucp_tl_bitmap_t *local_tl_bitmap,

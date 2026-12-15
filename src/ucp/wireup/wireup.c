@@ -2335,7 +2335,8 @@ static void ucp_wireup_print_config(ucp_worker_h worker,
 int ucp_wireup_is_reachable(ucp_ep_h ep, unsigned ep_init_flags,
                             ucp_rsc_index_t rsc_index,
                             const ucp_address_entry_t *ae,
-                            char *info_str, size_t info_str_size)
+                            char *info_str, size_t info_str_size,
+                            unsigned *affinity_p)
 {
     ucp_context_h context      = ep->worker->context;
     ucp_worker_iface_t *wiface = ucp_worker_iface(ep->worker, rsc_index);
@@ -2356,6 +2357,12 @@ int ucp_wireup_is_reachable(ucp_ep_h ep, unsigned ep_init_flags,
                                 UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH;
         params.info_string        = info_str;
         params.info_string_length = info_str_size;
+    }
+
+    if (affinity_p != NULL) {
+        *affinity_p        = 0;
+        params.field_mask |= UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY;
+        params.affinity    = affinity_p;
     }
 
     if (context->tl_rscs[rsc_index].tl_name_csum != ae->tl_name_csum) {
@@ -2390,7 +2397,7 @@ ucp_wireup_get_reachable_mds(ucp_ep_h ep, unsigned ep_init_flags,
         ucp_unpacked_address_for_each(ae, remote_address) {
             *info_str = '\0';
             if (ucp_wireup_is_reachable(ep, ep_init_flags, rsc_index, ae,
-                                        info_str, sizeof(info_str))) {
+                                        info_str, sizeof(info_str), NULL)) {
                 ae_dst_md_map         |= UCS_BIT(ae->md_index);
                 dst_md_index           = context->tl_rscs[rsc_index].md_index;
                 ae_cmpts[ae->md_index] = context->tl_mds[dst_md_index].cmpt_index;

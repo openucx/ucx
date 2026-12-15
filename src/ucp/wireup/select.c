@@ -377,6 +377,22 @@ ucp_wireup_init_select_info(double score, double tiebreak, double bandwidth,
 }
 
 /*
+ * Compare candidates of equal primary score: by the criteria tiebreak, then by
+ * priority, then by the transport affinity. Both peers must select the same
+ * lanes, and they get the same affinity for a pair of devices.
+ */
+static int ucp_wireup_select_info_tiebreak_cmp(
+        const ucp_wireup_select_info_t *info1,
+        const ucp_wireup_select_info_t *info2)
+{
+    int cmp = ucp_score_prio_cmp(info1->tiebreak, info1->priority,
+                                 info2->tiebreak, info2->priority);
+
+    return (cmp != 0) ? cmp :
+                        ucs_signum((int)info1->affinity - (int)info2->affinity);
+}
+
+/*
  * Select by tiebreak only among candidates whose score is close to the best
  * primary score. Keep the reference score fixed so later updates to *sinfo
  * cannot change the tiebreak window and make the result depend on iteration
@@ -398,8 +414,7 @@ static void ucp_wireup_select_transport_tiebreak(
         }
 
         if (!found ||
-            (ucp_score_prio_cmp(candidate->tiebreak, candidate->priority,
-                                sinfo->tiebreak, sinfo->priority) > 0)) {
+            (ucp_wireup_select_info_tiebreak_cmp(candidate, sinfo) > 0)) {
             *sinfo = *candidate;
             found  = 1;
         }
@@ -473,6 +488,9 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
     ucp_context_h context                          = worker->context;
     const int has_tiebreak                         =
             (criteria->calc_tiebreak != NULL);
+    const int use_affinity                         =
+            (address->dst_version >= UCP_MIN_DST_VERSION_WIREUP_AFFINITY);
+    unsigned affinity                              = 0;
     ucp_proto_select_info_array_t candidates_array =
             UCS_ARRAY_DYNAMIC_INITIALIZER;
     ucp_wireup_select_info_t candidate_info        = {0};
@@ -694,7 +712,8 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
             ae = &address->address_list[addr_index];
             if (!ucp_wireup_is_reachable(ep, select_params->ep_init_flags,
                                          rsc_index, ae, uct_info,
-                                         sizeof(uct_info))) {
+                                         sizeof(uct_info),
+                                         use_affinity ? &affinity : NULL)) {
                 /* Must be reachable device address, on same transport */
                 continue;
             }
@@ -724,12 +743,14 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
             }
 
             ucs_trace(UCT_TL_RESOURCE_DESC_FMT
-                      "->addr[%u] : %s score %.2f tiebreak %.2f priority %d",
+                      "->addr[%u] : %s score %.2f tiebreak %.2f priority %d"
+                      " affinity %u",
                       UCT_TL_RESOURCE_DESC_ARG(resource), addr_index,
-                      criteria->title, score, tiebreak, priority);
+                      criteria->title, score, tiebreak, priority, affinity);
 
             ucp_wireup_init_select_info(score, tiebreak, lane_bw, addr_index,
                                         rsc_index, priority, &candidate_info);
+            candidate_info.affinity = affinity;
             if (has_tiebreak) {
                 /* Save every reachable candidate so the tiebreak pass can
                  * compare them after the best primary score is known. */
@@ -739,7 +760,8 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
                 *candidate_slot = candidate_info;
             }
 
-            if (!found || (score_cmp > 0)) {
+            if (!found || (score_cmp > 0) ||
+                ((score_cmp == 0) && (affinity > sinfo.affinity))) {
                 sinfo = candidate_info;
                 found = 1;
             }
@@ -775,14 +797,15 @@ out:
     }
 
     ucs_trace("ep %p: selected for %s: " UCT_TL_RESOURCE_DESC_FMT " md[%d]"
-              " -> '%s' address[%d],md[%d] score %.2f tiebreak %.2f",
+              " -> '%s' address[%d],md[%d] score %.2f tiebreak %.2f"
+              " affinity %u",
               ep, criteria->title,
               UCT_TL_RESOURCE_DESC_ARG(
                       &context->tl_rscs[sinfo.rsc_index].tl_rsc),
               context->tl_rscs[sinfo.rsc_index].md_index, ucp_ep_peer_name(ep),
               sinfo.addr_index,
               address->address_list[sinfo.addr_index].md_index, sinfo.score,
-              sinfo.tiebreak);
+              sinfo.tiebreak, sinfo.affinity);
 
     *select_info = sinfo;
     status       = UCS_OK;
@@ -1450,7 +1473,6 @@ ucp_wireup_tiebreak_func(const ucp_worker_iface_t *wiface,
     return ucp_wireup_iface_score_bandwidth(wiface, unpacked_addr,
                                             remote_addr) / UCS_MBYTE;
 }
-
 static double ucp_tl_iface_bandwidth_ratio(ucp_context_h context,
                                            unsigned path_index,
                                            unsigned num_paths)

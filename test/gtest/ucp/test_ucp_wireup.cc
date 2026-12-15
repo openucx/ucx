@@ -2506,7 +2506,7 @@ public:
         }
 
         if (!ucp_wireup_is_reachable(ep, ep_init_flags, rsc_index,
-                                     address_entry, NULL, 0)) {
+                                     address_entry, NULL, 0, NULL)) {
             return 0;
         }
 

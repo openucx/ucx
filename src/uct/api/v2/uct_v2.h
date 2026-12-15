@@ -357,7 +357,8 @@ typedef enum {
     UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH = UCS_BIT(3), /**< info_string_length field */
     UCT_IFACE_IS_REACHABLE_FIELD_SCOPE              = UCS_BIT(4), /**< scope field */
     UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH = UCS_BIT(5), /**< device_addr_length field */
-    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH  = UCS_BIT(6)  /**< iface_addr_length field */
+    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH  = UCS_BIT(6), /**< iface_addr_length field */
+    UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY           = UCS_BIT(7)  /**< affinity field */
 } uct_iface_is_reachable_field_mask_t;
 
 
@@ -738,6 +739,16 @@ typedef struct uct_iface_is_reachable_params {
      * default minimum length according to the address buffer contents.
      */
     size_t                        iface_addr_length;
+
+    /**
+     * User-provided pointer to a value which @ref uct_iface_is_reachable_v2
+     * sets, if the remote address is reachable, to how close the remote device
+     * is in the network: a larger value is closer, for example on the same
+     * rail. Both peers get the same value for a pair of devices. Values are
+     * comparable only between remote addresses checked by the same interface.
+     * Transports without such a notion leave it unchanged.
+     */
+    unsigned                      *affinity;
 } uct_iface_is_reachable_params_t;
 
 

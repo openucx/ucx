@@ -2014,7 +2014,7 @@ ucp_ep_recovery_find_iface_addr(ucp_ep_h ep, ucp_lane_index_t lane,
         if ((ae->iface_addr != NULL) &&
             (ae->md_index == cfg_lane->dst_md_index) &&
             (ae->sys_dev  == cfg_lane->dst_sys_dev) &&
-            ucp_wireup_is_reachable(ep, 0, rsc_index, ae, NULL, 0)) {
+            ucp_wireup_is_reachable(ep, 0, rsc_index, ae, NULL, 0, NULL)) {
             return ae;
         }
     }
