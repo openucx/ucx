@@ -6,12 +6,17 @@
 
 #include <common/test.h>
 extern "C" {
+#include <ucs/config/global_opts.h>
 #include <ucs/sys/process_state.h>
+#include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/uid.h>
 }
 
+#include <poll.h>
 #include <sched.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <string>
@@ -59,6 +64,97 @@ protected:
     {
         UCS_TEST_MESSAGE << msg;
         return 1;
+    }
+
+    void run_in_child(int (*check)(), const std::string &skip_reason)
+    {
+        int status;
+        pid_t pid;
+
+        pid = fork();
+        ASSERT_NE(-1, pid) << strerror(errno);
+        if (pid == 0) {
+            _exit(check());
+        }
+
+        ASSERT_EQ(pid, waitpid(pid, &status, 0));
+        ASSERT_TRUE(WIFEXITED(status)) << ucs::exit_status_info(status);
+        if (WEXITSTATUS(status) == CHILD_SKIP) {
+            UCS_TEST_SKIP_R(skip_reason);
+        }
+
+        EXPECT_EQ(0, WEXITSTATUS(status));
+    }
+
+    static bool wait_readable(int fd)
+    {
+        struct pollfd pfd = {fd, POLLIN, 0};
+
+        return poll(&pfd, 1, 2000) == 1;
+    }
+
+    /* The VFS thread is stopped even if the daemon does not reply to the mount
+     * request */
+    static int vfs_daemon_no_reply_child()
+    {
+        const std::string sock_path = "/tmp/ucx_test_process_state_" +
+                                      std::to_string(getpid()) + ".sock";
+        struct sockaddr_un addr     = {};
+        int listen_fd, conn_fd, ret;
+
+        if (has_users()) {
+            return CHILD_SKIP;
+        }
+
+        listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listen_fd < 0) {
+            return child_error(std::string("failed to create a socket: ") +
+                               strerror(errno));
+        }
+
+        addr.sun_family = AF_UNIX;
+        ucs_strncpy_zero(addr.sun_path, sock_path.c_str(),
+                         sizeof(addr.sun_path));
+        if ((bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) ||
+            (listen(listen_fd, 1) != 0)) {
+            ret = child_error(std::string("failed to listen: ") +
+                              strerror(errno));
+            goto out;
+        }
+
+        if (ucs_global_opts_set_value("VFS_SOCK_PATH", sock_path.c_str()) !=
+            UCS_OK) {
+            ret = child_error("failed to set the VFS socket path");
+            goto out;
+        }
+
+        ucs_process_state_hold();
+
+        /* The thread connects only if VFS is enabled */
+        if (!wait_readable(listen_fd)) {
+            ucs_process_state_release();
+            ret = CHILD_SKIP;
+            goto out;
+        }
+
+        conn_fd = accept(listen_fd, NULL, NULL);
+        wait_readable(conn_fd);
+
+        /* The child is killed if the release waits for the reply */
+        alarm(10);
+        {
+            scoped_log_handler slh(hide_warns_logger);
+            ucs_process_state_release();
+        }
+        alarm(0);
+
+        close(conn_fd);
+        ret = 0;
+
+    out:
+        close(listen_fd);
+        unlink(sock_path.c_str());
+        return ret;
     }
 
     /* The last user discards the cached host name and namespaces */
@@ -225,20 +321,11 @@ UCS_TEST_F(test_process_state, identity_is_read_again) {
 }
 
 UCS_TEST_F(test_process_state, identity_change) {
-    int status;
-    pid_t pid;
+    run_in_child(identity_change_child,
+                 "UCX users exist, or cannot create namespaces");
+}
 
-    pid = fork();
-    ASSERT_NE(-1, pid) << strerror(errno);
-    if (pid == 0) {
-        _exit(identity_change_child());
-    }
-
-    ASSERT_EQ(pid, waitpid(pid, &status, 0));
-    ASSERT_TRUE(WIFEXITED(status)) << ucs::exit_status_info(status);
-    if (WEXITSTATUS(status) == CHILD_SKIP) {
-        UCS_TEST_SKIP_R("UCX users exist, or cannot create namespaces");
-    }
-
-    EXPECT_EQ(0, WEXITSTATUS(status));
+UCS_TEST_F(test_process_state, vfs_daemon_no_reply) {
+    run_in_child(vfs_daemon_no_reply_child,
+                 "UCX users exist, or VFS is disabled");
 }

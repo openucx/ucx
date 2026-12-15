@@ -476,12 +476,14 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 #endif
 }
 
+#if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
 static unsigned test_cuda_ipc_md_num_state_cleanups;
 
 static void test_cuda_ipc_md_state_cleanup()
 {
     ++test_cuda_ipc_md_num_state_cleanups;
 }
+#endif
 
 /* A remote key can outlive its memory domain, and holds the process state,
  * including the remote caches, until it is released */

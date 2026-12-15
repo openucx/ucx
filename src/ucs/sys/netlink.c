@@ -1202,8 +1202,8 @@ static void ucs_netlink_global_cleanup(void)
         kh_init_inplace(ucs_netlink_rt_cache, &ucs_netlink_routing_table_cache);
     }
 
-    UCS_CLEANUP_ONCE(&ucs_netlink_global.fib_match_once) {
-    }
+    /* Kernel support of fib match lookups does not change, and probing it
+     * again would depend on the routes added meanwhile */
 
     UCS_CLEANUP_ONCE(&ucs_netlink_global.host_addrs_once) {
         ucs_array_cleanup_dynamic(&ucs_netlink_host_addrs);
