@@ -108,11 +108,25 @@ resources:
       image: rdmz-harbor.rdmz.labs.mlnx/hpcx/aarch64/azurelinux4.0/builder:inbox
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
     # DOCA publishes no aarch64 openEuler, so aarch64 takes the MOFED route.
+    - container: openeuler2203sp4
+      image: rdmz-harbor.rdmz.labs.mlnx/hpcx/x86_64/openeuler22.03sp4/builder:doca-3.5.0
+      options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
+    - container: openeuler2203sp4_aarch64
+      image: rdmz-harbor.rdmz.labs.mlnx/hpcx/aarch64/openeuler22.03sp4/builder:mofed-26.07-0.7.7.0
+      options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
     - container: openeuler2403sp3
       image: rdmz-harbor.rdmz.labs.mlnx/hpcx/x86_64/openeuler24.03sp3/builder:doca-3.5.0
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
     - container: openeuler2403sp3_aarch64
       image: rdmz-harbor.rdmz.labs.mlnx/hpcx/aarch64/openeuler24.03sp3/builder:mofed-26.07-0.7.7.0
+      options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
+    # 20.1060a is the newest UOS rootfs on urm; DOCA publishes it for x86_64 only, so
+    # aarch64 is inbox (rdma-core 37).
+    - container: uos201060a
+      image: rdmz-harbor.rdmz.labs.mlnx/hpcx/x86_64/uos20.1060a/builder:doca-3.4.0
+      options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
+    - container: uos201060a_aarch64
+      image: rdmz-harbor.rdmz.labs.mlnx/hpcx/aarch64/uos20.1060a/builder:inbox
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
     - container: debian130
       image: rdmz-harbor.rdmz.labs.mlnx/hpcx/x86_64/debian13.0/builder:doca-3.2.0
@@ -269,24 +283,24 @@ resources:
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES)
     - container: ucxx_rapidsai_ci_conda
       # Thin wrapper of rapidsai/ci-conda; see buildlib/dockers/rapidsai-ci-conda.Dockerfile.
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-azp-2
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL)
     - container: ucxx_rapidsai_ci_conda_gpu
       # No IB/host-net: with IB, UCX binds rc_mlx5 and the AM/tag tests hang here.
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-azp-2
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
     # Wheel images are CUDA-pinned: one base per CUDA version (see rapidsai-ci-wheel.Dockerfile).
     - container: ucxx_rapidsai_ci_wheel_cuda13
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda13-azp-3
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda13-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL)
     - container: ucxx_rapidsai_ci_wheel_cuda13_gpu
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda13-azp-3
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda13-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
     - container: ucxx_rapidsai_ci_wheel_cuda12
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda12-azp-2
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda12-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL)
     - container: ucxx_rapidsai_ci_wheel_cuda12_gpu
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda12-azp-2
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda12-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
 
 stages:
@@ -348,17 +362,9 @@ stages:
     - template: wire_compat.yml
       parameters:
         name: gpu
-        demands: ucx_gpu -equals yes
+        # GPU model known to every tested release, so performance estimates match
+        demands: ucx_gpu_wirecompat -equals yes
         container: centos7_cuda11
-        ucx_targets:
-          ucx_1_15:
-            ucx_tag: v1.15.x
-          ucx_1_16:
-            ucx_tag: v1.16.x
-          ucx_1_17:
-            ucx_tag: v1.17.x
-          ucx_1_18:
-            ucx_tag: v1.18.x
     - template: wire_compat.yml
       parameters:
         name: new

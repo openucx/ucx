@@ -185,6 +185,7 @@ protected:
 private:
     void check_fd_leaks();
     bool is_open_file_whitelisted(const std::string &path) const;
+    bool is_cuda_ctx_file(const std::string &path) const;
     void skipped(const std::string &reason);
     void skipped(const test_skip_exception& e);
     void run();

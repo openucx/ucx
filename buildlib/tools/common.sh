@@ -320,6 +320,11 @@ get_active_ip_ifaces() {
 	device_list=$(ip addr | awk '/state UP/ {print $2}' | sed s/:// | cut -f 1 -d '@')
 	for netdev in ${device_list}
 	do
+		# UCX does not use bridge devices by default
+		if [ -d /sys/class/net/${netdev}/bridge ]
+		then
+			continue
+		fi
 		(ip addr show ${netdev} | grep -q 'inet ') && echo ${netdev} || true
 	done
 }

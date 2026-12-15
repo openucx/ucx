@@ -1,0 +1,49 @@
+/**
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
+ *
+ * See file LICENSE for terms.
+ */
+
+#ifndef UCT_GDAKI_EP_H
+#define UCT_GDAKI_EP_H
+
+#include "gdaki_channel.h"
+#include "gdaki_iface.h"
+
+typedef struct {
+    uct_base_ep_t                    super;
+    uint8_t                          dev_ep_init;
+    uct_rc_gdaki_channel_block_mem_t mem;
+    uct_rc_gdaki_channel_block_t     *channel_block;
+} uct_rc_gdaki_ep_t;
+
+
+void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
+                                     size_t *dev_ep_size_p,
+                                     uint64_t *pgsz_bitmap_p);
+
+
+UCS_CLASS_DECLARE_NEW_FUNC(uct_rc_gdaki_ep_t, uct_ep_t, const uct_ep_params_t*);
+
+
+UCS_CLASS_DECLARE_DELETE_FUNC(uct_rc_gdaki_ep_t, uct_ep_t);
+
+
+ucs_status_t uct_rc_gdaki_ep_get_address(uct_ep_h tl_ep, uct_ep_addr_t *addr);
+
+
+ucs_status_t
+uct_rc_gdaki_ep_connect_to_ep_v2(uct_ep_h tl_ep,
+                                 const uct_device_addr_t *device_addr,
+                                 const uct_ep_addr_t *ep_addr,
+                                 const uct_ep_connect_to_ep_params_t *params);
+
+
+int uct_rc_gdaki_ep_is_connected(uct_ep_h tl_ep,
+                                 const uct_ep_is_connected_params_t *params);
+
+
+ucs_status_t
+uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p);
+
+#endif /* UCT_GDAKI_EP_H */

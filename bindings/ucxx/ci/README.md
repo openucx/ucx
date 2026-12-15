@@ -4,6 +4,11 @@ The scripts in this directory are run by the UCX Azure pipeline (see
 `buildlib/pr/ucxx_build.yml`), using the RAPIDS CI images (`rapidsai/ci-conda`,
 `rapidsai/ci-wheel`) and the `rapids-*` helpers they provide.
 
+`build_cpp.sh` and `build_python.sh` take the RAPIDS conda channel from
+`UCXX_RAPIDS_CHANNEL` when it is set, and from `rapidsai-nightly` otherwise. The UCX
+conda CI image sets it to a channel inside the image (see
+`buildlib/dockers/rapidsai-images.md`).
+
 ## Building and testing against a non-conda/non-wheel UCX (`UCXX_NO_LIBUCX`)
 
 By default, UCXX conda packages depend on the conda-forge `ucx` package and UCXX wheels

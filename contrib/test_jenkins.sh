@@ -317,14 +317,10 @@ run_ucp_hello() {
 run_uct_hello() {
 	mem_types_list="host "
 
-	if [ "X$have_cuda" != "Xno" ] && [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ]
+	if [ "X$have_cuda" != "Xno" ] && (lsmod | grep -q 'nv.*_peer.*mem')
 	then
-		mem_types_list+="cuda-managed "
-		if [ -f "/sys/kernel/mm/memory_peers/nv_mem/version" ]
-		then
-			# test RDMA GPUDirect
-			mem_types_list+="cuda "
-		fi
+		# cuda: test RDMA GPUDirect
+		mem_types_list+="cuda-managed cuda "
 	fi
 
 	for send_func in -i -b -z
@@ -634,6 +630,13 @@ run_ucx_perftest() {
 			"$ucx_perftest" -t ucp_put_lat -a -m host -l
 		expect_failure "option requires an argument" \
 			"$ucx_perftest" -t tag_lat -l -e
+
+		# A failed test fails the batch, also when later tests pass
+		printf '%s\n' "bad_dev -d no_such_dev" "good_dev -d lo" \
+			> $ucx_inst_ptest/devices_fail_first
+		expect_failure "Cannot use tcp/no_such_dev" \
+			"$ucx_perftest" -b $ucx_inst_ptest/devices_fail_first \
+			-b $ucx_inst_ptest/msg_pow2_short -t am_lat -D bcopy -x tcp -l
 	fi
 
 	# IP ifaces
@@ -952,6 +955,16 @@ run_ucx_perftest_sgl() {
 }
 
 #
+# Run UCX bandwidth performance test rotating several message buffers
+#
+run_ucx_perftest_buffers() {
+	expect_failure "multiple message buffers are only supported" \
+		"$ucx_inst/bin/ucx_perftest" -t ucp_put_lat -u 2 -l
+	run_ucx_perftest_config test_types_ucp_buffers test_types_buffers_ucp \
+		"buffer rotation"
+}
+
+#
 # Run UCX one-sided performance test with IOV datatype
 #
 run_ucx_perftest_rma_iov() {
@@ -1035,8 +1048,13 @@ run_mpi_tests() {
 						./test/mpi/test_mpi_cuda
 			fi
 
-			# test_rma_cuda and test_ucp_rkey_destroy are not run: they fail
-			# on the CI GPU hosts
+			if [ "X$have_cuda" != "Xno" ] && [ -x ./test/mpi/test_rma_cuda ]
+			then
+				echo "==== Running RMA CUDA tests ===="
+				${MPIRUN_COMMON} -np 2 ./test/mpi/test_rma_cuda
+			fi
+
+			# test_ucp_rkey_destroy are not run: they fail on the CI GPU hosts
 
 			# Restore LD_LIBRARY_PATH so subsequent tests will not take UCX libs
 			# from installation directory
@@ -1132,9 +1150,14 @@ test_ucp_dlopen() {
 
 test_ucm_hooks() {
     total=30
+    # Leave a CPU to the patching thread: with more threads than CPUs, a thread
+    # preempted inside the patched code may not run again before the bistro
+    # grace period ends
+    num_cpus=$((NPROC < $(nproc) ? NPROC : $(nproc)))
+    max_threads=$((num_cpus > 1 ? num_cpus - 1 : 1))
     echo "==== Running UCM Bistro hook test ===="
     for i in $(seq 1 $total); do
-        threads=$(((RANDOM % (2 * ${NPROC})) + 1))
+        threads=$(((RANDOM % max_threads) + 1))
 
         echo "iteration $i/$total: $threads threads"
         timeout 10 ./test/apps/test_hooks -n $threads >test_hooks.log 2>&1 || \
@@ -1180,9 +1203,13 @@ test_unused_env_var() {
 	../test/apps/test_fuzzy_match.py --ucx_info ./src/tools/info/ucx_info
 }
 
+ucx_build_has() {
+	./src/tools/info/ucx_info -b | grep -qP "^#define $1 +1\$"
+}
+
 test_env_var_aliases() {
 	echo "==== Running MLX5 env var aliases test ===="
-	if [[ `./src/tools/info/ucx_info -b | grep -P 'HW_TM *1$'` ]]
+	if ucx_build_has IBV_HW_TM
 	then
 		vars=( "TM_ENABLE" "TM_LIST_SIZE" "TX_MAX_BB" )
 		for var in "${vars[@]}"
@@ -1506,10 +1533,36 @@ run_release_mode_tests() {
 #
 # Run nt_buffer_transfer tests
 #
+run_nt_buffer_transfer_build() {
+	expected=$1
+	shift
+
+	build release --enable-gtest --enable-optimizations "$@"
+	actual=no
+	if ucx_build_has HAVE_NT_AVX512BW
+	then
+		actual=yes
+	fi
+
+	if [ "$actual" != "$expected" ]
+	then
+		azure_log_error "HAVE_NT_AVX512BW is $actual, expected $expected ($*)"
+		exit 1
+	fi
+
+	echo "==== Running test_arch tests ($*) ===="
+	./test/gtest/gtest --gtest_filter="test_arch.*"
+}
+
 run_nt_buffer_transfer_tests() {
-    build release --enable-gtest --enable-optimizations
-    echo "==== Running test_arch tests with optimizations ===="
-    ./test/gtest/gtest --gtest_filter="test_arch.*"
+	host_avx512bw=no
+	if grep -qw avx512bw /proc/cpuinfo
+	then
+		host_avx512bw=yes
+	fi
+
+	run_nt_buffer_transfer_build no
+	run_nt_buffer_transfer_build $host_avx512bw --with-avx512bw
 }
 
 set_ucx_common_test_env() {
@@ -1584,6 +1637,7 @@ run_tests() {
 	do_distributed_task 1 4 run_ucx_perftest_cuda_device
 	do_distributed_task 2 4 run_ucx_perftest_sgl
 	do_distributed_task 3 4 run_ucx_perftest_rma_iov
+	do_distributed_task 0 4 run_ucx_perftest_buffers
 
 	# long devel tests
 	do_distributed_task 0 4 run_ucp_hello

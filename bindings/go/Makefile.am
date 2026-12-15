@@ -1,13 +1,13 @@
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021-2026. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
 #
-
-if HAVE_GO
 
 EXTRA_DIST = \
 	src \
 	tests
+
+if HAVE_GO
 
 GOOBJDIR=$(abs_top_builddir)/bindings/go/$(objdir)
 CGOCFLAGS=-I$(abs_top_builddir)/src -I$(abs_top_srcdir)/src

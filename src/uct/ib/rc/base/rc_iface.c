@@ -403,16 +403,33 @@ ucs_status_t uct_rc_iface_fc_handler(uct_rc_iface_t *iface, unsigned qp_num,
         UCS_STATS_UPDATE_COUNTER(ep->fc.stats, UCT_RC_FC_STAT_RX_SOFT_REQ, 1);
 
         /* Got soft credit request. Mark ep that it needs to grant
-         * credits to the peer in outgoing AM (if any). */
-        ep->flags |= UCT_RC_EP_FLAG_FC_GRANT;
+         * credits to the peer in outgoing AM (if any), and keep the request
+         * until the hard request of the same peer window. */
+        ep->flags |= UCT_RC_EP_FLAG_FC_SOFT_REQ | UCT_RC_EP_FLAG_FC_GRANT;
 
     } else if (fc_hdr & UCT_RC_EP_FLAG_FC_HARD_REQ) {
         UCS_STATS_UPDATE_COUNTER(ep->fc.stats, UCT_RC_FC_STAT_RX_HARD_REQ, 1);
+
+        /* A grant restores the whole peer window, so grant once per window,
+         * otherwise the peer may overrun the receive resources. If an outgoing
+         * AM already granted the soft request of this window, that grant is
+         * on its way to the peer. Otherwise the pure grant also answers the
+         * soft request, if any: a peer whose soft and hard thresholds are
+         * equal sends only hard requests. */
+        if ((ep->flags & UCT_RC_EP_FLAG_FC_SOFT_REQ) &&
+            !(ep->flags & UCT_RC_EP_FLAG_FC_GRANT)) {
+            ep->flags &= ~UCT_RC_EP_FLAG_FC_SOFT_REQ;
+            goto out;
+        }
+
         fc_req = ucs_mpool_get(&iface->tx.pending_mp);
         if (ucs_unlikely(fc_req == NULL)) {
             ucs_error("fc_ep=%p: failed to allocate FC request", ep);
             return UCS_ERR_NO_MEMORY;
         }
+
+        ep->flags         &= ~(UCT_RC_EP_FLAG_FC_SOFT_REQ |
+                               UCT_RC_EP_FLAG_FC_GRANT);
         fc_req->ep         = &ep->super.super;
         fc_req->super.func = uct_rc_ep_fc_grant;
 

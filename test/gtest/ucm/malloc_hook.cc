@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -586,6 +586,58 @@ UCS_TEST_SKIP_COND_F(malloc_hook, multi_threads,
 UCS_TEST_F(malloc_hook, asprintf) {
     /* Install memory hooks */
     (void)dlerror();
+}
+
+static bool is_malloc_reloc_active() {
+    return (ucm_mmap_hook_mode() == UCM_MMAP_HOOK_RELOC) &&
+           ucm_global_opts.enable_malloc_reloc &&
+           !ucm_global_opts.enable_malloc_hooks;
+}
+
+/* Returns an exit code, since gtest assertions don't propagate from the child */
+static int valloc_check_page_aligned()
+{
+    static const size_t sizes[] = {1, 100, 4096, 10000, 1 * UCS_MBYTE};
+    const size_t page_size      = ucs_get_page_size();
+    void *ptr;
+
+    if (!is_malloc_reloc_active()) {
+        fprintf(stderr, "malloc relocation is not active\n");
+        return 2;
+    }
+
+    for (size_t i = 0; i < ucs_static_array_size(sizes); ++i) {
+        ptr = valloc(sizes[i]);
+        if ((ptr == NULL) || (((uintptr_t)ptr % page_size) != 0)) {
+            fprintf(stderr, "valloc(%zu) returned %p\n", sizes[i], ptr);
+            return 1;
+        }
+        memset(ptr, 0, sizes[i]);
+        free(ptr);
+    }
+
+    return 0;
+}
+
+class malloc_hook_system : private ucs::clear_dontcopy_regions,
+                           public malloc_hook {
+};
+
+/* valloc() is replaced only with malloc relocation, so check it in a new
+ * process. "threadsafe" re-executes the binary, so it picks up the env vars;
+ * the default "fast" style only forks and keeps the parent's hooks.
+ */
+UCS_TEST_SKIP_COND_F(malloc_hook_system, valloc_page_aligned,
+                     RUNNING_ON_VALGRIND) {
+    ucs::scoped_setenv hook_mode("UCX_MEM_MMAP_HOOK_MODE", "reloc");
+    ucs::scoped_setenv malloc_hooks("UCX_MEM_MALLOC_HOOKS", "n");
+    ucs::scoped_setenv malloc_reloc("UCX_MEM_MALLOC_RELOC", "y");
+    std::string style = ::testing::GTEST_FLAG(death_test_style);
+
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    EXPECT_EXIT(_exit(valloc_check_page_aligned()),
+                ::testing::ExitedWithCode(0), "");
+    ::testing::GTEST_FLAG(death_test_style) = style;
 }
 
 UCS_TEST_SKIP_COND_F(malloc_hook, fork, "broken") {

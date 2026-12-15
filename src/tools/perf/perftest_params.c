@@ -22,6 +22,7 @@ const struct option TEST_PARAMS_ARGS_LONG[] =
     {"daemon-local",  required_argument, 0, 'g'},
     {"daemon-remote", required_argument, 0, 'G'},
     {"device-api",    no_argument,       0, 'a'},
+    {"buffer-count",  required_argument, 0, 'u'},
     {0, 0, 0, 0}
 };
 
@@ -103,6 +104,7 @@ static void usage(const struct perftest_context *ctx, const char *program)
     printf("     -n <iters>     number of iterations to run (%"PRIu64")\n", ctx->params.super.max_iter);
     printf("     -w <iters>     number of warm-up iterations (%"PRIu64")\n",
                                 ctx->params.super.warmup_iter);
+    printf("                    when set, run all of them with no warm-up time limit\n");
     printf("     -c <cpulist>   set affinity to this CPU list (separated by comma) (off)\n");
     printf("     -O <count>     maximal number of uncompleted outstanding sends (%u)\n",
                                 ctx->params.super.max_outstanding);
@@ -188,6 +190,16 @@ static void usage(const struct perftest_context *ctx, const char *program)
     printf("     -y             do additional memcopy to the user memory in active message receive handler\n");
     printf("     -z             pass pre-registered memory handle\n");
     printf("     -V             validate data correctness for pingpong tests\n");
+    printf("     -u <count>, --buffer-count <count>\n");
+    printf("                    number of message buffers that consecutive "
+           "operations of\n");
+    printf("                    ucp_put_bw, ucp_get, tag_bw, tag_sync_bw and "
+           "ucp_am_bw rotate through (%zu):\n",
+           ctx->params.super.ucp.buffer_count);
+    printf("                        auto - 1 below %llu MB messages, else "
+           "about %llu MB of buffers\n",
+           UCP_PERF_BUFFER_COUNT_AUTO_MIN_SIZE / UCS_MBYTE,
+           UCP_PERF_BUFFER_COUNT_AUTO_SPAN_SIZE / UCS_MBYTE);
     printf("     -g <IP>[:<port>], --daemon-local <IP>[:<port>]\n");
     printf("                    IP address and port of the local daemon to offload UCP operations to\n");
     printf("                    Port is optional, by default daemon port is (%d)\n",
@@ -343,6 +355,26 @@ static ucs_status_t parse_thread_params(const char *opt_arg,
         *block_count = 1;
     }
 
+    return UCS_OK;
+}
+
+static ucs_status_t
+parse_buffer_count(const char *opt_arg, size_t *buffer_count)
+{
+    ucs_status_t status;
+    int value;
+
+    if (!strcmp(opt_arg, "auto")) {
+        *buffer_count = UCP_PERF_BUFFER_COUNT_AUTO;
+        return UCS_OK;
+    }
+
+    status = parse_int(opt_arg, &value, "buffer count", 1, INT_MAX);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    *buffer_count = value;
     return UCS_OK;
 }
 
@@ -689,6 +721,8 @@ ucs_status_t parse_test_params(perftest_params_t *params, char opt,
         return UCS_OK;
     case 'w':
         params->super.warmup_iter = atol(opt_arg);
+        /* Explicit warm-up iterations count disables the time limit */
+        params->super.max_warmup_time = 0.0;
         return UCS_OK;
     case 'o':
         params->super.flags |= UCX_PERF_TEST_FLAG_ONE_SIDED;
@@ -780,6 +814,8 @@ ucs_status_t parse_test_params(perftest_params_t *params, char opt,
     case 'V':
         params->super.flags |= UCX_PERF_TEST_FLAG_VALIDATE;
         return UCS_OK;
+    case 'u':
+        return parse_buffer_count(opt_arg, &params->super.ucp.buffer_count);
     default:
        return UCS_ERR_INVALID_PARAM;
     }

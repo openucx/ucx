@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2017. ALL RIGHTS RESERVED.
+* Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -40,6 +41,13 @@ public:
 
     void
     check_buf(mapped_buffer &sendbuf, mapped_buffer &recvbuf, unsigned flags);
+
+protected:
+    /* Run VMM-buffer transfers over every VMM-capable memory type. */
+    void test_xfer_multi_vmm(send_func_t send, size_t min_length,
+                             size_t max_length, unsigned flags);
+
+    mem_buffer::alloc_mode m_alloc_mode = mem_buffer::alloc_mode::DEFAULT;
 };
 
 #endif

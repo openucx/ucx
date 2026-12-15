@@ -50,6 +50,8 @@ typedef enum uct_ep_operation {
     UCT_EP_OP_RNDV_ZCOPY,   /**< Tag matching rendezvous */
     UCT_EP_OP_ATOMIC_POST,  /**< Atomic post */
     UCT_EP_OP_ATOMIC_FETCH, /**< Atomic fetch */
+    UCT_EP_OP_PUT_SGL_ZCOPY, /**< Scatter-gather zero-copy put */
+    UCT_EP_OP_GET_SGL_ZCOPY, /**< Scatter-gather zero-copy get */
     UCT_EP_OP_LAST
 } uct_ep_operation_t;
 
@@ -1085,7 +1087,13 @@ typedef enum uct_md_attr_field {
     UCT_MD_ATTR_FIELD_GVA_MEM_TYPES             = UCS_BIT(17),
 
     /** Memory flags required for registration by this MD. */
-    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18)
+    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18),
+
+    /** Indicate memory types supported for stream-ordered short copies. */
+    UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES  = UCS_BIT(19),
+
+    /** Mask of all memory domain attributes defined by this header. */
+    UCT_MD_ATTR_FIELD_ALL                       = UCS_MASK(20)
 } uct_md_attr_field_t;
 
 
@@ -1206,6 +1214,12 @@ typedef struct {
      * Memory flags required for registration by this MD.
      */
     uint8_t           required_mem_flags;
+
+    /**
+     * Bitmap of buffer memory types supported for stream-ordered short copies
+     * without requiring @ref UCS_MEM_FLAG_GDR_CAPABLE.
+     */
+    uint64_t          stream_ordered_mem_types;
 } uct_md_attr_v2_t;
 
 
@@ -1370,6 +1384,10 @@ typedef struct {
 /**
  * @ingroup UCT_MD
  * @brief Query for memory domain attributes.
+ *
+ * @note Use @ref UCT_MD_ATTR_FIELD_ALL to query all fields defined by this
+ *       header. A @c UINT64_MAX mask queries the legacy fields through
+ *       @ref UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS.
  *
  * @param [in]  md       Memory domain to query.
  * @param [out] md_attr  Filled with memory domain attributes.
@@ -1757,6 +1775,9 @@ typedef enum uct_ep_op_info_field {
 
     /** Enables @ref uct_ep_op_info_t::atomic. */
     UCT_EP_OP_INFO_FIELD_ATOMIC    = UCS_BIT(4),
+
+    /** Enables @ref uct_ep_op_info_t::sgl. */
+    UCT_EP_OP_INFO_FIELD_SGL       = UCS_BIT(5),
 } uct_ep_op_info_field_t;
 
 
@@ -1883,6 +1904,7 @@ typedef enum {
  * - PUT_ZCOPY and GET_ZCOPY: @ref UCT_EP_OP_INFO_FIELD_RMA with @a rma.field_mask =
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_REMOTE_ADDR |
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_RKEY | @ref UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_ZCOPY.
+ * - PUT_SGL_ZCOPY and GET_SGL_ZCOPY: @ref UCT_EP_OP_INFO_FIELD_SGL.
  * - GET_SHORT: @ref UCT_EP_OP_INFO_FIELD_RMA with @a rma.field_mask =
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_REMOTE_ADDR |
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_RKEY | @ref UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_DATA.
@@ -1918,7 +1940,12 @@ typedef struct uct_ep_op_info {
      */
     uct_ep_operation_t operation;
 
-    /* Original completion. */
+    /**
+     * Original completion, when @ref UCT_EP_OP_INFO_FIELD_COMP is set.
+     * The callback takes ownership of the original completion and must
+     * complete it once for the reported operation. Purge does not add
+     * references to the caller's completion count.
+     */
     uct_completion_t   *comp;
 
     union {
@@ -1984,6 +2011,18 @@ typedef struct uct_ep_op_info {
                 } unpack;
             } payload;
         } rma;
+
+        /** Parameters of one original SGL operation. Partially delivered
+         * operations are reported with all their original elements. Arrays are
+         * valid only inside the purge callback. Zero-length IOV entries have
+         * no buffer or memory handle. Memory handles and keys are reconstructed
+         * as for @ref UCT_EP_OP_INFO_FIELD_RMA. */
+        struct {
+            const uct_iov_t  *iov;          /**< One IOV per SGL element. */
+            const uint64_t   *remote_addrs; /**< Remote addresses. */
+            const uct_rkey_t *rkeys;        /**< Remote keys. */
+            size_t           count;         /**< Number of SGL elements. */
+        } sgl;
 
         /* Atomic operation parameters. */
         struct {
@@ -2067,6 +2106,10 @@ typedef struct {
  *
  * @ref uct_ep_outstanding_purge_params_t::cb is invoked once for each
  * undelivered outstanding operation, in the original endpoint posting order.
+ * A partially delivered SGL is reported once with all its elements, as
+ * @ref UCT_EP_OP_PUT_SGL_ZCOPY or @ref UCT_EP_OP_GET_SGL_ZCOPY. The original
+ * completion is transferred without changing its count. A fully delivered
+ * operation is completed by the transport without invoking @a cb.
  *
  * @note This routine should be called only after the error handler for @a ep
  *       returns @ref UCS_INPROGRESS. It can be used only if the interface

@@ -110,6 +110,7 @@ static void print_header(struct perftest_context *ctx)
     const char *test_data_str;
     const char *test_api_str;
     test_type_t *test;
+    size_t buffer_count;
     unsigned i;
 
     test = (ctx->params.test_id == TEST_ID_UNDEFINED) ? NULL :
@@ -164,6 +165,11 @@ static void print_header(struct perftest_context *ctx)
                    ctx->params.super.recv_device_id);
         }
         printf("| Message size: %-60zu                               |\n", ucx_perf_get_message_size(&ctx->params.super));
+        buffer_count = ucx_perf_get_buffer_count(&ctx->params.super);
+        if (buffer_count > 1) {
+            printf("| Buffer count: %-60zu                               |\n",
+                   buffer_count);
+        }
         printf("| Window size:  %-60u                               |\n", ctx->params.super.max_outstanding);
 
         if ((test->api == UCX_PERF_API_UCP) &&
@@ -278,9 +284,10 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
                                     perftest_params_t *parent_params,
                                     unsigned depth)
 {
+    ucs_status_t batch_status = UCS_OK;
     perftest_params_t params;
     ucx_perf_result_t result;
-    ucs_status_t status;
+    ucs_status_t status, test_status;
     FILE *batch_file;
     int line_num;
 
@@ -313,7 +320,14 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
                                  &line_num, &params,
                                  &ctx->test_names[depth]);
         if (status == UCS_OK) {
-            run_test_recurs(ctx, &params, depth + 1);
+            test_status = run_test_recurs(ctx, &params, depth + 1);
+            /* Batch files cross all tests and sizes, some are unsupported */
+            if ((test_status != UCS_OK) &&
+                (test_status != UCS_ERR_UNSUPPORTED) &&
+                (batch_status == UCS_OK)) {
+                batch_status = test_status;
+            }
+
             free(ctx->test_names[depth]);
             ctx->test_names[depth] = NULL;
         }
@@ -323,7 +337,7 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
     } while (status == UCS_OK);
 
     if (status == UCS_ERR_NO_ELEM) {
-        status = UCS_OK;
+        status = batch_status;
     }
 
 out:

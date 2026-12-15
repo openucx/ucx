@@ -454,6 +454,12 @@ uct_md_attr_v2_copy(uct_md_attr_v2_t *dst, const uct_md_attr_v2_t *src)
                               UCT_MD_ATTR_FIELD_REG_ALIGNMENT);
     UCT_MD_ATTR_V2_FIELD_COPY(dst, src, required_mem_flags,
                               UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS);
+
+    /* Older callers use UINT64_MAX with a shorter output struct. */
+    if (dst->field_mask != UINT64_MAX) {
+        UCT_MD_ATTR_V2_FIELD_COPY(dst, src, stream_ordered_mem_types,
+                                  UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES);
+    }
 }
 
 static ucs_status_t uct_md_attr_v2_init(uct_md_h md, uct_md_attr_v2_t *md_attr)
@@ -518,6 +524,7 @@ void uct_md_base_md_query(uct_md_attr_v2_t *md_attr)
     md_attr->access_mem_types          = 0;
     md_attr->dmabuf_mem_types          = 0;
     md_attr->gva_mem_types             = 0;
+    md_attr->stream_ordered_mem_types  = 0;
     md_attr->max_alloc                 = 0;
     md_attr->max_reg                   = ULONG_MAX;
     md_attr->reg_cost                  = UCS_LINEAR_FUNC_ZERO;

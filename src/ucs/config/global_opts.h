@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -122,6 +122,10 @@ typedef struct {
     /* Topology detection modules to use */
     ucs_config_names_array_t   topo_prio;
 
+    /* Assumed path of PCIe peer-to-peer traffic between PCI devices under the
+       same root port: detect it, or assume one path for all devices */
+    ucs_topo_pci_p2p_path_t    topo_pci_p2p_path;
+
     /* Enable VFS monitoring */
     int                        vfs_enable;
 
@@ -154,6 +158,14 @@ typedef struct {
        values. */
     size_t                     rcache_stat_min;
     size_t                     rcache_stat_max;
+
+    /* Kernel route cache TTL in seconds; 0 disables it. Global options are
+       parsed before the CPU clock is initialized, so the time cannot be stored
+       in clock units. */
+    double                     netlink_route_cache_ttl;
+
+    /* Timeout in seconds to wait for each reply message of a netlink request */
+    double                     netlink_timeout;
 
     /* Estimated latency and bandwidth between devices according to distance
        within the sysfs device tree */
