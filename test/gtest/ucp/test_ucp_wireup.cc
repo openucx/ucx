@@ -13,6 +13,8 @@
 #include "test_ucp_wireup.h"
 
 #include <algorithm>
+#include <deque>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -2690,6 +2692,147 @@ UCS_TEST_P(test_ucp_wireup_msg_lane, select_highest_seg_size_lane) {
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_msg_lane, all, "^sm")
+
+/*
+ * Lane selection between the receiver address and an identical copy of it,
+ * which get an equal score, and a higher affinity for the copy from a mocked
+ * reachability check.
+ */
+class test_ucp_wireup_affinity : public test_ucp_wireup {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        test_ucp_wireup::get_test_variants(variants,
+                                           UCP_FEATURE_TAG | UCP_FEATURE_RMA);
+    }
+
+protected:
+    void init() override
+    {
+        /* One lane per lane type */
+        modify_config("IB_NUM_PATHS", "1", IGNORE_IF_NOT_EXIST);
+        test_ucp_wireup::init();
+    }
+
+    static int
+    is_reachable_mock(const uct_iface_h tl_iface,
+                      const uct_iface_is_reachable_params_t *params)
+    {
+        const uct_base_iface_t *iface = ucs_derived_of(tl_iface,
+                                                       uct_base_iface_t);
+        int is_reachable              =
+                m_orig_is_reachable.at(iface->internal_ops)(tl_iface, params);
+
+        if (params->field_mask & UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY) {
+            *params->affinity = m_high_dev_addrs.count(params->device_addr);
+        }
+
+        return is_reachable;
+    }
+
+    /*
+     * Select the sender lanes, on one local device, to the receiver address
+     * and its copy, with the copy first if high_first, and check whether each
+     * lane goes to the copy.
+     */
+    void check_lanes(unsigned dst_version, bool high_first, bool expect_high)
+    {
+        unpacked_address receiver_address(receiver().worker());
+        ucp_worker_h worker       = sender().worker();
+        ucp_context_h context     = worker->context;
+        ucp_rsc_index_t dev_index = UCP_NULL_RESOURCE;
+        std::vector<ucp_address_entry_t> low, high;
+        std::deque<std::string> dev_addrs;
+        unsigned addr_indices[UCP_MAX_LANES];
+        const ucp_address_entry_t *ae;
+        ucp_tl_bitmap_t tl_bitmap;
+        ucp_ep_config_key_t key;
+        ucp_rsc_index_t index;
+        ucs::mock mock;
+
+        UCS_STATIC_BITMAP_RESET_ALL(&tl_bitmap);
+        UCP_TL_BITMAP_FOR_EACH_BIT(index, &context->tl_bitmap) {
+            const ucp_tl_resource_desc_t *rsc = &context->tl_rscs[index];
+
+            if (dev_index == UCP_NULL_RESOURCE) {
+                if (rsc->tl_rsc.dev_type != UCT_DEVICE_TYPE_NET) {
+                    continue;
+                }
+                dev_index = rsc->dev_index;
+            } else if (rsc->dev_index != dev_index) {
+                continue;
+            }
+
+            uct_base_iface_t *iface = ucs_derived_of(
+                    ucp_worker_iface(worker, index)->iface, uct_base_iface_t);
+            m_orig_is_reachable.emplace(iface->internal_ops,
+                                        iface->internal_ops->iface_is_reachable_v2);
+            mock.setup(&iface->internal_ops->iface_is_reachable_v2,
+                       is_reachable_mock);
+            UCS_STATIC_BITMAP_SET(&tl_bitmap, index);
+        }
+
+        if (dev_index == UCP_NULL_RESOURCE) {
+            UCS_TEST_SKIP_R("no network device");
+        }
+
+        m_high_dev_addrs.clear();
+        receiver_address.unpack(worker);
+        ucp_unpacked_address_for_each(ae, &receiver_address.address) {
+            low.push_back(*ae);
+            high.push_back(*ae);
+            dev_addrs.emplace_back((const char*)ae->dev_addr, ae->dev_addr_len);
+            high.back().dev_addr  = (uct_device_addr_t*)&dev_addrs.back()[0];
+            high.back().dev_index += receiver_address.address.address_count;
+            m_high_dev_addrs.insert(high.back().dev_addr);
+        }
+
+        std::vector<ucp_address_entry_t> &first = high_first ? high : low;
+        std::vector<ucp_address_entry_t> &last  = high_first ? low : high;
+        first.insert(first.end(), last.begin(), last.end());
+
+        ucp_unpacked_address_t address = receiver_address.address;
+        address.address_list           = &first[0];
+        address.address_count          = first.size();
+        address.dst_version            = dst_version;
+        ::select_lanes(sender(), address, key, tl_bitmap, addr_indices);
+
+        ASSERT_GT(key.num_lanes, (key.cm_lane == UCP_NULL_LANE) ? 0 : 1);
+        for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
+            if (lane != key.cm_lane) {
+                EXPECT_EQ(expect_high, (addr_indices[lane] < last.size()) ==
+                                               high_first)
+                        << "lane " << lane << " high_first " << high_first;
+            }
+        }
+    }
+
+private:
+    static std::map<const uct_iface_internal_ops_t*,
+                    uct_iface_is_reachable_v2_func_t> m_orig_is_reachable;
+    static std::set<const void*>                      m_high_dev_addrs;
+};
+
+std::map<const uct_iface_internal_ops_t*, uct_iface_is_reachable_v2_func_t>
+        test_ucp_wireup_affinity::m_orig_is_reachable;
+std::set<const void*> test_ucp_wireup_affinity::m_high_dev_addrs;
+
+UCS_TEST_P(test_ucp_wireup_affinity, select_higher_affinity)
+{
+    check_lanes(UCP_MIN_DST_VERSION_WIREUP_AFFINITY, false, true);
+    check_lanes(UCP_MIN_DST_VERSION_WIREUP_AFFINITY, true, true);
+}
+
+/* With a peer which does not use the affinity, keep the device order */
+UCS_TEST_P(test_ucp_wireup_affinity, older_peer_device_order)
+{
+    check_lanes(UCP_MIN_DST_VERSION_WIREUP_AFFINITY - 1, false, false);
+    check_lanes(UCP_MIN_DST_VERSION_WIREUP_AFFINITY - 1, true, true);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity, rc, "rc")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity, ud, "ud")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity, tcp, "tcp")
 
 /*
  * Without the registration cache CMA outscores RC, which pays for memory

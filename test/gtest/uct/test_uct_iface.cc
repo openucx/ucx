@@ -9,6 +9,8 @@ extern "C" {
 }
 #include "uct_test.h"
 
+#include <climits>
+
 
 class test_uct_iface : public uct_test {
 protected:
@@ -46,18 +48,21 @@ void test_uct_iface::test_is_reachable()
     std::string iface_addr(ucs_max(iface_attr.iface_addr_len, 4096), '\0');
 
     char info_str[256];
+    unsigned affinity;
     params.field_mask         = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
                                 UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
                                 UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
                                 UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH |
                                 UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
-                                UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH;
+                                UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH |
+                                UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY;
     params.info_string        = info_str;
     params.info_string_length = sizeof(info_str);
     params.device_addr        = (uct_device_addr_t*)&dev_addr[0];
     params.device_addr_length = iface_attr.device_addr_len;
     params.iface_addr         = (uct_iface_addr_t*)&iface_addr[0];
     params.iface_addr_length  = iface_attr.iface_addr_len;
+    params.affinity           = &affinity;
 
     status = uct_iface_get_device_address(iface,
                                           (uct_device_addr_t*)&dev_addr[0]);
@@ -66,10 +71,16 @@ void test_uct_iface::test_is_reachable()
     status = uct_iface_get_address(iface, (uct_iface_addr_t*)&iface_addr[0]);
     ASSERT_UCS_OK(status);
 
+    affinity          = UINT_MAX;
     bool is_reachable = uct_iface_is_reachable_v2(iface, &params);
     EXPECT_EQ(expected_reachability(), is_reachable);
     if (!expected_reachability() && has_cuda_ipc()) {
         EXPECT_EQ(std::string("same process"), std::string(info_str));
+    }
+
+    /* Only IB transports report an affinity, checked by the IB tests */
+    if (!is_reachable || !has_ib()) {
+        EXPECT_EQ(UINT_MAX, affinity);
     }
 
     // Allocate corrupted address buffers, make it larger than the correct
@@ -84,9 +95,11 @@ void test_uct_iface::test_is_reachable()
         std::generate(iface_addr.begin(), iface_addr.end(), ucs::rand);
 
         // Corrupted device and iface address should not be reachable, and should
-        // provide the reason in the info string
+        // provide the reason in the info string, and leave the affinity
+        affinity     = UINT_MAX;
         is_reachable = uct_iface_is_reachable_v2(iface, &params);
         if (!is_reachable) {
+            EXPECT_EQ(UINT_MAX, affinity);
             if (i < 3) {
                 // Print only first 3 info strings to not flood the output
                 UCS_TEST_MESSAGE << info_str;

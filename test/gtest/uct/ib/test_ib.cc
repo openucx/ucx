@@ -6,6 +6,7 @@
 
 #include <uct/ib/test_ib.h>
 #include <uct/api/v2/uct_v2.h>
+#include <climits>
 extern "C" {
 #include <uct/ib/base/ib_log.h>
 }
@@ -297,7 +298,62 @@ public:
             EXPECT_TRUE(ah_attr.is_global);
         }
     }
+
+    /* Check the affinity of the interface with its own address, with the GID
+     * bit flip_bit flipped if it is not negative */
+    void check_affinity(int flip_bit, unsigned expected)
+    {
+        const uct_iface_attr_t &iface_attr = m_e1->iface_attr();
+        std::vector<char> dev_addr(iface_attr.device_addr_len);
+        std::vector<char> iface_addr(ucs_max(iface_attr.iface_addr_len, 1ul));
+        uct_ib_address_t *ib_addr = (uct_ib_address_t*)&dev_addr[0];
+        uct_iface_is_reachable_params_t params;
+        unsigned affinity = UINT_MAX;
+
+        ASSERT_UCS_OK(uct_iface_get_device_address(
+                m_e1->iface(), (uct_device_addr_t*)ib_addr));
+        ASSERT_UCS_OK(uct_iface_get_address(
+                m_e1->iface(), (uct_iface_addr_t*)&iface_addr[0]));
+        if (flip_bit >= 0) {
+            /* The GID of a RoCE address follows its header */
+            union ibv_gid *gid = (union ibv_gid*)(ib_addr + 1);
+            gid->raw[flip_bit / 8] ^= UCS_BIT(7 - (flip_bit % 8));
+        }
+
+        params.field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
+                            UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
+                            UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
+                            UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH |
+                            UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY;
+        params.device_addr        = (uct_device_addr_t*)ib_addr;
+        params.device_addr_length = iface_attr.device_addr_len;
+        params.iface_addr         = (uct_iface_addr_t*)&iface_addr[0];
+        params.iface_addr_length  = iface_attr.iface_addr_len;
+        params.affinity           = &affinity;
+
+        EXPECT_TRUE(uct_iface_is_reachable_v2(m_e1->iface(), &params))
+                << "flip_bit " << flip_bit;
+        EXPECT_EQ(expected, affinity) << "flip_bit " << flip_bit;
+    }
 };
+
+/* The route check is disabled for the modified GIDs */
+UCS_TEST_P(test_uct_ib_addr, affinity, "IB_ROCE_REACHABILITY_MODE=all")
+{
+    uct_ib_iface_t *iface = ucs_derived_of(m_e1->iface(), uct_ib_iface_t);
+
+    if (!uct_ib_iface_is_roce_v2(iface)) {
+        /* Only RoCEv2 reports an affinity */
+        check_affinity(-1, UINT_MAX);
+        return;
+    }
+
+    /* The affinity is the number of leading GID bits in common */
+    check_affinity(-1, 128);
+    for (int bit : {0, 1, 63, 64, 100, 126, 127}) {
+        check_affinity(bit, bit);
+    }
+}
 
 UCS_TEST_P(test_uct_ib_addr, address_pack) {
     test_address_pack(UCT_IB_LINK_LOCAL_PREFIX);
