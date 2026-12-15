@@ -126,7 +126,8 @@ enum ucp_params_field {
     UCP_PARAM_FIELD_ESTIMATED_NUM_EPS = UCS_BIT(6), /**< estimated_num_eps */
     UCP_PARAM_FIELD_ESTIMATED_NUM_PPN = UCS_BIT(7), /**< estimated_num_ppn */
     UCP_PARAM_FIELD_NAME              = UCS_BIT(8), /**< name */
-    UCP_PARAM_FIELD_NODE_LOCAL_ID     = UCS_BIT(9)
+    UCP_PARAM_FIELD_NODE_LOCAL_ID     = UCS_BIT(9),
+    UCP_PARAM_FIELD_PERF_HINTS        = UCS_BIT(10) /**< perf_hints */
 };
 
 
@@ -169,6 +170,16 @@ enum ucp_feature {
 
     /** Request device-based communication features */
     UCP_FEATURE_DEVICE        = UCS_BIT(8)
+};
+
+
+/**
+ * @ingroup UCP_CONTEXT
+ * @brief Performance hints for UCP initialization.
+ */
+enum ucp_perf_hint {
+    /** Consecutive sends usually target the same peer. */
+    UCP_PERF_HINT_FIXED_DEST = UCS_BIT(0)
 };
 
 
@@ -1278,6 +1289,14 @@ typedef struct ucp_params {
      * A numeric UCX_NODE_LOCAL_ID environment value overrides @e node_local_id.
      */
     size_t                             node_local_id;
+
+    /**
+     * Bit mask of @ref ucp_perf_hint values. These hints affect performance
+     * estimates without restricting communication. No hints are provided
+     * unless @ref UCP_PARAM_FIELD_PERF_HINTS is set in @ref field_mask.
+     * Setting UCX_FIXED_DEST to y or n overrides @ref UCP_PERF_HINT_FIXED_DEST.
+     */
+    uint64_t                           perf_hints;
 } ucp_params_t;
 
 

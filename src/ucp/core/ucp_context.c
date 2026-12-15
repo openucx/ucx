@@ -431,10 +431,11 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "and the resulting performance.",
    ucs_offsetof(ucp_context_config_t, estimated_num_ppn), UCS_CONFIG_TYPE_ULUNITS},
 
-  {"FIXED_DEST", "n",
+  {"FIXED_DEST", "auto",
    "Assume that consecutive sends usually target the same peer. This hint\n"
-   "affects performance estimates and does not restrict destinations.",
-   ucs_offsetof(ucp_context_config_t, fixed_dest), UCS_CONFIG_TYPE_BOOL},
+   "affects performance estimates and does not restrict destinations.\n"
+   "By default, use the application's UCP_PERF_HINT_FIXED_DEST hint, if set.",
+   ucs_offsetof(ucp_context_config_t, fixed_dest), UCS_CONFIG_TYPE_ON_OFF_AUTO},
 
   {"RNDV_FRAG_MEM_TYPE", NULL, "",
    ucs_offsetof(ucp_context_config_t, rndv_frag_mem_types),
@@ -2737,6 +2738,15 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
     }
     ucs_debug("estimated number of endpoints per node is %d",
               context->config.est_num_ppn);
+
+    if (context->config.ext.fixed_dest == UCS_CONFIG_AUTO) {
+        const uint64_t perf_hints = UCP_PARAM_FIELD_VALUE(params, perf_hints,
+                                                          PERF_HINTS, 0);
+
+        context->config.ext.fixed_dest =
+                (perf_hints & UCP_PERF_HINT_FIXED_DEST) ? UCS_CONFIG_ON :
+                                                          UCS_CONFIG_OFF;
+    }
 
     if (context->config.ext.node_local_id != UCS_ULUNITS_AUTO) {
         /* node_local_id was set via the env variable. Override current value */

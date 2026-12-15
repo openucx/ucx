@@ -194,7 +194,7 @@ typedef struct ucp_context_config {
     /** Estimated number of processes per node */
     size_t                                 estimated_num_ppn;
     /** Consecutive sends usually target the same peer */
-    int                                    fixed_dest;
+    ucs_on_off_auto_value_t                fixed_dest;
     /** Enable flushing endpoints while flushing a worker */
     int                                    flush_worker_eps;
     /** Fence mode */

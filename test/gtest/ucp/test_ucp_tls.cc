@@ -151,15 +151,41 @@ UCS_TEST_P(test_ucp_tl, check_ucp_tl_exceeds_limit)
     }
 }
 
+UCS_TEST_P(test_ucp_tl, fixed_dest_hint, "FIXED_DEST=auto")
+{
+    auto params           = GetParam();
+    auto &ctx_params      = params.variant.ctx_params;
+    const auto fixed_dest = [&]() {
+        return create_entity(false, params)->ucph()->config.ext.fixed_dest;
+    };
+
+    ctx_params.perf_hints = UCP_PERF_HINT_FIXED_DEST;
+    EXPECT_EQ(UCS_CONFIG_OFF, fixed_dest());
+
+    ctx_params.field_mask |= UCP_PARAM_FIELD_PERF_HINTS;
+    EXPECT_EQ(UCS_CONFIG_ON, fixed_dest());
+
+    modify_config("FIXED_DEST", "n");
+    EXPECT_EQ(UCS_CONFIG_OFF, fixed_dest());
+
+    ctx_params.perf_hints = 0;
+    modify_config("FIXED_DEST", "auto");
+    EXPECT_EQ(UCS_CONFIG_OFF, fixed_dest());
+
+    modify_config("FIXED_DEST", "y");
+    EXPECT_EQ(UCS_CONFIG_ON, fixed_dest());
+}
+
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_tl, self, "self");
 
 class test_ucp_dc_latency : public test_ucp_tl {
 };
 
-UCS_TEST_P(test_ucp_dc_latency, fixed_dest, "FIXED_DEST=n",
-           "DC_MLX5_DCI_FULL_HANDSHAKE?=auto")
+UCS_TEST_P(test_ucp_dc_latency, fixed_dest, "FIXED_DEST=auto",
+           "DC_MLX5_DCI_FULL_HANDSHAKE?=try")
 {
     const char *key = "DC_MLX5_FULL_HANDSHAKE_LATENCY";
+    auto params     = GetParam();
     bool has_fhs    = false;
 
     ASSERT_UCS_OK(ucp_config_modify(m_ucp_config, key, "0ns"));
@@ -168,8 +194,9 @@ UCS_TEST_P(test_ucp_dc_latency, fixed_dest, "FIXED_DEST=n",
     ASSERT_UCS_OK(ucp_config_modify(m_ucp_config, key, "1us"));
     const auto regular = create_entity()->worker();
 
-    modify_config("FIXED_DEST", "y");
-    const auto fixed = create_entity()->worker();
+    params.variant.ctx_params.field_mask |= UCP_PARAM_FIELD_PERF_HINTS;
+    params.variant.ctx_params.perf_hints  = UCP_PERF_HINT_FIXED_DEST;
+    const auto fixed = create_entity(false, params)->worker();
 
     ASSERT_EQ(baseline->num_ifaces, regular->num_ifaces);
     ASSERT_EQ(baseline->num_ifaces, fixed->num_ifaces);
