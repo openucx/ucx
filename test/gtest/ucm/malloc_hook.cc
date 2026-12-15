@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -1843,5 +1844,206 @@ UCS_TEST_F(bistro_relocate, rocr_thunk_prologue) {
     EXPECT_EQ(UCS_ERR_BUFFER_TOO_SMALL,
               ucm_bistro_relocate_code(dst, thunk, 12, 16, &dst_length,
                                        &src_length, "thunk", &ctx));
+}
+
+/* "cmpb $imm8, (%reg)" is copied verbatim; the RIP-relative and SIB forms, and
+ * other Grp 1 operations, are rejected. */
+UCS_TEST_F(bistro_relocate, cmpb_reg_indirect) {
+    const std::vector<uint8_t> cmpb = {0x80, 0x38, 0x00}; /* cmpb $0,(%rax) */
+    const std::vector<std::vector<uint8_t>> rejected = {
+        {0x80, 0x3D, 0, 0, 0, 0, 0}, /* cmpb $0,0x0(%rip) */
+        {0x80, 0x3C, 0x24, 0x00}, /* cmpb $0,(%rsp) */
+        {0x80, 0x08, 0x00} /* orb $0,(%rax) */
+    };
+    uint8_t dst[64];
+    size_t src_used, dst_used;
+
+    ASSERT_UCS_OK(relocate_one(cmpb.data(), cmpb.size(), dst, sizeof(dst),
+                               &src_used, &dst_used));
+    EXPECT_EQ(cmpb.size(), src_used);
+    EXPECT_EQ(cmpb.size(), dst_used);
+    EXPECT_EQ(0, memcmp(dst, cmpb.data(), cmpb.size()));
+
+    for (const auto &src : rejected) {
+        EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+                  relocate_one(src.data(), src.size(), dst, sizeof(dst),
+                               &src_used, &dst_used));
+    }
+}
+
+/* "mov disp8/disp32(base, index), %reg" with REX.W or REX.WR is copied
+ * verbatim; a RIP-relative load into %r11 is rejected, since its translation
+ * encodes only %rax-%rdi. */
+UCS_TEST_F(bistro_relocate, mov_sib_load) {
+    /* mov 0x8(%rsp),%r11; mov 0x8(%rsp),%rax; mov 0x100(%rsp),%rax */
+    const std::vector<std::vector<uint8_t>> copied =
+            {{0x4C, 0x8B, 0x5C, 0x24, 0x08},
+             {0x48, 0x8B, 0x44, 0x24, 0x08},
+             {0x48, 0x8B, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00}};
+    const uint8_t mov_rip_r11[] = {0x4C, 0x8B, 0x1D, 0, 0, 0, 0};
+    uint8_t dst[64];
+    size_t src_used, dst_used;
+    ucs_status_t status;
+
+    for (size_t i = 0; i < copied.size(); ++i) {
+        status = relocate_one(copied[i].data(), copied[i].size(), dst,
+                              sizeof(dst), &src_used, &dst_used);
+        EXPECT_EQ(UCS_OK, status) << "form " << i;
+        if (status != UCS_OK) {
+            continue;
+        }
+
+        EXPECT_EQ(copied[i].size(), src_used) << "form " << i;
+        EXPECT_EQ(copied[i].size(), dst_used) << "form " << i;
+        EXPECT_EQ(0, memcmp(dst, copied[i].data(), copied[i].size()))
+                << "form " << i;
+    }
+
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+              relocate_one(mov_rip_r11, sizeof(mov_rip_r11), dst, sizeof(dst),
+                           &src_used, &dst_used));
+}
+
+/*
+ * Run Level Zero loader prologues through a far jump patch and call the
+ * trampoline. Without endbr64 the prologue bytes are those of loader 1.24.0,
+ * with it those of loader 1.28.2; the code after the prologue is synthetic.
+ */
+class bistro_loader_prologue : public ucs::test {
+protected:
+    using flag_func_t  = int (*)();
+    using stack_func_t = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                      uint64_t, uint64_t, uint64_t);
+
+    void init() override
+    {
+        ucs::test::init();
+
+        m_force_far_jump = ucm_global_opts.bistro_force_far_jump;
+        ucm_global_opts.bistro_force_far_jump = 1;
+
+        m_page = mmap(NULL, ucs_get_page_size(),
+                      PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(MAP_FAILED, m_page);
+    }
+
+    void cleanup() override
+    {
+        if (m_rp != NULL) {
+            EXPECT_UCS_OK(ucm_bistro_restore(m_rp));
+        }
+
+        if (m_page != MAP_FAILED) {
+            munmap(m_page, ucs_get_page_size());
+        }
+
+        ucm_global_opts.bistro_force_far_jump = m_force_far_jump;
+        ucs::test::cleanup();
+    }
+
+    /* Write "[endbr64;] mov slot(%rip),%rax" followed by @a body, set the slot
+     * to @a flag, patch the code with @a hook and return the trampoline. */
+    void *patch(bool endbr64, const std::vector<uint8_t> &body, void *hook,
+                const uint8_t *flag)
+    {
+        constexpr size_t slot_offset = 64;
+        std::vector<uint8_t> code;
+        ucs_status_t status;
+        void *orig;
+        int32_t disp;
+
+        if (endbr64) {
+            code = {0xF3, 0x0F, 0x1E, 0xFA};
+        }
+
+        /* REX.W 8B /r, modrm=05: RIP-relative load into %rax */
+        code.insert(code.end(), {0x48, 0x8B, 0x05});
+        disp = slot_offset - (code.size() + sizeof(disp));
+        code.insert(code.end(), (const uint8_t*)&disp,
+                    (const uint8_t*)&disp + sizeof(disp));
+        code.insert(code.end(), body.begin(), body.end());
+        EXPECT_LE(code.size(), slot_offset);
+
+        memcpy(m_page, code.data(), code.size());
+        *(const uint8_t**)UCS_PTR_BYTE_OFFSET(m_page, slot_offset) = flag;
+
+        status = ucm_bistro_patch(m_page, hook, "loader_prologue", &orig,
+                                  &m_rp);
+        EXPECT_UCS_OK(status);
+        return (status == UCS_OK) ? orig : NULL;
+    }
+
+    void test_flag_check(bool endbr64)
+    {
+        /* cmpb $0,(%rax); jne 1f; mov $1,%eax; ret; 1: mov $2,%eax; ret */
+        const std::vector<uint8_t> body = {0x80, 0x38, 0x00, 0x75, 0x06, 0xB8,
+                                           0x01, 0x00, 0x00, 0x00, 0xC3, 0xB8,
+                                           0x02, 0x00, 0x00, 0x00, 0xC3};
+        uint8_t flag                    = 0;
+        flag_func_t orig;
+
+        orig = (flag_func_t)patch(endbr64, body, (void*)flag_hook, &flag);
+        ASSERT_TRUE(orig != NULL);
+
+        EXPECT_EQ(flag_hook(), ((flag_func_t)m_page)());
+        EXPECT_EQ(1, orig()); /* jne not taken */
+        flag = 1;
+        EXPECT_EQ(2, orig()); /* jne taken */
+    }
+
+    void test_stack_arg(bool endbr64)
+    {
+        /* mov 0x8(%rsp),%r11; mov %r11,%rax; ret */
+        const std::vector<uint8_t> body = {0x4C, 0x8B, 0x5C, 0x24, 0x08,
+                                           0x4C, 0x89, 0xD8, 0xC3};
+        constexpr uint64_t stack_arg    = 0x1122334455667788ul;
+        const uint8_t flag              = 0;
+        stack_func_t orig;
+
+        orig = (stack_func_t)patch(endbr64, body, (void*)stack_hook, &flag);
+        ASSERT_TRUE(orig != NULL);
+
+        EXPECT_EQ(0u, ((stack_func_t)m_page)(1, 2, 3, 4, 5, 6, stack_arg));
+        /* The 7th argument is passed on the stack */
+        EXPECT_EQ(stack_arg, orig(1, 2, 3, 4, 5, 6, stack_arg));
+    }
+
+private:
+    static int flag_hook()
+    {
+        return 3;
+    }
+
+    static uint64_t stack_hook(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                               uint64_t, uint64_t)
+    {
+        return 0;
+    }
+
+    void *m_page                     = MAP_FAILED;
+    ucm_bistro_restore_point_t *m_rp = NULL;
+    int m_force_far_jump;
+};
+
+/* Device, Host and Free of loader 1.24.0: the patch also covers the jne */
+UCS_TEST_F(bistro_loader_prologue, flag_check_1_24) {
+    test_flag_check(false);
+}
+
+/* Device, Host and Free of loaders 1.28.2 and 1.34.0: the patch ends at the
+ * cmpb */
+UCS_TEST_F(bistro_loader_prologue, flag_check_1_28) {
+    test_flag_check(true);
+}
+
+/* Shared of loader 1.24.0 */
+UCS_TEST_F(bistro_loader_prologue, stack_arg_1_24) {
+    test_stack_arg(false);
+}
+
+/* Shared of loader 1.28.2 */
+UCS_TEST_F(bistro_loader_prologue, stack_arg_1_28) {
+    test_stack_arg(true);
 }
 #endif /* __x86_64__ */

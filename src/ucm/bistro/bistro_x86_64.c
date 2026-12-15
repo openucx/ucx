@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2018. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -83,6 +84,7 @@ typedef struct {
 #define UCM_BISTRO_X86_REX       0x40 /* Value */
 
 #define UCM_BISTRO_X86_REX_W     0x48 /* REX.W value */
+#define UCM_BISTRO_X86_REX_WR    0x4C /* REX.W + REX.R value (%r8-%r15 reg) */
 #define UCM_BISTRO_X86_REX_B     0x41 /* REX.B value */
 
 /* PUSH general register
@@ -90,6 +92,9 @@ typedef struct {
  */
 #define UCM_BISTRO_X86_PUSH_R_MASK 0xF0 /* Mask */
 #define UCM_BISTRO_X86_PUSH_R      0x50 /* Value */
+
+/* Immediate Grp 1(1A), Eb, Ib - byte operand, 8-bit immediate */
+#define UCM_BISTRO_X86_IMM_GRP1_EB_IB 0x80
 
 /* Immediate Grp 1(1A), Ev, Iz */
 #define UCM_BISTRO_X86_IMM_GRP1_EV_IZ 0x81
@@ -146,6 +151,9 @@ static const uint8_t ucm_bistro_x86_endbr64_tail[] = {0x0F, 0x1E, 0xFA};
 /* ModR/M encoding for CMP [RIP+x], Imm32 */
 #define UCM_BISTRO_X86_MODRM_CMP_RIP 0x3D /* 11 111 101 */
 
+/* Immediate Grp 1 reg field /7: CMP */
+#define UCM_BISTRO_X86_GRP1_CMP 7
+
 /* Jcc (conditional jump) opcodes range */
 #define UCM_BISTRO_X86_JCC_FIRST 0x70
 #define UCM_BISTRO_X86_JCC_LAST  0x7F
@@ -154,6 +162,31 @@ static const uint8_t ucm_bistro_x86_endbr64_tail[] = {0x0F, 0x1E, 0xFA};
 #define UCM_BISTRO_X86_GRP5     0xFF
 #define UCM_BISTRO_X86_GRP5_JMP 4 /* reg field /4: JMP r/m64 */
 
+
+/* Skip the SIB byte and displacement of a "disp8/disp32(base, index)" memory
+ * operand, which is position independent. Return 0 for any other form. */
+static int
+ucm_bistro_x86_skip_sib_disp(ucm_bistro_relocate_context_t *ctx, uint8_t modrm)
+{
+    uint8_t mod = modrm >> UCM_BISTRO_X86_MODRM_MOD_SHIFT;
+
+    if ((modrm & UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS)) !=
+        UCM_BISTRO_X86_MODRM_RM_SIB) {
+        return 0;
+    }
+
+    if (mod == UCM_BISTRO_X86_MODRM_MOD_DISP8) {
+        ucs_serialize_next(&ctx->src_p, const uint8_t); /* SIB */
+        ucs_serialize_next(&ctx->src_p, const uint8_t); /* disp8 */
+        return 1;
+    } else if (mod == UCM_BISTRO_X86_MODRM_MOD_DISP32) {
+        ucs_serialize_next(&ctx->src_p, const uint8_t); /* SIB */
+        ucs_serialize_next(&ctx->src_p, const uint32_t); /* disp32 */
+        return 1;
+    }
+
+    return 0;
+}
 
 ucs_status_t ucm_bistro_relocate_one(ucm_bistro_relocate_context_t *ctx)
 {
@@ -170,7 +203,7 @@ ucs_status_t ucm_bistro_relocate_one(ucm_bistro_relocate_context_t *ctx)
         .jmp_rip = {0xff, 0x25, 0}
     };
     ucm_bistro_mov_rip_xlt_t mov_rip;
-    uint8_t rex, opcode, modrm, mod, reg;
+    uint8_t rex, opcode, modrm, mod, reg, rm;
     size_t dst_length;
     uint64_t jmpdest;
     int32_t disp32;
@@ -218,35 +251,34 @@ ucs_status_t ucm_bistro_relocate_one(ucm_bistro_relocate_context_t *ctx)
     } else if ((rex == UCM_BISTRO_X86_REX_W) &&
                (opcode == UCM_BISTRO_X86_MOV_EV_GV)) {
         modrm = *ucs_serialize_next(&ctx->src_p, const uint8_t);
-        mod   = modrm >> UCM_BISTRO_X86_MODRM_MOD_SHIFT;
         if (modrm == UCM_BISTRO_X86_MODRM_BP_SP) {
             /* mov %rsp, %rbp */
             goto out_copy_src;
         }
 
-        if ((mod != UCM_BISTRO_X86_MODRM_MOD_REG) &&
-            ((modrm & UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS)) ==
-             UCM_BISTRO_X86_MODRM_RM_SIB)) {
-            /* r/m = 0b100, mod = 0b00/0b01/0b10 */
-            ucs_serialize_next(&ctx->src_p, const uint8_t); /* skip SIB */
-            if (mod == UCM_BISTRO_X86_MODRM_MOD_DISP8) {
-                ucs_serialize_next(&ctx->src_p, const uint8_t); /* skip disp8 */
-                goto out_copy_src;
-            } else if (mod == UCM_BISTRO_X86_MODRM_MOD_DISP32) {
-                ucs_serialize_next(&ctx->src_p, const uint32_t); /* skip disp32 */
-                goto out_copy_src;
-            }
+        if (ucm_bistro_x86_skip_sib_disp(ctx, modrm)) {
+            goto out_copy_src;
         }
-    } else if ((rex == UCM_BISTRO_X86_REX_W) &&
+    } else if (((rex == UCM_BISTRO_X86_REX_W) ||
+                (rex == UCM_BISTRO_X86_REX_WR)) &&
                (opcode == UCM_BISTRO_X86_MOV_GV_EV)) {
         modrm = *ucs_serialize_next(&ctx->src_p, const uint8_t);
+        /* "mov disp8(%rsp), %r11" loads a stack argument in Level Zero loader
+         * prologues. The trampoline is called like the original function, so
+         * the stack layout is the same and the load is copied verbatim. */
+        if (ucm_bistro_x86_skip_sib_disp(ctx, modrm)) {
+            goto out_copy_src;
+        }
+
         /* Handle RIP-relative load "mov disp32(%rip), %reg" (mod=00, r/m=101).
          * Emitted e.g. by CET-built dispatch thunks that load an API table
          * pointer. Translate to an absolute-address load, because the relocated
-         * code is not guaranteed to be within 32-bit range of the target. */
+         * code is not guaranteed to be within 32-bit range of the target.
+         * The translation encodes only %rax-%rdi, so REX.R is not accepted. */
         mod   = modrm >> UCM_BISTRO_X86_MODRM_MOD_SHIFT;
-        if ((mod == 0) && ((modrm & UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS)) ==
-                           UCM_BISTRO_X86_MODRM_RM_DISP32)) {
+        if ((rex == UCM_BISTRO_X86_REX_W) && (mod == 0) &&
+            ((modrm & UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS)) ==
+             UCM_BISTRO_X86_MODRM_RM_DISP32)) {
             reg = (modrm >> UCM_BISTRO_X86_MODRM_REG_SHIFT) &
                   UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS);
             /* reg=%rsp/%rbp can't encode "mov (%reg), %reg" directly (the
@@ -297,6 +329,21 @@ ucs_status_t ucm_bistro_relocate_one(ucm_bistro_relocate_context_t *ctx)
             copy_src      = &cmp;
             dst_length    = sizeof(cmp);
             goto out_copy;
+        }
+    } else if ((rex == 0) && (opcode == UCM_BISTRO_X86_IMM_GRP1_EB_IB)) {
+        modrm = *ucs_serialize_next(&ctx->src_p, const uint8_t);
+        mod   = modrm >> UCM_BISTRO_X86_MODRM_MOD_SHIFT;
+        reg   = (modrm >> UCM_BISTRO_X86_MODRM_REG_SHIFT) &
+                UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS);
+        rm    = modrm & UCS_MASK(UCM_BISTRO_X86_MODRM_RM_BITS);
+        /* "cmpb $imm8, (%reg)" follows the load of a global flag pointer in
+         * Level Zero loader prologues. Register indirect is position
+         * independent; the SIB and RIP-relative forms are not accepted. */
+        if ((reg == UCM_BISTRO_X86_GRP1_CMP) && (mod == 0) &&
+            (rm != UCM_BISTRO_X86_MODRM_RM_SIB) &&
+            (rm != UCM_BISTRO_X86_MODRM_RM_DISP32)) {
+            ucs_serialize_next(&ctx->src_p, const uint8_t); /* imm8 */
+            goto out_copy_src;
         }
     } else if ((rex == 0) && (opcode >= UCM_BISTRO_X86_JCC_FIRST) &&
                (opcode <= UCM_BISTRO_X86_JCC_LAST)) {
