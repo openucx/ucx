@@ -159,7 +159,7 @@ UCS_TEST_P(test_ucp_tl, fixed_dest_hint, "FIXED_DEST=auto")
         return create_entity(false, params)->ucph()->config.ext.fixed_dest;
     };
 
-    ctx_params.perf_hints = UCP_PERF_HINT_FIXED_DEST;
+    ctx_params.perf_hints = UCS_PERF_HINT_FIXED_DEST;
     EXPECT_EQ(UCS_CONFIG_OFF, fixed_dest());
 
     ctx_params.field_mask |= UCP_PARAM_FIELD_PERF_HINTS;
@@ -195,7 +195,7 @@ UCS_TEST_P(test_ucp_dc_latency, fixed_dest, "FIXED_DEST=auto",
     const auto regular = create_entity()->worker();
 
     params.variant.ctx_params.field_mask |= UCP_PARAM_FIELD_PERF_HINTS;
-    params.variant.ctx_params.perf_hints  = UCP_PERF_HINT_FIXED_DEST;
+    params.variant.ctx_params.perf_hints  = UCS_PERF_HINT_FIXED_DEST;
     const auto fixed = create_entity(false, params)->worker();
 
     ASSERT_EQ(baseline->num_ifaces, regular->num_ifaces);

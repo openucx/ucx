@@ -1765,7 +1765,7 @@ static UCS_CLASS_INIT_FUNC(uct_dc_mlx5_iface_t, uct_md_h tl_md, uct_worker_h wor
     self->tx.av_fl_mlid = self->super.super.super.path_bits[0] & 0x7f;
 
     /* Consecutive sends to the same peer amortize the full handshake. */
-    self->tx.fhs_latency = (perf_hints & UCT_IFACE_PERF_HINT_FIXED_DEST) ?
+    self->tx.fhs_latency = (perf_hints & UCS_PERF_HINT_FIXED_DEST) ?
                            0.0 : config->fhs_latency;
 
     kh_init_inplace(uct_dc_mlx5_fc_hash, &self->tx.fc_hash);

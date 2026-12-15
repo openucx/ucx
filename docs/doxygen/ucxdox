@@ -804,6 +804,7 @@ FILE_PATTERNS          = ucp.h              \
                          compiler_def.h     \
                          time_def.h         \
                          thread_mode.h      \
+                         perf_hint.h        \
                          memory_type.h      \
                          callbackq.h        \
                          callbackq_compat.h \

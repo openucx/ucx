@@ -180,7 +180,7 @@ UCS_TEST_P(test_dc, fixed_dest, "DC_FULL_HANDSHAKE_LATENCY=1us")
     EXPECT_DOUBLE_EQ(1e-6, dc_iface(m_e1)->tx.fhs_latency);
 
     params.field_mask |= UCT_IFACE_PARAM_FIELD_PERF_HINTS;
-    params.perf_hints  = UCT_IFACE_PERF_HINT_FIXED_DEST;
+    params.perf_hints  = UCS_PERF_HINT_FIXED_DEST;
 
     entity *fixed = uct_test::create_entity(params);
     m_entities.push_back(fixed);

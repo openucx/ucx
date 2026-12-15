@@ -434,7 +434,7 @@ static ucs_config_field_t ucp_context_config_table[] = {
   {"FIXED_DEST", "auto",
    "Assume that consecutive sends usually target the same peer. This hint\n"
    "affects performance estimates and does not restrict destinations.\n"
-   "By default, use the application's UCP_PERF_HINT_FIXED_DEST hint, if set.",
+   "By default, use the application's UCS_PERF_HINT_FIXED_DEST hint, if set.",
    ucs_offsetof(ucp_context_config_t, fixed_dest), UCS_CONFIG_TYPE_ON_OFF_AUTO},
 
   {"RNDV_FRAG_MEM_TYPE", NULL, "",
@@ -2744,7 +2744,7 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
                                                           PERF_HINTS, 0);
 
         context->config.ext.fixed_dest =
-                (perf_hints & UCP_PERF_HINT_FIXED_DEST) ? UCS_CONFIG_ON :
+                (perf_hints & UCS_PERF_HINT_FIXED_DEST) ? UCS_CONFIG_ON :
                                                           UCS_CONFIG_OFF;
     }
 

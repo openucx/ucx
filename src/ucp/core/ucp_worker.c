@@ -1820,7 +1820,7 @@ ucs_status_t ucp_worker_iface_open(ucp_worker_h worker, ucp_rsc_index_t tl_id,
 
     if (context->config.ext.fixed_dest == UCS_CONFIG_ON) {
         iface_params.field_mask |= UCT_IFACE_PARAM_FIELD_PERF_HINTS;
-        iface_params.perf_hints  = UCT_IFACE_PERF_HINT_FIXED_DEST;
+        iface_params.perf_hints  = UCS_PERF_HINT_FIXED_DEST;
     }
 
     /* Open UCT interface */

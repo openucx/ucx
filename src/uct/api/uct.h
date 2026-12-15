@@ -18,6 +18,7 @@
 #include <ucs/datastruct/callbackq_compat.h>
 #include <ucs/datastruct/linear_func.h>
 #include <ucs/memory/memory_type.h>
+#include <ucs/type/perf_hint.h>
 #include <ucs/type/status.h>
 #include <ucs/type/thread_mode.h>
 #include <ucs/type/cpu_set.h>
@@ -1049,17 +1050,6 @@ enum uct_iface_feature {
     UCT_IFACE_FEATURE_LAST         = UCS_BIT(7)
 };
 
-
-/**
- * @ingroup UCT_RESOURCE
- * @brief Traffic patterns used for interface performance estimation.
- */
-enum uct_iface_perf_hint {
-    /** Consecutive sends usually target the same peer. */
-    UCT_IFACE_PERF_HINT_FIXED_DEST = UCS_BIT(0)
-};
-
-
 /*
  * @ingroup UCT_RESOURCE
  * @brief Process Per Node (PPN) bandwidth specification: f(ppn) = dedicated + shared / ppn
@@ -1333,8 +1323,8 @@ struct uct_iface_params {
     uint64_t                                     features;
 
     /**
-     * Bit mask of @ref uct_iface_perf_hint values. These hints affect only
-     * performance estimates. By default no hints are set.
+     * Bit mask of @ref ucs_perf_hint_t values. If the field mask does not
+     * include @ref UCT_IFACE_PARAM_FIELD_PERF_HINTS, no hints are provided.
      */
     uint64_t                                     perf_hints;
 };

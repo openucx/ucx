@@ -12,6 +12,7 @@
 #include <ucp/api/ucp_def.h>
 #include <ucp/api/ucp_compat.h>
 #include <ucp/api/ucp_version.h>
+#include <ucs/type/perf_hint.h>
 #include <ucs/type/thread_mode.h>
 #include <ucs/type/cpu_set.h>
 #include <ucs/config/types.h>
@@ -170,16 +171,6 @@ enum ucp_feature {
 
     /** Request device-based communication features */
     UCP_FEATURE_DEVICE        = UCS_BIT(8)
-};
-
-
-/**
- * @ingroup UCP_CONTEXT
- * @brief Performance hints for UCP initialization.
- */
-enum ucp_perf_hint {
-    /** Consecutive sends usually target the same peer. */
-    UCP_PERF_HINT_FIXED_DEST = UCS_BIT(0)
 };
 
 
@@ -1291,10 +1282,9 @@ typedef struct ucp_params {
     size_t                             node_local_id;
 
     /**
-     * Bit mask of @ref ucp_perf_hint values. These hints affect performance
-     * estimates without restricting communication. No hints are provided
-     * unless @ref UCP_PARAM_FIELD_PERF_HINTS is set in @ref field_mask.
-     * Setting UCX_FIXED_DEST to y or n overrides @ref UCP_PERF_HINT_FIXED_DEST.
+     * Bit mask of @ref ucs_perf_hint_t values. If the field mask does not
+     * include @ref UCP_PARAM_FIELD_PERF_HINTS, no hints are provided.
+     * Setting UCX_FIXED_DEST to y or n overrides @ref UCS_PERF_HINT_FIXED_DEST.
      */
     uint64_t                           perf_hints;
 } ucp_params_t;
