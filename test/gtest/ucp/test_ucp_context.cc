@@ -6,8 +6,11 @@
 
 #include "ucp_test.h"
 
+#include <atomic>
 #include <cstddef>
 #include <set>
+#include <thread>
+#include <vector>
 
 extern "C" {
 #include <ucp/core/ucp_context.h>
@@ -21,38 +24,62 @@ class test_ucp_lib_query : public ucs::test {
 
 class test_ucp_process_state : public ucs::test {
 protected:
+    /* Register the handler, and skip the test if the process has users */
+    void register_handler(ucs_process_state_handler_t *handler)
+    {
+        m_num_init    = 0;
+        m_num_cleanup = 0;
+        m_num_errors  = 0;
+        m_active      = false;
+        ucs_process_state_register(handler);
+        if (m_num_init != 0) {
+            ucs_process_state_unregister(handler);
+            UCS_TEST_SKIP_R("the process has UCX users");
+        }
+    }
+
+    static ucp_params_t context_params()
+    {
+        ucp_params_t params = {};
+
+        params.field_mask = UCP_PARAM_FIELD_FEATURES;
+        params.features   = UCP_FEATURE_TAG;
+        return params;
+    }
+
+    /* The handlers run with the lock of the process state held */
     static void init_cb()
     {
+        m_num_errors += m_active;
+        m_active      = true;
         ++m_num_init;
     }
 
     static void cleanup_cb()
     {
+        m_num_errors += !m_active;
+        m_active      = false;
         ++m_num_cleanup;
     }
 
     static unsigned m_num_init;
     static unsigned m_num_cleanup;
+    static unsigned m_num_errors;
+    static std::atomic<bool> m_active;
 };
 
-unsigned test_ucp_process_state::m_num_init    = 0;
-unsigned test_ucp_process_state::m_num_cleanup = 0;
+unsigned test_ucp_process_state::m_num_init        = 0;
+unsigned test_ucp_process_state::m_num_cleanup     = 0;
+unsigned test_ucp_process_state::m_num_errors      = 0;
+std::atomic<bool> test_ucp_process_state::m_active(false);
 
 UCS_TEST_F(test_ucp_process_state, last_context) {
     ucs_process_state_handler_t handler = {init_cb, cleanup_cb, {}};
-    ucp_params_t params                 = {};
+    ucp_params_t params                 = context_params();
     ucp_context_h context;
 
-    m_num_init    = 0;
-    m_num_cleanup = 0;
-    ucs_process_state_register(&handler);
-    if (m_num_init != 0) {
-        ucs_process_state_unregister(&handler);
-        UCS_TEST_SKIP_R("the process has UCX users");
-    }
+    register_handler(&handler);
 
-    params.field_mask = UCP_PARAM_FIELD_FEATURES;
-    params.features   = UCP_FEATURE_TAG;
     for (unsigned i = 1; i <= 2; ++i) {
         ASSERT_UCS_OK(ucp_init(&params, NULL, &context));
         EXPECT_EQ(i, m_num_init);
@@ -63,6 +90,47 @@ UCS_TEST_F(test_ucp_process_state, last_context) {
     }
 
     ucs_process_state_unregister(&handler);
+}
+
+/* Contexts created and destroyed by several threads at once never see the
+ * process state released */
+UCS_TEST_F(test_ucp_process_state, concurrent_contexts) {
+    const int num_threads               = 4;
+    const int num_iterations            = 5;
+    ucs_process_state_handler_t handler = {init_cb, cleanup_cb, {}};
+    std::atomic<int> num_failures(0);
+    std::vector<std::thread> threads;
+
+    register_handler(&handler);
+
+    for (int i = 0; i < num_threads; ++i) {
+        threads.emplace_back([&]() {
+            ucp_params_t params = context_params();
+            ucp_context_h context;
+
+            for (int j = 0; j < num_iterations; ++j) {
+                if (ucp_init(&params, NULL, &context) != UCS_OK) {
+                    ++num_failures;
+                    continue;
+                }
+
+                num_failures += !m_active;
+                ucp_cleanup(context);
+            }
+        });
+    }
+
+    for (std::thread &thread : threads) {
+        thread.join();
+    }
+
+    ucs_process_state_unregister(&handler);
+
+    EXPECT_EQ(0, num_failures.load());
+    EXPECT_EQ(0u, m_num_errors);
+    EXPECT_FALSE(m_active);
+    EXPECT_GT(m_num_init, 0u);
+    EXPECT_EQ(m_num_init, m_num_cleanup);
 }
 
 UCS_TEST_F(test_ucp_lib_query, test_max_thread_support) {

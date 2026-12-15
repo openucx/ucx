@@ -19,7 +19,9 @@ extern "C" {
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 
@@ -224,10 +226,33 @@ protected:
         m_events.push_back("cleanup_b");
     }
 
+    /* The handlers run with the lock of the process state held */
+    static void init_active()
+    {
+        m_num_errors += m_active;
+        m_active      = true;
+        ++m_num_init;
+    }
+
+    static void cleanup_active()
+    {
+        m_num_errors += !m_active;
+        m_active      = false;
+        ++m_num_cleanup;
+    }
+
     static std::vector<std::string> m_events;
+    static std::atomic<bool> m_active;
+    static unsigned m_num_init;
+    static unsigned m_num_cleanup;
+    static unsigned m_num_errors;
 };
 
 std::vector<std::string> test_process_state::m_events;
+std::atomic<bool> test_process_state::m_active(false);
+unsigned test_process_state::m_num_init    = 0;
+unsigned test_process_state::m_num_cleanup = 0;
+unsigned test_process_state::m_num_errors  = 0;
 
 
 UCS_TEST_F(test_process_state, first_and_last_user) {
@@ -288,6 +313,45 @@ UCS_TEST_F(test_process_state, register_with_users) {
               m_events);
 
     ucs_process_state_unregister(&handler_a);
+}
+
+/* Users which hold and release the process state at once never see it
+ * released, and the handlers alternate */
+UCS_TEST_F(test_process_state, concurrent_hold_release) {
+    const int num_threads               = 4;
+    const int num_iterations            = 1000;
+    ucs_process_state_handler_t handler = {init_active, cleanup_active, {}};
+    std::atomic<int> num_failures(0);
+    std::vector<std::thread> threads;
+
+    skip_if_users();
+    m_active      = false;
+    m_num_init    = 0;
+    m_num_cleanup = 0;
+    m_num_errors  = 0;
+    ucs_process_state_register(&handler);
+
+    for (int i = 0; i < num_threads; ++i) {
+        threads.emplace_back([&]() {
+            for (int j = 0; j < num_iterations; ++j) {
+                ucs_process_state_hold();
+                num_failures += !m_active;
+                ucs_process_state_release();
+            }
+        });
+    }
+
+    for (std::thread &thread : threads) {
+        thread.join();
+    }
+
+    ucs_process_state_unregister(&handler);
+
+    EXPECT_EQ(0, num_failures.load());
+    EXPECT_EQ(0u, m_num_errors);
+    EXPECT_FALSE(m_active);
+    EXPECT_GT(m_num_init, 0u);
+    EXPECT_EQ(m_num_init, m_num_cleanup);
 }
 
 UCS_TEST_F(test_process_state, identity_is_read_again) {
