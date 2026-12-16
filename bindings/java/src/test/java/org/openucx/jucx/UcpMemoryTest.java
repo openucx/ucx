@@ -63,9 +63,9 @@ public class UcpMemoryTest extends UcxTest {
         } catch (UcxException exception) {
             assertEquals(exception.getStatus(),
                          UcsConstants.STATUS.UCS_ERR_INVALID_PARAM);
+        } finally {
+            context.close();
         }
-
-        context.close();
     }
 
     @Test
