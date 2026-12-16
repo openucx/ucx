@@ -321,12 +321,13 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg)
         /* The endpoint was invalidated by its user */
         log_level = UCS_LOG_LEVEL_DEBUG;
     } else {
-        log_level = uct_base_iface_failure_log_level(base_iface,
-                                                     handler_status, status);
+        log_level = uct_base_iface_failure_log_level(base_iface, handler_status,
+                                                     status);
     }
 
-    ucs_log(log_level, "ep %p: %s: %s", ep, ucs_string_buffer_cstr(&strb),
-            ucs_status_string(status));
+    ucs_log(log_level, "ep %p on " UCT_IB_IFACE_FMT ": %s: %s", ep,
+            UCT_IB_IFACE_ARG(&iface->super.super.super),
+            ucs_string_buffer_cstr(&strb), ucs_status_string(status));
     return 1;
 }
 
