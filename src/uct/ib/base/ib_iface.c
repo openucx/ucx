@@ -1136,32 +1136,32 @@ uct_ib_iface_roce_affinity(const uct_ib_iface_t *iface,
                            const uct_ib_address_t *ib_addr,
                            unsigned *affinity_p)
 {
-    const union ibv_gid *local_gid = &iface->gid_info.gid;
-    sa_family_t local_af           = iface->gid_info.roce_info.addr_family;
-    uct_ib_address_pack_params_t params;
+    const union ibv_gid *local_gid  = &iface->gid_info.gid;
+    sa_family_t local_af            = iface->gid_info.roce_info.addr_family;
+    const union ibv_gid *remote_gid = (const union ibv_gid*)(ib_addr + 1);
     uint64_t prefix_diff, id_diff;
     uint32_t ipv4_diff;
 
-    if ((iface->gid_info.roce_info.ver != UCT_IB_DEVICE_ROCE_V2) ||
+    if (!(ib_addr->flags & UCT_IB_ADDRESS_FLAG_LINK_LAYER_ETH) ||
+        (iface->gid_info.roce_info.ver != UCT_IB_DEVICE_ROCE_V2) ||
         (uct_ib_address_flags_get_roce_version(ib_addr->flags) !=
-         UCT_IB_DEVICE_ROCE_V2) ||
-        (uct_ib_address_unpack(ib_addr, &params) != UCS_OK)) {
+         UCT_IB_DEVICE_ROCE_V2)) {
         return;
     }
 
-    if (params.roce_info.addr_family != local_af) {
+    if (uct_ib_address_flags_get_roce_af(ib_addr->flags) != local_af) {
         *affinity_p = 0;
     } else if (local_af == AF_INET) {
         /* The IPv4 address is in the last 32 bits of an IPv4-mapped GID */
         ipv4_diff   = be32toh(
                 ((const struct in6_addr*)local_gid->raw)->s6_addr32[3] ^
-                ((const struct in6_addr*)params.gid.raw)->s6_addr32[3]);
+                ((const struct in6_addr*)remote_gid->raw)->s6_addr32[3]);
         *affinity_p = ucs_count_leading_zero_bits(ipv4_diff) * 4;
     } else {
         prefix_diff = be64toh(local_gid->global.subnet_prefix ^
-                              params.gid.global.subnet_prefix);
+                              remote_gid->global.subnet_prefix);
         id_diff     = be64toh(local_gid->global.interface_id ^
-                              params.gid.global.interface_id);
+                              remote_gid->global.interface_id);
         *affinity_p = (prefix_diff != 0) ?
                               ucs_count_leading_zero_bits(prefix_diff) :
                               64 + ucs_count_leading_zero_bits(id_diff);
