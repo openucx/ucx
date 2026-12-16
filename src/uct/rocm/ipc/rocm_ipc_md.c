@@ -54,9 +54,10 @@ uct_rocm_ipc_mkey_pack(uct_md_h uct_md, uct_mem_h memh, void *address,
     uct_rocm_ipc_key_t *packed = mkey_buffer;
     uct_rocm_ipc_key_t *key    = memh;
 
-    /* Registration rejects a VMM buffer that straddles its mapping, so the
-     * packed range is always within [key->address, +key->length). The v1
-     * uct_md_mkey_pack() passes the NULL/SIZE_MAX sentinel, so skip it there. */
+    /* A VMM key covers its whole mapping, or the registered range when it has
+     * no handle, so the packed range is always within
+     * [key->address, +key->length). The v1 uct_md_mkey_pack() passes the
+     * NULL/SIZE_MAX sentinel, so skip it there. */
     ucs_assertv(!key->is_vmm ||
                 ((address == NULL) && (length == SIZE_MAX)) ||
                 (((uintptr_t)address >= key->address) &&
