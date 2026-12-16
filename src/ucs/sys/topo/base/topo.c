@@ -13,6 +13,7 @@
 
 #include <ucs/memory/numa.h>
 #include <ucs/sys/math.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/datastruct/array.h>
@@ -1864,12 +1865,27 @@ static void ucs_topo_release_devices()
 {
     ucs_topo_sys_device_info_t *device;
 
-    while (ucs_topo_global_ctx.num_devices-- > 0) {
-        device = &ucs_topo_global_ctx.devices[ucs_topo_global_ctx.num_devices];
+    while (ucs_topo_global_ctx.num_devices > 0) {
+        device = &ucs_topo_global_ctx.devices[--ucs_topo_global_ctx.num_devices];
         ucs_free(device->sysfs_path);
         ucs_free(device->name);
     }
 }
+
+/* The next user discovers the devices again, which may be other devices after
+ * a process checkpoint is restored on another host */
+static void ucs_topo_global_release(void)
+{
+    ucs_spin_lock(&ucs_topo_global_ctx.lock);
+    ucs_topo_release_devices();
+    kh_clear(bus_to_sys_dev, &ucs_topo_global_ctx.bus_to_sys_dev_hash);
+    ucs_topo_global_ctx.device_class_incomplete_mask = 0;
+    ucs_spin_unlock(&ucs_topo_global_ctx.lock);
+}
+
+static ucs_process_state_handler_t ucs_topo_process_state_handler = {
+    .cleanup = ucs_topo_global_release
+};
 
 ucs_status_t
 ucs_topo_build_groups(const ucs_sys_device_bitmap_t *net_device_filter,
@@ -1970,10 +1986,13 @@ void ucs_topo_init()
                       &ucs_sys_topo_provider_default.list);
     ucs_list_add_tail(&ucs_sys_topo_providers_list,
                       &ucs_sys_topo_provider_sysfs.list);
+    ucs_process_state_register(&ucs_topo_process_state_handler);
 }
 
 void ucs_topo_cleanup()
 {
+    ucs_process_state_unregister(&ucs_topo_process_state_handler);
+
     while (!ucs_list_is_empty(&ucs_sys_topo_provider_stack)) {
         ucs_sys_topo_provider_pop();
     }

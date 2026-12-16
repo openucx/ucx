@@ -1165,6 +1165,9 @@ uct_cuda_ipc_md_open(uct_component_t *component, const char *md_name,
     uct_cuda_ipc_md_t* md;
     ucs_status_t status;
 
+    /* The GPUs may have been released since the resources were queried */
+    uct_cuda_init_devices();
+
     UCS_INIT_ONCE(&uct_cuda_ipc_enable_remote_cache_once) {
         uct_cuda_ipc_component.enable_remote_cache =
                 ipc_config->enable_remote_cache;

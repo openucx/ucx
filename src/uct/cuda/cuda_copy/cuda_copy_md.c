@@ -1117,6 +1117,9 @@ uct_cuda_copy_md_open(uct_component_t *component, const char *md_name,
     int dmabuf_supported;
     ucs_status_t status;
 
+    /* The GPUs may have been released since the resources were queried */
+    uct_cuda_init_devices();
+
     md = ucs_malloc(sizeof(uct_cuda_copy_md_t), "uct_cuda_copy_md_t");
     if (NULL == md) {
         ucs_error("failed to allocate memory for uct_cuda_copy_md_t");

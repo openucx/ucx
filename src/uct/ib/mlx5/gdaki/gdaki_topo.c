@@ -13,6 +13,7 @@
 #include <ucs/algorithm/qsort_r.h>
 #include <ucs/datastruct/array.h>
 #include <ucs/sys/netlink.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
@@ -695,24 +696,54 @@ out_dev:
     return dmat;
 }
 
+static ucs_init_once_t uct_gdaki_dmat_init_once = UCS_INIT_ONCE_INITIALIZER;
+static uct_gdaki_dev_matrix_elem_t *uct_gdaki_dmat;
+static size_t uct_gdaki_dmat_length;
+
+/* The matrix keeps system devices of the topology, which is released with the
+ * process state */
+static void uct_gdaki_dmat_release(void)
+{
+    UCS_CLEANUP_ONCE(&uct_gdaki_dmat_init_once) {
+        ucs_free(uct_gdaki_dmat);
+        uct_gdaki_dmat        = NULL;
+        uct_gdaki_dmat_length = 0;
+    }
+}
+
+static ucs_process_state_handler_t uct_gdaki_dmat_process_state_handler = {
+    .cleanup = uct_gdaki_dmat_release
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_gdaki_dmat_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_gdaki_dmat_process_state_handler);
+}
+
 ucs_status_t
 uct_gdaki_fill_cuda_tl_devices(const uct_ib_md_t *ib_md,
                                uct_tl_device_resource_t **tl_devices_p,
                                unsigned *num_tl_devices_p)
 {
-    static ucs_init_once_t once = UCS_INIT_ONCE_INITIALIZER;
-    static uct_gdaki_dev_matrix_elem_t *dmat;
-    static size_t dmat_length;
     const uct_gdaki_dev_matrix_elem_t *ibdesc;
+    uct_gdaki_dev_matrix_elem_t *dmat;
     uct_tl_device_resource_t *tl_devices;
+    size_t dmat_length;
     unsigned num_tl_devices;
     ucs_status_t status;
     CUdevice device;
     int i;
 
-    UCS_INIT_ONCE(&once) {
-        dmat = uct_gdaki_dev_matrix_init(ib_md, &dmat_length);
+    UCS_INIT_ONCE(&uct_gdaki_dmat_init_once) {
+        uct_gdaki_dmat = uct_gdaki_dev_matrix_init(ib_md,
+                                                   &uct_gdaki_dmat_length);
     }
+
+    dmat        = uct_gdaki_dmat;
+    dmat_length = uct_gdaki_dmat_length;
 
     if (dmat == NULL) {
         ucs_debug("%s: device matrix initialization failed",

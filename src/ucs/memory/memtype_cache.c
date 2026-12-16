@@ -18,6 +18,7 @@
 #include <ucs/profile/profile.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/stats/stats.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucm/api/ucm.h>
@@ -525,7 +526,7 @@ ucs_memtype_map_lookup(uint64_t start, size_t size,
     return status;
 }
 
-static void ucs_memtype_map_cleanup(void)
+static void ucs_memtype_map_purge(void)
 {
     ucs_interval_map_node_t *node;
     ucs_memtype_map_entry_t *entry;
@@ -540,7 +541,11 @@ static void ucs_memtype_map_cleanup(void)
                   entry->attr.sys_dev, entry->attr.mem_flags);
         ucs_free(entry);
     }
+}
 
+static void ucs_memtype_map_cleanup(void)
+{
+    ucs_memtype_map_purge();
     ucs_spinlock_destroy(&ucs_memtype_map_lock);
 }
 
@@ -649,15 +654,43 @@ static UCS_CLASS_CLEANUP_FUNC(ucs_memtype_cache_t)
     ucs_spinlock_destroy(&self->lock);
 }
 
+/* The cache and the map keep system devices of the topology, which is
+ * released with the process state. The next user creates the cache again,
+ * with the existing allocations. */
+static void ucs_memtype_cache_global_release(void)
+{
+    ucs_memtype_cache_t *memtype_cache;
+
+    ucs_spin_lock(&ucs_memtype_cache_global_instance_lock);
+    memtype_cache                     = ucs_memtype_cache_global_instance;
+    ucs_memtype_cache_global_instance = NULL;
+    ucs_memtype_cache_failed          = 0;
+    ucs_spin_unlock(&ucs_memtype_cache_global_instance_lock);
+
+    if (memtype_cache != NULL) {
+        UCS_CLASS_DELETE(ucs_memtype_cache_t, memtype_cache);
+    }
+
+    ucs_spin_lock(&ucs_memtype_map_lock);
+    ucs_memtype_map_purge();
+    ucs_spin_unlock(&ucs_memtype_map_lock);
+}
+
+static ucs_process_state_handler_t ucs_memtype_cache_process_state_handler = {
+    .cleanup = ucs_memtype_cache_global_release
+};
+
 void ucs_memtype_cache_global_init()
 {
     ucs_spinlock_init(&ucs_memtype_cache_global_instance_lock, 0);
     ucs_spinlock_init(&ucs_memtype_map_lock, 0);
     ucs_interval_map_init(&ucs_memtype_map);
+    ucs_process_state_register(&ucs_memtype_cache_process_state_handler);
 }
 
 void ucs_memtype_cache_cleanup()
 {
+    ucs_process_state_unregister(&ucs_memtype_cache_process_state_handler);
     ucs_spinlock_destroy(&ucs_memtype_cache_global_instance_lock);
     ucs_memtype_map_cleanup();
 

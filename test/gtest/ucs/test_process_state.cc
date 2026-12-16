@@ -7,9 +7,12 @@
 #include <common/test.h>
 extern "C" {
 #include <ucs/config/global_opts.h>
+#include <ucs/memory/memtype_cache.h>
+#include <ucs/memory/numa.h>
 #include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
+#include <ucs/sys/topo/base/topo.h>
 #include <ucs/sys/uid.h>
 }
 
@@ -367,8 +370,15 @@ UCS_TEST_F(test_process_state, identity_is_read_again) {
     ucs_sys_ns_t net_ns   = ucs_sys_get_ns(UCS_SYS_NS_TYPE_NET);
     std::string product   = ucs_sys_dmi_product_name();
     status                = ucs_get_loopback_ndev_index(&lo_index);
+    unsigned num_nodes    = ucs_numa_num_configured_nodes();
+    unsigned num_cpus     = ucs_numa_num_configured_cpus();
+    ucs_numa_node_t node  = ucs_numa_node_of_cpu(0);
 
     cycle_users();
+
+    EXPECT_EQ(num_nodes, ucs_numa_num_configured_nodes());
+    EXPECT_EQ(num_cpus, ucs_numa_num_configured_cpus());
+    EXPECT_EQ(node, ucs_numa_node_of_cpu(0));
 
     EXPECT_EQ(system_id, ucs_get_system_id());
     EXPECT_EQ(machine_guid, ucs_machine_guid());
@@ -382,6 +392,50 @@ UCS_TEST_F(test_process_state, identity_is_read_again) {
     if (status == UCS_OK) {
         EXPECT_EQ(lo_index, lo_index_after);
     }
+}
+
+UCS_TEST_F(test_process_state, topology_is_released) {
+    const ucs_sys_bus_id_t bus_id = {0xffff, 0xff, 0x1f, 0x7};
+    ucs_sys_device_t sys_dev;
+
+    skip_if_users();
+
+    ucs_process_state_hold();
+    ASSERT_UCS_OK(ucs_topo_find_device_by_bus_id(&bus_id, &sys_dev));
+    ASSERT_UCS_OK(ucs_topo_sys_device_set_name(sys_dev, "test_dev", 100));
+    EXPECT_NE(0u, ucs_topo_num_devices());
+    ucs_process_state_release();
+
+    EXPECT_EQ(0u, ucs_topo_num_devices());
+
+    ASSERT_UCS_OK(ucs_topo_find_device_by_bus_id(&bus_id, &sys_dev));
+    EXPECT_STRNE("test_dev", ucs_topo_sys_device_get_name(sys_dev));
+}
+
+UCS_TEST_F(test_process_state, memtype_cache_is_released) {
+    std::vector<char> buf(ucs_get_page_size());
+    ucs_memory_info_t mem_info;
+    ucs_status_t status;
+
+    skip_if_users();
+
+    ucs_process_state_hold();
+    /* The lookup creates the cache, which is needed to update it */
+    status = ucs_memtype_cache_lookup(buf.data(), buf.size(), &mem_info);
+    if (status != UCS_ERR_UNSUPPORTED) {
+        ucs_memtype_cache_update(buf.data(), buf.size(), UCS_MEMORY_TYPE_CUDA,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN, 0);
+        status = ucs_memtype_cache_lookup(buf.data(), buf.size(), &mem_info);
+    }
+    ucs_process_state_release();
+    if (status == UCS_ERR_UNSUPPORTED) {
+        UCS_TEST_SKIP_R("the memory type cache is disabled");
+    }
+
+    ASSERT_UCS_OK(status);
+    EXPECT_EQ(UCS_MEMORY_TYPE_CUDA, mem_info.type);
+    EXPECT_EQ(UCS_ERR_NO_ELEM,
+              ucs_memtype_cache_lookup(buf.data(), buf.size(), &mem_info));
 }
 
 UCS_TEST_F(test_process_state, identity_change) {

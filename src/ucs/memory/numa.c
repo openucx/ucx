@@ -13,6 +13,7 @@
 #include <ucs/datastruct/khash.h>
 #include <ucs/debug/assert.h>
 #include <ucs/debug/log.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/type/spinlock.h>
@@ -45,6 +46,12 @@ typedef struct {
 } ucs_numa_global_ctx_t;
 
 static ucs_numa_global_ctx_t ucs_numa_global_ctx;
+
+static unsigned ucs_numa_num_nodes = 0;
+static unsigned ucs_numa_num_cpus  = 0;
+
+/* Used for caching to improve performance */
+static ucs_numa_node_t ucs_numa_cpu_node[UCS_CPU_SETSIZE] = {0};
 
 static inline uint32_t ucs_numa_distance_hash_key(const ucs_numa_node_t node1,
                                                   const ucs_numa_node_t node2)
@@ -137,37 +144,33 @@ static void ucs_numa_init_distance_nodes()
 
 unsigned ucs_numa_num_configured_nodes()
 {
-    static unsigned num_nodes = 0;
     unsigned max_node;
 
-    if (num_nodes == 0) {
-        max_node  = ucs_numa_get_max_dirent(UCS_NUMA_NODES_DIR_PATH, "node",
-                                            UCS_NUMA_NODE_MAX,
-                                            UCS_NUMA_NODE_DEFAULT);
-        num_nodes = max_node + 1;
+    if (ucs_numa_num_nodes == 0) {
+        max_node           = ucs_numa_get_max_dirent(UCS_NUMA_NODES_DIR_PATH,
+                                                     "node", UCS_NUMA_NODE_MAX,
+                                                     UCS_NUMA_NODE_DEFAULT);
+        ucs_numa_num_nodes = max_node + 1;
     }
 
-    return num_nodes;
+    return ucs_numa_num_nodes;
 }
 
 unsigned ucs_numa_num_configured_cpus()
 {
-    static unsigned num_cpus = 0;
     unsigned max_cpu;
 
-    if (num_cpus == 0) {
-        max_cpu  = ucs_numa_get_max_dirent(UCS_SYS_FS_CPUS_PATH, "cpu",
-                                           UCS_CPU_SETSIZE, 0);
-        num_cpus = max_cpu + 1;
+    if (ucs_numa_num_cpus == 0) {
+        max_cpu           = ucs_numa_get_max_dirent(UCS_SYS_FS_CPUS_PATH, "cpu",
+                                                    UCS_CPU_SETSIZE, 0);
+        ucs_numa_num_cpus = max_cpu + 1;
     }
 
-    return num_cpus;
+    return ucs_numa_num_cpus;
 }
 
 ucs_numa_node_t ucs_numa_node_of_cpu(int cpu)
 {
-    /* Used for caching to improve performance */
-    static ucs_numa_node_t cpu_numa_node[UCS_CPU_SETSIZE] = {0};
     char *core_dir_path;
     ucs_numa_node_t node;
     ucs_status_t status;
@@ -175,7 +178,7 @@ ucs_numa_node_t ucs_numa_node_of_cpu(int cpu)
     UCS_STATIC_ASSERT(UCS_CPU_SETSIZE >= __CPU_SETSIZE);
     ucs_assert(cpu < UCS_CPU_SETSIZE);
 
-    if (cpu_numa_node[cpu] == 0) {
+    if (ucs_numa_cpu_node[cpu] == 0) {
         status = ucs_string_alloc_formatted_path(&core_dir_path,
                                                  "core_dir_path",
                                                  UCS_NUMA_CORE_DIR_PATH, cpu);
@@ -189,10 +192,10 @@ ucs_numa_node_t ucs_numa_node_of_cpu(int cpu)
 
         ucs_free(core_dir_path);
 
-        cpu_numa_node[cpu] = node + 1;
+        ucs_numa_cpu_node[cpu] = node + 1;
     }
 
-    return cpu_numa_node[cpu] - 1;
+    return ucs_numa_cpu_node[cpu] - 1;
 }
 
 ucs_numa_node_t ucs_numa_node_of_device(const char *dev_path)
@@ -302,15 +305,34 @@ ucs_numa_distance(ucs_numa_node_t node1, ucs_numa_node_t node2)
     return distance;
 }
 
+/* The next user reads the NUMA layout again, which may be another layout
+ * after a process checkpoint is restored on another host */
+static void ucs_numa_global_release(void)
+{
+    ucs_spin_lock(&ucs_numa_global_ctx.lock);
+    kh_clear(numa_distance, &ucs_numa_global_ctx.numa_distance_hash);
+    ucs_numa_global_ctx.num_distance_nodes = 0;
+    ucs_numa_num_nodes                     = 0;
+    ucs_numa_num_cpus                      = 0;
+    memset(ucs_numa_cpu_node, 0, sizeof(ucs_numa_cpu_node));
+    ucs_spin_unlock(&ucs_numa_global_ctx.lock);
+}
+
+static ucs_process_state_handler_t ucs_numa_process_state_handler = {
+    .cleanup = ucs_numa_global_release
+};
+
 void ucs_numa_init()
 {
     ucs_spinlock_init(&ucs_numa_global_ctx.lock, 0);
     kh_init_inplace(numa_distance, &ucs_numa_global_ctx.numa_distance_hash);
     ucs_numa_global_ctx.num_distance_nodes = 0;
+    ucs_process_state_register(&ucs_numa_process_state_handler);
 }
 
 void ucs_numa_cleanup()
 {
+    ucs_process_state_unregister(&ucs_numa_process_state_handler);
     ucs_numa_global_ctx.num_distance_nodes = 0;
     kh_destroy_inplace(numa_distance, &ucs_numa_global_ctx.numa_distance_hash);
     ucs_spinlock_destroy(&ucs_numa_global_ctx.lock);

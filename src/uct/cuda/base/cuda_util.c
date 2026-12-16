@@ -344,18 +344,44 @@ static unsigned uct_cuda_init_devices_internal(void)
     return num_visible_gpus;
 }
 
+static ucs_init_once_t uct_cuda_devices_init_once = UCS_INIT_ONCE_INITIALIZER;
+static unsigned uct_cuda_num_visible_gpus;
+
 unsigned uct_cuda_init_devices(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    static unsigned num_visible_gpus;
+    unsigned num_visible_gpus;
 
-    UCS_INIT_ONCE(&init_once) {
-        /* Querying the resources of a component does not require a memory
-         * domain, and NVML device handles must stay valid meanwhile */
-        ucs_process_state_hold();
-        num_visible_gpus = uct_cuda_init_devices_internal();
-        ucs_process_state_release();
+    /* Querying the resources of a component does not require a memory
+     * domain, and NVML device handles must stay valid meanwhile. The last
+     * release initializes the devices again, so it is out of the
+     * initialization. */
+    ucs_process_state_hold();
+    UCS_INIT_ONCE(&uct_cuda_devices_init_once) {
+        uct_cuda_num_visible_gpus = uct_cuda_init_devices_internal();
     }
+    num_visible_gpus = uct_cuda_num_visible_gpus;
+    ucs_process_state_release();
 
     return num_visible_gpus;
+}
+
+/* The GPUs are added again to the topology, which is released with the
+ * process state */
+static void uct_cuda_devices_release(void)
+{
+    UCS_CLEANUP_ONCE(&uct_cuda_devices_init_once) {
+        uct_cuda_num_visible_gpus = 0;
+    }
+}
+
+static ucs_process_state_handler_t uct_cuda_devices_process_state_handler = {
+    .cleanup = uct_cuda_devices_release
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_cuda_devices_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_cuda_devices_process_state_handler);
 }
