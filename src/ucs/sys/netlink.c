@@ -76,37 +76,62 @@ err:
     return status;
 }
 
-static ucs_status_t
-ucs_netlink_parse_msg(const void *msg, size_t msg_len,
-                      ucs_netlink_parse_cb_t parse_cb, void *arg)
+ucs_status_t ucs_netlink_parse_msg(const void *msg, size_t msg_len,
+                                   ucs_netlink_parse_cb_t parse_cb, void *arg,
+                                   ucs_log_level_t err_log_level,
+                                   int *msg_done_p)
 {
-    ucs_status_t status        = UCS_INPROGRESS;
-    const struct nlmsghdr *nlh = (const struct nlmsghdr *)msg;
+    int dump_intr = 0;
+    const struct nlmsghdr *nlh;
+    ucs_status_t status;
+    int err;
 
-    while ((status == UCS_INPROGRESS) && NLMSG_OK(nlh, msg_len) &&
-           !ucs_netlink_is_msg_done(nlh)) {
-        if (nlh->nlmsg_type == NLMSG_ERROR) {
-            struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
-            ucs_error("received error response from netlink err=%d: %s\n",
-                      err->error, strerror(-err->error));
-            return UCS_ERR_IO_ERROR;
+    *msg_done_p = 0;
+
+    for (nlh = msg; NLMSG_OK(nlh, msg_len); nlh = NLMSG_NEXT(nlh, msg_len)) {
+        if (!dump_intr && (nlh->nlmsg_flags & NLM_F_DUMP_INTR)) {
+            ucs_debug("netlink dump was interrupted");
+            dump_intr = 1;
+        }
+
+        if (ucs_netlink_is_msg_done(nlh) || (nlh->nlmsg_type == NLMSG_ERROR)) {
+            err = (nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(int))) ?
+                          *(const int*)NLMSG_DATA(nlh) :
+                          0;
+            if (ucs_netlink_is_msg_done(nlh)) {
+                *msg_done_p = 1;
+                if (err >= 0) {
+                    break;
+                }
+            }
+
+            goto err;
         }
 
         status = parse_cb(nlh, arg);
-        nlh    = NLMSG_NEXT(nlh, msg_len);
+        if (status != UCS_INPROGRESS) {
+            return status;
+        }
     }
 
-    return UCS_OK;
+    return dump_intr ? UCS_ERR_BUSY : UCS_OK;
+
+err:
+    ucs_log(err_log_level, "received error response from netlink err %d: %s",
+            err, strerror(-err));
+    return UCS_ERR_IO_ERROR;
 }
 
-ucs_status_t
-ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
-                         unsigned short nlmsg_flags,
-                         const void *protocol_header, size_t header_length,
-                         ucs_netlink_parse_cb_t parse_cb, void *arg)
+ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
+                                      unsigned short nlmsg_flags,
+                                      const void *protocol_header,
+                                      size_t header_length,
+                                      ucs_netlink_parse_cb_t parse_cb,
+                                      void *arg, ucs_log_level_t err_log_level)
 {
     struct nlmsghdr nlh = {0};
     int netlink_fd      = -1;
+    int dump_intr       = 0;
     size_t recv_msg_len;
     char *recv_msg;
     int msg_done;
@@ -152,6 +177,7 @@ ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
         if (recv_msg == NULL) {
             ucs_error("failed to allocate a buffer for netlink receive message"
                       " of size %zu", recv_msg_len);
+            status = UCS_ERR_NO_MEMORY;
             goto out;
         }
 
@@ -163,10 +189,16 @@ ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
             goto out;
         }
 
-        status   = ucs_netlink_parse_msg(recv_msg, recv_msg_len, parse_cb, arg);
-        msg_done = ucs_netlink_is_msg_done((const struct nlmsghdr *)recv_msg);
+        status = ucs_netlink_parse_msg(recv_msg, recv_msg_len, parse_cb, arg,
+                                       err_log_level, &msg_done);
         ucs_free(recv_msg);
-    } while ((nlmsg_flags & NLM_F_DUMP) && !msg_done);
+        if (status == UCS_ERR_BUSY) {
+            dump_intr = 1;
+            status    = UCS_OK;
+        }
+    } while ((nlmsg_flags & NLM_F_DUMP) && (status == UCS_OK) && !msg_done);
+
+    status = ((status == UCS_OK) && dump_intr) ? UCS_ERR_BUSY : status;
 
 out:
     ucs_close_fd(&netlink_fd);
@@ -292,12 +324,12 @@ static void ucs_netlink_init_routing_table_cache(void)
         rtm.rtm_family = AF_INET;
         ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETROUTE, NLM_F_DUMP, &rtm,
                                  sizeof(rtm), ucs_netlink_parse_rt_entry_cb,
-                                 NULL);
+                                 NULL, UCS_LOG_LEVEL_ERROR);
 
         rtm.rtm_family = AF_INET6;
         ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETROUTE, NLM_F_DUMP, &rtm,
                                  sizeof(rtm), ucs_netlink_parse_rt_entry_cb,
-                                 NULL);
+                                 NULL, UCS_LOG_LEVEL_ERROR);
     }
 }
 
