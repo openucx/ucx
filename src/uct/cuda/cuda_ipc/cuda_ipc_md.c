@@ -450,6 +450,13 @@ legacy_path:
     }
 
 common_path:
+#if HAVE_CUDA_FABRIC
+    if ((key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY) ||
+        (key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC)) {
+        key->ph.system_id = ucs_get_system_id();
+    }
+#endif
+
     ucs_list_add_tail(&memh->list, &key->link);
     ucs_trace("registered addr:%p/%p length:%zd type:%u dev_num:%d "
               "buffer_id:%llu",
@@ -640,6 +647,8 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
                                 uct_cuda_ipc_rkey_handle_t *rkey_handle,
                                 CUdevice cu_dev)
 {
+    const uct_cuda_ipc_key_handle_t handle_type =
+            rkey->super.super.ph.handle_type;
     ucs_status_t status;
     void *mapped_addr;
     uct_cuda_ipc_dev_cache_t *cache;
@@ -700,16 +709,31 @@ uct_cuda_ipc_is_peer_accessible(uct_cuda_ipc_component_t *component,
         if ((status == UCS_OK) || (status == UCS_ERR_ALREADY_EXISTS)) {
             *accessible = UCT_CUDA_IPC_ACCESS_OK;
         } else if ((peer_accessible == UCS_YES) &&
-                   (rkey->super.super.ph.handle_type ==
-                    UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC)) {
-            /* The devices have P2P access, but the remote buffer has no IPC
-             * handle (e.g. a memory pool without an exportable handle type),
-             * so other buffers of the peer may still be accessible */
+                   ((handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC) ||
+                    (handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY) ||
+                    (handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD))) {
             *accessible = UCT_CUDA_IPC_ACCESS_NO_HANDLE;
-            ucs_debug("device %d has p2p access, but remote memory addr %p "
-                      "len %zu has no ipc handle",
-                      cu_dev, (void*)rkey->super.super.d_bptr,
-                      rkey->super.super.b_len);
+            if (handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC) {
+                ucs_debug("device %d has p2p access, but remote memory addr %p "
+                          "len %zu has no ipc handle",
+                          cu_dev, (void*)rkey->super.super.d_bptr,
+                          rkey->super.super.b_len);
+            } else if (rkey->super.pid_ns !=
+                       ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID)) {
+                ucs_debug("device %d has p2p access, but remote memory addr %p "
+                          "len %zu handle type %u cannot be opened from pid %d "
+                          "in another pid namespace",
+                          cu_dev, (void*)rkey->super.super.d_bptr,
+                          rkey->super.super.b_len, handle_type,
+                          rkey->super.super.pid);
+            } else {
+                ucs_debug("device %d has p2p access, but remote memory addr %p "
+                          "len %zu handle type %u cannot be opened from pid "
+                          "%d: %s",
+                          cu_dev, (void*)rkey->super.super.d_bptr,
+                          rkey->super.super.b_len, handle_type,
+                          rkey->super.super.pid, ucs_status_string(status));
+            }
         } else {
             /* The failure may be caused by missing P2P access */
             *accessible = UCT_CUDA_IPC_ACCESS_UNREACHABLE;
@@ -735,6 +759,24 @@ err:
     return status;
 }
 
+/* Machine outside which the memory of the key cannot be accessed, or 0 if it
+ * is not limited to one machine or the machine is unknown */
+static uint64_t
+uct_cuda_ipc_rkey_handle_system_id(const uct_cuda_ipc_rkey_t *rkey)
+{
+    switch (rkey->ph.handle_type) {
+#if HAVE_CUDA_FABRIC
+    case UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY:
+    case UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC:
+        return rkey->ph.system_id;
+#endif
+    case UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD:
+        return rkey->ph.handle.posix_fd.system_id;
+    default:
+        return 0;
+    }
+}
+
 UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
                  (component, rkey_buffer, params, rkey_p, handle_p),
                  uct_component_t *component, const void *rkey_buffer,
@@ -752,10 +794,22 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_rkey_unpack,
     CUdevice avail_cuda_device;
     ucs_status_t status;
     const uct_cuda_ipc_extended_rkey_t *ext_rkey;
+    uint64_t system_id;
 
     sys_dev = UCS_PARAM_VALUE(UCT_RKEY_UNPACK_FIELD, params, sys_device,
                               SYS_DEVICE, UCS_SYS_DEVICE_ID_UNKNOWN);
     flags   = UCS_PARAM_VALUE(UCT_RKEY_UNPACK_FIELD, params, flags, FLAGS, 0);
+
+    /* Only this buffer is not accessible: the peer device may still be
+     * reachable, e.g. over multi-node NVLINK with fabric handles */
+    system_id = uct_cuda_ipc_rkey_handle_system_id(packed);
+    if ((system_id != 0) && (system_id != ucs_get_system_id())) {
+        ucs_debug("remote memory addr %p len %zu handle type %u is accessible "
+                  "only on machine 0x%" PRIx64,
+                  (void*)packed->d_bptr, packed->b_len, packed->ph.handle_type,
+                  system_id);
+        return UCS_ERR_UNSUPPORTED;
+    }
 
 #if HAVE_CUDA_FABRIC
     if ((packed->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) &&
