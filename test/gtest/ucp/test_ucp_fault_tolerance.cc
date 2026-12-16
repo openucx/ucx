@@ -164,9 +164,17 @@ protected:
     }
 
     void cleanup() override {
+        /* A probe still held fails before the endpoints are destroyed */
+        if (m_held_probe_comp != NULL) {
+            UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(m_probe_worker);
+            mock_invoke_completion(UCS_ERR_CANCELED);
+            UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(m_probe_worker);
+        }
+
         test_ucp_memheap::cleanup();
 
         m_probe_mock      = NULL;
+        m_probe_worker    = NULL;
         m_probe_count     = 0;
         m_held_probe_comp = NULL;
     }
@@ -1045,7 +1053,8 @@ protected:
         ucp_context_h context = worker->context;
         ucp_rsc_index_t rsc_index;
 
-        m_probe_mock = &mock;
+        m_probe_mock   = &mock;
+        m_probe_worker = worker;
 
         for (rsc_index = 0; rsc_index < context->num_tls; ++rsc_index) {
             if (!UCS_STATIC_BITMAP_GET(context->tl_bitmap, rsc_index)) {
@@ -1109,6 +1118,7 @@ protected:
 
     static uct_completion_t *m_held_probe_comp;
     static ucs::mock        *m_probe_mock;
+    static ucp_worker_h      m_probe_worker;
     static unsigned          m_probe_count;
 
     void run_initiator_failure();
@@ -1126,6 +1136,7 @@ private:
 
 uct_completion_t *test_ucp_fault_tolerance::m_held_probe_comp = NULL;
 ucs::mock *test_ucp_fault_tolerance::m_probe_mock             = NULL;
+ucp_worker_h test_ucp_fault_tolerance::m_probe_worker         = NULL;
 unsigned test_ucp_fault_tolerance::m_probe_count              = 0;
 
 /* Same cases as test_ucp_fault_tolerance with UCX_FAILOVER_MODE=token, but
@@ -1484,6 +1495,85 @@ void test_ucp_fault_tolerance::run_recovery_retries_exhausted_live_lanes()
     EXPECT_EQ(UCS_OK, do_am_send_and_wait(ep, am_msg_size(), true))
             << "data did not flow on live lanes after recovery give-up";
 }
+
+class test_ucp_idle_recovery_probe : public test_ucp_fault_tolerance_tf {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_AM, TEST_OP_AM, "am");
+    }
+
+protected:
+    static bool is_data_lane(ucp_ep_h ep, ucp_lane_index_t lane)
+    {
+        const auto &key = ucp_ep_config(ep)->key;
+
+        return ucp_ep_is_lane_p2p(ep, lane) && (lane != key.am_lane) &&
+               (lane != key.wireup_msg_lane);
+    }
+
+    static void recovery_round(ucp_ep_h ep)
+    {
+        UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
+        ucp_ep_recovery_progress(ep);
+        UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(ep->worker);
+    }
+};
+
+UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
+           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf")
+{
+    ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane = UCP_NULL_LANE;
+
+    flush_workers();
+    for (ucp_lane_index_t candidate : get_lanes(TEST_OP_AM)) {
+        if (is_data_lane(sender_ep, candidate) &&
+            is_data_lane(receiver_ep, candidate)) {
+            lane = std::min(lane, candidate);
+        }
+    }
+
+    if (lane == UCP_NULL_LANE) {
+        UCS_TEST_SKIP_R("no point-to-point AM bandwidth lane for failure");
+    }
+
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
+    if (status == UCS_ERR_UNSUPPORTED) {
+        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+    }
+
+    ASSERT_UCS_OK(status);
+
+    const ucp_lane_map_t lane_mask = UCS_BIT(lane);
+    wait_for_cond([sender_ep, lane_mask]() {
+        return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
+    }, [this]() { sender().progress(); });
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
+
+    /* Send one address request, then hold the probe it starts on the receiver.
+     * The fixture cancels the held probe during cleanup. */
+    ucs::mock mock;
+    mock_recovery_probe(receiver_ep->worker, mock, recovery_probe_hold);
+    recovery_round(sender_ep);
+    wait_for_cond([]() { return m_held_probe_comp != nullptr; },
+                  [this]() { progress(); });
+
+    const auto *arg = ucp_ep_recovery_arg(receiver_ep);
+    ASSERT_NE(nullptr, arg);
+    ASSERT_EQ(UCP_EP_RECOVERY_STATE_IDLE, arg->state);
+    ASSERT_EQ(&arg->probe[lane].comp, m_held_probe_comp);
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(receiver_ep) & lane_mask);
+    ASSERT_EQ(0, arg->sent_lanes & lane_mask);
+
+    const uint16_t request_id = receiver_ep->ext->tf_request_id;
+    recovery_round(receiver_ep);
+    EXPECT_EQ(request_id, receiver_ep->ext->tf_request_id)
+            << "the receiver republished a lane with a probe in flight";
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
 
 #define UCP_FT_TEST(_fixture, _name, ...) \
     UCS_TEST_P(_fixture, _name, __VA_ARGS__) \

@@ -227,7 +227,7 @@ void test_md::init()
     ucs::test_base::init();
     ASSERT_NO_FATAL_FAILURE(open_md(m_md));
 
-    m_md_attr.field_mask = UINT64_MAX;
+    m_md_attr.field_mask = UCT_MD_ATTR_FIELD_ALL;
     ucs_status_t status  = uct_md_query_v2(m_md, &m_md_attr);
     ASSERT_UCS_OK(status);
 
@@ -1803,7 +1803,7 @@ UCS_TEST_SKIP_COND_P(test_gdr_copy, hide_registration_error,
 }
 
 UCS_TEST_SKIP_COND_P(test_gdr_copy, cuda_async_qualification,
-                     !check_caps(UCT_MD_FLAG_REG)) {
+                     !check_caps(UCT_MD_FLAG_REG), "GDR_COPY_CUDA_ASYNC?=yes") {
     using detect_func_t = int (*)(gdr_t);
     Dl_info plugin_info;
     int expected = 0;
@@ -1845,6 +1845,15 @@ UCS_TEST_SKIP_COND_P(test_gdr_copy, cuda_async_qualification,
 
     EXPECT_EQ(expected,
               detect(ucs_derived_of(md(), uct_gdr_copy_md_t)->gdrcpy_ctx));
+    const uint64_t async_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
+                                     UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
+    EXPECT_EQ(expected ? async_mem_types : 0,
+              md_attr().stream_ordered_mem_types);
+}
+
+UCS_TEST_SKIP_COND_P(test_gdr_copy, cuda_async_disabled,
+                     !check_caps(UCT_MD_FLAG_REG), "GDR_COPY_CUDA_ASYNC?=no") {
+    EXPECT_EQ(0u, md_attr().stream_ordered_mem_types);
 }
 
 #if HAVE_DECL_GDR_PIN_BUFFER_V2
@@ -1856,15 +1865,17 @@ UCS_TEST_P(test_gdr_copy, gdr_copy_requires_gdr_capable)
     EXPECT_TRUE(md_attr().required_mem_flags & UCS_MEM_FLAG_GDR_CAPABLE);
 }
 
-/* The reason for the requirement above: stream-ordered memory is only
- * compatible with dma_buf mappings, so the pin itself fails */
-UCS_TEST_SKIP_COND_P(test_gdr_copy, gdr_copy_reg_async_cuda_fail,
-                     !check_caps(UCT_MD_FLAG_REG) ||
-                             !mem_buffer::is_async_supported(
-                                     UCS_MEMORY_TYPE_CUDA))
-{
-    scoped_log_handler slh(wrap_errors_logger);
-    ASSERT_UCS_STATUS_EQ(UCS_ERR_IO_ERROR, register_async_mem());
+UCS_TEST_SKIP_COND_P(
+        test_gdr_copy, gdr_copy_reg_async_cuda,
+        !check_caps(UCT_MD_FLAG_REG) ||
+                !mem_buffer::is_async_supported(UCS_MEMORY_TYPE_CUDA),
+        "GDR_COPY_CUDA_ASYNC?=yes") {
+    if (md_attr().stream_ordered_mem_types & UCS_BIT(UCS_MEMORY_TYPE_CUDA)) {
+        ASSERT_UCS_OK(register_async_mem());
+    } else {
+        scoped_log_handler slh(wrap_errors_logger);
+        ASSERT_UCS_STATUS_EQ(UCS_ERR_IO_ERROR, register_async_mem());
+    }
 }
 
 #endif /* HAVE_DECL_GDR_PIN_BUFFER_V2 */

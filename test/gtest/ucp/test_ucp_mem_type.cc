@@ -592,6 +592,7 @@ public:
         /* Type the stream-ordered allocations as plain CUDA memory, so they
          * reach the CUDA memory type endpoint where gdr_copy is selected */
         modify_config("CUDA_COPY_ASYNC_MEM_TYPE", "cuda", SETENV_IF_NOT_EXIST);
+        modify_config("GDR_COPY_CUDA_ASYNC", "no", SETENV_IF_NOT_EXIST);
         ucp_test::init();
     }
 
