@@ -90,6 +90,7 @@ mem_buffer_cuda_get_default_managed_pool(cudaMemPool_t *pool_p)
         } \
     } while (0)
 
+#ifdef HAVE_ROCM_VMM_TYPE
 static void *mem_buffer_rocm_vmm_alloc_mem(size_t size)
 {
     hipMemGenericAllocationHandle_t handle;
@@ -160,6 +161,17 @@ static bool mem_buffer_rocm_vmm_free_mem(void *ptr)
     ROCM_CALL(hipMemRelease(handle)); /* create ref */
     return true;
 }
+#else
+static void *mem_buffer_rocm_vmm_alloc_mem(size_t size)
+{
+    UCS_TEST_ABORT("ROCm VMM allocation is not supported");
+}
+
+static bool mem_buffer_rocm_vmm_free_mem(void *ptr)
+{
+    return false;
+}
+#endif
 
 #endif
 
