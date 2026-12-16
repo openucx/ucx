@@ -300,8 +300,9 @@ public:
     }
 
     /* Check the affinity of the interface with its own address, with the GID
-     * bit flip_bit flipped if it is not negative */
-    void check_affinity(int flip_bit, unsigned expected)
+     * bit flip_bit flipped if it is not negative, and with the other address
+     * family if flip_af */
+    void check_affinity(int flip_bit, unsigned expected, bool flip_af = false)
     {
         const uct_iface_attr_t &iface_attr = m_e1->iface_attr();
         std::vector<char> dev_addr(iface_attr.device_addr_len);
@@ -318,6 +319,9 @@ public:
             /* The GID of a RoCE address follows its header */
             union ibv_gid *gid = (union ibv_gid*)(ib_addr + 1);
             gid->raw[flip_bit / 8] ^= UCS_BIT(7 - (flip_bit % 8));
+        }
+        if (flip_af) {
+            ib_addr->flags ^= UCT_IB_ADDRESS_FLAG_ROCE_IPV6;
         }
 
         params.field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
@@ -348,11 +352,21 @@ UCS_TEST_P(test_uct_ib_addr, affinity, "IB_ROCE_REACHABILITY_MODE=all")
         return;
     }
 
-    /* The affinity is the number of leading GID bits in common */
+    /* The affinity is the number of leading IP address bits in common, scaled
+     * to 128 bits for IPv4, and none with another address family */
     check_affinity(-1, 128);
-    for (int bit : {0, 1, 63, 64, 100, 126, 127}) {
-        check_affinity(bit, bit);
+    if (iface->gid_info.roce_info.addr_family == AF_INET) {
+        for (int bit : {96, 97, 120, 127}) {
+            check_affinity(bit, (bit - 96) * 4);
+        }
+        /* Only the IPv4 address of an IPv4-mapped GID counts */
+        check_affinity(0, 128);
+    } else {
+        for (int bit : {0, 1, 63, 64, 100, 126, 127}) {
+            check_affinity(bit, bit);
+        }
     }
+    check_affinity(-1, 0, true);
 }
 
 UCS_TEST_P(test_uct_ib_addr, address_pack) {

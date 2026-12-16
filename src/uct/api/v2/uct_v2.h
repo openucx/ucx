@@ -745,8 +745,8 @@ typedef struct uct_iface_is_reachable_params {
      * sets, if the remote address is reachable, to how close the remote device
      * is in the network: a larger value is closer, for example on the same
      * rail. Both peers get the same value for a pair of devices. Values are
-     * comparable only between remote addresses checked by the same interface.
-     * Transports without such a notion leave it unchanged.
+     * comparable between remote addresses checked by interfaces of the same
+     * transport. Transports without such a notion leave it unchanged.
      */
     unsigned                      *affinity;
 } uct_iface_is_reachable_params_t;

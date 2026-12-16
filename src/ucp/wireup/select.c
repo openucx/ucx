@@ -377,19 +377,37 @@ ucp_wireup_init_select_info(double score, double tiebreak, double bandwidth,
 }
 
 /*
+ * Compare the transport affinity of two candidates, which is comparable only
+ * between interfaces of the same transport.
+ */
+static int
+ucp_wireup_select_info_affinity_cmp(ucp_context_h context,
+                                    const ucp_wireup_select_info_t *info1,
+                                    const ucp_wireup_select_info_t *info2)
+{
+    if (context->tl_rscs[info1->rsc_index].tl_name_csum !=
+        context->tl_rscs[info2->rsc_index].tl_name_csum) {
+        return 0;
+    }
+
+    return ucs_signum((int)info1->affinity - (int)info2->affinity);
+}
+
+/*
  * Compare candidates of equal primary score: by the criteria tiebreak, then by
  * priority, then by the transport affinity. Both peers must select the same
  * lanes, and they get the same affinity for a pair of devices.
  */
 static int ucp_wireup_select_info_tiebreak_cmp(
-        const ucp_wireup_select_info_t *info1,
+        ucp_context_h context, const ucp_wireup_select_info_t *info1,
         const ucp_wireup_select_info_t *info2)
 {
     int cmp = ucp_score_prio_cmp(info1->tiebreak, info1->priority,
                                  info2->tiebreak, info2->priority);
 
     return (cmp != 0) ? cmp :
-                        ucs_signum((int)info1->affinity - (int)info2->affinity);
+                        ucp_wireup_select_info_affinity_cmp(context, info1,
+                                                            info2);
 }
 
 /*
@@ -399,6 +417,7 @@ static int ucp_wireup_select_info_tiebreak_cmp(
  * order.
  */
 static void ucp_wireup_select_transport_tiebreak(
+        ucp_context_h context,
         const ucp_proto_select_info_array_t *candidates_array,
         double score_tolerance, ucp_wireup_select_info_t *sinfo)
 {
@@ -414,7 +433,8 @@ static void ucp_wireup_select_transport_tiebreak(
         }
 
         if (!found ||
-            (ucp_wireup_select_info_tiebreak_cmp(candidate, sinfo) > 0)) {
+            (ucp_wireup_select_info_tiebreak_cmp(context, candidate, sinfo) >
+             0)) {
             *sinfo = *candidate;
             found  = 1;
         }
@@ -761,7 +781,9 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
             }
 
             if (!found || (score_cmp > 0) ||
-                ((score_cmp == 0) && (affinity > sinfo.affinity))) {
+                ((score_cmp == 0) &&
+                 (ucp_wireup_select_info_affinity_cmp(context, &candidate_info,
+                                                      &sinfo) > 0))) {
                 sinfo = candidate_info;
                 found = 1;
             }
@@ -792,8 +814,8 @@ out:
     }
 
     if (has_tiebreak) {
-        ucp_wireup_select_transport_tiebreak(
-                &candidates_array, criteria->score_tolerance, &sinfo);
+        ucp_wireup_select_transport_tiebreak(context, &candidates_array,
+                                             criteria->score_tolerance, &sinfo);
     }
 
     ucs_trace("ep %p: selected for %s: " UCT_TL_RESOURCE_DESC_FMT " md[%d]"
