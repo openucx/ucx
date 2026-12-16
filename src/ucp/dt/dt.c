@@ -159,8 +159,8 @@ static ucs_status_t ucp_mem_type_stream_ordered_reg(
 
     /* Reuse the first capability-qualified lane only if it accepts the buffer. */
     if ((ep == NULL) ||
-        !ucp_cuda_async_mem_flags_match(ucp_ep_md_attr(ep, lane),
-                                        mem_info->flags)) {
+        !ucp_stream_ordered_mem_flags_match(ucp_ep_md_attr(ep, lane),
+                                            mem_info->flags)) {
         ep = ucp_worker_stream_ordered_ep_for_short(worker, mem_info, operation,
                                                     &lane);
         if (ep == NULL) {
