@@ -121,9 +121,10 @@ static ucs_stats_class_t uct_ib_device_stats_class = {
 /* clang-format off */
 /*
  * VFs of MLX5 devices (ConnectX-6 Dx, BlueField-2 and newer) share one generic
- * PCI id, so their entries also match the firmware major version. An entry
- * which matches the firmware version is preferred over the generic "MLX5 VF"
- * entry, which matches any firmware.
+ * PCI id. Such a VF gets the entry of its PF when the PF is visible. Otherwise,
+ * the VF entries below also match the firmware major version. An entry which
+ * matches the firmware version is preferred over the generic "MLX5 VF" entry,
+ * which matches any firmware.
  */
 static uct_ib_device_spec_t uct_ib_builtin_device_specs[] = {
   {"ConnectX-3",       {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0x1003}, UCT_IB_DEVICE_FLAGS_MLX4,        10},
@@ -154,7 +155,8 @@ static uct_ib_device_spec_t uct_ib_builtin_device_specs[] = {
   {"ConnectX-9 VF",    UCT_IB_PCI_ID_MLX5_VF,                   UCT_IB_DEVICE_FLAGS_MLX5_DC_V2,  90, "82."},
   {"ConnectX-10",      {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0x1027}, UCT_IB_DEVICE_FLAGS_MLX5_DC_V2, 100},
   {"ConnectX-10 GRS",  {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0x2101}, UCT_IB_DEVICE_FLAGS_MLX5_DC_V2, 100},
-  /* TODO: Add ConnectX-10 VF once its firmware major version is known. */
+  /* TODO: Add ConnectX-10 VF for a VF whose PF is not visible, once its
+   * firmware major version is known. */
   {"BlueField",        {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0xa2d2}, UCT_IB_DEVICE_FLAGS_BLUEFIELD,   41},
   {"BlueField VF",     {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0xa2d3}, UCT_IB_DEVICE_FLAGS_BLUEFIELD,   41},
   {"BlueField 2",      {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0xa2d6}, UCT_IB_DEVICE_FLAGS_BLUEFIELD,   61},
@@ -163,8 +165,9 @@ static uct_ib_device_spec_t uct_ib_builtin_device_specs[] = {
   {"BlueField 3 VF",   UCT_IB_PCI_ID_MLX5_VF,                   UCT_IB_DEVICE_FLAGS_BLUEFIELD,   61, "32."},
   {"BlueField 4",      {UCT_IB_MELLANOX_PCI_VENDOR_ID, 0xa2df}, UCT_IB_DEVICE_FLAGS_BLUEFIELD,   61},
   /* Known issue:
-   * BlueField-4 VFs have the same firmware major version as ConnectX-9 VFs,
-   * so they can't be told apart and both appear as "ConnectX-9 VF" */
+   * When the PF is not visible (e.g. in a VM), BlueField-4 VFs can't be told
+   * apart from ConnectX-9 VFs, because both have the same firmware major
+   * version, and both appear as "ConnectX-9 VF" */
   {"Generic HCA",      UCS_SYS_PCI_ID_UNDEFINED,                0,                                0},
   {NULL}
 };
@@ -596,8 +599,9 @@ ucs_status_t uct_ib_device_query(uct_ib_device_t *dev,
     if (dev->sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) {
         ucs_topo_sys_device_set_class(dev->sys_dev, UCS_TOPO_DEVICE_CLASS_NET);
     }
-    dev->pci_id = ucs_topo_sys_device_get_pci_id(dev->sys_dev);
-    dev->pci_bw = ucs_topo_get_pci_bw(dev_name, sysfs_path);
+    dev->pci_id    = ucs_topo_sys_device_get_pci_id(dev->sys_dev);
+    dev->pf_pci_id = ucs_topo_get_sysfs_pf_pci_id(dev_name, sysfs_path);
+    dev->pci_bw    = ucs_topo_get_pci_bw(dev_name, sysfs_path);
 
     ucs_free(path_buffer);
 out:
@@ -645,6 +649,7 @@ ucs_status_t uct_ib_device_init(uct_ib_device_t *dev,
                                 struct ibv_device *ibv_device, int async_events
                                 UCS_STATS_ARG(ucs_stats_node_t *stats_parent))
 {
+    const uct_ib_device_spec_t *spec;
     ucs_status_t status;
 
     dev->async_events = async_events;
@@ -689,9 +694,15 @@ ucs_status_t uct_ib_device_init(uct_ib_device_t *dev,
     ucs_recursive_spinlock_init(&dev->ah_lock, 0);
     dev->ah_cache_ttl = UCS_TIME_INFINITY;
 
-    ucs_debug("initialized device '%s' (%s) with %d ports", uct_ib_device_name(dev),
-              ibv_node_type_str(ibv_device->node_type),
-              dev->num_ports);
+    spec = uct_ib_device_spec(dev);
+    ucs_debug("initialized device '%s' (%s) with %d ports, fw_ver %s, "
+              "pci_id " UCS_SYS_PCI_ID_FMT " pf_pci_id " UCS_SYS_PCI_ID_FMT
+              ", spec '%s' priority %d",
+              uct_ib_device_name(dev), ibv_node_type_str(ibv_device->node_type),
+              dev->num_ports, IBV_DEV_ATTR(dev, fw_ver),
+              UCS_SYS_PCI_ID_ARG(&dev->pci_id),
+              UCS_SYS_PCI_ID_ARG(&dev->pf_pci_id),
+              (spec->name != NULL) ? spec->name : "<unknown>", spec->priority);
     return UCS_OK;
 
 err_release_stats:
@@ -732,6 +743,7 @@ void uct_ib_device_cleanup(uct_ib_device_t *dev)
     UCS_STATS_NODE_FREE(dev->stats);
 }
 
+/* Returns nonzero if a device matches a device specification */
 static int uct_ib_device_spec_match(const uct_ib_device_t *dev,
                                     const uct_ib_device_spec_t *spec)
 {
@@ -750,6 +762,7 @@ static int uct_ib_device_spec_match(const uct_ib_device_t *dev,
 
 const uct_ib_device_spec_t* uct_ib_device_spec(uct_ib_device_t *dev)
 {
+    static const ucs_sys_pci_id_t mlx5_vf_pci_id = UCT_IB_PCI_ID_MLX5_VF;
     uct_ib_md_t *md = ucs_container_of(dev, uct_ib_md_t, dev);
     const uct_ib_device_spec_t *generic_spec;
     uct_ib_device_spec_t *spec;
@@ -759,6 +772,17 @@ const uct_ib_device_spec_t* uct_ib_device_spec(uct_ib_device_t *dev)
          spec < md->custom_devices.specs + md->custom_devices.count; ++spec) {
         if (uct_ib_device_spec_match(dev, spec)) {
             return spec;
+        }
+    }
+
+    /* A VF with the generic PCI id gets the entry of its visible PF. An
+     * undefined PF id would match "Generic HCA", so it is skipped. */
+    if (ucs_topo_pci_id_equal(&dev->pci_id, &mlx5_vf_pci_id) &&
+        (dev->pf_pci_id.vendor != UCS_SYS_PCI_ID_VALUE_UNDEFINED)) {
+        for (spec = uct_ib_builtin_device_specs; spec->name != NULL; ++spec) {
+            if (ucs_topo_pci_id_equal(&dev->pf_pci_id, &spec->pci_id)) {
+                return spec;
+            }
         }
     }
 

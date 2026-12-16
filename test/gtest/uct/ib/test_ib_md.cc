@@ -105,38 +105,60 @@ TEST(test_ib_md_relaxed_order_policy, strict_order_mr_mem_type)
     EXPECT_FALSE(uct_ib_md_is_strict_order_mr_required(&md, &params));
 }
 
-TEST(test_ib_md_device_spec, fw_ver)
+TEST(test_ib_md_device_spec, match)
 {
     struct spec_test {
         ucs_sys_pci_id_t pci_id;
+        ucs_sys_pci_id_t pf_pci_id;
         const char       *fw_ver;
         const char       *name;
+        uint8_t          priority;
+        bool             dpu;
     };
-    static const spec_test tests[] =
-            {{{0x15b3, 0x101e}, "26.47.1026", "ConnectX-6 LX VF"},
-             {{0x15b3, 0x101e}, "28.48.1000", "ConnectX-7 VF"},
-             {{0x15b3, 0x101e}, "40.50.0446", "ConnectX-8 VF"},
-             {{0x15b3, 0x101e}, "82.48.1688", "ConnectX-9 VF"},
-             {{0x15b3, 0x101e}, "24.43.2402", "BlueField 2 VF"},
-             {{0x15b3, 0x101e}, "32.43.2402", "BlueField 3 VF"},
-             {{0x15b3, 0x101e}, "22.47.1026", "ConnectX-6 DX VF"},
-             {{0x15b3, 0x101e}, "99.48.1000", "MLX5 VF"},
-             {{0x15b3, 0x101e}, "", "MLX5 VF"},
-             {{0x15b3, 0x1021}, "82.48.1688", "ConnectX-7"}};
+    static constexpr ucs_sys_pci_id_t mlx5_vf = {0x15b3, 0x101e};
+
+    static const spec_test tests[] = {
+        {mlx5_vf, {}, "26.47.1026", "ConnectX-6 LX VF", 45, false},
+        {mlx5_vf, {}, "28.48.1000", "ConnectX-7 VF", 70, false},
+        {mlx5_vf, {}, "40.50.0446", "ConnectX-8 VF", 80, false},
+        {mlx5_vf, {}, "82.48.1688", "ConnectX-9 VF", 90, false},
+        {mlx5_vf, {}, "24.43.2402", "BlueField 2 VF", 61, true},
+        {mlx5_vf, {}, "32.43.2402", "BlueField 3 VF", 61, true},
+        {mlx5_vf, {}, "22.47.1026", "ConnectX-6 DX VF", 60, false},
+        {mlx5_vf, {}, "99.48.1000", "MLX5 VF", 60, false},
+        {mlx5_vf, {}, "", "MLX5 VF", 60, false},
+        {{0x15b3, 0x1021}, {}, "82.48.1688", "ConnectX-7", 70, false},
+        /* A VF whose PF is visible gets the entry of the PF */
+        {mlx5_vf, {0x15b3, 0xa2df}, "82.48.1688", "BlueField 4", 61, true},
+        {mlx5_vf, {0x15b3, 0x1025}, "82.48.1688", "ConnectX-9", 90, false},
+        {mlx5_vf, {0x15b3, 0x1027}, "99.0.1000", "ConnectX-10", 100, false},
+        {mlx5_vf, {0x15b3, 0xffff}, "28.48.1000", "ConnectX-7 VF", 70, false},
+        /* Only the generic VF PCI id looks up the PF */
+        {{0x15b3, 0x1014}, {0x15b3, 0x1013}, "", "ConnectX-4", 29, false}
+    };
+
     uct_ib_device_spec_t custom = {"custom", {0x15b3, 0x101e}, 0, 1};
     uct_ib_md_t md              = {};
     char *fw_ver                = IBV_DEV_ATTR(&md.dev, fw_ver);
     const size_t fw_ver_size    = sizeof(IBV_DEV_ATTR(&md.dev, fw_ver));
 
     for (const auto &test : tests) {
-        md.dev.pci_id = test.pci_id;
+        md.dev.pci_id    = test.pci_id;
+        md.dev.pf_pci_id = test.pf_pci_id;
         ucs_strncpy_zero(fw_ver, test.fw_ver, fw_ver_size);
-        EXPECT_STREQ(test.name, uct_ib_device_spec(&md.dev)->name)
-                << "fw_ver=" << test.fw_ver;
+
+        const auto *spec = uct_ib_device_spec(&md.dev);
+        EXPECT_STREQ(test.name, spec->name)
+                << "fw_ver=" << test.fw_ver
+                << " pf_device=" << test.pf_pci_id.device;
+        EXPECT_EQ(test.priority, spec->priority) << test.name;
+        EXPECT_EQ(test.dpu, (spec->flags & UCT_IB_DEVICE_FLAG_DPU) != 0)
+                << test.name;
     }
 
-    /* A custom spec wins even over a matching firmware entry */
-    md.dev.pci_id = custom.pci_id;
+    /* A custom spec wins over the PF entry and a matching firmware entry */
+    md.dev.pci_id    = custom.pci_id;
+    md.dev.pf_pci_id = {0x15b3, 0x1025};
     ucs_strncpy_zero(fw_ver, "82.48.1688", fw_ver_size);
     md.custom_devices.specs = &custom;
     md.custom_devices.count = 1;

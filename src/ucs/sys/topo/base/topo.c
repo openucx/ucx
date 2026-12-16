@@ -481,6 +481,38 @@ ucs_topo_get_sysfs_pci_id(const char *dev_name, const char *sysfs_path)
     return pci_id;
 }
 
+/* Writes the sysfs path of the PF of a VF, if the PF is visible */
+static ucs_status_t
+ucs_topo_get_sysfs_pf_path(const char *sysfs_path, char *pf_path, size_t max)
+{
+    if (sysfs_path == NULL) {
+        return UCS_ERR_NO_ELEM;
+    }
+
+    ucs_snprintf_safe(pf_path, max, "%s/physfn", sysfs_path);
+    return (access(pf_path, F_OK) == 0) ? UCS_OK : UCS_ERR_NO_ELEM;
+}
+
+ucs_sys_pci_id_t
+ucs_topo_get_sysfs_pf_pci_id(const char *dev_name, const char *sysfs_path)
+{
+    ucs_sys_pci_id_t pci_id = UCS_SYS_PCI_ID_UNDEFINED;
+    ucs_status_t status;
+    char *pf_path;
+
+    status = ucs_string_alloc_path_buffer(&pf_path, "pf_path");
+    if (status != UCS_OK) {
+        return pci_id;
+    }
+
+    if (ucs_topo_get_sysfs_pf_path(sysfs_path, pf_path, PATH_MAX) == UCS_OK) {
+        pci_id = ucs_topo_get_sysfs_pci_id(dev_name, pf_path);
+    }
+
+    ucs_free(pf_path);
+    return pci_id;
+}
+
 static void ucs_topo_read_device_sysfs_info(const ucs_sys_bus_id_t *bus_id,
                                             const char *dev_name,
                                             ucs_numa_node_t *numa_node_p,
@@ -2093,14 +2125,11 @@ double ucs_topo_get_pci_bw(const char *dev_name, const char *sysfs_path)
     size_t i;
 
     /* VFs share the physical link and may not report its speed or width. */
-    if (sysfs_path != NULL) {
-        ucs_snprintf_safe(physfn_path, sizeof(physfn_path), "%s/physfn",
-                          sysfs_path);
-        if (access(physfn_path, F_OK) == 0) {
-            ucs_debug("%s: using the physical function link at '%s'", dev_name,
-                      physfn_path);
-            sysfs_path = physfn_path;
-        }
+    if (ucs_topo_get_sysfs_pf_path(sysfs_path, physfn_path,
+                                   sizeof(physfn_path)) == UCS_OK) {
+        ucs_debug("%s: using the physical function link at '%s'", dev_name,
+                  physfn_path);
+        sysfs_path = physfn_path;
     }
 
     status = ucs_sys_read_sysfs_file(dev_name, sysfs_path, pci_width_file_name,

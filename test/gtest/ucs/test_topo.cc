@@ -1765,6 +1765,8 @@ protected:
 
                 unlink((path + "/current_link_width").c_str());
                 unlink((path + "/current_link_speed").c_str());
+                unlink((path + "/vendor").c_str());
+                unlink((path + "/device").c_str());
                 rmdir(path.c_str());
             }
             rmdir(m_path.c_str());
@@ -1808,4 +1810,32 @@ UCS_TEST_F(test_topo_pci_bw, virtual_function)
     ASSERT_EQ(0, symlink("../missing", (vf_path + "/physfn").c_str()));
     EXPECT_DOUBLE_EQ(virtual_function_bw,
                      ucs_topo_get_pci_bw("vf", vf_path.c_str()));
+}
+
+UCS_TEST_F(test_topo_pci_bw, pf_pci_id)
+{
+    const std::string vf_path = m_path + "/vf";
+    ucs_sys_pci_id_t pci_id;
+
+    std::ofstream(m_path + "/pf/vendor") << "0x15b3\n";
+    std::ofstream(m_path + "/pf/device") << "0x1025\n";
+
+    pci_id = ucs_topo_get_sysfs_pf_pci_id("vf", vf_path.c_str());
+    EXPECT_EQ(0, pci_id.vendor);
+    EXPECT_EQ(0, pci_id.device);
+
+    ASSERT_EQ(0, symlink("../pf", (vf_path + "/physfn").c_str()));
+    pci_id = ucs_topo_get_sysfs_pf_pci_id("vf", vf_path.c_str());
+    EXPECT_EQ(0x15b3, pci_id.vendor);
+    EXPECT_EQ(0x1025, pci_id.device);
+
+    ASSERT_EQ(0, unlink((vf_path + "/physfn").c_str()));
+    ASSERT_EQ(0, symlink("../missing", (vf_path + "/physfn").c_str()));
+    pci_id = ucs_topo_get_sysfs_pf_pci_id("vf", vf_path.c_str());
+    EXPECT_EQ(0, pci_id.vendor);
+    EXPECT_EQ(0, pci_id.device);
+
+    pci_id = ucs_topo_get_sysfs_pf_pci_id("missing", nullptr);
+    EXPECT_EQ(0, pci_id.vendor);
+    EXPECT_EQ(0, pci_id.device);
 }
