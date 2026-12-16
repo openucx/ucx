@@ -2,6 +2,7 @@
 # Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 # Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 # Copyright (C) ARM Ltd. 2017.  ALL RIGHTS RESERVED.
+# Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -134,6 +135,18 @@ test_cuda_get_symbol_address_LDADD    = $(CUDART_LIBS) custom-test_cuda_get_symb
 
 endif
 
+endif
+
+if HAVE_ZE
+noinst_PROGRAMS       += test_ze_hook
+test_ze_hook_SOURCES   = test_ze_hook.c
+test_ze_hook_CPPFLAGS  = $(BASE_CPPFLAGS) $(ZE_CPPFLAGS)
+test_ze_hook_CFLAGS    = $(BASE_CFLAGS)
+test_ze_hook_LDFLAGS   = $(ZE_LDFLAGS)
+test_ze_hook_LDADD     = $(top_builddir)/src/ucp/libucp.la \
+                         $(top_builddir)/src/ucm/libucm.la \
+                         $(top_builddir)/src/ucs/libucs.la \
+                         $(ZE_LIBS) -ldl
 endif
 
 if HAVE_TCMALLOC

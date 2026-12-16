@@ -1,5 +1,5 @@
 /**
- * Copyright (C) Intel Corporation, 2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2023-2026. ALL RIGHTS RESERVED.
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
@@ -16,21 +16,21 @@
 #include <ucm/util/replace.h>
 #include <pthread.h>
 
-UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemAllocHost, ze_result_t, -1,
-                              ze_context_handle_t,
-                              const ze_host_mem_alloc_desc_t*, size_t, size_t,
-                              void**)
-UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemAllocDevice, ze_result_t, -1,
-                              ze_context_handle_t,
-                              const ze_device_mem_alloc_desc_t*, size_t, size_t,
-                              ze_device_handle_t, void**)
-UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemAllocShared, ze_result_t, -1,
-                              ze_context_handle_t,
-                              const ze_device_mem_alloc_desc_t*,
-                              const ze_host_mem_alloc_desc_t*, size_t, size_t,
-                              ze_device_handle_t, void**)
-UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemFree, ze_result_t, -1, ze_context_handle_t,
-                              void*)
+UCM_DEFINE_REPLACE_DLSYM_PTR_FUNC(zeMemAllocHost, ze_result_t, -1,
+                                  ze_context_handle_t,
+                                  const ze_host_mem_alloc_desc_t*, size_t,
+                                  size_t, void**)
+UCM_DEFINE_REPLACE_DLSYM_PTR_FUNC(zeMemAllocDevice, ze_result_t, -1,
+                                  ze_context_handle_t,
+                                  const ze_device_mem_alloc_desc_t*, size_t,
+                                  size_t, ze_device_handle_t, void**)
+UCM_DEFINE_REPLACE_DLSYM_PTR_FUNC(zeMemAllocShared, ze_result_t, -1,
+                                  ze_context_handle_t,
+                                  const ze_device_mem_alloc_desc_t*,
+                                  const ze_host_mem_alloc_desc_t*, size_t,
+                                  size_t, ze_device_handle_t, void**)
+UCM_DEFINE_REPLACE_DLSYM_PTR_FUNC(zeMemFree, ze_result_t, -1,
+                                  ze_context_handle_t, void*)
 
 static void
 ucm_zeMemFree_dispatch_events(ze_context_handle_t ze_context, void *ptr)
@@ -147,42 +147,81 @@ ze_result_t ucm_zeMemFree(ze_context_handle_t context, void *ptr)
     return ret;
 }
 
-static ucm_reloc_patch_t patches[] = {{"zeMemAllocHost", ucm_zeMemAllocHost},
-                                      {"zeMemAllocDevice",
-                                       ucm_zeMemAllocDevice},
-                                      {"zeMemAllocShared",
-                                       ucm_zeMemAllocShared},
-                                      {"zeMemFree", ucm_zeMemFree},
-                                      {NULL, NULL}};
+static ucm_hook_func_t ucm_ze_funcs[] = {
+    UCM_HOOK_FUNC_ENTRY(zeMemAllocHost),
+    UCM_HOOK_FUNC_ENTRY(zeMemAllocDevice),
+    UCM_HOOK_FUNC_ENTRY(zeMemAllocShared),
+    UCM_HOOK_FUNC_ENTRY(zeMemFree),
+    {{NULL, NULL}, NULL},
+};
+
+static ucs_status_t ucm_zemem_patch(ucm_hook_func_t *func, void *func_ptr,
+                                    ucm_mmap_hook_mode_t mode)
+{
+    ucs_status_t status;
+
+    status = ucm_hook_patch_default(func, func_ptr, mode);
+    if (status != UCS_OK) {
+        ucm_warn("failed to install ze %s hook for '%s': status %d",
+                 ucm_mmap_hook_modes[mode], func->patch.symbol, status);
+    }
+
+    return status;
+}
+
+/* The shared installer skips a missing symbol, so bistro would look installed
+ * while dlsym callers of that function stay unhooked: fail the mode instead */
+static void ucm_zemem_check_bistro_funcs(ucm_hook_state_t *state)
+{
+    ucm_hook_func_t *func;
+
+    if (!(ucm_global_opts.ze_hook_modes & UCS_BIT(UCM_MMAP_HOOK_BISTRO)) ||
+        (state->installed_modes & UCS_BIT(UCM_MMAP_HOOK_BISTRO)) ||
+        (state->status[UCM_MMAP_HOOK_BISTRO] != UCS_OK)) {
+        return;
+    }
+
+    for (func = ucm_ze_funcs; func->patch.symbol != NULL; ++func) {
+        if (ucm_reloc_get_orig(func->patch.symbol, func->patch.value) == NULL) {
+            ucm_warn("failed to install ze bistro hooks: '%s' not found",
+                     func->patch.symbol);
+            state->status[UCM_MMAP_HOOK_BISTRO] = UCS_ERR_NO_ELEM;
+            return;
+        }
+    }
+}
 
 static ucs_status_t ucm_zemem_install(int events)
 {
-    static int ucm_zemem_installed       = 0;
     static pthread_mutex_t install_mutex = PTHREAD_MUTEX_INITIALIZER;
-    ucm_reloc_patch_t *patch;
-    ucs_status_t status = UCS_OK;
+    ucs_status_t status                  = UCS_OK;
+    static ucm_hook_state_t ze_hooks;
 
     if (!(events & (UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE))) {
         goto out;
     }
 
+    if (!(ucm_global_opts.ze_hook_modes & UCM_GPU_HOOK_MODES_MASK)) {
+        ucm_info("ze memory hooks are disabled by configuration");
+        status = UCS_ERR_UNSUPPORTED;
+        goto out;
+    }
+
     pthread_mutex_lock(&install_mutex);
 
-    if (ucm_zemem_installed) {
+    /* Bistro is installed first and is required when enabled: falling back to
+     * reloc would silently miss the dlsym callers that bistro is meant for. */
+    ucm_zemem_check_bistro_funcs(&ze_hooks);
+    status = ucm_install_hooks_patch(ucm_ze_funcs, "ze", UCM_MMAP_HOOK_BISTRO,
+                                     ucm_global_opts.ze_hook_modes, &ze_hooks,
+                                     ucm_zemem_patch);
+    if (status != UCS_OK) {
         goto out_unlock;
     }
 
-    for (patch = patches; patch->symbol != NULL; ++patch) {
-        status = ucm_reloc_modify(patch);
-        if (status != UCS_OK) {
-            ucm_warn("failed to install relocation table entry for '%s'",
-                     patch->symbol);
-            goto out_unlock;
-        }
-    }
-
-    ucm_info("ze hooks are ready");
-    ucm_zemem_installed = 1;
+    status = ucm_install_hooks_patch(ucm_ze_funcs, "ze", UCM_MMAP_HOOK_RELOC,
+                                     ucm_global_opts.ze_hook_modes, &ze_hooks,
+                                     ucm_zemem_patch);
 
 out_unlock:
     pthread_mutex_unlock(&install_mutex);
