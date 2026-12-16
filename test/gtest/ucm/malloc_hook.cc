@@ -1919,13 +1919,23 @@ protected:
     {
         ucs::test::init();
 
-        m_force_far_jump = ucm_global_opts.bistro_force_far_jump;
-        ucm_global_opts.bistro_force_far_jump = 1;
-
         m_page = mmap(NULL, ucs_get_page_size(),
                       PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        ASSERT_NE(MAP_FAILED, m_page);
+        /* Check the mapping before changing the global flag, since a skip or
+         * abort from init() does not run cleanup() */
+        if (m_page == MAP_FAILED) {
+            int mmap_errno = errno;
+
+            if ((mmap_errno == EACCES) || (mmap_errno == EPERM)) {
+                UCS_TEST_SKIP_R("RWX mapping is denied");
+            }
+
+            UCS_TEST_ABORT("RWX mmap failed: " << strerror(mmap_errno));
+        }
+
+        m_force_far_jump = ucm_global_opts.bistro_force_far_jump;
+        ucm_global_opts.bistro_force_far_jump = 1;
     }
 
     void cleanup() override
@@ -1963,7 +1973,10 @@ protected:
         code.insert(code.end(), (const uint8_t*)&disp,
                     (const uint8_t*)&disp + sizeof(disp));
         code.insert(code.end(), body.begin(), body.end());
-        EXPECT_LE(code.size(), slot_offset);
+        if (code.size() > slot_offset) {
+            ADD_FAILURE() << "prologue too long: " << code.size();
+            return NULL;
+        }
 
         memcpy(m_page, code.data(), code.size());
         *(const uint8_t**)UCS_PTR_BYTE_OFFSET(m_page, slot_offset) = flag;
@@ -2023,7 +2036,7 @@ private:
 
     void *m_page                     = MAP_FAILED;
     ucm_bistro_restore_point_t *m_rp = NULL;
-    int m_force_far_jump;
+    int m_force_far_jump             = 0;
 };
 
 /* Device, Host and Free of loader 1.24.0: the patch also covers the jne */
