@@ -32,7 +32,7 @@ when to use which.
   `buildlib/azure-pipelines*.yml`.
 - `test_checkpoint.sh` — CRIU checkpoint/restore of
   `ucx_perftest --checkpoint` across the nodes of a Slurm allocation (sbatch
-  or salloc), checking the identity UCX reports after every restore. Run
+  or salloc), logging the identity UCX reports after every restore. Run
   manually, needs CRIU with root or capabilities and, for CUDA,
   `cuda-checkpoint`.
 - `upload_docs.sh` — publishes generated docs (used by the docs CI job).

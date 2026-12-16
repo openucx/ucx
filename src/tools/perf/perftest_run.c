@@ -256,7 +256,8 @@ static void print_test_name(struct perftest_context *ctx)
 }
 
 static ucs_status_t read_batch_file(FILE *batch_file, const char *file_name,
-                                    int *line_num, perftest_params_t *params,
+                                    int checkpoint, int *line_num,
+                                    perftest_params_t *params,
                                     char** test_name_p)
 {
 #define MAX_SIZE 256
@@ -285,7 +286,7 @@ static ucs_status_t read_batch_file(FILE *batch_file, const char *file_name,
     } while ((argc == 0) || (argv[0][0] == '#'));
 
     /* New server host for --checkpoint, not a test */
-    if (argv[0][0] == '@') {
+    if (checkpoint && (argv[0][0] == '@')) {
         *test_name_p = strdup(argv[0]);
         return UCS_OK;
     }
@@ -417,10 +418,10 @@ static ucs_status_t run_test_recurs(struct perftest_context *ctx,
         }
 
         status = read_batch_file(batch_file, ctx->batch_files[depth],
-                                 &line_num, &params,
+                                 ctx->checkpoint, &line_num, &params,
                                  &ctx->test_names[depth]);
         if (status == UCS_OK) {
-            if (ctx->test_names[depth][0] == '@') {
+            if (ctx->checkpoint && (ctx->test_names[depth][0] == '@')) {
                 checkpoint_set_server(ctx, ctx->test_names[depth] + 1);
                 test_status = UCS_OK;
             } else {
