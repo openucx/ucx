@@ -388,6 +388,12 @@ void ucs_x86_init_tsc_freq()
     }
 }
 
+void ucs_x86_reset_tsc_freq()
+{
+    ucs_arch_x86_tsc_freq     = 0.0;
+    ucs_arch_x86_enable_rdtsc = UCS_TRY;
+}
+
 double ucs_arch_get_clocks_per_sec()
 {
     return (ucs_arch_x86_rdtsc_enabled() == UCS_YES) ?

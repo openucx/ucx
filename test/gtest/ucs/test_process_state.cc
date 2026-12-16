@@ -14,6 +14,7 @@ extern "C" {
 #include <ucs/sys/sys.h>
 #include <ucs/sys/topo/base/topo.h>
 #include <ucs/sys/uid.h>
+#include <ucs/time/time.h>
 }
 
 #include <poll.h>
@@ -373,8 +374,14 @@ UCS_TEST_F(test_process_state, identity_is_read_again) {
     unsigned num_nodes    = ucs_numa_num_configured_nodes();
     unsigned num_cpus     = ucs_numa_num_configured_cpus();
     ucs_numa_node_t node  = ucs_numa_node_of_cpu(0);
+    double clocks         = ucs_get_cpu_clocks_per_sec();
 
     cycle_users();
+
+    /* A measured TSC frequency can differ slightly */
+    ucs_process_state_hold();
+    EXPECT_NEAR(clocks, ucs_get_cpu_clocks_per_sec(), clocks * 1e-3);
+    ucs_process_state_release();
 
     EXPECT_EQ(num_nodes, ucs_numa_num_configured_nodes());
     EXPECT_EQ(num_cpus, ucs_numa_num_configured_cpus());
