@@ -44,6 +44,9 @@
 /* 198.51.100.1, a TEST-NET-2 address which is not assigned to any host */
 #define UCS_NETLINK_TEST_NET_2_ADDR 0xc6336401
 
+/* How many times to read again a dump which was interrupted by a change */
+#define UCS_NETLINK_DUMP_INTR_RETRIES 3
+
 
 typedef struct {
     const struct sockaddr *sa_remote;
@@ -1050,7 +1053,9 @@ ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
 }
 
 /* Read the host addresses again when they are older than the route cache TTL.
- * A failed read keeps the previous addresses until the next TTL, so that the
+ * A dump interrupted by an address change is read again, and kept if it is
+ * still interrupted, since it is wrong only about the changed addresses. A
+ * failed read keeps the previous addresses until the next TTL, so that the
  * failure is not logged at every call. The TTL starts when the read finishes,
  * since a timed out read can take longer than the TTL. */
 static void ucs_netlink_update_host_addrs(void)
@@ -1059,6 +1064,7 @@ static void ucs_netlink_update_host_addrs(void)
     struct ifaddrmsg ifa_msg            = {.ifa_family = AF_UNSPEC};
     ucs_time_t now                      = ucs_get_time();
     ucs_status_t status;
+    unsigned retry;
 
     if (ucs_netlink_host_addrs_read &&
         (ucs_time_to_sec(now - ucs_netlink_host_addrs_time) <
@@ -1066,11 +1072,21 @@ static void ucs_netlink_update_host_addrs(void)
         return;
     }
 
-    status = ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR, NLM_F_DUMP,
-                                      &ifa_msg, sizeof(ifa_msg),
-                                      ucs_netlink_parse_host_addr_cb,
-                                      &host_addrs, UCS_LOG_LEVEL_ERROR);
-    if (status == UCS_OK) {
+    for (retry = 0;; ++retry) {
+        status = ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR,
+                                          NLM_F_DUMP, &ifa_msg,
+                                          sizeof(ifa_msg),
+                                          ucs_netlink_parse_host_addr_cb,
+                                          &host_addrs, UCS_LOG_LEVEL_ERROR);
+        if ((status != UCS_ERR_BUSY) ||
+            (retry == UCS_NETLINK_DUMP_INTR_RETRIES)) {
+            break;
+        }
+
+        ucs_array_clear(&host_addrs);
+    }
+
+    if ((status == UCS_OK) || (status == UCS_ERR_BUSY)) {
         ucs_array_cleanup_dynamic(&ucs_netlink_host_addrs);
         ucs_netlink_host_addrs = host_addrs;
     } else {
