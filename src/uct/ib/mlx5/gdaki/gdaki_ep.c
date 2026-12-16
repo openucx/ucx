@@ -256,6 +256,32 @@ static ucs_status_t uct_rc_gdaki_ep_err_status(uct_rc_gdaki_iface_t *iface,
     return uct_rc_gdaki_channel_err_status(iface, ep, ch, strb);
 }
 
+static void uct_rc_gdaki_channel_arm_cq(uct_rc_gdaki_channel_t *channel)
+{
+    channel->cq_arm_sn = channel->cq.cq_sn;
+    uct_ib_mlx5dv_arm_cq(&channel->cq, 1);
+}
+
+static void uct_rc_gdaki_ep_rearm_cqs(const uct_rc_gdaki_iface_t *iface,
+                                      uct_rc_gdaki_ep_t *ep)
+{
+    const unsigned n = iface->num_channels;
+    uct_rc_gdaki_channel_t *channel;
+    unsigned i;
+
+    for (i = 0; i < n; ++i) {
+        channel = &ep->channel_block->channels[i];
+        if (channel->cq_arm_sn == channel->cq.cq_sn) {
+            continue;
+        }
+
+        ucs_debug("ep %p: re-arming cq 0x%x, since an error event of a "
+                  "previous endpoint was delivered after the cq was armed",
+                  ep, channel->cq.cq_num);
+        uct_rc_gdaki_channel_arm_cq(channel);
+    }
+}
+
 /* Report a device QP error from the progress context, where the iface error
  * handler can be called without UCT_CB_FLAG_ASYNC */
 unsigned uct_rc_gdaki_ep_err_progress(void *arg)
@@ -278,6 +304,7 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg)
                   "its channels",
                   ep);
         ep->error_scheduled = 0;
+        uct_rc_gdaki_ep_rearm_cqs(iface, ep);
     }
     UCS_ASYNC_UNBLOCK(worker->async);
 
@@ -378,7 +405,7 @@ static void uct_rc_gdaki_ep_arm_err_events(uct_rc_gdaki_iface_t *iface,
               ep);
     uct_rc_gdaki_iface_handle_err_events(iface);
     for (i = 0; i < n; ++i) {
-        uct_ib_mlx5dv_arm_cq(&ep->channel_block->channels[i].cq, 1);
+        uct_rc_gdaki_channel_arm_cq(&ep->channel_block->channels[i]);
     }
     UCS_ASYNC_UNBLOCK(async);
 }

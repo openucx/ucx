@@ -262,6 +262,8 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                 goto err_put_cq_dbrec;
             }
 
+            channel->cq_arm_sn = channel->cq.cq_sn;
+
             status = uct_rc_gdaki_iface_subscribe_cq(iface, channel_block,
                                                      &channel->cq);
             if (status != UCS_OK) {
