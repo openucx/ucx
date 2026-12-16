@@ -317,6 +317,65 @@ protected:
         uuid64[1]       = value1;
     }
 
+    /* Check the rkey unpack of a key of this process, pretending it is from
+     * another process on the same device, so that its handle cannot be opened.
+     * If NVML reports P2P access to the peer device, this does not mean that
+     * the peer device is unreachable, so the rkey unpack must return
+     * UCS_ERR_UNSUPPORTED. If NVML cannot tell, missing P2P access may be the
+     * reason, so it must return UCS_ERR_UNREACHABLE. */
+    void test_unpack_handle_not_opened(uct_cuda_ipc_extended_rkey_t *rkey)
+    {
+        uct_rkey_unpack_params_t unpack_params = {0};
+
+        /* No process can have this PID, which is above PID_MAX_LIMIT. NVML
+         * reports P2P access for the same UUID. */
+        rkey->super.pid ^= UCS_BIT(30);
+        EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+                  uct_rkey_unpack_v2(md()->component, rkey, &unpack_params,
+                                     NULL));
+
+        /* NVML cannot resolve this UUID */
+        tamper_rkey_uuid(&rkey->super, 0xDEADLL, 0xBEEFLL);
+        EXPECT_EQ(UCS_ERR_UNREACHABLE,
+                  uct_rkey_unpack_v2(md()->component, rkey, &unpack_params,
+                                     NULL));
+    }
+
+#if HAVE_CUDA_FABRIC
+    /* Check that the key of a buffer with the given handle type is accessible
+     * only on the machine which packed it */
+    void test_unpack_system_id_mismatch(mem_buffer &buf,
+                                        uct_cuda_ipc_key_handle_t handle_type)
+    {
+        uct_rkey_unpack_params_t unpack_params = {0};
+        uct_cuda_ipc_extended_rkey_t rkey;
+        uct_mem_h memh;
+
+        ASSERT_UCS_OK(
+                md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL, &memh));
+        ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(),
+                                           NULL, &rkey));
+        ASSERT_EQ(handle_type, rkey.super.ph.handle_type);
+        EXPECT_EQ(ucs_get_system_id(), rkey.super.ph.system_id);
+
+        /* Tamper UUID to bypass same-process shortcut */
+        tamper_rkey_uuid(&rkey.super, 0xDEADLL, 0xBEEFLL);
+
+        rkey.super.ph.system_id ^= 0xDEADBEEFDEADBEEFULL;
+        EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+                  uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params,
+                                     NULL));
+
+        /* Older peers do not send the machine, so NVML and the handle decide */
+        rkey.super.ph.system_id = 0;
+        EXPECT_EQ(UCS_ERR_UNREACHABLE,
+                  uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params,
+                                     NULL));
+
+        mem_dereg(memh);
+    }
+#endif
+
 #if HAVE_DECL_SYS_PIDFD_GETFD
     ucs_status_t pack_posix_fd_key(cuda_posix_fd_mem_buffer &buf, size_t size,
                                    uct_mem_h *memh, uct_cuda_ipc_rkey_t *rkey)
@@ -433,10 +492,7 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_mempool)
 
 /*
  * Memory without an exportable IPC handle (e.g. from the default memory pool)
- * cannot be mapped by any peer. If NVML reports P2P access to the peer device,
- * this does not mean that the peer device is unreachable, so the rkey unpack
- * must return UCS_ERR_UNSUPPORTED. If NVML cannot tell, missing P2P access may
- * be the reason, so it must return UCS_ERR_UNREACHABLE.
+ * cannot be mapped by any peer.
  */
 UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
 {
@@ -458,20 +514,54 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_handle)
                                      &rkey_bundle));
     uct_rkey_release(md()->component, &rkey_bundle);
 
-    /* Pretend the key is from another process on the same device: NVML
-     * reports P2P access for the same UUID */
-    rkey.super.pid ^= 1;
-    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
-              uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params, NULL));
-
-    /* NVML cannot resolve this UUID */
-    tamper_rkey_uuid(&rkey.super, 0xDEADLL, 0xBEEFLL);
-    EXPECT_EQ(UCS_ERR_UNREACHABLE,
-              uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params, NULL));
+    test_unpack_handle_not_opened(&rkey);
 
     mem_dereg(memh);
 #else
     UCS_TEST_SKIP_R("built without fabric or pidfd support");
+#endif
+}
+
+/*
+ * A legacy IPC handle cannot be opened from another PID namespace, while other
+ * memory of the peer may still be accessible through fabric handles. The
+ * process which exported the handle cannot open it either, which emulates it.
+ */
+UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_handle_not_opened) {
+    mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
+    uct_cuda_ipc_extended_rkey_t rkey;
+    uct_mem_h memh;
+
+    ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL, &memh));
+    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(), NULL,
+                                       &rkey));
+    ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY, rkey.super.ph.handle_type);
+
+    test_unpack_handle_not_opened(&rkey);
+
+    mem_dereg(memh);
+}
+
+/*
+ * A POSIX FD handle cannot be passed by pidfd_getfd() from another PID
+ * namespace or without ptrace permission, while other memory of the peer may
+ * still be accessible through fabric handles. pidfd_getfd() fails for the
+ * pretended peer process, which emulates it.
+ */
+UCS_TEST_P(test_cuda_ipc_md, unpack_posix_fd_handle_not_opened) {
+#if HAVE_DECL_SYS_PIDFD_GETFD
+    cuda_posix_fd_mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
+    uct_cuda_ipc_extended_rkey_t rkey = {};
+    uct_mem_h memh;
+
+    ASSERT_UCS_OK(pack_posix_fd_key(buf, buf.size(), &memh, &rkey.super));
+    ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.super.ph.handle_type);
+
+    test_unpack_handle_not_opened(&rkey);
+
+    mem_dereg(memh);
+#else
+    UCS_TEST_SKIP_R("built without pidfd support");
 #endif
 }
 
@@ -512,8 +602,9 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
     /* Tamper UUID to bypass same-process shortcut */
     tamper_rkey_uuid(&rkey, 0xDEADLL, 0xBEEFLL);
 
+    /* Only this buffer is not accessible, not the peer device */
     uct_rkey_unpack_params_t unpack_params = {0};
-    EXPECT_EQ(UCS_ERR_UNREACHABLE,
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
               uct_rkey_unpack_v2(md()->component, &rkey, &unpack_params, NULL));
 
     uct_md_mem_dereg_params_t dereg_params;
@@ -522,6 +613,35 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_system_id_mismatch)
     EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
 #else
     UCS_TEST_SKIP_R("built without pidfd support");
+#endif
+}
+
+/*
+ * A legacy IPC handle can only be opened on the machine which exported it, so
+ * its key from another machine (e.g. over multi-node NVLINK) means that only
+ * this buffer is not accessible, and the rkey unpack must return
+ * UCS_ERR_UNSUPPORTED.
+ */
+UCS_TEST_P(test_cuda_ipc_md, unpack_legacy_system_id_mismatch) {
+#if HAVE_CUDA_FABRIC
+    mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA);
+    test_unpack_system_id_mismatch(buf, UCT_CUDA_IPC_KEY_HANDLE_TYPE_LEGACY);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
+#endif
+}
+
+/*
+ * Memory without an IPC handle cannot be accessed from another machine either,
+ * even if NVML cannot resolve the remote device, which is always the case for
+ * a device of another machine.
+ */
+UCS_TEST_P(test_cuda_ipc_md, unpack_no_ipc_system_id_mismatch) {
+#if HAVE_CUDA_FABRIC
+    mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
+    test_unpack_system_id_mismatch(buf, UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
 #endif
 }
 
