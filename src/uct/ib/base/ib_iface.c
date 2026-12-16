@@ -1153,9 +1153,8 @@ uct_ib_iface_roce_affinity(const uct_ib_iface_t *iface,
         *affinity_p = 0;
     } else if (local_af == AF_INET) {
         /* The IPv4 address is in the last 32 bits of an IPv4-mapped GID */
-        ipv4_diff   = be32toh(
-                ((const struct in6_addr*)local_gid->raw)->s6_addr32[3] ^
-                ((const struct in6_addr*)remote_gid->raw)->s6_addr32[3]);
+        ipv4_diff   = (uint32_t)be64toh(local_gid->global.interface_id ^
+                                        remote_gid->global.interface_id);
         *affinity_p = ucs_count_leading_zero_bits(ipv4_diff) * 4;
     } else {
         prefix_diff = be64toh(local_gid->global.subnet_prefix ^
