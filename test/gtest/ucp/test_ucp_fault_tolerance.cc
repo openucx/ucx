@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -650,16 +650,7 @@ protected:
 
         UCS_TEST_MESSAGE << "Checking recovery status...";
 
-        wait_for_ep_recovery(sender().ep(0, INJECTED_EP_INDEX));
-        for (ucp_lane_index_t lane_idx = 0;
-             lane_idx < ucp_ep_num_lanes(sender().ep(0, INJECTED_EP_INDEX));) {
-            if (ucp_wireup_ep_test(ucp_ep_get_lane(sender().ep(0, INJECTED_EP_INDEX), lane_idx))) {
-                short_progress_loop();
-                continue;
-            }
-
-            ++lane_idx;
-        }
+        ASSERT_TRUE(wait_for_ep_recovery(sender().ep(0, INJECTED_EP_INDEX)));
 
         if (op_mask & TEST_OP_AM) {
             ucs_status_t status = do_am_send_and_wait(sender().ep(0, INJECTED_EP_INDEX),
@@ -1690,19 +1681,6 @@ protected:
         ucp_request_free(request);
     }
 
-    static bool has_wireup_lane(ucp_ep_h ep)
-    {
-        ucp_lane_index_t lane;
-
-        for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
-            if (ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     void test_teardown(bool connected, teardown_t teardown)
     {
         ucp_ep_h ep = sender().ep();
@@ -1717,9 +1695,7 @@ protected:
             ASSERT_UCS_OK(request_wait(sptr));
             wait_for_value(&m_am_recv_count, 1u);
             ASSERT_EQ(1u, m_am_recv_count);
-            wait_for_cond([ep]() { return !has_wireup_lane(ep); },
-                          [this]() { short_progress_loop(); });
-            ASSERT_FALSE(has_wireup_lane(ep));
+            ASSERT_TRUE(wait_for_ep_recovery(ep));
         }
 
         param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |

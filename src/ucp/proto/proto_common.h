@@ -349,6 +349,12 @@ void ucp_proto_request_check_reset_state(const ucp_request_t *req);
 
 void ucp_proto_request_restart(ucp_request_t *req);
 
+/* Defer RMA restart to progress and keep the request visible to flush. */
+void ucp_proto_request_restart_from_completion(ucp_request_t *req);
+
+/* Cancel deferred RMA restarts before the endpoint is destroyed. */
+void ucp_proto_request_restart_purge(ucp_ep_h ep, ucs_status_t status);
+
 void ucp_proto_request_bcopy_abort(ucp_request_t *req, ucs_status_t status);
 
 void ucp_proto_request_bcopy_id_abort(ucp_request_t *req, ucs_status_t status);

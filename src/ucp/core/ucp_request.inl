@@ -278,6 +278,22 @@ ucp_request_rndv_flush_complete(ucp_request_t *req)
 }
 
 static UCS_F_ALWAYS_INLINE void
+ucp_request_untrack_rma(ucp_request_t *req)
+{
+    if (ucs_likely(!(req->flags & (UCP_REQUEST_FLAG_INFLIGHT_SGL |
+                                   UCP_REQUEST_FLAG_PENDING_RMA)))) {
+        return;
+    }
+
+    if (req->flags & UCP_REQUEST_FLAG_INFLIGHT_SGL) {
+        ucs_hlist_del(&req->send.ep->ext->inflight_sgl, &req->send.list);
+        req->flags &= ~UCP_REQUEST_FLAG_INFLIGHT_SGL;
+    } else {
+        ucp_ep_pending_rma_reqs_remove(req);
+    }
+}
+
+static UCS_F_ALWAYS_INLINE void
 ucp_request_complete_send(ucp_request_t *req, ucs_status_t status)
 {
     ucs_trace_req("completing send request %p (%p) " UCP_REQUEST_FLAGS_FMT
@@ -285,9 +301,7 @@ ucp_request_complete_send(ucp_request_t *req, ucs_status_t status)
                   req, req + 1, UCP_REQUEST_FLAGS_ARG(req->flags),
                   ucs_status_string(status));
     UCS_PROFILE_REQUEST_EVENT(req, "complete_send", status);
-    if (ucs_unlikely(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
-        ucp_ep_pending_rma_reqs_remove(req);
-    }
+    ucp_request_untrack_rma(req);
 
     /* Coverity wrongly resolves completion callback function to
      * 'ucp_cm_client_connect_progress'/'ucp_cm_server_conn_request_progress'
@@ -886,12 +900,8 @@ static UCS_F_ALWAYS_INLINE void ucp_send_request_id_alloc(ucp_request_t *req)
     ucp_request_ptr_map_status_check(status, "put", ep, req);
 
     if (status == UCS_OK) {
-        /* A request which was queued before selecting this protocol may still
-         * be in the pending RMA requests list */
-        if (ucs_unlikely(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
-            ucp_ep_pending_rma_reqs_remove(req);
-        }
-
+        /* The endpoint request lists share the same link. */
+        ucp_request_untrack_rma(req);
         ucs_hlist_add_tail(&ep->ext->proto_reqs, &req->send.list);
     }
 }

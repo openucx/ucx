@@ -57,6 +57,7 @@ static const char *ucp_request_flag_names[] = {
     [ucs_ilog2(UCP_REQUEST_FLAG_RNDV_FLUSH)]            = "rndv_flush",
     [ucs_ilog2(UCP_REQUEST_FLAG_RNDV_START_FLUSH)]      = "rndv_start_flush",
     [ucs_ilog2(UCP_REQUEST_FLAG_PENDING_RMA)]           = "pend_rma",
+    [ucs_ilog2(UCP_REQUEST_FLAG_INFLIGHT_SGL)]          = "inflight_sgl",
 };
 
 static ucs_memory_type_t ucp_request_get_mem_type(ucp_request_t *req)
@@ -345,6 +346,7 @@ void ucp_request_pending_rma_add(ucp_request_t *req)
      * flushed, also after a restart selects a multi-lane protocol */
     op_id = ucp_proto_select_op_id(&req->send.proto_config->select_param);
     if ((op_id == UCP_OP_ID_PUT) || (op_id == UCP_OP_ID_GET)) {
+        ucp_request_untrack_rma(req);
         ucp_ep_pending_rma_reqs_add(req);
     }
 }

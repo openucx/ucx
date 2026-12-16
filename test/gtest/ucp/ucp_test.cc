@@ -11,6 +11,7 @@
 extern "C" {
 #include <ucp/core/ucp_worker.inl>
 #include <ucp/core/ucp_ep.inl>
+#include <ucp/wireup/wireup_ep.h>
 #if HAVE_IB
 #include <uct/ib/ud/base/ud_iface.h>
 #endif
@@ -425,14 +426,26 @@ void ucp_test::configure_peer_failure_settings()
     m_env.push_back(new ucs::scoped_setenv("UCX_RC_RETRY_COUNT", "2"));
 }
 
-void ucp_test::wait_for_ep_recovery(ucp_ep_h ep)
+bool ucp_test::wait_for_ep_recovery(ucp_ep_h ep, const uint32_t *gen)
 {
-    wait_for_cond([ep]() {
-        return (ucp_ep_get_failed_lanes(ep) == 0) &&
-               (ucp_ep_recovery_arg(ep) == nullptr);
-    }, [this]() { short_progress_loop(); });
-    EXPECT_EQ(0u, ucp_ep_get_failed_lanes(ep));
-    EXPECT_EQ(nullptr, ucp_ep_recovery_arg(ep));
+    auto recovered = [ep, gen]() {
+        if (((gen != nullptr) &&
+             (ep->ext->lane_generation == *gen)) ||
+            (ucp_ep_get_failed_lanes(ep) != 0) ||
+            (ucp_ep_recovery_arg(ep) != nullptr)) {
+            return false;
+        }
+
+        for (ucp_lane_index_t lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+            auto *uct_ep = ucp_ep_get_lane(ep, lane);
+            if ((uct_ep == nullptr) || ucp_wireup_ep_test(uct_ep)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    wait_for_cond(recovered, [this]() { short_progress_loop(); });
+    return recovered();
 }
 
 bool ucp_test::is_proto_enabled() const

@@ -16,7 +16,6 @@
 #include <ucp/dt/dt_sgl.h>
 #include <ucp/proto/proto_init.h>
 #include <ucp/proto/proto_multi.inl>
-#include <ucp/proto/proto_repost.h>
 #include <ucp/proto/proto_single.inl>
 
 
@@ -318,7 +317,7 @@ ucp_proto_put_offload_zcopy_progress(uct_pending_req_t *self)
 static void
 ucp_proto_put_offload_zcopy_probe_param(
         const ucp_proto_init_params_t *init_params, unsigned cfg_priority,
-        uint64_t extra_flags, uint64_t tl_v2_cap_flags)
+        uint64_t tl_v2_cap_flags)
 {
     ucp_context_t *context               = init_params->worker->context;
     ucp_proto_multi_init_params_t params = {
@@ -343,7 +342,7 @@ ucp_proto_put_offload_zcopy_probe_param(
                                   UCP_PROTO_COMMON_INIT_FLAG_RECV_ZCOPY    |
                                   UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS |
                                   UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING  |
-                                  extra_flags,
+                                  UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
         .super.exclude_map      = 0,
         .super.reg_mem_info     = ucp_proto_common_select_param_mem_info(
                                                      init_params->select_param),
@@ -369,8 +368,7 @@ ucp_proto_put_offload_zcopy_probe_param(
 static void
 ucp_proto_put_offload_zcopy_probe(const ucp_proto_init_params_t *init_params)
 {
-    ucp_proto_put_offload_zcopy_probe_param(
-            init_params, 30, UCP_PROTO_COMMON_INIT_FLAG_FAILOVER, 0);
+    ucp_proto_put_offload_zcopy_probe_param(init_params, 30, 0);
 }
 
 ucp_proto_t ucp_put_offload_zcopy_proto = {
@@ -390,8 +388,7 @@ static void
 ucp_proto_put_sgl_offload_probe(const ucp_proto_init_params_t *init_params)
 {
     ucp_proto_put_offload_zcopy_probe_param(
-            init_params, 30, UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
-            UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY);
+            init_params, 30, UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -436,6 +433,24 @@ ucp_proto_put_sgl_offload_send_func(ucp_request_t *req,
             req, lpriv, 0, next_iter, ucp_proto_put_sgl_offload_post);
 }
 
+static UCS_F_ALWAYS_INLINE ucs_status_t
+ucp_proto_put_sgl_offload_init(ucp_request_t *req)
+{
+    ucp_ep_h ep = req->send.ep;
+
+    /* Keep posted batches visible during lane failure without making
+     * healthy flushes wait for their local completions. */
+    if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        !(req->flags & (UCP_REQUEST_FLAG_INFLIGHT_SGL |
+                        UCP_REQUEST_FLAG_PENDING_RMA)) &&
+        (req->id == UCS_PTR_MAP_KEY_INVALID)) {
+        req->flags |= UCP_REQUEST_FLAG_INFLIGHT_SGL;
+        ucs_hlist_add_head(&ep->ext->inflight_sgl, &req->send.list);
+    }
+
+    return ucp_proto_multi_rma_init_func(req);
+}
+
 static ucs_status_t
 ucp_proto_put_sgl_offload_progress(uct_pending_req_t *self)
 {
@@ -443,26 +458,11 @@ ucp_proto_put_sgl_offload_progress(uct_pending_req_t *self)
 
     /* coverity[tainted_data_downcast] */
     return ucp_proto_multi_zcopy_progress(
-            req, req->send.proto_config->priv, ucp_proto_multi_rma_init_func,
+            req, req->send.proto_config->priv, ucp_proto_put_sgl_offload_init,
             UCT_MD_MEM_ACCESS_LOCAL_READ, UCS_BIT(UCP_DATATYPE_SGL),
             ucp_proto_put_sgl_offload_send_func,
             ucp_request_invoke_uct_completion_success,
             ucp_proto_request_zcopy_completion);
-}
-
-static ucs_status_t ucp_proto_put_sgl_offload_reset(ucp_request_t *req)
-{
-    if ((req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED) &&
-        (req->send.state.uct_comp.count != 0)) {
-        /* A pending request still owns its posting reference. Drop it and
-         * defer reset until every outstanding batch has completed. */
-        req->send.state.uct_comp.func =
-                ucp_proto_repost_request_completion;
-        ucp_invoke_uct_completion(&req->send.state.uct_comp, UCS_OK);
-        return UCS_ERR_CANCELED;
-    }
-
-    return ucp_proto_offload_zcopy_reset(req);
 }
 
 ucp_proto_t ucp_put_sgl_offload_proto = {
@@ -475,14 +475,13 @@ ucp_proto_t ucp_put_sgl_offload_proto = {
     .query          = ucp_proto_multi_query,
     .progress       = {ucp_proto_put_sgl_offload_progress},
     .abort          = ucp_proto_request_zcopy_abort,
-    .reset          = ucp_proto_put_sgl_offload_reset
+    .reset          = ucp_proto_offload_zcopy_reset
 };
 
 static void
 ucp_proto_put_sgl_offload_sw_probe(const ucp_proto_init_params_t *init_params)
 {
-    ucp_proto_put_offload_zcopy_probe_param(
-            init_params, 20, UCP_PROTO_COMMON_INIT_FLAG_FAILOVER, 0);
+    ucp_proto_put_offload_zcopy_probe_param(init_params, 20, 0);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -546,7 +545,7 @@ ucp_proto_put_sgl_offload_sw_progress(uct_pending_req_t *self)
 
     /* coverity[tainted_data_downcast] */
     return ucp_proto_multi_zcopy_progress(
-            req, req->send.proto_config->priv, ucp_proto_multi_rma_init_func,
+            req, req->send.proto_config->priv, ucp_proto_put_sgl_offload_init,
             UCT_MD_MEM_ACCESS_LOCAL_READ, UCS_BIT(UCP_DATATYPE_SGL),
             ucp_proto_put_sgl_offload_sw_send_func,
             ucp_request_invoke_uct_completion_success,
@@ -563,7 +562,7 @@ ucp_proto_t ucp_put_sgl_offload_sw_proto = {
     .query          = ucp_proto_multi_query,
     .progress       = {ucp_proto_put_sgl_offload_sw_progress},
     .abort          = ucp_proto_request_zcopy_abort,
-    .reset          = ucp_proto_put_sgl_offload_reset
+    .reset          = ucp_proto_offload_zcopy_reset
 };
 
 static void ucp_proto_rma_sgl_contig_completion(uct_completion_t *self)

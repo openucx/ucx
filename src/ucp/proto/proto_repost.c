@@ -408,19 +408,6 @@ static ucs_status_t ucp_proto_repost_am_short(ucp_request_t *req)
 }
 
 
-void ucp_proto_repost_request_completion(uct_completion_t *self)
-{
-    ucp_request_t *req = ucs_container_of(self, ucp_request_t,
-                                          send.state.uct_comp);
-
-    if (self->status == UCS_OK) {
-        ucp_proto_request_restart(req);
-    } else {
-        ucp_proto_request_zcopy_completion(self);
-    }
-}
-
-
 static void ucp_proto_repost_completion(uct_completion_t *self)
 {
     ucp_request_t *req       = ucs_container_of(self, ucp_request_t,
@@ -646,19 +633,6 @@ ucp_proto_repost_submit(ucp_ep_h ep, const uct_ep_op_info_t *op_info)
         return UCS_OK;
     }
 
-    /* Cancel each posted SGL operation once, then restart the original request
-     * after all lanes drain. No element descriptors need to be saved. */
-    if ((op_info->field_mask & UCT_EP_OP_INFO_FIELD_COMP) &&
-        (op_info->comp != NULL) &&
-        ((op_info->comp->func == ucp_proto_request_zcopy_completion) ||
-         (op_info->comp->func == ucp_proto_repost_request_completion))) {
-        req = ucs_container_of(op_info->comp, ucp_request_t,
-                               send.state.uct_comp);
-        if (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL) {
-            return UCS_ERR_CANCELED;
-        }
-    }
-
     config = ucp_proto_repost_config(ep);
     if (config == NULL) {
         return UCS_ERR_UNREACHABLE;
@@ -675,13 +649,14 @@ ucp_proto_repost_submit(ucp_ep_h ep, const uct_ep_op_info_t *op_info)
         return UCS_ERR_NO_MEMORY;
     }
 
-    req->flags                     = UCP_REQUEST_FLAG_PROTO_SEND |
-                                     UCP_REQUEST_FLAG_RELEASED;
-    req->send.ep                   = ep;
-    req->send.state.dt_iter.offset = 0;
-    req->send.state.dt_iter.length = 0;
-    req->send.repost.info          = NULL;
-    req->send.repost.buffer        = NULL;
+    req->flags                       = UCP_REQUEST_FLAG_PROTO_SEND |
+                                       UCP_REQUEST_FLAG_RELEASED;
+    req->send.ep                     = ep;
+    req->send.state.dt_iter.dt_class = config->select_param.dt_class;
+    req->send.state.dt_iter.offset   = 0;
+    req->send.state.dt_iter.length   = 0;
+    req->send.repost.info            = NULL;
+    req->send.repost.buffer          = NULL;
     ucp_proto_request_set_proto(req, config, 0);
 
     status = ucp_proto_repost_save(req, op_info);
