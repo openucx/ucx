@@ -144,26 +144,35 @@ static void ucx_perf_rdu_mem_free(const ucx_perf_context_t *perf, void *address)
 }
 
 /*
- * Register RDU memory with the memory domain under test. When the runtime can
- * export RDU memory as a dma-buf, pass it, as UCP does with the file descriptor
- * returned by the RDU memory domain: some kernels can register RDU memory only
- * through a dma-buf.
+ * Register RDU memory with the memory domain under test. When the memory
+ * domain supports dma-buf registration and the runtime can export RDU memory
+ * as a dma-buf, pass it, as UCP does with the file descriptor returned by the
+ * RDU memory domain: some kernels can register RDU memory only through a
+ * dma-buf.
  */
 static ucs_status_t uct_perf_rdu_mem_reg(uct_md_h md, void *address,
                                          size_t length, unsigned flags,
                                          uct_mem_h *memh_p)
 {
-    int dmabuf_fd          = UCT_DMABUF_FD_INVALID;
-    uint64_t dmabuf_offset = 0;
+    uct_md_attr_v2_t md_attr = {.field_mask = UCT_MD_ATTR_FIELD_FLAGS};
+    int dmabuf_fd            = UCT_DMABUF_FD_INVALID;
+    uint64_t dmabuf_offset   = 0;
     uct_md_mem_reg_params_t params;
     ucs_status_t status;
+
+    status = uct_md_query_v2(md, &md_attr);
+    if (status != UCS_OK) {
+        ucs_error("uct_md_query_v2() returned %d", status);
+        return status;
+    }
 
     params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS |
                         UCT_MD_MEM_REG_FIELD_MEM_TYPE;
     params.flags      = flags;
     params.mem_type   = UCS_MEMORY_TYPE_RDU;
 
-    if (uct_rdu_devmem_dmabuf_supported() &&
+    if ((md_attr.flags & UCT_MD_FLAG_REG_DMABUF) &&
+        uct_rdu_devmem_dmabuf_supported() &&
         (uct_rdu_devmem_dmabuf_export(address, length, &dmabuf_fd,
                                       &dmabuf_offset) ==
          UCT_RDU_DEVMEM_SUCCESS)) {
