@@ -462,8 +462,7 @@ void uct_rc_gdaki_iface_handle_err_events(uct_rc_gdaki_iface_t *iface)
 
         /* Set even if the error is scheduled, since a stale event of a
          * previous endpoint may have scheduled it */
-        channel         = ucs_container_of(entry->cq, uct_rc_gdaki_channel_t,
-                                           cq);
+        channel = ucs_container_of(entry->cq, uct_rc_gdaki_channel_t, cq);
         ep->err_channel = channel - entry->channel_block->channels;
 
         if (ep->error_scheduled) {

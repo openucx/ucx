@@ -201,8 +201,7 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                                 size_t dev_ep_size, ucs_mpool_t *mp,
                                 void *elems, unsigned num_elems)
 {
-    uct_ib_mlx5_md_t *md               = uct_ib_mlx5_iface_md(
-            &iface->super.super.super);
+    uct_ib_mlx5_md_t *md = uct_ib_mlx5_iface_md(&iface->super.super.super);
     uct_ib_iface_init_attr_t init_attr = {};
     uct_ib_mlx5_cq_attr_t cq_attr      = {};
     uct_ib_mlx5_qp_attr_t qp_attr      = {};

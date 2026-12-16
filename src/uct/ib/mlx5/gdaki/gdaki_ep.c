@@ -296,6 +296,7 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg)
     const uct_priv_worker_t *worker = base_iface->worker;
     UCS_STRING_BUFFER_ONSTACK(strb, 128);
     ucs_status_t status, handler_status;
+    ucs_log_level_t log_level;
 
     /* An error event which arrives meanwhile is handled after the reset */
     UCS_ASYNC_BLOCK(worker->async);
@@ -316,9 +317,15 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg)
     (void)uct_rc_gdaki_ep_invalidate(tl_ep, NULL);
 
     handler_status = uct_iface_handle_ep_err(tl_iface, tl_ep, status);
-    ucs_log(uct_base_iface_failure_log_level(base_iface, handler_status,
-                                             status),
-            "ep %p: %s: %s", ep, ucs_string_buffer_cstr(&strb),
+    if ((handler_status == UCS_OK) && (status == UCS_ERR_CANCELED)) {
+        /* The endpoint was invalidated by its user */
+        log_level = UCS_LOG_LEVEL_DEBUG;
+    } else {
+        log_level = uct_base_iface_failure_log_level(base_iface,
+                                                     handler_status, status);
+    }
+
+    ucs_log(log_level, "ep %p: %s: %s", ep, ucs_string_buffer_cstr(&strb),
             ucs_status_string(status));
     return 1;
 }

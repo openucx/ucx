@@ -879,7 +879,8 @@ protected:
         ucp_ep_h ep                           = sender().ep();
         const std::vector<uct_ep_h> uct_eps   = device_uct_eps(ep);
 
-        ucs::scoped_log_level enable_diag(UCS_LOG_LEVEL_DIAG);
+        /* The failure of an invalidated endpoint is logged at debug level */
+        ucs::scoped_log_level enable_debug(UCS_LOG_LEVEL_DEBUG);
         scoped_log_handler keep_failures(failure_logger);
 
         auto params = init_params_put(list, 0, length);
@@ -918,7 +919,8 @@ private:
         return uct_eps;
     }
 
-    /* Keep the failure messages, and hide the errors among them */
+    /* Keep the failure messages, and hide the errors among them and the other
+     * debug messages */
     static ucs_log_func_rc_t
     failure_logger(const char *file, unsigned line, const char *function,
                    ucs_log_level_t level,
@@ -935,7 +937,8 @@ private:
             (msg.find("failed, syndrome") == std::string::npos) &&
             (msg.find("does not report the error syndrome") ==
              std::string::npos)) {
-            return UCS_LOG_FUNC_RC_CONTINUE;
+            return (level >= UCS_LOG_LEVEL_DEBUG) ? UCS_LOG_FUNC_RC_STOP :
+                                                    UCS_LOG_FUNC_RC_CONTINUE;
         }
 
         const std::lock_guard<std::mutex> lock(m_failures_lock);
