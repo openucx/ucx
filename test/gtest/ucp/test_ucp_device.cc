@@ -977,7 +977,7 @@ UCS_TEST_P(test_ucp_device_lane_error, local_qp_error) {
     mem_list list(*this, SIZE, 1);
 
     invalidate_device_lanes(sender().ep());
-    test_put_failure(list, SIZE, "0x5", "Endpoint timeout");
+    test_put_failure(list, SIZE, "0x5", "Request canceled");
 }
 
 UCS_TEST_P(test_ucp_device_lane_error, retry_exceeded) {

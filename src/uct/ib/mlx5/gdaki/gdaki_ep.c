@@ -228,8 +228,9 @@ static ucs_status_t uct_rc_gdaki_channel_err_status(uct_rc_gdaki_iface_t *iface,
     switch (syndrome) {
     case MLX5_CQE_SYNDROME_TRANSPORT_RETRY_EXC_ERR:
     case MLX5_CQE_SYNDROME_RNR_RETRY_EXC_ERR:
-    case MLX5_CQE_SYNDROME_WR_FLUSH_ERR:
         return UCS_ERR_ENDPOINT_TIMEOUT;
+    case MLX5_CQE_SYNDROME_WR_FLUSH_ERR:
+        return UCS_ERR_CANCELED;
     default:
         return UCS_ERR_IO_ERROR;
     }
