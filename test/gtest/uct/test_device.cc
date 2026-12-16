@@ -110,7 +110,7 @@ protected:
         }
     }
 
-    void
+    ucs_status_t
     device_put(uint64_t send_seed, uint64_t recv_seed, unsigned ep_index = 0)
     {
         constexpr size_t length = 1024;
@@ -122,13 +122,32 @@ protected:
         device_mem_elem_handle elem(*m_sender, sendbuf.memh(), recvbuf.rkey());
 
         uct_device_ep_h dev_ep;
-        ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(ep_index), &dev_ep));
-        ASSERT_UCS_OK(ucx_cuda::launch_uct_put(dev_ep, elem.dev_ptr(),
-                                               elem.dev_ptr(), sendbuf.ptr(),
-                                               (uintptr_t)recvbuf.ptr(),
-                                               length));
+        ucs_status_t status;
+
+        status = uct_ep_get_device_ep(m_sender->ep(ep_index), &dev_ep);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        status = ucx_cuda::launch_uct_put(dev_ep, elem.dev_ptr(),
+                                          elem.dev_ptr(), sendbuf.ptr(),
+                                          (uintptr_t)recvbuf.ptr(), length);
+        if (status != UCS_OK) {
+            return status;
+        }
 
         recvbuf.pattern_check(send_seed);
+        return UCS_OK;
+    }
+
+    void reconnect_ep(unsigned index)
+    {
+        m_sender->destroy_ep(index);
+        m_receiver->destroy_ep(index);
+        short_progress_loop();
+
+        connect_ep(index);
+        short_progress_loop();
     }
 
     void reconnect_test()
@@ -136,20 +155,9 @@ protected:
         skip_if_no_cuda();
         skip_if_not_rc_gda();
 
-        device_put(0x1111111111111111lu, 0x2222222222222222lu);
-
-        m_sender->destroy_ep(0);
-        m_receiver->destroy_ep(0);
-        short_progress_loop();
-
-        m_sender->create_ep(0);
-        m_receiver->create_ep(0);
-
-        m_sender->connect_p2p_ep(m_sender->ep(0), m_receiver->ep(0));
-        m_receiver->connect_p2p_ep(m_receiver->ep(0), m_sender->ep(0));
-        short_progress_loop();
-
-        device_put(0x3333333333333333lu, 0x4444444444444444lu);
+        ASSERT_UCS_OK(device_put(0x1111111111111111lu, 0x2222222222222222lu));
+        reconnect_ep(0);
+        ASSERT_UCS_OK(device_put(0x3333333333333333lu, 0x4444444444444444lu));
     }
 
     void connect_ep(unsigned index)
@@ -160,16 +168,21 @@ protected:
         m_receiver->connect_p2p_ep(m_receiver->ep(index), m_sender->ep(index));
     }
 
+    virtual uct_error_handler_t get_err_handler() const
+    {
+        return NULL;
+    }
+
     void init()
     {
         CUcontext ctx;
         ucs_status_t status;
 
         uct_test::init();
-        m_receiver = uct_test::create_entity(0);
+        m_receiver = uct_test::create_entity(0, get_err_handler());
         m_entities.push_back(m_receiver);
 
-        m_sender = uct_test::create_entity(0);
+        m_sender = uct_test::create_entity(0, get_err_handler());
         m_entities.push_back(m_sender);
 
         m_sender->connect(0, *m_receiver, 0);
@@ -243,7 +256,7 @@ private:
 UCS_TEST_P(test_device, put)
 {
     skip_if_no_cuda();
-    device_put(0x1111111111111111lu, 0x2222222222222222lu);
+    ASSERT_UCS_OK(device_put(0x1111111111111111lu, 0x2222222222222222lu));
 }
 
 UCS_TEST_P(test_device, reconnect)
@@ -262,17 +275,17 @@ UCS_TEST_P(test_device, destroy_one_of_multiple_eps)
     skip_if_not_rc_gda();
 
     connect_ep(1);
-    device_put(0x1111111111111111lu, 0x2222222222222222lu, 0);
-    device_put(0x3333333333333333lu, 0x4444444444444444lu, 1);
+    ASSERT_UCS_OK(device_put(0x1111111111111111lu, 0x2222222222222222lu, 0));
+    ASSERT_UCS_OK(device_put(0x3333333333333333lu, 0x4444444444444444lu, 1));
 
     m_sender->destroy_ep(0);
     m_receiver->destroy_ep(0);
     short_progress_loop();
 
-    device_put(0x5555555555555555lu, 0x6666666666666666lu, 1);
+    ASSERT_UCS_OK(device_put(0x5555555555555555lu, 0x6666666666666666lu, 1));
 
     connect_ep(0);
-    device_put(0x7777777777777777lu, 0x8888888888888888lu, 0);
+    ASSERT_UCS_OK(device_put(0x7777777777777777lu, 0x8888888888888888lu, 0));
 }
 
 UCS_TEST_P(test_device, atomic)
@@ -326,3 +339,60 @@ UCS_TEST_P(test_device, flush)
 
 _UCT_INSTANTIATE_TEST_CASE(test_device, rc_gda)
 _UCT_INSTANTIATE_TEST_CASE(test_device, cuda_ipc)
+
+
+class test_device_ep_error : public test_device {
+protected:
+    uct_error_handler_t get_err_handler() const override
+    {
+        return ep_error_handler;
+    }
+
+    /* Invalidate the sender endpoint, and check that a put fails and the
+     * endpoint error is reported */
+    void check_put_failure()
+    {
+        m_failed_ep = NULL;
+        ASSERT_UCS_OK(uct_ep_invalidate(m_sender->ep(0), NULL));
+        EXPECT_NE(UCS_OK,
+                  device_put(0x1111111111111111lu, 0x2222222222222222lu));
+
+        wait_for_value(&m_failed_ep, m_sender->ep(0), true);
+        EXPECT_EQ(m_sender->ep(0), m_failed_ep);
+        EXPECT_EQ(UCS_ERR_CANCELED, m_ep_status);
+    }
+
+private:
+    static ucs_status_t
+    ep_error_handler(void *arg, uct_ep_h ep, ucs_status_t status)
+    {
+        test_device_ep_error *self = reinterpret_cast<test_device_ep_error*>(
+                arg);
+
+        self->m_failed_ep = ep;
+        self->m_ep_status = status;
+        return UCS_OK;
+    }
+
+    uct_ep_h     m_failed_ep = NULL;
+    ucs_status_t m_ep_status = UCS_OK;
+};
+
+UCS_TEST_P(test_device_ep_error, reuse_after_failure)
+{
+    uct_device_ep_h failed_dev_ep, dev_ep;
+
+    skip_if_no_cuda();
+    check_put_failure();
+    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &failed_dev_ep));
+
+    reconnect_ep(0);
+    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &dev_ep));
+    ASSERT_EQ(failed_dev_ep, dev_ep)
+            << "the new endpoint did not reuse the channel block";
+
+    ASSERT_UCS_OK(device_put(0x3333333333333333lu, 0x4444444444444444lu));
+    check_put_failure();
+}
+
+_UCT_INSTANTIATE_TEST_CASE(test_device_ep_error, rc_gda)
