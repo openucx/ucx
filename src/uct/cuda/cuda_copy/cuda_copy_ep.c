@@ -413,11 +413,9 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
     uct_md_h md                  = iface->super.super.md;
     CUdeviceptr dst              = is_put ? remote_addr : local_addr;
     CUdeviceptr src              = is_put ? local_addr : remote_addr;
+    uct_cuda_copy_ep_ctx_t ctx;
     ucs_sys_device_t sys_dev;
     CUdeviceptr cuda_deviceptr;
-    CUdevice cuda_device;
-    CUcontext cuda_context;
-    uct_cuda_copy_ctx_rsc_t *ctx_rsc;
     ucs_status_t status;
     CUstream *stream;
 
@@ -433,12 +431,13 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
     }
 
     status = uct_cuda_copy_ctx_rsc_get(iface, sys_dev, cuda_deviceptr,
-                                       &cuda_device, &cuda_context, &ctx_rsc);
+                                       &ctx.cuda_device, &ctx.cuda_context,
+                                       &ctx.ctx_rsc);
     if (ucs_unlikely(status != UCS_OK)) {
         goto out;
     }
 
-    stream = &ctx_rsc->short_stream;
+    stream = &ctx.ctx_rsc->short_stream;
     status = uct_cuda_base_init_stream(stream);
     if (ucs_unlikely(status != UCS_OK)) {
         goto out_pop_and_release;
@@ -452,7 +451,7 @@ static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuStreamSynchronize(*stream));
 
 out_pop_and_release:
-    uct_cuda_ctx_pop_and_release(cuda_device, cuda_context);
+    uct_cuda_ctx_pop_and_release(ctx.cuda_device, ctx.cuda_context);
 out:
     return status;
 }
