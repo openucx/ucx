@@ -474,6 +474,10 @@ build_musa() {
 
 	# The CI runner has no MUSA device.
 	info=$("${ucx_inst}/bin/ucx_info" -d)
+	if grep -Fq 'CreatePlatform failed!' <<< "${info}"; then
+		azure_log_error "Unexpected MUSA initialization error without a device"
+		exit 1
+	fi
 	if grep -q musa_cpy <<< "${info}"; then
 		azure_log_error "musa_cpy MD found without a MUSA device"
 		exit 1

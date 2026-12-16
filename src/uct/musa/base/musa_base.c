@@ -10,10 +10,17 @@
 
 #include "musa_base.h"
 
-#include <musa_runtime_api.h>
-
 #include <ucs/debug/log.h>
 #include <ucs/type/init_once.h>
+
+#include <musa_runtime_api.h>
+#include <errno.h>
+#include <unistd.h>
+
+static int uct_musa_base_path_missing(const char *path)
+{
+    return (access(path, F_OK) != 0) && (errno == ENOENT);
+}
 
 static unsigned uct_musa_base_init_devices(void)
 {
@@ -23,6 +30,14 @@ static unsigned uct_musa_base_init_devices(void)
     int count;
 
     UCS_INIT_ONCE(&init_once) {
+        /* Avoid the driver's stdout diagnostic on hosts without MUSA.
+         * If sysfs is hidden, let the runtime probe the DRM devices. */
+        if (uct_musa_base_path_missing("/dev/dri") ||
+            (uct_musa_base_path_missing("/sys/module/mtgpu") &&
+             (access("/sys/module", F_OK) == 0))) {
+            continue;
+        }
+
         error = musaGetDeviceCount(&count);
         if (error != musaSuccess) {
             ucs_debug("musaGetDeviceCount() failed: %s",
