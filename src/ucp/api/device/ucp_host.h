@@ -185,6 +185,12 @@ ucp_device_local_mem_list_create(const ucp_device_mem_list_params_t *params,
  * It can be used repeatedly, until finally released by calling @ref
  * ucp_device_mem_list_release.
  *
+ * @note Errors of device operations on these endpoints are not reported to
+ *       @ref ucp_ep_params_t::err_handler, regardless of
+ *       @ref ucp_ep_params_t::err_mode. Device code can detect such errors
+ *       only from the status returned by the device functions, such as
+ *       @ref ucp_device_progress_req and @ref ucp_device_flush.
+ *
  * @param [in]  params     Parameters used to create the handle.
  * @param [out] mem_list_h Created descriptor list handle.
  *
