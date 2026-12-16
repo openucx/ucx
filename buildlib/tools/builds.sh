@@ -1,6 +1,7 @@
 #!/bin/bash -eExl
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
