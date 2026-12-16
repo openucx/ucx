@@ -2722,9 +2722,12 @@ protected:
                                                        uct_base_iface_t);
         int is_reachable              =
                 m_orig_is_reachable.at(iface->internal_ops)(tl_iface, params);
+        unsigned *affinity_p          =
+                UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params, affinity,
+                                AFFINITY, NULL);
 
-        if (params->field_mask & UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY) {
-            *params->affinity = m_high_dev_addrs.count(params->device_addr);
+        if (affinity_p != NULL) {
+            *affinity_p = m_high_dev_addrs.count(params->device_addr);
         }
 
         return is_reachable;

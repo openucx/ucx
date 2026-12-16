@@ -1160,6 +1160,7 @@ int uct_ib_iface_is_reachable_v2(const uct_iface_h tl_iface,
     uct_ib_iface_t *iface = ucs_derived_of(tl_iface, uct_ib_iface_t);
     const uct_ib_address_t *device_addr;
     uct_iface_reachability_scope_t scope;
+    unsigned *affinity_p;
 
     if (!uct_iface_is_reachable_params_valid(
                 params, UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR)) {
@@ -1189,9 +1190,10 @@ int uct_ib_iface_is_reachable_v2(const uct_iface_h tl_iface,
         return 0;
     }
 
-    if ((params->field_mask & UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY) &&
-        uct_ib_iface_is_roce(iface)) {
-        uct_ib_iface_roce_affinity(iface, device_addr, params->affinity);
+    affinity_p = UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params, affinity,
+                                 AFFINITY, NULL);
+    if ((affinity_p != NULL) && uct_ib_iface_is_roce(iface)) {
+        uct_ib_iface_roce_affinity(iface, device_addr, affinity_p);
     }
 
     return 1;

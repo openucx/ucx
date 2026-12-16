@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * See file LICENSE for terms.
  */
@@ -78,8 +78,9 @@ void test_uct_iface::test_is_reachable()
         EXPECT_EQ(std::string("same process"), std::string(info_str));
     }
 
-    /* Only IB transports report an affinity, checked by the IB tests */
-    if (!is_reachable || !has_ib()) {
+    /* Only IB based transports report an affinity, checked by the IB tests */
+    if (!is_reachable || !(has_ib() || has_transport("gga_mlx5") ||
+                           has_transport("rc_gda"))) {
         EXPECT_EQ(UINT_MAX, affinity);
     }
 
