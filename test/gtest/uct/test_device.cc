@@ -374,12 +374,11 @@ private:
         return UCS_OK;
     }
 
-    uct_ep_h     m_failed_ep = NULL;
+    uct_ep_h m_failed_ep     = NULL;
     ucs_status_t m_ep_status = UCS_OK;
 };
 
-UCS_TEST_P(test_device_ep_error, reuse_after_failure)
-{
+UCS_TEST_P(test_device_ep_error, reuse_after_failure) {
     uct_device_ep_h failed_dev_ep, dev_ep;
 
     skip_if_no_cuda();
