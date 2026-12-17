@@ -6,10 +6,10 @@
 
 #include <cuda_runtime.h>
 #include <ucp/ucp_test.h>
-
-#include <ucp/api/device/ucp_device_types.h>
 #include <ucp/core/ucp_mm.h>
 #include <ucp/core/ucp_worker.inl>
+
+#include <ucp/api/device/ucp_device_types.h>
 
 #include <common/cuda.h>
 #include "cuda/test_kernels.h"
