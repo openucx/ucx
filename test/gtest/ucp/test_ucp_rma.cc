@@ -2539,19 +2539,30 @@ protected:
 
     void finish_posted(ucp_request_t *req, bool close)
     {
-        /* Hold the last completion across lane removal. */
+        auto *ep         = req->send.ep;
+        const bool token = get_variant_value(4);
+        if (close && token) {
+            /* Close before the peer can reply with its token. */
+            wait_for_cond([ep]() { return ucp_ep_get_failed_lanes(ep) != 0; },
+                          [ep]() { ucp_worker_progress(ep->worker); });
+            ASSERT_NE(0, ucp_ep_get_failed_lanes(ep));
+            return;
+        }
+
+        /* Exercise flush both before and after lane removal. */
         auto &comp = req->send.state.uct_comp;
         ++comp.count;
+        auto flush = (token && !close) ? sender().flush_ep_nb() : nullptr;
         wait_for_value(&comp.count, 1);
         ASSERT_EQ(1, comp.count);
         if (close) {
             release_completion(comp);
-            ASSERT_UCS_OK(request_wait(ep_close_nbx(
-                    sender().revoke_ep(), UCP_EP_CLOSE_FLAG_FORCE)));
             return;
         }
 
-        auto flush = sender().flush_ep_nb();
+        if (!token) {
+            flush = sender().flush_ep_nb();
+        }
         EXPECT_TRUE(UCS_PTR_IS_PTR(flush));
         if (UCS_PTR_IS_PTR(flush)) {
             short_progress_loop();
@@ -2613,6 +2624,8 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put)
             ASSERT_NO_FATAL_FAILURE(
                     finish_posted(req, scenario == FORCE_CLOSE));
             if (scenario == FORCE_CLOSE) {
+                ASSERT_UCS_OK(request_wait(ep_close_nbx(
+                        sender().revoke_ep(), UCP_EP_CLOSE_FLAG_FORCE)));
                 scoped_log_handler errors(wrap_errors_logger);
                 EXPECT_EQ(UCS_ERR_CANCELED, request_wait(request));
                 EXPECT_EQ(UCS_ERR_CANCELED, cb.status);

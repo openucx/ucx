@@ -5755,6 +5755,8 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
     ucp_request_t *req;
 
     if (ucp_ep->flags & UCP_EP_FLAG_FAILED) {
+        /* A detached lane can still hold operations until its token arrives. */
+        ucp_ep_tf_cleanup(ucp_ep);
         ucp_proto_request_restart_purge(ucp_ep, status);
     }
     ucp_proto_rndv_mtype_fc_ep_purge(ucp_ep, status);

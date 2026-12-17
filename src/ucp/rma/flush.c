@@ -354,6 +354,27 @@ static int ucp_flush_check_completion(ucp_request_t *req)
     return 1;
 }
 
+static int ucp_ep_flush_should_wait_for_rma(ucp_request_t *req)
+{
+    return req->send.flush.wait_rma_reqs &&
+           !ucs_hlist_is_empty(&req->send.ep->ext->pending_rma_reqs);
+}
+
+/* A flush can be pending on a surviving lane when another lane fails.
+ * Wait for replay before flushing the new set of lanes. */
+static int ucp_ep_flush_wait_for_replay(ucp_request_t *req)
+{
+    if ((req->send.flush.lane_generation ==
+         req->send.ep->ext->lane_generation) ||
+        !ucp_ep_flush_should_wait_for_rma(req)) {
+        return 0;
+    }
+
+    req->send.lane = UCP_NULL_LANE;
+    ucp_ep_pending_rma_reqs_add(req);
+    return 1;
+}
+
 static unsigned ucp_ep_flush_resume_slow_path_callback(void *arg)
 {
     ucp_request_t *req = arg;
@@ -361,8 +382,10 @@ static unsigned ucp_ep_flush_resume_slow_path_callback(void *arg)
     ucp_trace_req(req, "resume slow path callback comp %d",
                   req->send.state.uct_comp.count);
 
-    ucp_ep_flush_progress(req);
-    ucp_flush_check_completion(req);
+    if (!ucp_ep_flush_wait_for_replay(req)) {
+        ucp_ep_flush_progress(req);
+        ucp_flush_check_completion(req);
+    }
     return 0;
 }
 
@@ -438,7 +461,8 @@ ucs_status_t ucp_ep_flush_progress_pending(uct_pending_req_t *self)
 
     ucs_assert(!(req->flags & UCP_REQUEST_FLAG_COMPLETED));
 
-    if (req->send.flush.sw_state == UCP_FLUSH_SW_STATE_RESTART_PENDING) {
+    if ((req->send.flush.sw_state == UCP_FLUSH_SW_STATE_RESTART_PENDING) ||
+        ucp_ep_flush_wait_for_replay(req)) {
         return UCS_OK;
     }
 
@@ -470,9 +494,9 @@ ucs_status_t ucp_ep_flush_progress_pending(uct_pending_req_t *self)
     ucp_ep_flush_progress(req);
     completed = ucp_flush_check_completion(req);
 
-    /* If the operation has not completed, and not started on all selected lanes,
-     * add slow-path progress to resume */
-    if (!completed &&
+    /* On NO_RESOURCE the pending queue still owns the request. A second
+     * callback could bypass the RMA wait if the lane fails. */
+    if (!completed && (status != UCS_ERR_NO_RESOURCE) &&
         (req->send.flush.all_lanes & req->send.flush.lane_mask &
          ~req->send.flush.started_lanes)) {
         ucp_ep_flush_request_resched(ep, req);
@@ -517,8 +541,7 @@ static unsigned ucp_ep_flush_failover_oneshot_cb(void *arg)
     ucp_ep_flush_request_reset(req);
 
     /* The requests restarted by the lane failure may be queued again */
-    if (req->send.flush.wait_rma_reqs &&
-        !ucs_hlist_is_empty(&req->send.ep->ext->pending_rma_reqs)) {
+    if (ucp_ep_flush_should_wait_for_rma(req)) {
         ucp_trace_req(req, "flush ep %p restart after RMA requests",
                       req->send.ep);
         ucp_ep_pending_rma_reqs_add(req);
@@ -544,6 +567,9 @@ void ucp_ep_flush_completion(uct_completion_t *self)
     req->status = status;
 
     if (status == UCS_OK) {
+        if (ucp_ep_flush_wait_for_replay(req)) {
+            return;
+        }
         ucp_ep_flush_progress(req);
     } else {
         /* In case of lane failure the flush operation should be resubmitted
