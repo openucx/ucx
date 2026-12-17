@@ -17,6 +17,26 @@
 
 #define UCP_PROTO_RNDV_GET_DESC "read from remote"
 
+static int
+ucp_proto_rndv_get_probe_lanes(const ucp_proto_multi_init_params_t *params)
+{
+    ucp_proto_rndv_bulk_priv_t rpriv;
+    ucp_proto_perf_t *perf;
+    ucs_status_t status;
+
+    status = ucp_proto_rndv_bulk_init(params, UCP_PROTO_RNDV_GET_DESC,
+                                      UCP_PROTO_RNDV_ATS_NAME, &perf, &rpriv);
+    if (status != UCS_OK) {
+        return 0;
+    }
+
+    ucp_proto_select_add_proto(&params->super.super, params->super.cfg_thresh,
+                               params->super.cfg_priority, perf, &rpriv,
+                               UCP_PROTO_MULTI_EXTENDED_PRIV_SIZE(&rpriv,
+                                                                  mpriv));
+    return 1;
+}
+
 static void
 ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
                                 uint64_t rndv_modes, size_t max_length,
@@ -26,6 +46,7 @@ ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
                                 const ucp_memory_info_t *reg_mem_info)
 {
     ucp_context_t *context               = init_params->worker->context;
+    const ucp_ep_config_key_t *key       = init_params->ep_config_key;
     ucp_proto_multi_init_params_t params = {
         .super.super         = *init_params,
         .super.cfg_thresh    = ucp_proto_rndv_cfg_thresh(init_params,
@@ -59,25 +80,38 @@ ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
         .opt_align_offs      = ucs_offsetof(uct_iface_attr_t,
                                             cap.get.opt_zcopy_align),
     };
-    ucp_proto_rndv_bulk_priv_t rpriv;
-    ucp_proto_perf_t *perf;
-    ucs_status_t status;
+    ucp_lane_index_t lane;
 
     if (!ucp_proto_rndv_op_check(init_params, UCP_OP_ID_RNDV_RECV,
                                  support_ppln)) {
         return;
     }
 
-    status = ucp_proto_rndv_bulk_init(&params, UCP_PROTO_RNDV_GET_DESC,
-                                      UCP_PROTO_RNDV_ATS_NAME, &perf, &rpriv);
-    if (status != UCS_OK) {
-        return;
+    /* Probe NIC loopback separately so the device copy's peak bandwidth
+     * cannot eliminate a lower-latency path for short CUDA self transfers. */
+    if ((rndv_modes == UCS_BIT(UCP_RNDV_MODE_GET_ZCOPY)) &&
+        (key->flags & UCP_EP_CONFIG_KEY_FLAG_SELF) &&
+        UCP_MEM_IS_CUDA(reg_mem_info->type) &&
+        (init_params->rkey_config_key != NULL) &&
+        UCP_MEM_IS_CUDA(init_params->rkey_config_key->mem_type)) {
+        for (lane = 0; lane < key->num_lanes; ++lane) {
+            if ((key->lanes[lane].rsc_index != UCP_NULL_RESOURCE) &&
+                ucp_proto_common_is_net_dev(init_params, lane)) {
+                params.super.exclude_map |= UCS_BIT(lane);
+            }
+        }
     }
 
-    ucp_proto_select_add_proto(&params.super.super, params.super.cfg_thresh,
-                               params.super.cfg_priority, perf, &rpriv,
-                               UCP_PROTO_MULTI_EXTENDED_PRIV_SIZE(&rpriv,
-                                                                  mpriv));
+    if (params.super.exclude_map != 0) {
+        if (ucp_proto_rndv_get_probe_lanes(&params)) {
+            /* Use one loopback lane for latency. Multiple paths can
+             * share the same GPU link. */
+            params.max_rails = ucp_max_rails_make(1);
+        }
+        params.super.exclude_map = ~params.super.exclude_map;
+    }
+
+    ucp_proto_rndv_get_probe_lanes(&params);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t

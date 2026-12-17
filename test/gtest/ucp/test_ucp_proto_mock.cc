@@ -907,7 +907,8 @@ protected:
 
     const ucp_proto_config_t *
     am_rndv_remote_proto_config(ucs_memory_type_t mem_type,
-                                ucs_sys_device_t sys_dev)
+                                ucs_sys_device_t sys_dev,
+                                size_t msg_size = UCS_MBYTE)
     {
         ucp_ep_config_t *ep_config = ucp_worker_ep_config(sender().worker(),
                                                           ep_config_index(
@@ -926,7 +927,7 @@ protected:
                                             &ep_config->proto_select,
                                             ep_config_index(sender()),
                                             UCP_WORKER_CFG_INDEX_NULL,
-                                            &select_param, UCS_MBYTE);
+                                            &select_param, msg_size);
         if (threshold == nullptr) {
             ADD_FAILURE() << "protocol selection failed";
             return nullptr;
@@ -1359,6 +1360,42 @@ protected:
         iface_attr.latency.m        = 1e-9;
     }
 };
+
+class test_ucp_proto_mock_cuda_self : public test_ucp_proto_mock_rcx_cuda {
+protected:
+    void add_cuda_mock_iface() override
+    {
+        add_mock_iface("mock", set_mock_iface_attr);
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_cuda_self, rndv_get_lanes, "IB_NUM_PATHS?=2",
+           "RNDV_THRESH=1", "RNDV_SCHEME=get_zcopy")
+{
+    const auto context = sender().ucph();
+
+    if (!(ucp_context_get_net_md_map(context) &
+          context->reg_md_map[UCS_MEMORY_TYPE_CUDA])) {
+        UCS_TEST_SKIP_R("No network device can register CUDA memory");
+    }
+
+    const auto check_lanes = [this](size_t size, const char *expected) {
+        const auto *remote_config = am_rndv_remote_proto_config(
+                UCS_MEMORY_TYPE_CUDA, UCS_SYS_DEVICE_ID_UNKNOWN, size);
+        ucp_proto_query_attr_t attr;
+
+        ASSERT_NE(nullptr, remote_config);
+        ASSERT_STREQ("rndv/get/zcopy", remote_config->proto->name);
+        ucp_proto_config_query(sender().worker(), remote_config, size, &attr);
+        EXPECT_STREQ(expected, attr.config);
+    };
+
+    check_lanes(2 * UCS_KBYTE, "rc_mlx5/mock/path0");
+    check_lanes(UCS_MBYTE, "cuda_copy/cuda");
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_mock_cuda_self, self_rcx,
+                                        "self,rc_x")
 
 /* Device which reads from remote memory much slower than it writes to it, like
  * a GPU with no direct read data path to the peer memory */
