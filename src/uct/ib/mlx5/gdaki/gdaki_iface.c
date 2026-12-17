@@ -45,6 +45,7 @@ typedef struct {
     uct_rc_gdaki_ep_alloc_mode_t      ep_alloc_mode;
     unsigned                          num_channels;
     unsigned                          num_eps;
+    double                            failover_timeout;
 } uct_rc_gdaki_iface_config_t;
 
 typedef struct {
@@ -84,6 +85,12 @@ ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
      "Expected number of pre-allocated endpoints. The channel pool grows if\n"
      "more are needed.",
      ucs_offsetof(uct_rc_gdaki_iface_config_t, num_eps), UCS_CONFIG_TYPE_UINT},
+
+    {"FAILOVER_TIMEOUT", "2m",
+     "How long device operations on a failed endpoint wait for failover, see\n"
+     "UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.",
+     ucs_offsetof(uct_rc_gdaki_iface_config_t, failover_timeout),
+     UCS_CONFIG_TYPE_TIME},
 
     {NULL}
 };
@@ -617,8 +624,9 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
         return UCS_ERR_INVALID_PARAM;
     }
 
-    self->num_channels  = ucs_roundup_pow2(config->num_channels);
-    self->ep_alloc_mode = config->ep_alloc_mode;
+    self->num_channels        = ucs_roundup_pow2(config->num_channels);
+    self->ep_alloc_mode       = config->ep_alloc_mode;
+    self->failover_timeout_ns = config->failover_timeout * UCS_NSEC_PER_SEC;
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,

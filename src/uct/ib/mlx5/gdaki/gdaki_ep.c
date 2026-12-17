@@ -355,6 +355,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_ep_t, const uct_ep_params_t *params)
 
     self->dev_ep_init     = 0;
     self->error_scheduled = 0;
+    self->failover        = 0;
     uct_rc_gdaki_ep_reset_channels(self);
 
     status = uct_rc_gdaki_ep_init_channels(iface, self);
@@ -543,6 +544,10 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
     uct_rc_gdaki_ep_t *ep       = ucs_derived_of(tl_ep, uct_rc_gdaki_ep_t);
     uct_rc_gdaki_iface_t *iface = ucs_derived_of(ep->super.super.iface,
                                                  uct_rc_gdaki_iface_t);
+    const uint8_t failover      = (params->field_mask &
+                                   UCT_EP_GET_DEVICE_EP_FIELD_FLAGS) &&
+                                  (params->flags &
+                                   UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER);
     uct_rc_gdaki_dev_ep_t *dev_ep;
     uct_rc_gdaki_channel_t *channel;
     ucs_status_t status;
@@ -580,6 +585,9 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
                                           iface->num_channels *
                                                   UCT_GDAKI_DEV_QP_SIZE);
 
+        dev_ep->failover            = failover;
+        dev_ep->failover_timeout_ns = iface->failover_timeout_ns;
+
         sq_db = iface->uar_wrap->device_ptr;
         for (i = 0; i < iface->num_channels; ++i) {
             channel = &ep->channel_block->channels[i];
@@ -601,7 +609,13 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
         ucs_free(dev_ep);
         (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
 
+        ep->failover    = failover;
         ep->dev_ep_init = 1;
+    } else if (failover != ep->failover) {
+        ucs_error("ep %p: failover=%u differs from failover=%u of the device "
+                  "endpoint", ep, failover, ep->failover);
+        status = UCS_ERR_INVALID_PARAM;
+        goto out_unlock;
     }
 
     *device_ep_p = &((uct_rc_gdaki_dev_ep_t*)ep->channel_block->gpu_ptr)->super;
