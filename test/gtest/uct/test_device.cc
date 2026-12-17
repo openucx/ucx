@@ -16,6 +16,10 @@ extern "C" {
 #include <uct/cuda/base/cuda_util.h>
 }
 
+#if HAVE_MLX5_DV
+#include <uct/ib/mlx5/ib_mlx5.h>
+#endif
+
 #include "cuda/test_kernels.h"
 
 /* Ensure a CUDA context is active before UCX enumerates resources so that
@@ -359,7 +363,22 @@ protected:
 
         wait_for_value(&m_failed_ep, m_sender->ep(0), true);
         EXPECT_EQ(m_sender->ep(0), m_failed_ep);
-        EXPECT_EQ(UCS_ERR_CANCELED, m_ep_status);
+        EXPECT_EQ(invalidated_ep_status(), m_ep_status);
+    }
+
+    /* Without the error syndrome, every error is a transport error */
+    ucs_status_t invalidated_ep_status() const
+    {
+#if HAVE_MLX5_DV
+        const uct_ib_mlx5_md_t *md = ucs_derived_of(m_sender->md(),
+                                                    uct_ib_mlx5_md_t);
+
+        if (md->flags & UCT_IB_MLX5_MD_FLAG_QP_ERROR_SYNDROME) {
+            return UCS_ERR_CANCELED;
+        }
+#endif
+
+        return UCS_ERR_ENDPOINT_TIMEOUT;
     }
 
 private:
