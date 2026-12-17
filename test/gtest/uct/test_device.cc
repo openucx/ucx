@@ -385,6 +385,7 @@ UCS_TEST_P(test_device_ep_error, reuse_after_failure) {
     check_put_failure();
     ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &failed_dev_ep));
 
+    EXPECT_NE(UCS_OK, device_put(0x5555555555555555lu, 0x6666666666666666lu));
     reconnect_ep(0);
     ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &dev_ep));
     ASSERT_EQ(failed_dev_ep, dev_ep)
