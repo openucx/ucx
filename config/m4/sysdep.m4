@@ -221,30 +221,29 @@ AC_CHECK_DECLS([PR_SET_PTRACER], [], [], [#include <sys/prctl.h>])
 # Old build headers may predate pidfd support on the deployment kernel.
 # Prefer the target headers and only supply known Linux LP64 syscall numbers.
 #
-m4_define([UCX_PIDFD_NUMBER], [
-    AC_COMPUTE_INT([ucs_sys_$1], [SYS_$1], [[
-#include <sys/syscall.h>
-#ifndef SYS_$1
-#  if defined(__NR_$1)
-#    define SYS_$1 __NR_$1
-#  elif defined(__linux__) && defined(__LP64__) && \
-        (defined(__x86_64__) || defined(__aarch64__))
-#    define SYS_$1 $2
-#  endif
+AC_CHECK_DECLS([SYS_pidfd_open, SYS_pidfd_getfd,
+                __NR_pidfd_open, __NR_pidfd_getfd], [], [],
+               [[#include <sys/syscall.h>]])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#if !defined(__linux__) || !defined(__LP64__) || \
+    (!defined(__x86_64__) && !defined(__aarch64__))
+#  error Unknown pidfd syscall numbers
 #endif
-    ]], [ucs_sys_$1=])
-])
-UCX_PIDFD_NUMBER([pidfd_open], [434])
-UCX_PIDFD_NUMBER([pidfd_getfd], [438])
-m4_undefine([UCX_PIDFD_NUMBER])
+]])], [pidfd_fallback=yes], [pidfd_fallback=no])
 
-AS_IF([test -n "$ucs_sys_pidfd_open" && test -n "$ucs_sys_pidfd_getfd"],
-      [AC_DEFINE_UNQUOTED([UCS_SYS_PIDFD_OPEN], [$ucs_sys_pidfd_open],
-                          [System call number for pidfd_open])
-       AC_DEFINE_UNQUOTED([UCS_SYS_PIDFD_GETFD], [$ucs_sys_pidfd_getfd],
-                          [System call number for pidfd_getfd])
-       have_pidfd=yes],
-      [have_pidfd=no])
+have_pidfd=yes
+AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_open" != xyes],
+      [AS_IF([test "x$ac_cv_have_decl___NR_pidfd_open" = xyes],
+             [AC_DEFINE([SYS_pidfd_open], [__NR_pidfd_open], [pidfd_open syscall number])],
+             [test "x$pidfd_fallback" = xyes],
+             [AC_DEFINE([SYS_pidfd_open], [434])],
+             [have_pidfd=no])])
+AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_getfd" != xyes],
+      [AS_IF([test "x$ac_cv_have_decl___NR_pidfd_getfd" = xyes],
+             [AC_DEFINE([SYS_pidfd_getfd], [__NR_pidfd_getfd], [pidfd_getfd syscall number])],
+             [test "x$pidfd_fallback" = xyes],
+             [AC_DEFINE([SYS_pidfd_getfd], [438])],
+             [have_pidfd=no])])
 
 
 #
