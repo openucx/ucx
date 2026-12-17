@@ -5,6 +5,7 @@
  */
 
 #include "ucp_test.h"
+#include "test_ucp_wireup.h"
 #include <ucp/core/ucp_context.h>
 
 extern "C" {
@@ -217,6 +218,84 @@ UCS_TEST_P(test_ucp_dc_latency, fixed_dest, "FIXED_DEST=auto",
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_dc_latency, dc_mlx5, "dc_mlx5")
+
+class test_ucp_dc_selection : public test_ucp_tl {
+protected:
+    void init() override
+    {
+        test_ucp_tl::init();
+
+        /* Detect full handshake without relying on the hint or lane choice. */
+        const auto baseline = create_entity()->worker();
+
+        if (!has_resource(sender(), "dc_mlx5")) {
+            UCS_TEST_SKIP_R("No DC resource");
+        }
+
+        ASSERT_UCS_OK(ucp_config_modify(m_ucp_config,
+                                        "DC_MLX5_FULL_HANDSHAKE_LATENCY",
+                                        "140ns"));
+
+        const auto worker = create_entity()->worker();
+
+        ASSERT_EQ(baseline->num_ifaces, worker->num_ifaces);
+        for (unsigned i = 0; i < worker->num_ifaces; ++i) {
+            const auto iface = worker->ifaces[i];
+            const auto &rsc  = worker->context->tl_rscs[iface->rsc_index];
+
+            if ((strcmp(rsc.tl_rsc.tl_name, "dc_mlx5") == 0) &&
+                (iface->attr.latency.c > baseline->ifaces[i]->attr.latency.c)) {
+                modify_config("NET_DEVICES", rsc.tl_rsc.dev_name);
+                return;
+            }
+        }
+
+        UCS_TEST_SKIP_R("No DC interface uses full handshake");
+    }
+
+    void check_am_lane(const ucp_test_param &params, const char *expected)
+    {
+        m_entities.clear();
+        auto &local = *create_entity(false, params);
+
+        if (!has_resource(local, "rc_mlx5")) {
+            UCS_TEST_SKIP_R("No RC on the full-handshake port");
+        }
+
+        unpacked_address remote(create_entity(false, params)->worker());
+        ucp_ep_config_key_t key;
+
+        remote.unpack(local.worker());
+        select_lanes(local, remote.address, key);
+        ASSERT_NE(UCP_NULL_LANE, key.am_lane);
+
+        const auto index = key.lanes[key.am_lane].rsc_index;
+
+        EXPECT_STREQ(expected, local.ucph()->tl_rscs[index].tl_rsc.tl_name);
+    }
+};
+
+/* At 64 endpoints RC adds 64 ns and DC adds 60 ns before full handshake.
+ * Address v1 preserves this difference without FP8 rounding. */
+UCS_TEST_P(test_ucp_dc_selection, fixed_dest, "NUM_EPS=64", "NUM_PPN=32",
+           "FIXED_DEST=n", "UNIFIED_MODE=n", "ADDRESS_VERSION=v1",
+           "DC_MLX5_DCI_FULL_HANDSHAKE?=try",
+           "DC_MLX5_FULL_HANDSHAKE_LATENCY?=0ns")
+{
+    auto params = GetParam();
+
+    modify_config("FIXED_DEST", "auto");
+    check_am_lane(params, "rc_mlx5");
+
+    params.variant.ctx_params.field_mask |= UCP_PARAM_FIELD_PERF_HINTS;
+    params.variant.ctx_params.perf_hints  = UCS_PERF_HINT_FIXED_DEST;
+    check_am_lane(params, "dc_mlx5");
+
+    modify_config("FIXED_DEST", "n");
+    check_am_lane(params, "rc_mlx5");
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_dc_selection, rc_dc, "rc_x,dc_x")
 
 class test_ucp_tl_bitmap : public ucs::test {
 protected:
