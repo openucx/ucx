@@ -216,10 +216,11 @@ public:
 /* Device memory allocated as GPUDirect RDMA capable */
 class cuda_gdr_vmm_mem_buffer : public cuda_vmm_mem_buffer {
 public:
-    cuda_gdr_vmm_mem_buffer(size_t size, ucs_memory_type_t mem_type)
+    cuda_gdr_vmm_mem_buffer(size_t size, ucs_memory_type_t mem_type,
+                            size_t num_chunks = 1)
     {
-        skip_unless_ok(
-                alloc(size, 0, CU_MEM_LOCATION_TYPE_DEVICE, 1, 0, true));
+        skip_unless_ok(alloc(size, 0, CU_MEM_LOCATION_TYPE_DEVICE, num_chunks,
+                             0, true));
     }
 };
 

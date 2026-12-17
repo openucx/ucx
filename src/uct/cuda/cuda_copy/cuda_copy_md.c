@@ -459,7 +459,7 @@ err:
 static void uct_cuda_copy_md_sync_memops_get_address_range(
         const uct_cuda_copy_md_t *md, CUdeviceptr address, size_t length,
         CUcontext cuda_ctx, CUdevice cuda_device, int is_vmm,
-        ucs_memory_info_t *mem_info)
+        ucs_memory_info_t *mem_info, uct_cuda_copy_alloc_props_t *props)
 {
     CUcontext tmp_ctx;
     CUdeviceptr base_address;
@@ -483,8 +483,9 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
        CU_CTX_SYNC_MEMOPS flag for the current context */
     uct_cuda_copy_sync_memops(address, is_vmm);
 
-    if (md->config.alloc_whole_reg == UCS_CONFIG_OFF) {
-        /* Extending the registration range is disable by configuration */
+    /* The range of VMM memory is queried even when the registration range is
+     * not extended, to detect a range spanning several allocations */
+    if (!is_vmm && (md->config.alloc_whole_reg == UCS_CONFIG_OFF)) {
         goto out_ctx_pop;
     }
 
@@ -497,6 +498,25 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
     ucs_trace("query address 0x%llx: 0x%llx..0x%llx length %zu", address,
               base_address, base_address + alloc_length, alloc_length);
 
+    /* Host-located VMM reports a zero base */
+    if (base_address == 0) {
+        goto out_ctx_pop;
+    }
+
+    /* For multi-handle VMM, the physical allocation containing the address
+     * may not cover the whole requested range. The driver pins GPUDirect RDMA
+     * capable memory only within a single allocation, so such a range is not
+     * GDR capable even when every allocation is. */
+    if (is_vmm && ((base_address + alloc_length) < (address + length))) {
+        props->is_gdr_capable = 0;
+        goto out_ctx_pop;
+    }
+
+    if (md->config.alloc_whole_reg == UCS_CONFIG_OFF) {
+        /* Extending the registration range is disable by configuration */
+        goto out_ctx_pop;
+    }
+
     if (md->config.alloc_whole_reg == UCS_CONFIG_AUTO) {
         total_bytes = uct_cuda_copy_md_get_total_device_mem(cuda_device);
         if (alloc_length > (total_bytes * md->config.max_reg_ratio)) {
@@ -504,13 +524,6 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
         }
     } else {
         ucs_assert(md->config.alloc_whole_reg == UCS_CONFIG_ON);
-    }
-
-    /* For multi-handle VMM, the physical allocation containing the address
-     * may not cover the whole requested range */
-    if ((base_address == 0) || /* host-located VMM reports a zero base */
-        (is_vmm && ((base_address + alloc_length) < (address + length)))) {
-        goto out_ctx_pop;
     }
 
     mem_info->base_address = (void*)base_address;
@@ -669,7 +682,7 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
     uct_cuda_copy_md_sync_memops_get_address_range(md, (CUdeviceptr)address,
                                                    length, cuda_mem_ctx,
                                                    cuda_device, is_vmm,
-                                                   mem_info);
+                                                   mem_info, props);
     return UCS_OK;
 
 out_default_range:
