@@ -217,34 +217,6 @@ AC_CHECK_HEADERS([sys/capability.h],
 #
 AC_CHECK_DECLS([PR_SET_PTRACER], [], [], [#include <sys/prctl.h>])
 
-#
-# Old build headers may predate pidfd support on the deployment kernel.
-# Prefer the target headers and only supply known Linux LP64 syscall numbers.
-#
-AC_CHECK_DECLS([SYS_pidfd_open, SYS_pidfd_getfd,
-                __NR_pidfd_open, __NR_pidfd_getfd], [], [],
-               [[#include <sys/syscall.h>]])
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
-#if !defined(__linux__) || !defined(__LP64__) || \
-    (!defined(__x86_64__) && !defined(__aarch64__))
-#  error Unknown pidfd syscall numbers
-#endif
-]])], [pidfd_fallback=yes], [pidfd_fallback=no])
-
-have_pidfd=yes
-AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_open" != xyes],
-      [AS_IF([test "x$ac_cv_have_decl___NR_pidfd_open" = xyes],
-             [AC_DEFINE([SYS_pidfd_open], [__NR_pidfd_open], [pidfd_open syscall number])],
-             [test "x$pidfd_fallback" = xyes],
-             [AC_DEFINE([SYS_pidfd_open], [434])],
-             [have_pidfd=no])])
-AS_IF([test "x$ac_cv_have_decl_SYS_pidfd_getfd" != xyes],
-      [AS_IF([test "x$ac_cv_have_decl___NR_pidfd_getfd" = xyes],
-             [AC_DEFINE([SYS_pidfd_getfd], [__NR_pidfd_getfd], [pidfd_getfd syscall number])],
-             [test "x$pidfd_fallback" = xyes],
-             [AC_DEFINE([SYS_pidfd_getfd], [438])],
-             [have_pidfd=no])])
-
 
 #
 # ipv6 s6_addr32/__u6_addr32 shortcuts for in6_addr
