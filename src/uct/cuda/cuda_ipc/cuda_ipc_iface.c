@@ -520,12 +520,12 @@ uct_cuda_ipc_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
          *          bandwidth for PCIe connected IPC-accessible devices)
          */
 
-        perf_attr->bandwidth.shared = uct_cuda_ipc_iface_get_bw();
+        perf_attr->bandwidth.shared = iface->config.bandwidth;
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH) {
         perf_attr->path_bandwidth.dedicated = 0;
-        perf_attr->path_bandwidth.shared    = uct_cuda_ipc_iface_get_bw();
+        perf_attr->path_bandwidth.shared    = iface->config.bandwidth;
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD) {
