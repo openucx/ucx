@@ -26,7 +26,9 @@ AC_DEFUN([UCX_CHECK_MUSA],[
             LDFLAGS="$MUSA_LDFLAGS $LDFLAGS"
             AC_CHECK_HEADER([musa_runtime_api.h],
                             [AC_CHECK_LIB([musart], [musaGetDeviceCount],
-                                          [musa_happy=yes])])
+                                          [AC_CHECK_LIB([musart],
+                                              [musaDeviceGetPCIBusId],
+                                              [musa_happy=yes])])])
 
             CPPFLAGS="$save_CPPFLAGS"
             LDFLAGS="$save_LDFLAGS"

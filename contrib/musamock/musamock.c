@@ -38,3 +38,15 @@ musaError_t musaGetDeviceCount(int *count)
     *count = 1;
     return musaSuccess;
 }
+
+musaError_t musaDeviceGetPCIBusId(char *id, int length, int device)
+{
+    static const char bdf[] = "0000:3b:00.2";
+
+    if ((device != 0) || (length < (int)sizeof(bdf))) {
+        return musaErrorInvalidValue;
+    }
+
+    memcpy(id, bdf, sizeof(bdf));
+    return musaSuccess;
+}

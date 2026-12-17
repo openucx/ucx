@@ -15,6 +15,7 @@ libuct_musa_la_LIBADD   = $(top_builddir)/src/ucs/libucs.la \
                           $(MUSA_LIBS)
 
 noinst_HEADERS = \
+	base/musa_utils.h \
 	base/musa_base.h \
 	musa_copy/musa_copy_md.h
 
