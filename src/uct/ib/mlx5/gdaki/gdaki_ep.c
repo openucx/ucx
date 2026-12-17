@@ -236,25 +236,33 @@ static ucs_status_t uct_rc_gdaki_channel_err_status(uct_rc_gdaki_iface_t *iface,
     }
 }
 
+/* Status of the channels whose CQ had an error event since it was armed */
 static ucs_status_t uct_rc_gdaki_ep_err_status(uct_rc_gdaki_iface_t *iface,
                                                uct_rc_gdaki_ep_t *ep,
                                                ucs_string_buffer_t *strb)
 {
-    const unsigned ch = ep->err_channel;
+    const unsigned n = iface->num_channels;
+    uct_rc_gdaki_channel_t *channel;
     ucs_status_t status;
-    unsigned state;
+    unsigned ch, state;
 
-    status = uct_rc_gdaki_channel_query_state(&ep->channel_block->channels[ch],
-                                              &state);
-    if (status != UCS_OK) {
-        return status;
+    for (ch = 0; ch < n; ++ch) {
+        channel = &ep->channel_block->channels[ch];
+        if (channel->cq_arm_sn == channel->cq.cq_sn) {
+            continue;
+        }
+
+        status = uct_rc_gdaki_channel_query_state(channel, &state);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        if (state == UCT_IB_MLX5_QPC_STATE_ERR) {
+            return uct_rc_gdaki_channel_err_status(iface, ep, ch, strb);
+        }
     }
 
-    if (state != UCT_IB_MLX5_QPC_STATE_ERR) {
-        return UCS_OK;
-    }
-
-    return uct_rc_gdaki_channel_err_status(iface, ep, ch, strb);
+    return UCS_OK;
 }
 
 static void uct_rc_gdaki_channel_arm_cq(uct_rc_gdaki_channel_t *channel)
