@@ -128,7 +128,7 @@ protected:
         uct_device_ep_h dev_ep;
         ucs_status_t status;
 
-        status = uct_ep_get_device_ep(m_sender->ep(ep_index), &dev_ep);
+        status = get_device_ep(m_sender->ep(ep_index), &dev_ep);
         if (status != UCS_OK) {
             return status;
         }
@@ -306,7 +306,7 @@ UCS_TEST_P(test_device, atomic)
     device_mem_elem_handle elem(*m_sender, nullptr, signal.rkey());
 
     uct_device_ep_h dev_ep;
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &dev_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &dev_ep));
 
     for (i = 0; i < 100; i++) {
         ASSERT_UCS_OK(ucx_cuda::launch_uct_atomic(dev_ep, elem.dev_ptr(),
@@ -333,7 +333,7 @@ UCS_TEST_P(test_device, flush)
     device_mem_elem_handle elem(*m_sender, nullptr, signal.rkey());
 
     uct_device_ep_h dev_ep;
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &dev_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &dev_ep));
     ASSERT_UCS_OK(ucx_cuda::launch_uct_flush(dev_ep, elem.dev_ptr(),
                                              (uintptr_t)signal.ptr(), add,
                                              num_ops));
@@ -402,11 +402,11 @@ UCS_TEST_P(test_device_ep_error, reuse_after_failure) {
 
     skip_if_no_cuda();
     check_put_failure();
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &failed_dev_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &failed_dev_ep));
 
     EXPECT_NE(UCS_OK, device_put(0x5555555555555555lu, 0x6666666666666666lu));
     reconnect_ep(0);
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &dev_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &dev_ep));
     ASSERT_EQ(failed_dev_ep, dev_ep)
             << "the new endpoint did not reuse the channel block";
 
