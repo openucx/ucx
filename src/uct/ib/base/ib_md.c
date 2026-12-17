@@ -3,6 +3,7 @@
  * Copyright (C) The University of Tennessee and The University
  *               of Tennessee Research Foundation. 2016. ALL RIGHTS RESERVED.
  * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
+ * Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -31,6 +32,9 @@
 #include <pthread_np.h>
 #endif
 #include <sys/resource.h>
+#if HAVE_RDU
+#include <dlfcn.h>
+#endif
 
 
 #define UCT_IB_MD_RCACHE_DEFAULT_ALIGN 16
@@ -1379,6 +1383,41 @@ static void uct_ib_md_check_dmabuf(uct_ib_md_t *md)
 #endif
 }
 
+/*
+ * Whether the SambaNova runtime can export RDU memory as a dma-buf, which the
+ * RDU memory domain does then. The runtime functions are optional, as in the
+ * RDU memory domain.
+ */
+static int uct_ib_md_rdu_dmabuf_supported(void)
+{
+#if HAVE_RDU
+    static const char *libs[] = UCX_RDU_DEVMEM_LIBS;
+    int (*export_supported)(void);
+    int supported = 0;
+    void *dl;
+    size_t i;
+
+    for (i = 0; i < ucs_static_array_size(libs); ++i) {
+        /* The RDU memory domain keeps the library loaded */
+        dl = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        if (dl == NULL) {
+            continue;
+        }
+
+        export_supported = (int (*)(void))dlsym(dl,
+                                                "rdu_dmabuf_export_supported");
+        supported        = (dlsym(dl, "rdu_dmabuf_export") != NULL) &&
+                           (export_supported != NULL) && export_supported();
+        dlclose(dl);
+        break;
+    }
+
+    return supported;
+#else
+    return 0;
+#endif
+}
+
 int uct_ib_md_check_odp_common(const uct_ib_md_t *md, const char **reason_ptr)
 {
     if (IBV_ACCESS_ON_DEMAND == 0) {
@@ -1486,6 +1525,16 @@ ucs_status_t uct_ib_md_open_common(uct_ib_md_t *md,
 
         /* Check for dma-buf support */
         uct_ib_md_check_dmabuf(md);
+
+        /* SambaNova RDU memory is registered with dma-buf when both the
+         * device and the runtime support it, since it can not be registered
+         * directly then (e.g. with RHEL 10); otherwise, it is registered
+         * directly */
+        if (!(md->cap_flags & UCT_MD_FLAG_REG_DMABUF) ||
+            !uct_ib_md_rdu_dmabuf_supported()) {
+            uct_ib_check_gpudirect_driver(md, "/dev/rdu",
+                                          UCS_MEMORY_TYPE_RDU);
+        }
     }
 
     if (!(md->reg_mem_types & ~UCS_MEMORY_TYPES_CPU_ACCESSIBLE) &&
