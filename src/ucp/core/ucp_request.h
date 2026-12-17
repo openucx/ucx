@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2015-2017. ALL RIGHTS RESERVED.
  * Copyright (C) Los Alamos National Security, LLC. 2019 ALL RIGHTS RESERVED.
  *
@@ -70,8 +70,7 @@ enum {
     UCP_REQUEST_FLAG_RNDV_GET_REQ          = UCS_BIT(27),
     UCP_REQUEST_FLAG_RNDV_FLUSH            = UCS_BIT(28),
     UCP_REQUEST_FLAG_RNDV_START_FLUSH      = UCS_BIT(29),
-    UCP_REQUEST_FLAG_PENDING_RMA           = UCS_BIT(30),
-    UCP_REQUEST_FLAG_INFLIGHT_SGL          = UCS_BIT(31)
+    UCP_REQUEST_FLAG_PENDING_RMA           = UCS_BIT(30)
 };
 
 
@@ -635,8 +634,6 @@ extern ucs_mpool_ops_t ucp_request_mpool_ops;
 extern ucs_mpool_ops_t ucp_rndv_get_mpool_ops;
 extern const ucp_request_param_t ucp_request_null_param;
 
-
-void ucp_request_untrack_rma_slow(ucp_request_t *req);
 
 void ucp_request_pending_rma_add(ucp_request_t *req);
 

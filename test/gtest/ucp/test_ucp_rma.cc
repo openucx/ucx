@@ -1975,6 +1975,7 @@ protected:
         std::vector<size_t>                  remote_lengths;
         std::vector<ucp_mem_h>               memhs;
         std::vector<ucp_rkey_h>              rkeys;
+        ucs_status_t                         cb_status;
         uint64_t                             null_local_arrays  = 0;
         uint64_t                             null_remote_arrays = 0;
     };
@@ -2121,7 +2122,7 @@ protected:
     }
 
     ucs_status_ptr_t post_sgl(sgl_ctx &ctx, bool use_memhs = true,
-                              ucs_status_t *cb_status = nullptr,
+                              bool use_callback = false,
                               bool set_remote_count = true)
     {
         uint64_t local_mask = LOCAL_MASK_DEFAULT;
@@ -2129,7 +2130,7 @@ protected:
             local_mask |= UCP_DT_LOCAL_SGL_FIELD_MEMHS;
         }
 
-        size_t num = ctx.lengths.size();
+        size_t num                 = ctx.lengths.size();
         ucp_dt_local_sgl_t local   = make_local_sgl(ctx, local_mask);
         ucp_dt_remote_sgl_t remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
         ucp_request_param_t param  = make_sgl_param(&remote, num);
@@ -2138,12 +2139,12 @@ protected:
             param.op_attr_mask &= ~UCP_OP_ATTR_FIELD_REMOTE_COUNT;
         }
 
-        if (cb_status != nullptr) {
-            *cb_status          = UCS_INPROGRESS;
+        if (use_callback) {
+            ctx.cb_status       = UCS_INPROGRESS;
             param.op_attr_mask |= UCP_OP_ATTR_FIELD_CALLBACK |
                                   UCP_OP_ATTR_FIELD_USER_DATA |
                                   UCP_OP_ATTR_FLAG_NO_IMM_CMPL;
-            param.user_data = cb_status;
+            param.user_data = &ctx.cb_status;
             param.cb.send   = [](void*, ucs_status_t status, void *arg) {
                 auto &result = *static_cast<ucs_status_t*>(arg);
                 EXPECT_EQ(UCS_INPROGRESS, result); /* Complete exactly once. */
@@ -2170,10 +2171,7 @@ protected:
         sgl_ctx ctx;
         init_sgl_ctx(ctx, elem_sizes);
 
-        ucs_status_t cb_status;
-        auto sptr = post_sgl(ctx, use_memhs,
-                             use_callback ? &cb_status : nullptr,
-                             set_remote_count);
+        auto sptr = post_sgl(ctx, use_memhs, use_callback, set_remote_count);
         check_posted_request(sptr);
         if (expect_immediate_completion) {
             EXPECT_FALSE(UCS_PTR_IS_ERR(sptr));
@@ -2198,7 +2196,7 @@ protected:
 
         ASSERT_UCS_OK(request_wait(sptr));
         if (use_callback) {
-            EXPECT_UCS_OK(cb_status);
+            EXPECT_UCS_OK(ctx.cb_status);
         }
 
         flush_ep(sender());
@@ -2339,15 +2337,13 @@ protected:
 
 class test_ucp_rma_sgl_restart : public test_ucp_rma_sgl {
 public:
-    static void get_put_variants(variant_vec_t &variants)
-    {
-        add_variant_values(variants, get_memtype_variants, SGL_OP_PUT, "put");
-    }
-
     static void get_sgl_variants(variant_vec_t &variants)
     {
+        auto put = [](variant_vec_t &v) {
+            add_variant_values(v, get_memtype_variants, SGL_OP_PUT, "put");
+        };
         static const char *names[] = {"native", "emulated"};
-        add_variant_values(variants, get_put_variants, UCS_MASK(2), names);
+        add_variant_values(variants, put, UCS_MASK(2), names);
     }
 
     static void get_test_variants(variant_vec_t &variants)
@@ -2377,10 +2373,8 @@ protected:
     {
         auto &comp = req->send.state.uct_comp;
         ++comp.count;
-        /* Progress pending flush callbacks while replay is blocked. */
-        test_base::wait_for_value(&comp.count, 1, [this]() {
-            short_progress_loop();
-        });
+        wait_for_value(&comp.count, 1);
+        short_progress_loop(); /* Run flush callbacks before replay. */
         EXPECT_EQ(1, comp.count);
         UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(sender().worker());
         ucp_invoke_uct_completion(&comp, UCS_OK);
@@ -2420,36 +2414,27 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_restart, rcx, "rc_x")
 
 class test_ucp_rma_sgl_failover : public test_ucp_rma_sgl_restart {
 public:
-    static void get_mode_variants(variant_vec_t &variants)
-    {
-        static const char *modes[] = {"sw", "token"};
-        add_variant_values(variants, get_sgl_variants, UCS_MASK(2), modes);
-    }
-
     static void get_test_variants(variant_vec_t &variants)
     {
+        auto modes = [](variant_vec_t &v) {
+            static const char *names[] = {"sw", "token"};
+            add_variant_values(v, get_sgl_variants, UCS_MASK(2), names);
+        };
         static const char *cases[] = {
             "posted", "pending", "fragmented", "force_close"
         };
-        add_variant_values(variants, get_mode_variants,
+        add_variant_values(variants, modes,
                            UCS_MASK(ucs_static_array_size(cases)), cases);
-        for (auto &v : variants) {
-            v.ctx_params.features |= UCP_FEATURE_AM;
-        }
     }
 
     void init() override
     {
         configure_peer_failure_settings();
         modify_config("FAILOVER_MODE", get_variant_value(4) ? "token" : "sw");
-        modify_config("GPU_NIC_ASSIGNMENT_MODE", "off");
-        modify_config("MULTI_LANE_MAX_RATIO", "1000");
         modify_config("IB_NUM_PATHS", "1", SETENV_IF_NOT_EXIST);
         modify_config("IB_INDIRECT_ATOMIC", "n", SETENV_IF_NOT_EXIST);
         test_ucp_rma_sgl_restart::init();
-        auto params            = get_ep_params();
-        params.err_handler.arg = &receiver();
-        receiver().connect(&sender(), params);
+        receiver().connect(&sender(), get_ep_params());
         flush_workers();
     }
 
@@ -2469,7 +2454,8 @@ protected:
 };
 
 UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
-           "RECOVERY_RETRIES=10")
+           "RECOVERY_RETRIES=10", "GPU_NIC_ASSIGNMENT_MODE=off",
+           "MULTI_LANE_MAX_RATIO=1000")
 {
     if (!sender().is_rndv_zcopy_supported(UCT_IFACE_FLAG_PUT_ZCOPY,
                                           src_mem_type())) {
@@ -2518,8 +2504,7 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
             ASSERT_UCS_OK(uct_ep_invalidate(uct_ep, nullptr));
         }
 
-        ucs_status_t cb_status;
-        auto request = post_sgl(ctx, !pending, &cb_status);
+        auto request = post_sgl(ctx, !pending, true);
         ASSERT_TRUE(UCS_PTR_IS_PTR(request));
         auto *req        = static_cast<ucp_request_t*>(request) - 1;
         const auto &iter = req->send.state.dt_iter;
@@ -2528,7 +2513,6 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
         EXPECT_EQ(src_mem_type(), iter.mem_info.type);
 
         if (phase == WARMUP) {
-            /* Use the lanes selected for this SGL and memory type. */
             auto *priv = static_cast<const ucp_proto_multi_priv_t*>(
                     proto->priv);
             if (ucs_popcount(priv->reg_md_map) > 1) {
@@ -2553,7 +2537,7 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
                         sender().revoke_ep(), UCP_EP_CLOSE_FLAG_FORCE)));
                 scoped_log_handler errors(wrap_errors_logger);
                 EXPECT_EQ(UCS_ERR_CANCELED, request_wait(request));
-                EXPECT_EQ(UCS_ERR_CANCELED, cb_status);
+                EXPECT_EQ(UCS_ERR_CANCELED, ctx.cb_status);
                 return;
             }
         }
@@ -2571,10 +2555,18 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
                                             buf.size(), dst_mem_type())) << i;
         }
         ASSERT_UCS_OK(request_wait(request));
-        ASSERT_UCS_OK(cb_status);
+        ASSERT_UCS_OK(ctx.cb_status);
         EXPECT_EQ(0u, sender().get_err_num());
         if (phase == INJECT) {
-            ASSERT_TRUE(wait_for_ep_recovery(ep, &generation));
+            auto recovered = [ep, generation]() {
+                return (ep->ext->lane_generation != generation) &&
+                       !ucp_ep_get_failed_lanes(ep) &&
+                       (ucp_ep_recovery_arg(ep) == nullptr);
+            };
+            wait_for_cond(recovered, [this]() { short_progress_loop(); });
+            ASSERT_TRUE(recovered());
+            ASSERT_NE(nullptr, ucp_ep_get_lane(ep, lane));
+            ASSERT_UCS_OK(request_wait(sender().flush_ep_nb()));
         }
     }
 }

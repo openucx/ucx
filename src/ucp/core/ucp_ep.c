@@ -292,6 +292,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
     ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
+    ep->ext->flush_wait_rma = 1;
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
 #if ENABLE_DEBUG_DATA
@@ -1822,22 +1823,9 @@ ucp_ep_reconfig_internal(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
     ucp_worker_cfg_index_t new_cfg_index;
     ucs_status_t status;
 
+    /* A posted SGL may need replay before its completion arrives. */
     if (failed_lanes != 0) {
-        ucp_request_t *req, *tmp;
-        ucs_hlist_head_t head;
-
-        /* A lane can disappear before its completions arrive. Keep these
-         * requests ahead of any flush already waiting for pending RMA. */
-        ucs_hlist_for_each_safe(req, tmp, &worker->inflight_sgl, &head,
-                                send.list) {
-            if (req->send.ep != ep) {
-                continue;
-            }
-
-            ucp_request_untrack_rma(req);
-            req->flags |= UCP_REQUEST_FLAG_PENDING_RMA;
-            ucs_hlist_add_head(&ep->ext->pending_rma_reqs, &req->send.list);
-        }
+        ep->ext->flush_wait_rma = 1;
     }
 
     for (lane = 0; lane < cfg_key.num_lanes; lane++) {

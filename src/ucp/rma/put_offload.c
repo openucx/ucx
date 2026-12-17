@@ -438,14 +438,15 @@ ucp_proto_put_sgl_offload_init(ucp_request_t *req)
 {
     ucp_ep_h ep = req->send.ep;
 
-    /* Keep posted batches visible during lane failure without making
-     * healthy flushes wait for their local completions. */
+    /* Track posted PUTs in order, but let UCT flush them directly until
+     * a request runs out of resources or a lane fails. */
     if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
-        !(req->flags & (UCP_REQUEST_FLAG_INFLIGHT_SGL |
-                        UCP_REQUEST_FLAG_PENDING_RMA)) &&
+        !(req->flags & UCP_REQUEST_FLAG_PENDING_RMA) &&
         (req->id == UCS_PTR_MAP_KEY_INVALID)) {
-        req->flags |= UCP_REQUEST_FLAG_INFLIGHT_SGL;
-        ucs_hlist_add_head(&ep->worker->inflight_sgl, &req->send.list);
+        if (ucs_hlist_is_empty(&ep->ext->pending_rma_reqs)) {
+            ep->ext->flush_wait_rma = 0;
+        }
+        ucp_ep_pending_rma_reqs_add(req);
     }
 
     return ucp_proto_multi_rma_init_func(req);

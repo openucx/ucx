@@ -3035,7 +3035,6 @@ ucs_status_t ucp_worker_create(ucp_context_h context,
     worker->num_all_eps          = 0;
     ucp_worker_keepalive_reset(worker);
     ucs_queue_head_init(&worker->rkey_ptr_reqs);
-    ucs_hlist_head_init(&worker->inflight_sgl);
     ucs_list_head_init(&worker->arm_ifaces);
     ucs_list_head_init(&worker->stream_ready_eps);
     ucs_list_head_init(&worker->all_eps);
@@ -3474,7 +3473,6 @@ void ucp_worker_destroy(ucp_worker_h worker)
     ucp_worker_discard_uct_ep_cleanup(worker);
     ucp_worker_destroy_eps(worker, &worker->all_eps, "all");
     ucp_worker_destroy_eps(worker, &worker->internal_eps, "internal");
-    ucs_assert(ucs_hlist_is_empty(&worker->inflight_sgl));
     ucp_am_cleanup(worker);
     /* Put ucp_worker_remove_am_handlers after ucp_worker_discard_uct_ep_cleanup
      * to make sure iface->am[] always cleared.

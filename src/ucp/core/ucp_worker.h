@@ -372,7 +372,6 @@ typedef struct ucp_worker {
     uint64_t                         client_id;           /* Worker client id for wireup */
     uct_worker_h                     uct;                 /* UCT worker handle */
     ucs_mpool_t                      req_mp;              /* Memory pool for requests */
-    ucs_hlist_head_t                 inflight_sgl;        /* Posted SGL PUTs on failover endpoints */
     ucs_mpool_t                      rkey_mp;             /* Pool for small memory keys */
     ucp_tl_bitmap_t                  atomic_tls;          /* Which resources can be used for atomics */
 

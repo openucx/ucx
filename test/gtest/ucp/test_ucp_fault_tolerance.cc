@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -650,7 +650,25 @@ protected:
 
         UCS_TEST_MESSAGE << "Checking recovery status...";
 
-        ASSERT_TRUE(wait_for_ep_recovery(sender().ep(0, INJECTED_EP_INDEX)));
+        wait_for_cond([this]() {
+            return ucp_ep_get_failed_lanes(sender().ep(0, INJECTED_EP_INDEX)) == 0;
+        }, [this]() {
+            short_progress_loop();
+        });
+
+        const ucp_lane_map_t failed_lanes =
+                ucp_ep_get_failed_lanes(sender().ep(0, INJECTED_EP_INDEX));
+        ASSERT_EQ(0, failed_lanes)
+            << "Failed lanes are not recovered" << std::hex << failed_lanes;
+        for (ucp_lane_index_t lane_idx = 0;
+             lane_idx < ucp_ep_num_lanes(sender().ep(0, INJECTED_EP_INDEX));) {
+            if (ucp_wireup_ep_test(ucp_ep_get_lane(sender().ep(0, INJECTED_EP_INDEX), lane_idx))) {
+                short_progress_loop();
+                continue;
+            }
+
+            ++lane_idx;
+        }
 
         if (op_mask & TEST_OP_AM) {
             ucs_status_t status = do_am_send_and_wait(sender().ep(0, INJECTED_EP_INDEX),
@@ -1681,6 +1699,19 @@ protected:
         ucp_request_free(request);
     }
 
+    static bool has_wireup_lane(ucp_ep_h ep)
+    {
+        ucp_lane_index_t lane;
+
+        for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+            if (ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     void test_teardown(bool connected, teardown_t teardown)
     {
         ucp_ep_h ep = sender().ep();
@@ -1695,7 +1726,9 @@ protected:
             ASSERT_UCS_OK(request_wait(sptr));
             wait_for_value(&m_am_recv_count, 1u);
             ASSERT_EQ(1u, m_am_recv_count);
-            ASSERT_TRUE(wait_for_ep_recovery(ep));
+            wait_for_cond([ep]() { return !has_wireup_lane(ep); },
+                          [this]() { short_progress_loop(); });
+            ASSERT_FALSE(has_wireup_lane(ep));
         }
 
         param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |

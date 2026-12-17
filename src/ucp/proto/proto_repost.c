@@ -611,6 +611,7 @@ ucp_proto_repost_submit(ucp_ep_h ep, const uct_ep_op_info_t *op_info)
     const ucp_proto_repost_priv_t *rpriv;
     ucp_request_t *req;
     ucs_status_t status;
+    uint8_t sg_count;
 
     /* A memory flush completion is not in the origin request. The caller
      * completes it; a later flush uses the reconfigured lanes. */
@@ -649,14 +650,12 @@ ucp_proto_repost_submit(ucp_ep_h ep, const uct_ep_op_info_t *op_info)
         return UCS_ERR_NO_MEMORY;
     }
 
-    req->flags                       = UCP_REQUEST_FLAG_PROTO_SEND |
-                                       UCP_REQUEST_FLAG_RELEASED;
-    req->send.ep                     = ep;
-    req->send.state.dt_iter.dt_class = config->select_param.dt_class;
-    req->send.state.dt_iter.offset   = 0;
-    req->send.state.dt_iter.length   = 0;
-    req->send.repost.info            = NULL;
-    req->send.repost.buffer          = NULL;
+    req->flags                     = UCP_REQUEST_FLAG_PROTO_SEND |
+                                     UCP_REQUEST_FLAG_RELEASED;
+    req->send.ep                   = ep;
+    req->send.repost.info          = NULL;
+    req->send.repost.buffer        = NULL;
+    ucp_datatype_iter_init_null(&req->send.state.dt_iter, 0, &sg_count);
     ucp_proto_request_set_proto(req, config, 0);
 
     status = ucp_proto_repost_save(req, op_info);
