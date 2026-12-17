@@ -25,6 +25,7 @@
 #include <ucm/util/sys.h>
 
 #include <unistd.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/shm.h>
@@ -50,6 +51,25 @@
 
 #if HAVE_SYS_CAPABILITY_H
 #  include <sys/capability.h>
+#endif
+
+/* Old build headers may predate pidfd support on the deployment kernel.
+ * Define only the missing syscall numbers, falling back to the generic Linux
+ * LP64 numbers where they are known to be correct. */
+#if !defined(SYS_pidfd_open) && defined(__NR_pidfd_open)
+#  define SYS_pidfd_open __NR_pidfd_open
+#endif
+#if !defined(SYS_pidfd_getfd) && defined(__NR_pidfd_getfd)
+#  define SYS_pidfd_getfd __NR_pidfd_getfd
+#endif
+#if defined(__linux__) && defined(__LP64__) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#  ifndef SYS_pidfd_open
+#    define SYS_pidfd_open 434
+#  endif
+#  ifndef SYS_pidfd_getfd
+#    define SYS_pidfd_getfd 438
+#  endif
 #endif
 
 /* Default huge page size is 2 MBytes */

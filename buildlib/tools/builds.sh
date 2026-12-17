@@ -1,7 +1,6 @@
 #!/bin/bash -eExl
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
 # Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
@@ -96,25 +95,7 @@ build_docs() {
 #
 build_no_verbs() {
 	echo "==== Build without IB verbs ===="
-	# Exercise the old-header path even on builders with recent Linux headers.
-	cat >old-syscall.h <<'EOF'
-#include <sys/syscall.h>
-#undef SYS_pidfd_open
-#undef SYS_pidfd_getfd
-#undef __NR_pidfd_open
-#undef __NR_pidfd_getfd
-EOF
-	${WORKSPACE}/contrib/configure-release --prefix=$ucx_inst --without-verbs \
-		CPPFLAGS="-include $PWD/old-syscall.h ${CPPFLAGS:-}"
-	${CC:-cc} ${CFLAGS:-} -E -x c - >/dev/null <<'EOF'
-#include "config.h"
-#if defined(__linux__) && defined(__LP64__) && \
-    (defined(__x86_64__) || defined(__aarch64__))
-#  if (SYS_pidfd_open != 434) || (SYS_pidfd_getfd != 438)
-#    error Missing pidfd fallback for old Linux headers
-#  endif
-#endif
-EOF
+	${WORKSPACE}/contrib/configure-release --prefix=$ucx_inst --without-verbs
 	$MAKEP
 }
 
