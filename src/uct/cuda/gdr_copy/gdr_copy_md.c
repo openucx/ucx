@@ -148,6 +148,11 @@ static ucs_config_field_t uct_gdr_copy_md_config_table[] = {
      ucs_offsetof(uct_gdr_copy_md_config_t, use_pcie),
      UCS_CONFIG_TYPE_TERNARY_AUTO},
 
+    {"CUDA_ASYNC", "yes",
+     "Enable GDRCopy for CUDA stream-ordered allocations when GDRCopy 2.6 "
+     "or newer uses DMA-BUF mmap and the CUDA driver API is 13.5 or newer.",
+     ucs_offsetof(uct_gdr_copy_md_config_t, cuda_async), UCS_CONFIG_TYPE_BOOL},
+
     {"", "RCACHE_PURGE_ON_FORK=n", NULL,
      ucs_offsetof(uct_gdr_copy_md_config_t, rcache_config),
      UCS_CONFIG_TYPE_TABLE(ucs_config_rcache_table)},
@@ -169,6 +174,12 @@ uct_gdr_copy_md_query(uct_md_h uct_md, uct_md_attr_v2_t *md_attr)
     /* Pinning goes through nvidia_p2p_get_pages, which the driver refuses
      * for memory it did not allocate as GPUDirect RDMA capable */
     md_attr->required_mem_flags = UCS_MEM_FLAG_GDR_CAPABLE;
+
+    if (md->cuda_async_supported) {
+        md_attr->stream_ordered_mem_types =
+                UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
+                UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
+    }
 
     /* In absence of own cache require proper alignment from the global cache */
     if (md->rcache == NULL) {
@@ -591,6 +602,7 @@ uct_gdr_copy_md_create(uct_component_t *component,
     md->reg_cost        = md_config->uc_reg_cost;
     md->super.ops       = &uct_gdr_copy_md_ops;
     md->rcache          = NULL;
+    md->cuda_async      = md_config->cuda_async;
     status              = uct_gdr_copy_use_pcie_params_get(md_config->use_pcie,
                                                            &md->pin_gdr_flags,
                                                            &md->pin_pcie_fallback);
@@ -604,6 +616,9 @@ uct_gdr_copy_md_create(uct_component_t *component,
         status = UCS_ERR_IO_ERROR;
         goto err_free;
     }
+
+    md->cuda_async_supported = md->cuda_async &&
+                               uct_gdr_copy_cuda_async_detect(md->gdrcpy_ctx);
 
     if (!md_config->enable_rcache) {
         goto out;
@@ -667,6 +682,13 @@ uct_gdr_copy_md_open(uct_component_t *component, const char *md_name,
             ucs_error("inconsistent gdr_copy rcache enable param");
             status = UCS_ERR_INVALID_PARAM;
         } else {
+            if (uct_gdr_copy_context.md->cuda_async != md_config->cuda_async) {
+                ucs_debug("gdr_copy shared MD keeps CUDA_ASYNC %s "
+                          "(requested %s)",
+                          uct_gdr_copy_context.md->cuda_async ? "yes" : "no",
+                          md_config->cuda_async ? "yes" : "no");
+            }
+
             status = uct_gdr_copy_use_pcie_params_get(md_config->use_pcie,
                                                       &new_pin_flags,
                                                       &new_pin_fallback);

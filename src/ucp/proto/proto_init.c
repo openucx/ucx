@@ -256,6 +256,13 @@ ucp_proto_init_add_memreg_time(const ucp_proto_common_init_params_t *params,
         return UCS_OK;
     }
 
+    if ((cpu_factor_id == UCP_PROTO_PERF_FACTOR_LOCAL_CPU) &&
+        ((params->flags & UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER) ||
+         ucp_proto_select_param_is_registered(params->super.select_param))) {
+        /* The local buffer is already registered on all relevant MDs. */
+        return UCS_OK;
+    }
+
     if (context->rcache != NULL) {
         perf_factors[cpu_factor_id] =
                 ucs_linear_func_make(context->config.ext.rcache_overhead, 0);
