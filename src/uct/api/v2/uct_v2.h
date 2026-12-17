@@ -464,6 +464,36 @@ typedef enum {
 
 /**
  * @ingroup UCT_RESOURCE
+ * @brief field mask of @ref uct_ep_get_device_ep_params_t
+ *
+ * The enumeration allows specifying which fields in @ref
+ * uct_ep_get_device_ep_params_t are present.
+ */
+typedef enum {
+    /** Device endpoint flags */
+    UCT_EP_GET_DEVICE_EP_FIELD_FLAGS = UCS_BIT(0)
+} uct_ep_get_device_ep_field_mask_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Device endpoint flags, used in @ref uct_ep_get_device_ep_params_t.
+ */
+typedef enum {
+    /**
+     * The caller handles a failure of the endpoint with
+     * @ref uct_ep_failover_pause or @ref uct_ep_failover_fail. Until then,
+     * device operations on an endpoint which failed with
+     * @ref UCS_ERR_ENDPOINT_TIMEOUT or @ref UCS_ERR_CANCELED wait instead of
+     * failing. Transports whose device operations do not fail over ignore
+     * this flag.
+     */
+    UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER = UCS_BIT(0)
+} uct_ep_get_device_ep_flags_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
  * @brief Endpoint attributes, capabilities and limitations.
  */
 struct uct_ep_attr {
@@ -786,11 +816,17 @@ typedef struct uct_ep_is_connected_params {
  */
 typedef struct uct_ep_get_device_ep_params {
     /**
-     * Mask of valid fields in this structure. Must currently be equal to zero.
-     * Fields not specified in this mask will be ignored. Provides ABI
-     * compatibility with respect to adding new fields.
+     * Mask of valid fields in this structure, using
+     * bits from @ref uct_ep_get_device_ep_field_mask_t. Fields not specified
+     * in this mask will be ignored. Provides ABI compatibility with respect to
+     * adding new fields.
      */
     uint64_t field_mask;
+
+    /**
+     * Device endpoint flags, bits from @ref uct_ep_get_device_ep_flags_t.
+     */
+    uint64_t flags;
 } uct_ep_get_device_ep_params_t;
 
 
@@ -2140,6 +2176,52 @@ typedef struct {
 ucs_status_t
 uct_ep_outstanding_purge(uct_ep_h ep,
                          const uct_ep_outstanding_purge_params_t *params);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Pause a failed endpoint, to fail it over.
+ *
+ * Stops the endpoint from sending and from receiving, and makes new device
+ * operations on it wait. The endpoint keeps the operations which the peer did
+ * not receive, to send them on another endpoint.
+ *
+ * Both peers pause their endpoints, and exchange the RX tokens, which tell
+ * what each one received from the other.
+ *
+ * @param [in]    ep                 Endpoint whose device endpoint, if
+ *                                   any, was obtained with
+ *                                   @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.
+ * @param [out]   rx_token           Filled with the RX token.
+ * @param [inout] rx_token_length_p  In: size of @a rx_token. Out: length of
+ *                                   the RX token.
+ *
+ * @return UCS_OK                when paused.
+ * @return UCS_ERR_NO_RESOURCE   when not paused yet, call again later.
+ * @return UCS_ERR_UNSUPPORTED   if the transport does not support it.
+ * @return UCS_ERR_INVALID_PARAM if the device endpoint was obtained without
+ *                               @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.
+ */
+ucs_status_t uct_ep_failover_pause(uct_ep_h ep, void *rx_token,
+                                   size_t *rx_token_length_p);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Fail a failed endpoint, which cannot fail over.
+ *
+ * Stops the endpoint from sending and from receiving, and makes device
+ * operations on it fail instead of waiting for failover. The endpoint may be
+ * paused by @ref uct_ep_failover_pause.
+ *
+ * @param [in] ep  Endpoint whose device endpoint, if any, was obtained with
+ *                 @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.
+ *
+ * @return UCS_OK on success, UCS_ERR_INVALID_PARAM if the device endpoint was
+ *         obtained without @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER, or another
+ *         error code.
+ */
+ucs_status_t uct_ep_failover_fail(uct_ep_h ep);
 
 
 END_C_DECLS
