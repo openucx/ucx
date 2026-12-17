@@ -8,6 +8,7 @@
 #endif
 
 #include <string>
+#include <thread>
 
 #include <uct/api/uct.h>
 #include "uct_test.h"
@@ -114,8 +115,8 @@ protected:
         }
     }
 
-    ucs_status_t
-    device_put(uint64_t send_seed, uint64_t recv_seed, unsigned ep_index = 0)
+    ucs_status_t device_put(uint64_t send_seed, uint64_t recv_seed,
+                            unsigned ep_index = 0, uint64_t dev_ep_flags = 0)
     {
         constexpr size_t length = 1024;
         mapped_buffer sendbuf(length, send_seed, *m_sender, 0,
@@ -128,7 +129,7 @@ protected:
         uct_device_ep_h dev_ep;
         ucs_status_t status;
 
-        status = get_device_ep(m_sender->ep(ep_index), &dev_ep);
+        status = get_device_ep(m_sender->ep(ep_index), &dev_ep, dev_ep_flags);
         if (status != UCS_OK) {
             return status;
         }
@@ -415,3 +416,172 @@ UCS_TEST_P(test_device_ep_error, reuse_after_failure) {
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_device_ep_error, rc_gda)
+
+
+class test_device_failover : public test_device_ep_error {
+protected:
+    static constexpr unsigned FAILOVER_EP = 1;
+
+    void init() override
+    {
+        uct_device_ep_h dev_ep;
+
+        test_device_ep_error::init();
+        if (!has_transport("rc_gda")) {
+            return;
+        }
+
+        /* The receiver does not post device operations, so it does not get
+         * a device endpoint */
+        connect_ep(FAILOVER_EP);
+        ASSERT_UCS_OK(get_device_ep(m_sender->ep(FAILOVER_EP), &dev_ep,
+                                    UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER));
+    }
+
+    ucs_status_t failover_put(uint64_t send_seed, uint64_t recv_seed)
+    {
+        return device_put(send_seed, recv_seed, FAILOVER_EP,
+                          UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER);
+    }
+
+    /* Pause the endpoint, and return the sum of the receive PSNs of its
+     * channels from the RX token */
+    uint32_t pause(uct_ep_h ep)
+    {
+        std::vector<uint32_t> rx_token(1024);
+        size_t length = rx_token.size() * sizeof(uint32_t);
+        uint32_t sum  = 0;
+
+        EXPECT_UCS_OK(uct_ep_failover_pause(ep, rx_token.data(), &length));
+        EXPECT_GT(length, 0ul);
+        EXPECT_EQ(0ul, length % sizeof(uint32_t));
+        for (size_t i = 0; i < (length / sizeof(uint32_t)); ++i) {
+            sum += ntohl(rx_token[i]);
+        }
+
+        return sum;
+    }
+
+    void check_put_fails_after_fail()
+    {
+        ASSERT_UCS_OK(uct_ep_failover_fail(m_sender->ep(FAILOVER_EP)));
+        EXPECT_NE(UCS_OK,
+                  failover_put(0x5555555555555555lu, 0x6666666666666666lu));
+    }
+};
+
+UCS_TEST_P(test_device_failover, put) {
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(failover_put(0x1111111111111111lu, 0x2222222222222222lu));
+}
+
+UCS_TEST_P(test_device_failover, put_waits_for_failover,
+           "RC_GDA_FAILOVER_TIMEOUT?=1s") {
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(uct_ep_invalidate(m_sender->ep(FAILOVER_EP), NULL));
+
+    const ucs_time_t start = ucs_get_time();
+    EXPECT_NE(UCS_OK,
+              failover_put(0x1111111111111111lu, 0x2222222222222222lu));
+    EXPECT_GE(ucs_time_to_sec(ucs_get_time() - start), 1.0);
+}
+
+UCS_TEST_P(test_device_failover, flags_mismatch) {
+    uct_device_ep_h dev_ep;
+
+    skip_if_not_rc_gda();
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &dev_ep));
+
+    scoped_log_handler wrap_err(wrap_errors_logger);
+    EXPECT_EQ(UCS_ERR_INVALID_PARAM,
+              get_device_ep(m_sender->ep(FAILOVER_EP), &dev_ep));
+    EXPECT_EQ(UCS_ERR_INVALID_PARAM,
+              get_device_ep(m_sender->ep(0), &dev_ep,
+                            UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER));
+}
+
+UCS_TEST_P(test_device_failover, pause_rx_token) {
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(failover_put(0x1111111111111111lu, 0x2222222222222222lu));
+
+    /* The put is sent in one packet, and nothing is sent to the sender */
+    EXPECT_EQ(1u, pause(m_receiver->ep(FAILOVER_EP)));
+    EXPECT_EQ(0u, pause(m_sender->ep(FAILOVER_EP)));
+}
+
+UCS_TEST_P(test_device_failover, fail) {
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(failover_put(0x1111111111111111lu, 0x2222222222222222lu));
+    check_put_fails_after_fail();
+}
+
+UCS_TEST_P(test_device_failover, pause_and_fail) {
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(failover_put(0x1111111111111111lu, 0x2222222222222222lu));
+    pause(m_sender->ep(FAILOVER_EP));
+    check_put_fails_after_fail();
+}
+
+UCS_TEST_P(test_device_failover, cleanup_without_cuda_context) {
+    CUresult ctx_status = CUDA_ERROR_UNKNOWN;
+    CUcontext cuda_ctx  = nullptr;
+
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(failover_put(0x1111111111111111lu, 0x2222222222222222lu));
+    pause(m_sender->ep(FAILOVER_EP));
+
+    std::thread([&]() {
+        ctx_status = cuCtxGetCurrent(&cuda_ctx);
+        if ((ctx_status != CUDA_SUCCESS) || (cuda_ctx != nullptr)) {
+            return;
+        }
+
+        uct_test::cleanup();
+    }).join();
+
+    EXPECT_EQ(CUDA_SUCCESS, ctx_status);
+    EXPECT_EQ(nullptr, cuda_ctx);
+}
+
+UCS_TEST_P(test_device_failover, fail_without_device_ep) {
+    skip_if_not_rc_gda();
+    EXPECT_EQ(0u, pause(m_receiver->ep(FAILOVER_EP)));
+    EXPECT_UCS_OK(uct_ep_failover_fail(m_receiver->ep(FAILOVER_EP)));
+}
+
+UCS_TEST_P(test_device_failover, without_flag) {
+    uct_device_ep_h dev_ep;
+    uint32_t rx_token;
+    size_t length = sizeof(rx_token);
+
+    skip_if_not_rc_gda();
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &dev_ep));
+    EXPECT_EQ(UCS_ERR_INVALID_PARAM,
+              uct_ep_failover_pause(m_sender->ep(0), &rx_token, &length));
+    EXPECT_EQ(UCS_ERR_INVALID_PARAM, uct_ep_failover_fail(m_sender->ep(0)));
+}
+
+UCS_TEST_P(test_device_failover, unsupported) {
+    uct_device_ep_h dev_ep;
+    uint32_t rx_token;
+    size_t length = sizeof(rx_token);
+
+    if (has_transport("rc_gda")) {
+        UCS_TEST_SKIP_R("rc_gda supports failover");
+    }
+
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &dev_ep,
+                                UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER));
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED,
+              uct_ep_failover_pause(m_sender->ep(0), &rx_token, &length));
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, uct_ep_failover_fail(m_sender->ep(0)));
+}
+
+_UCT_INSTANTIATE_TEST_CASE(test_device_failover, rc_gda)
+_UCT_INSTANTIATE_TEST_CASE(test_device_failover, cuda_ipc)

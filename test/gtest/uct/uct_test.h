@@ -420,7 +420,8 @@ protected:
     virtual void short_progress_loop(double delay_ms = DEFAULT_DELAY_MS,
                                      entity *e = NULL) const;
     virtual void twait(int delta_ms = DEFAULT_DELAY_MS) const;
-    static ucs_status_t get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p);
+    static ucs_status_t get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p,
+                                      uint64_t flags = 0);
     static void set_cm_resources(std::vector<resource>& all_resources);
     static bool is_interface_usable(struct ifaddrs *ifa, const char *name);
     static void set_md_sockaddr_resources(const md_resource& md_rsc, uct_md_h pm,
