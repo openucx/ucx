@@ -1,5 +1,9 @@
 #!/usr/bin/make -f
 # -*- makefile -*-
+#
+# Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
+# See file LICENSE for terms.
+#
 # Sample debian/rules that uses debhelper.
 # This file was originally written by Joey Hess and Craig Small.
 # As a special exception, when this file is copied by dh-make into a
@@ -15,6 +19,9 @@ CUDA_OPT = $(shell echo ${DEB_BUILD_PROFILES} | grep -qw cuda \
 XPMEM_OPT = $(shell echo ${DEB_BUILD_PROFILES} | grep -qw xpmem \
 	&& echo --with-xpmem || echo --without-xpmem)
 
+RDU_OPT = $(shell echo ${DEB_BUILD_PROFILES} | grep -qw rdu \
+	&& echo --with-rdu || echo --without-rdu)
+
 CUDA_SUBSTVARS = debian/ucx-cuda.substvars
 
 %:
@@ -24,7 +31,7 @@ override_dh_auto_configure:
 	./contrib/configure-release-mt --prefix=/usr \
 		--with-rdmacm --with-verbs --with-mlx5 --enable-cma \
 		--enable-examples --without-java --without-go --without-gda \
-		--without-musa $(CUDA_OPT) $(XPMEM_OPT)
+		--without-musa $(CUDA_OPT) $(XPMEM_OPT) $(RDU_OPT)
 	chmod +x debian/rules
 
 # We may have a single package or two packages. We can't tell in advance.
