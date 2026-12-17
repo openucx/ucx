@@ -944,17 +944,24 @@ enum ucp_dt_remote_sgl_field {
  * @brief Local SGL descriptor for multi-element operations.
  *
  * This structure describes per-element local buffers, lengths, memory
- * handles, and optionally strides. Element @a i describes a local buffer at
- * @a buffers[i] of @a lengths[i] bytes with memory handle @a memhs[i].
+ * handles, and optionally counts and strides. Element @a i describes a local
+ * buffer at @a buffers[i] of @a lengths[i] bytes with memory handle
+ * @a memhs[i].
  *
  * Optionally, the @a counts and @a strides arrays describe a repeating
  * pattern for each element: element @a i represents @a counts[i] blocks
- * of @a lengths[i] bytes, each separated by @a strides[i] bytes, starting
- * at @a buffers[i]. When @a counts and @a strides are not set, each
- * element is transferred once (equivalent to count=1, stride=0). The stride is
- * ignored when @a counts[i] is 1.
+ * of @a lengths[i] bytes, where block @a j (0 <= @a j < @a counts[i]) starts
+ * at @a buffers[i] + @a j * @a strides[i]. The stride is the distance between
+ * the beginnings of consecutive blocks, so a stride of @a lengths[i] describes
+ * contiguous blocks. When @a counts[i] > 1, @a strides[i] must be at least
+ * @a lengths[i]. If @a memhs is set, @a memhs[i] must cover
+ * (@a counts[i] - 1) * @a strides[i] + @a lengths[i] bytes from @a buffers[i].
+ * When @a counts and @a strides are not set, each element is transferred
+ * once (equivalent to count=1). The stride is ignored when @a counts[i] is 1.
  * @ref UCP_DT_LOCAL_SGL_FIELD_COUNTS and @ref UCP_DT_LOCAL_SGL_FIELD_STRIDES
- * must be set together.
+ * must be set together. If only one of them is set,
+ * @ref UCS_ERR_INVALID_PARAM is returned when parameter checking is enabled,
+ * otherwise the behavior is undefined.
  *
  * The descriptor @ref ucp_dt_local_sgl_t itself is copied by the library,
  * so the caller may release it after the call returns. However, the arrays
@@ -990,23 +997,34 @@ typedef struct {
  * @brief Remote SGL descriptor for multi-element operations.
  *
  * This structure describes per-element remote addresses, lengths, keys, and
- * optionally strides. Element @a i targets remote address @a remote_addrs[i]
- * using key @a rkeys[i].
+ * optionally counts and strides. Element @a i targets remote address
+ * @a remote_addrs[i] using key @a rkeys[i].
  *
  * Optionally, the @a counts and @a strides arrays describe a repeating
  * pattern for each element: element @a i represents @a counts[i] blocks of
- * @a lengths[i] bytes, each separated by @a strides[i] bytes, starting at
- * @a remote_addrs[i]. When @a counts and @a strides are not set, the element
- * is a single block (equivalent to count=1, stride=0). The stride is ignored
+ * @a lengths[i] bytes, where block @a j (0 <= @a j < @a counts[i]) starts at
+ * @a remote_addrs[i] + @a j * @a strides[i]. The stride is the distance
+ * between the beginnings of consecutive blocks, so a stride of @a lengths[i]
+ * describes contiguous blocks. When @a counts[i] > 1, @a strides[i] must be
+ * at least @a lengths[i].
+ * @a rkeys[i] must cover (@a counts[i] - 1) * @a strides[i] + @a lengths[i]
+ * bytes from @a remote_addrs[i]. When @a counts and @a strides are not set,
+ * the element is a single block (equivalent to count=1). The stride is ignored
  * when @a counts[i] is 1.
  * @ref UCP_DT_REMOTE_SGL_FIELD_COUNTS and @ref UCP_DT_REMOTE_SGL_FIELD_STRIDES
- * must be set together.
+ * must be set together. If only one of them is set,
+ * @ref UCS_ERR_INVALID_PARAM is returned when parameter checking is enabled,
+ * otherwise the behavior is undefined.
  *
  * The remote pattern does not have to match the local one, only the total
  * length of element @a i, @a counts[i] * @a lengths[i], must be equal on both
  * sides. For example, a strided local element can be transferred to a single
  * remote block, and a single local block can be transferred to a strided
- * remote element.
+ * remote element. When the patterns differ, the element is transferred as
+ * contiguous pieces split at the block boundaries of both sides, so four 1 KB
+ * local blocks and two 2 KB remote blocks are transferred as four 1 KB pieces.
+ * If the total lengths differ, @ref UCS_ERR_INVALID_PARAM is returned when
+ * parameter checking is enabled, otherwise the behavior is undefined.
  *
  * The descriptor @ref ucp_dt_remote_sgl_t itself is copied by the library,
  * so the caller may release it after the call returns. However, the arrays
