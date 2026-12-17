@@ -33,6 +33,7 @@
 #include <ucp/rma/rma.h>
 
 #include <ucs/datastruct/queue.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/type/init_once.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/debug/log.h>
@@ -390,7 +391,7 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         return NULL;
     }
 
-    if ((data->size > 0) && ucp_context_memtype_map_is_used(context)) {
+    if ((data->size > 0) && ucs_memtype_map_is_enabled()) {
         ucs_memtype_map_register(data->local_ptr, data->size,
                                  UCS_MEMORY_TYPE_HOST,
                                  UCS_SYS_DEVICE_ID_UNKNOWN,
