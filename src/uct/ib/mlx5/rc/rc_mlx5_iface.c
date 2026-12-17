@@ -175,6 +175,12 @@ static ucs_status_t uct_rc_mlx5_iface_query(uct_iface_h tl_iface, uct_iface_attr
         ep_addr_len = sizeof(uct_rc_mlx5_ep_address_t);
     }
 
+    if (uct_rc_mlx5_iface_has_provider_key(iface)) {
+        ep_addr_len = ucs_max(ep_addr_len,
+                             sizeof(uct_rc_mlx5_ep_ext_address_t)) +
+                      sizeof(uint32_t);
+    }
+
     uct_rc_mlx5_iface_common_query(&rc_iface->super, iface_attr, max_am_inline,
                                    UCT_RC_MLX5_TM_EAGER_ZCOPY_MAX_IOV(0));
     iface_attr->cap.flags     |= UCT_IFACE_FLAG_EP_CHECK;

@@ -2183,13 +2183,23 @@ ucs_status_t uct_rc_mlx5_ep_get_address(uct_ep_h tl_ep, uct_ep_addr_t *addr)
     }
 
     ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
+    ptr      = ext_addr + 1;
+    if (uct_rc_iface_flush_rkey_enabled(&iface->super) ||
+        uct_rc_mlx5_iface_has_provider_key(iface)) {
+        ext_addr->flags = 0;
+    }
     if (uct_rc_iface_flush_rkey_enabled(&iface->super)) {
-        ext_addr->flags                     = UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY;
-        ptr                                 = ext_addr + 1;
+        ext_addr->flags |= UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY;
         *ucs_serialize_next(&ptr, uint16_t) = md->flush_rkey >> 16;
         if (!md->config.enable_indirect_atomic) {
             ext_addr->flags |= UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET;
         }
+    }
+
+    if (uct_rc_mlx5_iface_has_provider_key(iface)) {
+        ext_addr->flags |= UCT_RC_MLX5_EP_ADDR_FLAG_PROVIDER_KEY;
+        *ucs_serialize_next(&ptr, uint32_t) = htonl(
+                iface->ext_ops->ep_get_key(ep->super.ext_ctx));
     }
 
     return UCS_OK;
@@ -2307,7 +2317,34 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     enum ibv_mtu path_mtu;
     const void *ptr;
     uint32_t flush_rkey_hi;
+    uint32_t remote_provider_key = 0;
+    size_t offset;
     ucs_status_t status;
+
+    addr_length = UCS_PARAM_VALUE(UCT_EP_CONNECT_TO_EP_PARAM_FIELD, params,
+                                  ep_addr_length, EP_ADDR_LENGTH,
+                                  sizeof(uct_rc_mlx5_ep_address_t));
+    if (addr_length < sizeof(*rc_addr)) {
+        return UCS_ERR_INVALID_ADDR;
+    }
+    if (addr_length > sizeof(*rc_addr)) {
+        ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
+        offset   = sizeof(*ext_addr);
+        if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) {
+            offset += sizeof(uint16_t);
+        }
+        if (addr_length < offset) {
+            return UCS_ERR_INVALID_ADDR;
+        }
+        if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_PROVIDER_KEY) {
+            if (addr_length - offset < sizeof(remote_provider_key)) {
+                return UCS_ERR_INVALID_ADDR;
+            }
+            memcpy(&remote_provider_key, UCS_PTR_BYTE_OFFSET(ep_addr, offset),
+                   sizeof(remote_provider_key));
+            remote_provider_key = ntohl(remote_provider_key);
+        }
+    }
 
     status = uct_ib_iface_fill_ah_attr_from_addr(&iface->super.super, ib_addr,
                                                  ep->super.super.path_index,
@@ -2349,9 +2386,11 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
             rc_addr->atomic_mr_id);
     ep->super.super.flags           |= UCT_RC_EP_FLAG_CONNECTED;
 
-    addr_length = UCS_PARAM_VALUE(UCT_EP_CONNECT_TO_EP_PARAM_FIELD, params,
-                                  ep_addr_length, EP_ADDR_LENGTH,
-                                  sizeof(uct_rc_mlx5_ep_address_t));
+    if (uct_rc_mlx5_iface_has_provider_key(iface)) {
+        iface->ext_ops->ep_set_remote_key(ep->super.ext_ctx,
+                                          remote_provider_key);
+    }
+
     if (addr_length <= sizeof(uct_rc_mlx5_ep_address_t)) {
         ep->super.super.flush_rkey = UCT_IB_MD_INVALID_FLUSH_RKEY;
         return UCS_OK;

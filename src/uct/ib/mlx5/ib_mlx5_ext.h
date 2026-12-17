@@ -123,6 +123,11 @@ typedef struct uct_rc_mlx5_ext_ops {
      * @param [in] ep_ctx Provider context from ep_init.
      */
     void (*ep_qp_cleanup)(void *ep_ctx);
+
+    /* Optional provider endpoint key exchange, in host byte order.
+     * Zero means that no key was advertised. */
+    uint32_t (*ep_get_key)(void *ep_ctx);
+    void (*ep_set_remote_key)(void *ep_ctx, uint32_t key);
 } uct_rc_mlx5_ext_ops_t;
 
 
