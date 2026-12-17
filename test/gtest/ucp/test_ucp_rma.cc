@@ -19,7 +19,6 @@ extern "C" {
 #include <ucp/core/ucp_rkey.h>
 #include <ucp/core/ucp_rkey.inl>
 #include <ucp/proto/proto_multi.h>
-#include <ucp/proto/proto_select.inl>
 #include <ucp/proto/proto_select.h>
 #include <ucp/wireup/wireup.h>
 #include <ucs/sys/sys.h>
@@ -2117,22 +2116,40 @@ protected:
                            param);
     }
 
-    struct completion_state {
-        unsigned     count;
-        ucs_status_t status;
-    };
-
-    static void set_completion(ucp_request_param_t &param, completion_state &cb)
+    ucs_status_ptr_t post_sgl(sgl_ctx &ctx, bool use_memhs = true,
+                              ucs_status_t *cb_status = nullptr,
+                              bool set_remote_count = true)
     {
-        param.op_attr_mask |= UCP_OP_ATTR_FIELD_CALLBACK |
-                              UCP_OP_ATTR_FIELD_USER_DATA |
-                              UCP_OP_ATTR_FLAG_NO_IMM_CMPL;
-        param.user_data = &cb;
-        param.cb.send   = [](void*, ucs_status_t status, void *arg) {
-            auto &state  = *static_cast<completion_state*>(arg);
-            state.status = status;
-            ++state.count;
-        };
+        uint64_t local_mask = LOCAL_MASK_DEFAULT;
+        if (use_memhs) {
+            local_mask |= UCP_DT_LOCAL_SGL_FIELD_MEMHS;
+        }
+
+        size_t num = ctx.lengths.size();
+        ucp_dt_local_sgl_t local   = make_local_sgl(ctx, local_mask);
+        ucp_dt_remote_sgl_t remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
+        ucp_request_param_t param  = make_sgl_param(&remote, num);
+
+        if (!set_remote_count) {
+            param.op_attr_mask &= ~UCP_OP_ATTR_FIELD_REMOTE_COUNT;
+        }
+
+        if (cb_status != nullptr) {
+            *cb_status          = UCS_INPROGRESS;
+            param.op_attr_mask |= UCP_OP_ATTR_FIELD_CALLBACK |
+                                  UCP_OP_ATTR_FIELD_USER_DATA |
+                                  UCP_OP_ATTR_FLAG_NO_IMM_CMPL;
+            param.user_data = cb_status;
+            param.cb.send   = [](void*, ucs_status_t status, void *arg) {
+                auto &result = *static_cast<ucs_status_t*>(arg);
+                EXPECT_EQ(UCS_INPROGRESS, result); /* Complete exactly once. */
+                EXPECT_NE(UCS_INPROGRESS, status);
+                result = status;
+            };
+        }
+
+        return sgl_op_nbx(&local, num, UCP_REMOTE_ADDR_INVALID,
+                          UCP_RKEY_INVALID, &param);
     }
 
     void test_sgl(const std::vector<size_t> &elem_sizes, bool use_memhs = true,
@@ -2149,27 +2166,10 @@ protected:
         sgl_ctx ctx;
         init_sgl_ctx(ctx, elem_sizes);
 
-        uint64_t local_mask = LOCAL_MASK_DEFAULT;
-        if (use_memhs) {
-            local_mask |= UCP_DT_LOCAL_SGL_FIELD_MEMHS;
-        }
-
-        size_t num = elem_sizes.size();
-        ucp_dt_local_sgl_t local   = make_local_sgl(ctx, local_mask);
-        ucp_dt_remote_sgl_t remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
-        ucp_request_param_t param  = make_sgl_param(&remote, num);
-
-        if (!set_remote_count) {
-            param.op_attr_mask &= ~UCP_OP_ATTR_FIELD_REMOTE_COUNT;
-        }
-
-        completion_state cb = {0, UCS_INPROGRESS};
-        if (use_callback) {
-            set_completion(param, cb);
-        }
-
-        ucs_status_ptr_t sptr = sgl_op_nbx(&local, num, UCP_REMOTE_ADDR_INVALID,
-                                           UCP_RKEY_INVALID, &param);
+        ucs_status_t cb_status;
+        auto sptr = post_sgl(ctx, use_memhs,
+                             use_callback ? &cb_status : nullptr,
+                             set_remote_count);
         check_posted_request(sptr);
         if (expect_immediate_completion) {
             EXPECT_FALSE(UCS_PTR_IS_ERR(sptr));
@@ -2179,7 +2179,7 @@ protected:
         }
 
         auto verify_sgl_buffers = [&]() {
-            for (size_t i = 0; i < num; i++) {
+            for (size_t i = 0; i < ctx.lengths.size(); i++) {
                 uint8_t expected            = static_cast<uint8_t>(i + 1);
                 const mapped_buffer &result = data_dst(ctx, i);
                 std::vector<uint8_t> host_buf(ctx.lengths[i]);
@@ -2194,8 +2194,7 @@ protected:
 
         ASSERT_UCS_OK(request_wait(sptr));
         if (use_callback) {
-            EXPECT_EQ(1u, cb.count);
-            EXPECT_UCS_OK(cb.status);
+            EXPECT_UCS_OK(cb_status);
         }
 
         flush_ep(sender());
@@ -2249,13 +2248,7 @@ protected:
             data_src(ctx, i).pattern_fill(seeds[i]);
         }
 
-        ucp_dt_local_sgl_t local   = make_local_sgl(
-                ctx, LOCAL_MASK_DEFAULT | UCP_DT_LOCAL_SGL_FIELD_MEMHS);
-        ucp_dt_remote_sgl_t remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
-        ucp_request_param_t param  = make_sgl_param(&remote, num_elems);
-        ucs_status_ptr_t sptr      = sgl_op_nbx(&local, num_elems,
-                                                UCP_REMOTE_ADDR_INVALID,
-                                                UCP_RKEY_INVALID, &param);
+        auto sptr = post_sgl(ctx);
         if (!offload_proto_selected(sptr)) {
             ASSERT_UCS_OK(request_wait(sptr));
             flush_ep(sender());
@@ -2464,7 +2457,6 @@ public:
     }
 
 protected:
-    enum { GUARD_SIZE = 64 };
     enum { POSTED, PENDING, FRAGMENTED, FORCE_CLOSE };
 
     ucp_ep_params_t get_ep_params() override
@@ -2476,65 +2468,6 @@ protected:
         params.err_handler.cb  = err_handler_cb;
         params.err_handler.arg = &sender();
         return params;
-    }
-
-    void fail_lane(const ucp_dt_local_sgl_t &local,
-                   const ucp_dt_remote_sgl_t &remote,
-                   const ucp_request_param_t &param)
-    {
-        const size_t count = param.remote_count;
-        ucp_ep_h ep        = sender().ep();
-        ucp_datatype_iter_t iter;
-        ASSERT_UCS_OK(ucp_datatype_iter_sgl_init(
-                sender().ucph(), &iter, &local, &remote, count, &param));
-        ucp_proto_select_param_t select_param;
-        ucp_proto_select_param_init(
-                &select_param, UCP_OP_ID_PUT, param.op_attr_mask, 0,
-                UCP_DATATYPE_SGL, &iter.mem_info, 0);
-        auto cfg_index  = remote.rkeys[0]->cfg_index;
-        auto *config    = ucp_worker_rkey_config(sender().worker(), cfg_index);
-        auto *threshold = ucp_proto_select_lookup(
-                sender().worker(), &config->proto_select, ep->cfg_index,
-                cfg_index, &select_param, count);
-        if ((threshold == nullptr) ||
-            (strcmp(threshold->proto_config.proto->name, sgl_proto()) != 0)) {
-            UCS_TEST_SKIP_R("selected memory type has no SGL PUT protocol");
-        }
-
-        auto *priv = static_cast<const ucp_proto_multi_priv_t*>(
-                threshold->proto_config.priv);
-        if ((priv->num_lanes != 2) ||
-            (ucp_ep_md_index(ep, priv->lanes[0].super.lane) ==
-             ucp_ep_md_index(ep, priv->lanes[1].super.lane))) {
-            UCS_TEST_SKIP_R("SGL PUT requires two usable RMA memory domains");
-        }
-        auto lane = priv->lanes[0].super.lane;
-        ASSERT_UCS_OK(uct_ep_invalidate(ucp_ep_get_lane(ep, lane), NULL));
-    }
-
-    void fill_buffers(sgl_ctx &ctx, unsigned iteration)
-    {
-        for (size_t i = 0; i < ctx.lengths.size(); ++i) {
-            /* Different guards expose overlong transfers. */
-            ctx.src[i].memset(0x5a);
-            mem_buffer::pattern_fill(
-                    ctx.buffers[i], ctx.lengths[i],
-                    i + iteration * ctx.lengths.size() + 1, src_mem_type());
-            ctx.dst[i].memset(0xa5);
-        }
-    }
-
-    void check_buffers(const sgl_ctx &ctx, unsigned iteration)
-    {
-        for (size_t i = 0; i < ctx.lengths.size(); ++i) {
-            std::vector<uint8_t> expected(ctx.dst[i].size(), 0xa5);
-            mem_buffer::pattern_fill(
-                    expected.data() + GUARD_SIZE, ctx.lengths[i],
-                    i + iteration * ctx.lengths.size() + 1);
-            EXPECT_TRUE(mem_buffer::compare(expected.data(), ctx.dst[i].ptr(),
-                                            expected.size(), dst_mem_type()))
-                    << i;
-        }
     }
 
     void finish_posted(ucp_request_t *req, bool close)
@@ -2552,7 +2485,7 @@ protected:
         /* Exercise flush both before and after lane removal. */
         auto &comp = req->send.state.uct_comp;
         ++comp.count;
-        auto flush = (token && !close) ? sender().flush_ep_nb() : nullptr;
+        auto flush = token ? sender().flush_ep_nb() : nullptr;
         wait_for_value(&comp.count, 1);
         ASSERT_EQ(1, comp.count);
         if (close) {
@@ -2563,11 +2496,8 @@ protected:
         if (!token) {
             flush = sender().flush_ep_nb();
         }
-        EXPECT_TRUE(UCS_PTR_IS_PTR(flush));
-        if (UCS_PTR_IS_PTR(flush)) {
-            short_progress_loop();
-            EXPECT_EQ(UCS_INPROGRESS, ucp_request_check_status(flush));
-        }
+        short_progress_loop();
+        EXPECT_TRUE(UCS_PTR_IS_PTR(flush) && !is_request_completed(flush));
         release_completion(comp);
         ASSERT_UCS_OK(request_wait(flush));
     }
@@ -2575,9 +2505,14 @@ protected:
 
 UCS_TEST_P(test_ucp_rma_sgl_failover, put)
 {
+    if (!sender().is_rndv_zcopy_supported(UCT_IFACE_FLAG_PUT_ZCOPY,
+                                          src_mem_type())) {
+        UCS_TEST_SKIP_R("no RMA lane can register the source memory type");
+    }
+
+    const size_t guard = 64;
     const int scenario = get_variant_value(5);
     const bool pending = (scenario == PENDING) || (scenario == FRAGMENTED);
-
     auto sizes = pending ? std::vector<size_t>(512, 4096) :
                            std::vector<size_t>{4096, 0, 12288, 8192, 20480};
     if (scenario == FRAGMENTED) {
@@ -2585,62 +2520,82 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put)
     }
 
     sgl_ctx ctx;
-    init_sgl_ctx(ctx, sizes, GUARD_SIZE);
-    auto local = make_local_sgl(
-            ctx, LOCAL_MASK_DEFAULT |
-                 (pending ? 0 : UCP_DT_LOCAL_SGL_FIELD_MEMHS));
-    auto remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
-    auto param  = make_sgl_param(&remote, sizes.size());
-    completion_state cb;
-    set_completion(param, cb);
-    auto *ep        = sender().ep();
-    auto generation = ep->ext->lane_generation;
-    ASSERT_NO_FATAL_FAILURE(fail_lane(local, remote, param));
+    init_sgl_ctx(ctx, sizes, guard);
 
-    /* Reuse the endpoint and keys with new data after recovery. */
-    for (unsigned i = 0; i < 2; ++i) {
-        cb = {0, UCS_INPROGRESS};
-        fill_buffers(ctx, i);
-        auto request = sgl_op_nbx(&local, sizes.size(),
-                                  UCP_REMOTE_ADDR_INVALID,
-                                  UCP_RKEY_INVALID, &param);
+    auto *ep              = sender().ep();
+    const auto generation = ep->ext->lane_generation;
+    ucp_lane_index_t lane = UCP_NULL_LANE;
+
+    /* Use the same endpoint and keys before, during and after recovery. */
+    enum { WARMUP, INJECT, REUSE };
+    for (auto phase : {WARMUP, INJECT, REUSE}) {
+        std::vector<std::vector<uint8_t>> expected(sizes.size());
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            expected[i].resize(ctx.dst[i].size(), 0xa5);
+            auto *data = expected[i].data() + guard;
+            mem_buffer::pattern_fill(data, sizes[i],
+                                     phase * sizes.size() + i + 1);
+            ctx.src[i].memset(0x5a); /* Distinct guards expose overruns. */
+            mem_buffer::copy_to(ctx.buffers[i], data, sizes[i], src_mem_type());
+            ctx.dst[i].memset(0xa5);
+        }
+
+        if (phase == INJECT) {
+            if (lane == UCP_NULL_LANE) {
+                UCS_TEST_SKIP_R("SGL PUT requires two usable RMA memory domains");
+            }
+            auto *uct_ep = ucp_ep_get_lane(ep, lane);
+            ASSERT_UCS_OK(uct_ep_invalidate(uct_ep, nullptr));
+        }
+
+        ucs_status_t cb_status;
+        auto request = post_sgl(ctx, !pending, &cb_status);
         ASSERT_TRUE(UCS_PTR_IS_PTR(request));
         auto *req        = static_cast<ucp_request_t*>(request) - 1;
         const auto &iter = req->send.state.dt_iter;
-        ASSERT_STREQ(sgl_proto(), req->send.proto_config->proto->name);
+        auto *proto      = req->send.proto_config;
+        ASSERT_STREQ(sgl_proto(), proto->proto->name);
         EXPECT_EQ(src_mem_type(), iter.mem_info.type);
 
-        if ((i == 0) && pending) {
-            EXPECT_LT(iter.offset, iter.length);
-            if (scenario == FRAGMENTED) {
-                EXPECT_EQ(0u, iter.offset);
-                EXPECT_GT(iter.type.sgl.frag_offset, 0u);
-            } else {
-                EXPECT_GT(iter.offset, 0u);
+        if (phase == WARMUP) {
+            /* Use the lanes selected for this SGL and memory type. */
+            auto *priv = static_cast<const ucp_proto_multi_priv_t*>(
+                    proto->priv);
+            if ((priv->num_lanes > 1) &&
+                (ucp_ep_md_index(ep, priv->lanes[0].super.lane) !=
+                 ucp_ep_md_index(ep, priv->lanes[1].super.lane))) {
+                lane = priv->lanes[0].super.lane;
             }
+        } else if ((phase == INJECT) && pending) {
+            EXPECT_LT(iter.offset, iter.length);
+            EXPECT_EQ(scenario == FRAGMENTED, iter.offset == 0);
+            EXPECT_TRUE((iter.offset > 0) || (iter.type.sgl.frag_offset > 0));
         }
 
-        if ((i == 0) && !pending) {
-            ASSERT_NO_FATAL_FAILURE(
-                    finish_posted(req, scenario == FORCE_CLOSE));
-            if (scenario == FORCE_CLOSE) {
+        if ((phase == INJECT) && !pending) {
+            bool close = (scenario == FORCE_CLOSE);
+            ASSERT_NO_FATAL_FAILURE(finish_posted(req, close));
+            if (close) {
                 ASSERT_UCS_OK(request_wait(ep_close_nbx(
                         sender().revoke_ep(), UCP_EP_CLOSE_FLAG_FORCE)));
                 scoped_log_handler errors(wrap_errors_logger);
                 EXPECT_EQ(UCS_ERR_CANCELED, request_wait(request));
-                EXPECT_EQ(UCS_ERR_CANCELED, cb.status);
-                EXPECT_EQ(1u, cb.count);
+                EXPECT_EQ(UCS_ERR_CANCELED, cb_status);
                 return;
             }
         } else {
             ASSERT_UCS_OK(request_wait(sender().flush_ep_nb()));
         }
-        check_buffers(ctx, i);
+
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            EXPECT_TRUE(mem_buffer::compare(expected[i].data(),
+                                            ctx.dst[i].ptr(), expected[i].size(),
+                                            dst_mem_type())) << i;
+        }
         ASSERT_UCS_OK(request_wait(request));
-        ASSERT_EQ(1u, cb.count);
-        ASSERT_UCS_OK(cb.status);
+        ASSERT_UCS_OK(cb_status);
         EXPECT_EQ(0u, sender().get_err_num());
-        if (i == 0) {
+        if (phase == INJECT) {
             ASSERT_TRUE(wait_for_ep_recovery(ep, &generation));
         }
     }

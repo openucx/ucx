@@ -330,6 +330,17 @@ ucs_mpool_ops_t ucp_rndv_get_mpool_ops = {
     .obj_str       = NULL
 };
 
+void ucp_request_untrack_rma_slow(ucp_request_t *req)
+{
+    if (req->flags & UCP_REQUEST_FLAG_INFLIGHT_SGL) {
+        ucs_hlist_del(&req->send.ep->worker->inflight_sgl, &req->send.list);
+        req->flags &= ~UCP_REQUEST_FLAG_INFLIGHT_SGL;
+    } else {
+        ucs_assert(req->flags & UCP_REQUEST_FLAG_PENDING_RMA);
+        ucp_ep_pending_rma_reqs_remove(req);
+    }
+}
+
 void ucp_request_pending_rma_add(ucp_request_t *req)
 {
     ucp_operation_id_t op_id;

@@ -291,7 +291,6 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
     memset(&ep->ext->ep_match, 0, sizeof(ep->ext->ep_match));
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
-    ucs_hlist_head_init(&ep->ext->inflight_sgl);
     ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
@@ -557,7 +556,6 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucp_ep_refcount_assert(ep, probe, ==, 0);
     ucs_assert(ucs_hlist_is_empty(&ep->ext->proto_reqs));
     ucs_assert(ucs_hlist_is_empty(&ep->ext->pending_rma_reqs));
-    ucs_assert(ucs_hlist_is_empty(&ep->ext->inflight_sgl));
 
     if (!(ep->flags & UCP_EP_FLAG_INTERNAL)) {
         ucs_assert(worker->num_all_eps > 0);
@@ -1825,12 +1823,18 @@ ucp_ep_reconfig_internal(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
     ucs_status_t status;
 
     if (failed_lanes != 0) {
-        ucp_request_t *req;
+        ucp_request_t *req, *tmp;
+        ucs_hlist_head_t head;
 
         /* A lane can disappear before its completions arrive. Keep these
          * requests ahead of any flush already waiting for pending RMA. */
-        ucs_hlist_for_each_extract(req, &ep->ext->inflight_sgl, send.list) {
-            req->flags &= ~UCP_REQUEST_FLAG_INFLIGHT_SGL;
+        ucs_hlist_for_each_safe(req, tmp, &worker->inflight_sgl, &head,
+                                send.list) {
+            if (req->send.ep != ep) {
+                continue;
+            }
+
+            ucp_request_untrack_rma(req);
             req->flags |= UCP_REQUEST_FLAG_PENDING_RMA;
             ucs_hlist_add_head(&ep->ext->pending_rma_reqs, &req->send.list);
         }

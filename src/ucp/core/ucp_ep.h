@@ -600,8 +600,6 @@ typedef struct ucp_ep_ext {
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
-    /* Posted SGL PUTs that need replay only if a lane fails. */
-    ucs_hlist_head_t              inflight_sgl;
     /* Put and get requests which were added to a lane pending queue, and the
      * flush requests submitted after them which wait for their completion, in
      * the order they were added. Such a request may still send fragments on

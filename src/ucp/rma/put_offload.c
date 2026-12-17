@@ -445,7 +445,7 @@ ucp_proto_put_sgl_offload_init(ucp_request_t *req)
                         UCP_REQUEST_FLAG_PENDING_RMA)) &&
         (req->id == UCS_PTR_MAP_KEY_INVALID)) {
         req->flags |= UCP_REQUEST_FLAG_INFLIGHT_SGL;
-        ucs_hlist_add_head(&ep->ext->inflight_sgl, &req->send.list);
+        ucs_hlist_add_head(&ep->worker->inflight_sgl, &req->send.list);
     }
 
     return ucp_proto_multi_rma_init_func(req);

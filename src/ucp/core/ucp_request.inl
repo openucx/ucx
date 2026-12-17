@@ -280,16 +280,9 @@ ucp_request_rndv_flush_complete(ucp_request_t *req)
 static UCS_F_ALWAYS_INLINE void
 ucp_request_untrack_rma(ucp_request_t *req)
 {
-    if (ucs_likely(!(req->flags & (UCP_REQUEST_FLAG_INFLIGHT_SGL |
-                                   UCP_REQUEST_FLAG_PENDING_RMA)))) {
-        return;
-    }
-
-    if (req->flags & UCP_REQUEST_FLAG_INFLIGHT_SGL) {
-        ucs_hlist_del(&req->send.ep->ext->inflight_sgl, &req->send.list);
-        req->flags &= ~UCP_REQUEST_FLAG_INFLIGHT_SGL;
-    } else {
-        ucp_ep_pending_rma_reqs_remove(req);
+    if (ucs_unlikely(req->flags & (UCP_REQUEST_FLAG_INFLIGHT_SGL |
+                                   UCP_REQUEST_FLAG_PENDING_RMA))) {
+        ucp_request_untrack_rma_slow(req);
     }
 }
 
@@ -900,7 +893,7 @@ static UCS_F_ALWAYS_INLINE void ucp_send_request_id_alloc(ucp_request_t *req)
     ucp_request_ptr_map_status_check(status, "put", ep, req);
 
     if (status == UCS_OK) {
-        /* The endpoint request lists share the same link. */
+        /* The request lists share the same link. */
         ucp_request_untrack_rma(req);
         ucs_hlist_add_tail(&ep->ext->proto_reqs, &req->send.list);
     }

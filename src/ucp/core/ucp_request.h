@@ -636,6 +636,8 @@ extern ucs_mpool_ops_t ucp_rndv_get_mpool_ops;
 extern const ucp_request_param_t ucp_request_null_param;
 
 
+void ucp_request_untrack_rma_slow(ucp_request_t *req);
+
 void ucp_request_pending_rma_add(ucp_request_t *req);
 
 int ucp_request_pending_add(ucp_request_t *req);
