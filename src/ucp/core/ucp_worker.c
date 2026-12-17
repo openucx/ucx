@@ -1556,6 +1556,33 @@ err:
     return status;
 }
 
+/*
+ * Record the MDs of the device lane interfaces on the context, so that GPU
+ * memory is registered on them regardless of UCX_MAX_HCA_PER_GPU.
+ */
+static void ucp_worker_add_device_mds(ucp_worker_h worker)
+{
+    ucp_context_h context = worker->context;
+    ucp_worker_iface_t *wiface;
+    ucp_rsc_index_t tl_id;
+
+    if (!(context->config.features & UCP_FEATURE_DEVICE)) {
+        return;
+    }
+
+    UCP_THREAD_CS_ENTER(&context->mt_lock);
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, &context->tl_bitmap) {
+        wiface = ucp_worker_iface(worker, tl_id);
+        if ((wiface == NULL) || !ucp_worker_iface_is_tl_device(&wiface->attr)) {
+            continue;
+        }
+
+        context->device_md_map[wiface->attr.ctl_device] |=
+                UCS_BIT(context->tl_rscs[tl_id].md_index);
+    }
+    UCP_THREAD_CS_EXIT(&context->mt_lock);
+}
+
 static void ucp_worker_close_ifaces(ucp_worker_h worker)
 {
     ucp_rsc_index_t iface_id;
@@ -3178,6 +3205,8 @@ ucs_status_t ucp_worker_create(ucp_context_h context,
     if (status != UCS_OK) {
         goto err_conn_match_cleanup;
     }
+
+    ucp_worker_add_device_mds(worker);
 
     /* Open all resources as connection managers on this worker */
     status = ucp_worker_add_resource_cms(worker);

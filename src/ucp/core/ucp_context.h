@@ -455,6 +455,11 @@ typedef struct ucp_context {
     /* Map of MDs that support global VA MRs for given memory type. */
     ucp_md_map_t                  gva_md_map[UCS_MEMORY_TYPE_LAST];
 
+    /* Map of MDs of the device lane interfaces opened by the workers, per
+     * controlling system device. UCS_SYS_DEVICE_ID_UNKNOWN holds the
+     * interfaces without a controlling device. */
+    ucp_md_map_t                  device_md_map[UCS_SYS_DEVICE_ID_UNKNOWN + 1];
+
     /* Map of MDs that provide registration of a memory buffer for a given
        memory type to be exported to other processes. */
     ucp_md_map_t                  export_md_map;
@@ -869,6 +874,10 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
 
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context);
+
+/* MDs of the device lane interfaces which can serve memory of mem_sys_dev */
+ucp_md_map_t ucp_context_get_device_md_map(ucp_context_h context,
+                                           ucs_sys_device_t mem_sys_dev);
 
 
 ucs_status_t

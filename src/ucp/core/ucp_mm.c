@@ -955,6 +955,11 @@ ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
     selected      = ucp_context_select_reg_mds(context, policy_md_map,
                                                memh->sys_dev);
 
+    /* Device memory lists need the memory registered on the MDs of all the
+     * device lanes of the GPU, which the device transport selects by itself */
+    selected     |= ucp_context_get_device_md_map(context, memh->sys_dev) &
+                    policy_md_map;
+
     if (ucs_log_is_enabled(UCS_LOG_LEVEL_TRACE)) {
         UCS_STRING_BUFFER_ONSTACK(strb, 256);
         ucs_for_each_bit(md_index, selected) {

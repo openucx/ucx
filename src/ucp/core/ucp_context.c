@@ -2188,6 +2188,14 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
     return result;
 }
 
+ucp_md_map_t ucp_context_get_device_md_map(ucp_context_h context,
+                                           ucs_sys_device_t mem_sys_dev)
+{
+    /* Device lanes without a controlling device may serve any memory */
+    return context->device_md_map[mem_sys_dev] |
+           context->device_md_map[UCS_SYS_DEVICE_ID_UNKNOWN];
+}
+
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context)
 {
     ucp_md_map_t net_md_map = 0;
