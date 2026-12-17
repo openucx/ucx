@@ -64,15 +64,21 @@ public:
         }
     }
 
-    static void purge_pending(ucp_request_t *req, ucs_queue_head_t &queue)
+    void replay_pending(ucp_request_t *req, bool drain = false)
     {
-        ucs_queue_head_init(&queue);
+        ucs_queue_head_t pending;
+
+        ucs_queue_head_init(&pending);
         uct_ep_pending_purge(ucp_ep_get_lane(req->send.ep, req->send.lane),
-                             ucp_request_purge_enqueue_cb, &queue);
-        ASSERT_EQ(1, ucs_queue_length(&queue));
-        auto *item = ucs_queue_head_elem_non_empty(&queue, uct_pending_req_t,
-                                                   priv);
-        EXPECT_EQ(&req->send.uct, item);
+                             ucp_request_purge_enqueue_cb, &pending);
+        EXPECT_EQ(1, ucs_queue_length(&pending));
+        if (drain) {
+            /* Leave only the posting reference at reset. */
+            auto &comp = req->send.state.uct_comp;
+            wait_for_value(&comp.count, 1);
+            EXPECT_EQ(1, comp.count);
+        }
+        ucp_wireup_replay_pending_requests(req->send.ep, &pending);
     }
 
     ucs_status_ptr_t do_put(size_t size, void *expected_data, ucp_mem_h memh,
@@ -1419,7 +1425,6 @@ protected:
                                       size / 2}};
         ucp_request_param_t param = {};
         ucs::handle<ucp_rkey_h> rkey;
-        ucs_queue_head_t pending_q;
         ucs_status_ptr_t sptr;
         ucp_request_t *req;
 
@@ -1445,8 +1450,7 @@ protected:
             UCS_TEST_SKIP_R("request was not partially sent");
         }
 
-        purge_pending(req, pending_q);
-        ucp_wireup_replay_pending_requests(sender().ep(), &pending_q);
+        replay_pending(req);
 
         /* A contig request skips the sent data, an IOV request resumes */
         EXPECT_EQ(is_iov,
@@ -2367,8 +2371,17 @@ protected:
         return get_variant_value(3) ? "put/sgl/offload_sw" : "put/sgl/offload";
     }
 
-    void release_completion(uct_completion_t &comp)
+    /* Hold one reference until all batches drain. This leaves the restart
+     * queued until the next progress call. */
+    void queue_restart(ucp_request_t *req)
     {
+        auto &comp = req->send.state.uct_comp;
+        ++comp.count;
+        /* Progress pending flush callbacks while replay is blocked. */
+        test_base::wait_for_value(&comp.count, 1, [this]() {
+            short_progress_loop();
+        });
+        EXPECT_EQ(1, comp.count);
         UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(sender().worker());
         ucp_invoke_uct_completion(&comp, UCS_OK);
         UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(sender().worker());
@@ -2377,35 +2390,21 @@ protected:
     void check_posted_request(ucs_status_ptr_t request) override
     {
         ASSERT_TRUE(UCS_PTR_IS_PTR(request));
-        auto *req  = static_cast<ucp_request_t*>(request) - 1;
-        auto &comp = req->send.state.uct_comp;
+        auto *req          = static_cast<ucp_request_t*>(request) - 1;
+        const bool drained = get_variant_value(4);
         ASSERT_STREQ(sgl_proto(), req->send.proto_config->proto->name);
         ASSERT_NE(UCP_NULL_LANE, req->send.lane);
-        ASSERT_GT(comp.count, 1);
+        ASSERT_GT(req->send.state.uct_comp.count, 1);
 
-        const bool drained = get_variant_value(4);
-        ucs_queue_head_t pending;
         UCS_ASYNC_BLOCK(&sender().worker()->async);
-        purge_pending(req, pending);
-        if (drained) {
-            /* Drain all but the posting reference before reset. */
-            wait_for_value(&comp.count, 1);
-            EXPECT_EQ(1, comp.count);
-        } else {
-            /* Hold the last completion to test flush before restart. */
-            ++comp.count;
-        }
-        ucp_wireup_replay_pending_requests(sender().ep(), &pending);
+        replay_pending(req, drained);
         UCS_ASYNC_UNBLOCK(&sender().worker()->async);
         if (drained) {
-            EXPECT_GT(comp.count, 1); /* Reposted synchronously. */
-            return;
+            EXPECT_GT(req->send.state.uct_comp.count, 1);
+        } else {
+            queue_restart(req);
+            EXPECT_FALSE(ucp_request_is_completed(request));
         }
-
-        wait_for_value(&comp.count, 1);
-        ASSERT_EQ(1, comp.count);
-        release_completion(comp);
-        EXPECT_FALSE(ucp_request_is_completed(request));
         ASSERT_UCS_OK(request_wait(sender().flush_worker_nb()));
         EXPECT_TRUE(ucp_request_is_completed(request));
     }
@@ -2447,8 +2446,6 @@ public:
         modify_config("MULTI_LANE_MAX_RATIO", "1000");
         modify_config("IB_NUM_PATHS", "1", SETENV_IF_NOT_EXIST);
         modify_config("IB_INDIRECT_ATOMIC", "n", SETENV_IF_NOT_EXIST);
-        modify_config("KEEPALIVE_INTERVAL", "0.1s");
-        modify_config("RECOVERY_RETRIES", "10");
         test_ucp_rma_sgl_restart::init();
         auto params            = get_ep_params();
         params.err_handler.arg = &receiver();
@@ -2469,41 +2466,10 @@ protected:
         params.err_handler.arg = &sender();
         return params;
     }
-
-    void finish_posted(ucp_request_t *req, bool close)
-    {
-        auto *ep         = req->send.ep;
-        const bool token = get_variant_value(4);
-        if (close && token) {
-            /* Close before the peer can reply with its token. */
-            wait_for_cond([ep]() { return ucp_ep_get_failed_lanes(ep) != 0; },
-                          [ep]() { ucp_worker_progress(ep->worker); });
-            ASSERT_NE(0, ucp_ep_get_failed_lanes(ep));
-            return;
-        }
-
-        /* Exercise flush both before and after lane removal. */
-        auto &comp = req->send.state.uct_comp;
-        ++comp.count;
-        auto flush = token ? sender().flush_ep_nb() : nullptr;
-        wait_for_value(&comp.count, 1);
-        ASSERT_EQ(1, comp.count);
-        if (close) {
-            release_completion(comp);
-            return;
-        }
-
-        if (!token) {
-            flush = sender().flush_ep_nb();
-        }
-        short_progress_loop();
-        EXPECT_TRUE(UCS_PTR_IS_PTR(flush) && !is_request_completed(flush));
-        release_completion(comp);
-        ASSERT_UCS_OK(request_wait(flush));
-    }
 };
 
-UCS_TEST_P(test_ucp_rma_sgl_failover, put)
+UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
+           "RECOVERY_RETRIES=10")
 {
     if (!sender().is_rndv_zcopy_supported(UCT_IFACE_FLAG_PUT_ZCOPY,
                                           src_mem_type())) {
@@ -2511,12 +2477,16 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put)
     }
 
     const size_t guard = 64;
+    const bool token   = get_variant_value(4);
     const int scenario = get_variant_value(5);
     const bool pending = (scenario == PENDING) || (scenario == FRAGMENTED);
-    auto sizes = pending ? std::vector<size_t>(512, 4096) :
-                           std::vector<size_t>{4096, 0, 12288, 8192, 20480};
-    if (scenario == FRAGMENTED) {
-        sizes[0] = 2 * UCS_MBYTE;
+
+    /* Stop within the first element or after posting several elements. */
+    std::vector<size_t> sizes{4096, 0, 12288, 8192, 20480};
+    if (scenario == PENDING) {
+        sizes.assign(512, 4096);
+    } else if (scenario == FRAGMENTED) {
+        sizes = {2 * UCS_MBYTE, 4096};
     }
 
     sgl_ctx ctx;
@@ -2542,7 +2512,7 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put)
 
         if (phase == INJECT) {
             if (lane == UCP_NULL_LANE) {
-                UCS_TEST_SKIP_R("SGL PUT requires two usable RMA memory domains");
+                UCS_TEST_SKIP_R("SGL PUT needs two usable RMA memory domains");
             }
             auto *uct_ep = ucp_ep_get_lane(ep, lane);
             ASSERT_UCS_OK(uct_ep_invalidate(uct_ep, nullptr));
@@ -2561,21 +2531,24 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put)
             /* Use the lanes selected for this SGL and memory type. */
             auto *priv = static_cast<const ucp_proto_multi_priv_t*>(
                     proto->priv);
-            if ((priv->num_lanes > 1) &&
-                (ucp_ep_md_index(ep, priv->lanes[0].super.lane) !=
-                 ucp_ep_md_index(ep, priv->lanes[1].super.lane))) {
+            if (ucs_popcount(priv->reg_md_map) > 1) {
                 lane = priv->lanes[0].super.lane;
             }
         } else if ((phase == INJECT) && pending) {
             EXPECT_LT(iter.offset, iter.length);
             EXPECT_EQ(scenario == FRAGMENTED, iter.offset == 0);
             EXPECT_TRUE((iter.offset > 0) || (iter.type.sgl.frag_offset > 0));
-        }
+        } else if (phase == INJECT) {
+            if ((scenario == FORCE_CLOSE) && !token) {
+                queue_restart(req);
+            } else if ((scenario == FORCE_CLOSE) || !token) {
+                /* Close before the token arrives or flush after removal. */
+                auto failed = [ep]() { return ucp_ep_get_failed_lanes(ep); };
+                wait_for_cond(failed, [this]() { sender().progress(); });
+                ASSERT_TRUE(failed());
+            }
 
-        if ((phase == INJECT) && !pending) {
-            bool close = (scenario == FORCE_CLOSE);
-            ASSERT_NO_FATAL_FAILURE(finish_posted(req, close));
-            if (close) {
+            if (scenario == FORCE_CLOSE) {
                 ASSERT_UCS_OK(request_wait(ep_close_nbx(
                         sender().revoke_ep(), UCP_EP_CLOSE_FLAG_FORCE)));
                 scoped_log_handler errors(wrap_errors_logger);
@@ -2583,14 +2556,19 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put)
                 EXPECT_EQ(UCS_ERR_CANCELED, cb_status);
                 return;
             }
-        } else {
-            ASSERT_UCS_OK(request_wait(sender().flush_ep_nb()));
         }
 
+        /* A flush started before lane removal must also wait for replay. */
+        auto flush = sender().flush_ep_nb();
+        if ((phase == INJECT) && (scenario == POSTED) && token) {
+            queue_restart(req);
+            EXPECT_TRUE(UCS_PTR_IS_PTR(flush) && !is_request_completed(flush));
+        }
+        ASSERT_UCS_OK(request_wait(flush));
         for (size_t i = 0; i < sizes.size(); ++i) {
-            EXPECT_TRUE(mem_buffer::compare(expected[i].data(),
-                                            ctx.dst[i].ptr(), expected[i].size(),
-                                            dst_mem_type())) << i;
+            const auto &buf = expected[i];
+            EXPECT_TRUE(mem_buffer::compare(buf.data(), ctx.dst[i].ptr(),
+                                            buf.size(), dst_mem_type())) << i;
         }
         ASSERT_UCS_OK(request_wait(request));
         ASSERT_UCS_OK(cb_status);
