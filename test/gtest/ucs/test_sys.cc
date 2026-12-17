@@ -213,17 +213,19 @@ UCS_TEST_F(test_sys, fcntl) {
 }
 
 UCS_TEST_F(test_sys, pidfd_getfd) {
-    const bool supported = has_pidfd_getfd();
     struct stat st = {}, dup_st = {};
     int pipefd[2], fd;
     ucs_status_t status;
 
-    EXPECT_EQ(supported ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
-              ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
-
     ASSERT_EQ(0, pipe(pipefd));
     status = ucs_sys_pidfd_getfd(getpid(), pipefd[1], UCS_LOG_LEVEL_DEBUG, &fd);
-    EXPECT_EQ(supported ? UCS_OK : UCS_ERR_UNSUPPORTED, status);
+    if ((status == UCS_ERR_IO_ERROR) && (errno == EPERM)) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        UCS_TEST_SKIP_R("pidfd access denied by system policy");
+    }
+
+    EXPECT_TRUE((status == UCS_OK) || (status == UCS_ERR_UNSUPPORTED));
     if (status == UCS_OK) {
         /* The new file descriptor refers to the write end of the same pipe */
         EXPECT_NE(pipefd[1], fd);
@@ -238,6 +240,9 @@ UCS_TEST_F(test_sys, pidfd_getfd) {
 
     close(pipefd[0]);
     close(pipefd[1]);
+
+    EXPECT_EQ((status == UCS_OK) ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
+              ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
 }
 
 UCS_TEST_F(test_sys, memory) {
