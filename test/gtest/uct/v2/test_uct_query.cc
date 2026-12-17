@@ -188,3 +188,23 @@ UCS_TEST_P(test_uct_query_mm, send_recv_overhead,
 }
 
 UCT_INSTANTIATE_MM_TEST_CASE(test_uct_query_mm)
+
+class test_uct_query_cuda_ipc : public test_uct_query {
+};
+
+UCS_TEST_P(test_uct_query_cuda_ipc, bandwidth_config, "CUDA_IPC_BW=100MBs")
+{
+    const double bandwidth = 100.0 * UCS_MBYTE;
+    auto perf_attr         = init_perf_attr();
+
+    perf_attr.field_mask |= UCT_PERF_ATTR_FIELD_BANDWIDTH |
+                            UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH;
+    perf_attr.operation   = UCT_EP_OP_PUT_ZCOPY;
+
+    EXPECT_DOUBLE_EQ(bandwidth, get_iface_attr().bandwidth.shared);
+    EXPECT_EQ(UCS_OK, iface_estimate_perf(&perf_attr));
+    EXPECT_DOUBLE_EQ(bandwidth, perf_attr.bandwidth.shared);
+    EXPECT_DOUBLE_EQ(bandwidth, perf_attr.path_bandwidth.shared);
+}
+
+_UCT_INSTANTIATE_TEST_CASE(test_uct_query_cuda_ipc, cuda_ipc)
