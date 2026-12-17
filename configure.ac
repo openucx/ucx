@@ -5,6 +5,7 @@
 #               of Tennessee Research Foundation. 2016. ALL RIGHTS RESERVED.
 # Copyright (C) ARM Ltd. 2016-2019.  ALL RIGHTS RESERVED.
 # Copyright (C) Intel Corporation. 2023.  ALL RIGHTS RESERVED.
+# Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
 #
 AC_PREREQ([2.63])
@@ -282,6 +283,7 @@ AS_IF([test "x$with_docs_only" = xyes],
      AM_CONDITIONAL([HAVE_ZE], [false])
      AM_CONDITIONAL([HAVE_GAUDI], [false])
      AM_CONDITIONAL([HAVE_MUSA], [false])
+     AM_CONDITIONAL([HAVE_RDU], [false])
      AM_CONDITIONAL([HAVE_GDA], [false])
     ],
     [
@@ -302,6 +304,7 @@ AS_IF([test "x$with_docs_only" = xyes],
      m4_include([config/m4/mad.m4])
      m4_include([config/m4/lcov.m4])
      m4_include([config/m4/gaudi.m4])
+     m4_include([config/m4/rdu.m4])
      m4_include([src/ucm/configure.m4])
      m4_include([src/ucs/configure.m4])
      m4_include([src/uct/configure.m4])
