@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -20,7 +20,11 @@
 #include <ucs/sys/sys.h>
 #include <ucs/type/spinlock.h>
 #include <sys/wait.h>
-#include <execinfo.h>
+#ifdef HAVE_BACKTRACE
+#  include <execinfo.h>
+#else
+#  include <unwind.h>
+#endif
 #include <dlfcn.h>
 #include <link.h>
 #include <dirent.h>
@@ -58,6 +62,42 @@ struct dl_address_search {
     const char               *filename;
     unsigned long            base;
 };
+
+#ifndef HAVE_BACKTRACE
+typedef struct {
+    void                     **addresses;
+    int                      size;
+    int                      max;
+} ucs_debug_unwind_ctx_t;
+
+static _Unwind_Reason_Code
+ucs_debug_unwind_cb(struct _Unwind_Context *unwind_ctx, void *arg)
+{
+    ucs_debug_unwind_ctx_t *ctx = arg;
+    uintptr_t ip                = _Unwind_GetIP(unwind_ctx);
+
+    if ((ctx->size == ctx->max) || (ip == 0)) {
+        return _URC_END_OF_STACK;
+    }
+
+    /* The first frame is backtrace() itself, skip it */
+    if (ctx->size >= 0) {
+        ctx->addresses[ctx->size] = (void*)ip;
+    }
+
+    ++ctx->size;
+    return _URC_NO_REASON;
+}
+
+/* The C library has no backtrace(), use the compiler runtime unwinder */
+static UCS_F_NOINLINE int backtrace(void **addresses, int max)
+{
+    ucs_debug_unwind_ctx_t ctx = {addresses, -1, max};
+
+    _Unwind_Backtrace(ucs_debug_unwind_cb, &ctx);
+    return ucs_max(ctx.size, 0);
+}
+#endif /* HAVE_BACKTRACE */
 
 #ifdef HAVE_DETAILED_BACKTRACE
 
@@ -126,6 +166,7 @@ struct backtrace_line {
 
 struct backtrace {
     char                     **symbols;
+    char                     symbol[256];
     void                     *addresses[BACKTRACE_MAX];
     int                      size;
     int                      position;
@@ -600,7 +641,11 @@ ucs_status_t ucs_debug_backtrace_create(backtrace_h *bckt, int strip)
     }
 
     (*bckt)->size     = backtrace((*bckt)->addresses, BACKTRACE_MAX);
+#if defined(HAVE_BACKTRACE) && defined(HAVE_BACKTRACE_SYMBOLS)
     (*bckt)->symbols  = backtrace_symbols((*bckt)->addresses, (*bckt)->size);
+#else
+    (*bckt)->symbols  = NULL;
+#endif
     (*bckt)->position = strip;
 
     return UCS_OK;
@@ -617,6 +662,28 @@ void ucs_debug_backtrace_destroy(backtrace_h bckt)
     ucs_mmap_free(bckt, sizeof(*bckt));
 }
 
+static char *ucs_debug_backtrace_symbol(backtrace_h bckt)
+{
+    void *address = bckt->addresses[bckt->position];
+    Dl_info info;
+    void *base;
+
+    if (bckt->symbols != NULL) {
+        return bckt->symbols[bckt->position];
+    }
+
+    if (dladdr(address, &info)) {
+        base = (info.dli_sname == NULL) ? info.dli_fbase : info.dli_saddr;
+        snprintf(bckt->symbol, sizeof(bckt->symbol), "%s(%s+0x%lx) [%p]",
+                 info.dli_fname, (info.dli_sname == NULL) ? "" : info.dli_sname,
+                 (unsigned long)UCS_PTR_BYTE_DIFF(base, address), address);
+    } else {
+        snprintf(bckt->symbol, sizeof(bckt->symbol), "[%p]", address);
+    }
+
+    return bckt->symbol;
+}
+
 /**
  * Walk to the next backtrace line information.
  *
@@ -629,7 +696,7 @@ int ucs_debug_backtrace_next(backtrace_h bckt, backtrace_line_h *line)
 {
     while (bckt->position < bckt->size) {
         bckt->line.address = bckt->addresses[bckt->position];
-        bckt->line.symbol  = bckt->symbols[bckt->position];
+        bckt->line.symbol  = ucs_debug_backtrace_symbol(bckt);
         bckt->position++;
 
         if (!ucs_debug_backtrace_is_excluded(bckt->line.address,

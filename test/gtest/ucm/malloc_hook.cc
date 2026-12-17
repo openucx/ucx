@@ -31,6 +31,20 @@ extern "C" {
 #endif
 }
 
+#ifndef M_TRIM_THRESHOLD
+/* mallopt() parameters of the UCM allocator, not defined by the C library */
+#  define M_TRIM_THRESHOLD (-1)
+#  define M_MMAP_THRESHOLD (-3)
+#endif
+
+#ifndef HAVE_MALLOC_TRIM
+/* The C library cannot trim the heap */
+static int malloc_trim(size_t pad)
+{
+    return 0;
+}
+#endif
+
 #if HAVE_MALLOC_SET_STATE && HAVE_MALLOC_GET_STATE
 #  define HAVE_MALLOC_STATES 1
 #endif /* HAVE_MALLOC_SET_STATE && HAVE_MALLOC_GET_STATE */
@@ -1589,11 +1603,13 @@ UCS_TEST_F(malloc_hook_dlopen, indirect_ucm_dlopen) {
     test_indirect_dlopen(ucm_dlopen);
 }
 
-UCS_TEST_F(malloc_hook_dlopen, rpath_dlopen) {
+UCS_TEST_SKIP_COND_F(malloc_hook_dlopen, rpath_dlopen,
+                     !HAVE_DECL_RTLD_DI_SERINFO) {
     test_rpath_dlopen(dlopen);
 }
 
-UCS_TEST_F(malloc_hook_dlopen, rpath_ucm_dlopen) {
+UCS_TEST_SKIP_COND_F(malloc_hook_dlopen, rpath_ucm_dlopen,
+                     !HAVE_DECL_RTLD_DI_SERINFO) {
     test_rpath_dlopen(ucm_dlopen);
 }
 

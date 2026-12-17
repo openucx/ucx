@@ -1,5 +1,5 @@
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 # Copyright (C) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 # Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 # See file LICENSE for terms.
@@ -60,6 +60,12 @@ AC_CHECK_TYPES([cpu_set_t, cpuset_t], [], [],
 AC_CHECK_TYPES([sighandler_t,  __sighandler_t], [], [],
 			      [#define _GNU_SOURCE 1
 			       #include <signal.h>])
+
+
+#
+# Backtrace support in the C library
+#
+AC_CHECK_HEADERS([execinfo.h], [AC_CHECK_FUNCS([backtrace backtrace_symbols])])
 
 
 #

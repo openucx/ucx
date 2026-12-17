@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2016. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Advanced Micro Devices, Inc. 2018. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -112,7 +112,7 @@ static void send_handler(void *request, ucs_status_t status, void *ctx)
     context->completed = 1;
 
     printf("[0x%x] send handler called for \"%s\" with status %d (%s)\n",
-           (unsigned int)pthread_self(), str, status,
+           (unsigned int)(uintptr_t)pthread_self(), str, status,
            ucs_status_string(status));
 }
 
@@ -121,7 +121,8 @@ static void failure_handler(void *arg, ucp_ep_h ep, ucs_status_t status)
     ucs_status_t *arg_status = (ucs_status_t *)arg;
 
     printf("[0x%x] failure handler called with status %d (%s)\n",
-           (unsigned int)pthread_self(), status, ucs_status_string(status));
+           (unsigned int)(uintptr_t)pthread_self(), status,
+           ucs_status_string(status));
 
     *arg_status = status;
 }
@@ -134,8 +135,8 @@ static void recv_handler(void *request, ucs_status_t status,
     context->completed = 1;
 
     printf("[0x%x] receive handler called with status %d (%s), length %lu\n",
-           (unsigned int)pthread_self(), status, ucs_status_string(status),
-           info->length);
+           (unsigned int)(uintptr_t)pthread_self(), status,
+           ucs_status_string(status), info->length);
 }
 
 static ucs_status_t ucx_wait(ucp_worker_h ucp_worker, struct ucx_context *request,
@@ -604,7 +605,7 @@ int main(int argc, char **argv)
     local_addr     = worker_attr.address;
 
     printf("[0x%x] local address length: %lu\n",
-           (unsigned int)pthread_self(), local_addr_len);
+           (unsigned int)(uintptr_t)pthread_self(), local_addr_len);
 
     /* OOB connection establishment */
     if (client_target_name != NULL) {

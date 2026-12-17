@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2023-2024. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2023-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <netdb.h>
-#include <sys/poll.h>
+#include <poll.h>
 #include <linux/types.h> /* __be64 */
 
 #include <infiniband/mad.h>
@@ -435,7 +435,6 @@ static ucs_status_t perftest_mad_path_query(const char *ca, int ca_port,
                                             ib_portid_t *dst_port)
 {
     uint8_t buf[IB_SA_DATA_SIZE] = {};
-    char err_str[256];
     umad_port_t port;
     __be64 prefix;
     ibmad_gid_t selfgid;
@@ -447,7 +446,7 @@ static ucs_status_t perftest_mad_path_query(const char *ca, int ca_port,
     ret = umad_get_port(ca, ca_port, &port);
     if (ret < 0) {
         ucs_error("umad_get_port(ca=\"%s\" ca_port=%d) failed: %s", ca, ca_port,
-                  strerror_r(-ret, err_str, sizeof(err_str)));
+                  strerror(-ret));
         return UCS_ERR_INVALID_PARAM;
     }
 

@@ -405,6 +405,7 @@ static ucs_status_t ucm_reloc_apply_patch(ucm_reloc_patch_t *patch,
     return ctx.status;
 }
 
+#if HAVE_DECL_RTLD_DI_SERINFO
 /* read serinfo from 'module_path', result buffer must be destroyed
  * by free() call */
 static Dl_serinfo *ucm_dlopen_load_serinfo(const char *module_path)
@@ -446,34 +447,28 @@ close_module:
     ucm_reloc_orig_dlclose(module);
     return serinfo;
 }
+#endif
 
 void *ucm_dlopen(const char *filename, int flag)
 {
     void *handle;
     ucm_reloc_patch_t *patch;
+#if HAVE_DECL_RTLD_DI_SERINFO
     Dl_serinfo *serinfo;
     Dl_info dl_info;
     int res;
     int i;
     char file_path[PATH_MAX];
     struct stat file_stat;
+#endif
 
     ucm_debug("open module: %s, flag: %x", filename, flag);
 
     ucm_reloc_get_orig_dl_funcs();
 
-    if (!ucm_global_opts.dlopen_process_rpath) {
-        goto fallback_load_lib;
-    }
-
-    if (filename == NULL) {
-        /* return handle to main program */
-        goto fallback_load_lib;
-    }
-
-    /* failed to open module directly, try to use RPATH from from caller
-     * to locate requested module */
-    if (filename[0] == '/') { /* absolute path - fallback to legacy mode */
+#if HAVE_DECL_RTLD_DI_SERINFO
+    if (!ucm_global_opts.dlopen_process_rpath || (filename == NULL) ||
+        (filename[0] == '/')) {
         goto fallback_load_lib;
     }
 
@@ -495,31 +490,20 @@ void *ucm_dlopen(const char *filename, int flag)
                         serinfo->dls_serpath[i].dls_name, filename);
         ucm_debug("check for %s", file_path);
 
-        res = stat(file_path, &file_stat);
-        if (res) {
-            continue;
+        if (stat(file_path, &file_stat) == 0) {
+            filename = file_path;
+            break;
         }
-
-        free(serinfo);
-        /* ok, file exists, let's try to load it */
-        handle = ucm_reloc_orig_dlopen(file_path, flag);
-        if (handle == NULL) {
-            return NULL;
-        }
-
-        goto out_apply_patches;
     }
 
     free(serinfo);
-    /* ok, we can't lookup module in dirs listed in caller module,
-     * let's fallback to legacy mode */
 fallback_load_lib:
+#endif
     handle = ucm_reloc_orig_dlopen(filename, flag);
     if (handle == NULL) {
         return NULL;
     }
 
-out_apply_patches:
     /*
      * Every time a new shared object is loaded, we must update its relocations
      * with our list of patches (including dlopen itself). We have to go over

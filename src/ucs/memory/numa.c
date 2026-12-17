@@ -172,7 +172,7 @@ ucs_numa_node_t ucs_numa_node_of_cpu(int cpu)
     ucs_numa_node_t node;
     ucs_status_t status;
 
-    UCS_STATIC_ASSERT(UCS_CPU_SETSIZE >= __CPU_SETSIZE);
+    UCS_STATIC_ASSERT(UCS_CPU_SETSIZE >= CPU_SETSIZE);
     ucs_assert(cpu < UCS_CPU_SETSIZE);
 
     if (cpu_numa_node[cpu] == 0) {
