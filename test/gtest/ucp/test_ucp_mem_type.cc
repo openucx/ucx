@@ -516,6 +516,7 @@ UCS_TEST_P(test_ucp_memtype_map_xfer, peer_mem_registered)
 
     disconnect(sender());
     disconnect(receiver());
+    sender().destroy_worker();
     ASSERT_UCS_OK(ucp_mem_unmap(receiver().ucph(), recv_memh));
     EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(local_ptr, size, &info));
 }
