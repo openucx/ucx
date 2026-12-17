@@ -461,24 +461,16 @@ out:
 #if HAVE_CUDA_FABRIC
 static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
                                                     CUdevice cu_dev,
-                                                    CUmemoryPool *mpool,
-                                                    CUdeviceptr *mapped_addr)
+                                                    CUmemoryPool *mpool)
 {
     CUmemAccessDesc access_desc = {};
-    CUdeviceptr dptr;
     ucs_status_t status;
 
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemPoolImportFromShareableHandle(
                 mpool, (void *)&key->ph.handle.fabric_handle,
                 CU_MEM_HANDLE_TYPE_FABRIC, 0));
     if (status != UCS_OK) {
-        goto err;
-    }
-
-    status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemPoolImportPointer(&dptr, *mpool,
-                (CUmemPoolPtrExportData*)&key->ph.ptr));
-    if (status != UCS_OK) {
-        goto err_free_mpool;
+        return status;
     }
 
     uct_cuda_ipc_init_access_desc(&access_desc, cu_dev);
@@ -486,17 +478,9 @@ static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
     status = UCT_CUDADRV_FUNC_LOG_ERR(
                 cuMemPoolSetAccess(*mpool, &access_desc, 1));
     if (status != UCS_OK) {
-        goto err_free_ptr;
+        cuMemPoolDestroy(*mpool);
     }
 
-    *mapped_addr = dptr;
-    return UCS_OK;
-
-err_free_ptr:
-    cuMemFree(dptr);
-err_free_mpool:
-    cuMemPoolDestroy(*mpool);
-err:
     return status;
 }
 
@@ -527,8 +511,7 @@ uct_cuda_ipc_open_memhandle_mempool(uct_cuda_ipc_rkey_t *key, CUdevice cu_dev,
     khiter = kh_put(cuda_ipc_rem_mpool_cache, hash, *hkey, &khret);
     if ((khret == UCS_KH_PUT_BUCKET_EMPTY) ||
         (khret == UCS_KH_PUT_BUCKET_CLEAR)) {
-        status = cuda_ipc_rem_mpool_cache_create(key, cu_dev, &mpool,
-                                                 mapped_addr);
+        status = cuda_ipc_rem_mpool_cache_create(key, cu_dev, &mpool);
         if (status != UCS_OK) {
             /* Remove stale key from the hash if failed to construct new value.
              * Otherwise next lookup will return NULL value. */
