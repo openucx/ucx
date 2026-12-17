@@ -18,6 +18,8 @@ typedef struct uct_rc_gdaki_ep {
     /* The device endpoint was obtained with
      * UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER */
     uint8_t                          failover;
+    /* Paused by uct_ep_failover_pause(), until failed */
+    uint8_t                          paused;
     uct_rc_gdaki_channel_block_mem_t mem;
     uct_rc_gdaki_channel_block_t     *channel_block;
 } uct_rc_gdaki_ep_t;

@@ -10,6 +10,8 @@
 
 #include "gdaki_ep.h"
 
+#include "gdaki_failover.h"
+
 #include <ucs/async/async.h>
 #include <ucs/type/serialize.h>
 #include <uct/cuda/base/cuda_util.h>
@@ -324,6 +326,13 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg)
 
     (void)uct_rc_gdaki_ep_invalidate(tl_ep, NULL);
 
+    /* Failover handles transport errors and the operations it canceled by
+     * pausing the endpoint, the device reports other errors */
+    if (ep->failover && (status != UCS_ERR_ENDPOINT_TIMEOUT) &&
+        (status != UCS_ERR_CANCELED)) {
+        (void)uct_rc_gdaki_ep_failover_set_error(iface, ep);
+    }
+
     handler_status = uct_iface_handle_ep_err(tl_iface, tl_ep, status);
     if ((handler_status == UCS_OK) && (status == UCS_ERR_CANCELED)) {
         /* The endpoint was invalidated by its user */
@@ -356,6 +365,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_ep_t, const uct_ep_params_t *params)
     self->dev_ep_init     = 0;
     self->error_scheduled = 0;
     self->failover        = 0;
+    self->paused          = 0;
     uct_rc_gdaki_ep_reset_channels(self);
 
     status = uct_rc_gdaki_ep_init_channels(iface, self);
@@ -558,6 +568,13 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
     pthread_mutex_lock(&iface->ep_init_lock);
 
     if (!ep->dev_ep_init) {
+        if (failover) {
+            status = uct_rc_gdaki_iface_failover_init(iface);
+            if (status != UCS_OK) {
+                goto out_unlock;
+            }
+        }
+
         status = UCT_CUDADRV_FUNC_LOG_ERR(cuCtxPushCurrent(iface->cuda.ctx));
         if (status != UCS_OK) {
             goto out_unlock;
