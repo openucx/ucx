@@ -274,6 +274,12 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, host_mem_device_lanes),
    UCS_CONFIG_TYPE_BOOL},
 
+  {"DEVICE_LB", "n",
+   "Move the channels of the device API between the lanes of an\n"
+   "endpoint, in proportion to the bandwidth of the lane paths, which the\n"
+   "network transports report when they detect a change of it",
+   ucs_offsetof(ucp_context_config_t, device_lb), UCS_CONFIG_TYPE_BOOL},
+
   {"MAX_EAGER_LANES", NULL, "",
    ucs_offsetof(ucp_context_config_t, max_eager_lanes), UCS_CONFIG_TYPE_UINT},
 

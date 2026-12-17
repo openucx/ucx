@@ -30,6 +30,7 @@
 #include <uct/sm/scopy/cma/cma_iface.h>
 #include <uct/sm/self/self.h>
 #include <uct/tcp/tcp.h>
+#include <ucp/api/device/ucp_device_types.h>
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_ep.h>
 #include <ucp/core/ucp_mm.h>
@@ -175,7 +176,6 @@ void print_type_info(const char * tl_name)
         PRINT_SIZE(uct_device_ep_t);
         PRINT_SIZE(uct_device_mem_elem_t);
         PRINT_SIZE(uct_device_local_mem_elem_t);
-        PRINT_SIZE(uct_device_remote_mem_elem_t);
 
 #ifdef HAVE_TL_UGNI
         PRINT_SIZE(uct_sockaddr_ugni_t);
@@ -346,5 +346,5 @@ void print_type_info(const char * tl_name)
     PRINT_SIZE(ucp_mem_t);
     PRINT_SIZE(ucp_rkey_t);
     PRINT_SIZE(ucp_wireup_msg_t);
-
+    PRINT_SIZE(ucp_device_remote_mem_elem_t);
 }

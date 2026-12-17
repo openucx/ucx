@@ -654,6 +654,12 @@ typedef struct ucp_ep_ext {
      * Map of system devices that require a flush operation
      */
     ucp_sys_dev_map_t             flush_sys_dev_map;
+
+    /**
+     * Channel to lane table of the device API, NULL until a remote memory list
+     * of the endpoint uses it
+     */
+    struct ucp_device_ep_ctx *device_ep;
 } ucp_ep_ext_t;
 
 

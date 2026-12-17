@@ -528,6 +528,13 @@ void ucp_worker_iface_cleanup(ucp_worker_iface_t *wiface);
 
 void ucp_worker_ep_path_bw_cleanup(ucp_ep_h ep);
 
+void ucp_device_ep_cleanup(ucp_ep_h ep);
+
+void ucp_device_ep_set_bandwidth(ucp_ep_h ep, ucp_lane_index_t lane,
+                                 double bandwidth, double path_bandwidth);
+
+void ucp_device_ep_rebalance(ucp_ep_h ep);
+
 void ucp_worker_iface_progress_ep(ucp_worker_iface_t *wiface);
 
 void ucp_worker_iface_unprogress_ep(ucp_worker_iface_t *wiface);
