@@ -536,7 +536,9 @@ int uct_rc_gdaki_ep_is_connected(uct_ep_h tl_ep,
 }
 
 ucs_status_t
-uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
+uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p)
 {
     uct_rc_gdaki_ep_t *ep       = ucs_derived_of(tl_ep, uct_rc_gdaki_ep_t);
     uct_rc_gdaki_iface_t *iface = ucs_derived_of(ep->super.super.iface,
