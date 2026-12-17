@@ -174,6 +174,25 @@ uct_cuda_ipc_close_memhandle_legacy(uct_cuda_ipc_cache_region_t *region)
     return status;
 }
 
+static void
+uct_cuda_ipc_close_memhandle_release(uct_cuda_ipc_cache_region_t *region)
+{
+#if HAVE_CUDA_FABRIC
+    uct_cuda_ipc_cache_view_t *view;
+    uint16_t i;
+
+    if (region->key.ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) {
+        view = ucs_derived_of(region, uct_cuda_ipc_cache_view_t);
+        for (i = 0; i < region->key.ph.vmm_multi.num_chunks; i++) {
+            UCT_CUDADRV_FUNC_LOG_WARN(cuMemRelease(view->handles[i]));
+        }
+        return;
+    }
+#endif
+
+    UCT_CUDADRV_FUNC_LOG_WARN(cuMemRelease(region->handle));
+}
+
 static ucs_status_t uct_cuda_ipc_close_memhandle(uct_cuda_ipc_cache_region_t *region)
 {
     ucs_status_t status;
@@ -188,6 +207,9 @@ static ucs_status_t uct_cuda_ipc_close_memhandle(uct_cuda_ipc_cache_region_t *re
             return status;
         }
 
+        /* cuda-checkpoint cannot restore a process which released an imported
+         * handle before unmapping it, if the exporting GPU is not visible */
+        uct_cuda_ipc_close_memhandle_release(region);
         return UCT_CUDADRV_FUNC_LOG_WARN(cuMemAddressFree(
                 (CUdeviceptr)region->mapped_addr, region->key.b_len));
     }
@@ -412,6 +434,7 @@ static ucs_status_t uct_cuda_ipc_set_memaccess(CUdeviceptr dptr, size_t size,
 ucs_status_t
 uct_cuda_ipc_open_memhandle_vmm(size_t length, CUdevice cu_dev,
                                 CUdeviceptr *mapped_addr,
+                                CUmemGenericAllocationHandle *handle_p,
                                 void *shareable_handle,
                                 CUmemAllocationHandleType handle_type,
                                 ucs_log_level_t log_level)
@@ -445,7 +468,8 @@ uct_cuda_ipc_open_memhandle_vmm(size_t length, CUdevice cu_dev,
     }
 
     *mapped_addr = dptr;
-    goto release_handle;
+    *handle_p    = handle;
+    return UCS_OK;
 
 unmap_range:
     UCT_CUDADRV_FUNC_LOG_WARN(cuMemUnmap(dptr, length));
@@ -558,10 +582,10 @@ err:
 ucs_status_t
 uct_cuda_ipc_open_memhandle_vmm_multi(const uct_cuda_ipc_rkey_t *key,
                                       CUdevice cu_dev, CUdeviceptr *mapped_addr,
+                                      CUmemGenericAllocationHandle *handles,
                                       ucs_log_level_t log_level)
 {
     uct_cuda_ipc_vmm_chunk_desc_t *chunks;
-    CUmemGenericAllocationHandle handle;
     ptrdiff_t chunk_offset;
     uint16_t i, mapped;
     ucs_status_t status;
@@ -581,7 +605,7 @@ uct_cuda_ipc_open_memhandle_vmm_multi(const uct_cuda_ipc_rkey_t *key,
 
     for (mapped = 0; mapped < key->ph.vmm_multi.num_chunks; mapped++) {
         status = UCT_CUDADRV_FUNC(cuMemImportFromShareableHandle(
-                                          &handle,
+                                          &handles[mapped],
                                           (void*)&chunks[mapped].fabric_handle,
                                           CU_MEM_HANDLE_TYPE_FABRIC),
                                   log_level);
@@ -591,10 +615,11 @@ uct_cuda_ipc_open_memhandle_vmm_multi(const uct_cuda_ipc_rkey_t *key,
 
         chunk_offset = chunks[mapped].d_bptr - key->d_bptr;
         status       = UCT_CUDADRV_FUNC(cuMemMap(dptr + chunk_offset,
-                                                 chunks[mapped].b_len, 0, handle, 0),
+                                                 chunks[mapped].b_len, 0,
+                                                 handles[mapped], 0),
                                         log_level);
-        UCT_CUDADRV_FUNC_LOG_WARN(cuMemRelease(handle));
         if (status != UCS_OK) {
+            UCT_CUDADRV_FUNC_LOG_WARN(cuMemRelease(handles[mapped]));
             goto err_unmap;
         }
     }
@@ -612,6 +637,7 @@ err_unmap:
         UCT_CUDADRV_FUNC_LOG_WARN(
                 cuMemUnmap(dptr + (chunks[i].d_bptr - key->d_bptr),
                            chunks[i].b_len));
+        UCT_CUDADRV_FUNC_LOG_WARN(cuMemRelease(handles[i]));
     }
     UCT_CUDADRV_FUNC_LOG_WARN(cuMemAddressFree(dptr, key->b_len));
 out_free_chunks:
@@ -624,6 +650,7 @@ out_free_chunks:
 static ucs_status_t
 uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
                                      CUdevice cu_dev, CUdeviceptr *mapped_addr,
+                                     CUmemGenericAllocationHandle *handle_p,
                                      ucs_log_level_t log_level)
 {
     uct_cuda_ipc_rkey_t *key = &ext_key->super;
@@ -653,7 +680,8 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
     }
 
     status = uct_cuda_ipc_open_memhandle_vmm(
-            key->b_len, cu_dev, mapped_addr, (void*)(uintptr_t)local_fd,
+            key->b_len, cu_dev, mapped_addr, handle_p,
+            (void*)(uintptr_t)local_fd,
             CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, log_level);
     close(local_fd);
     ucs_trace("posix_fd import from pid=%d: %s", (int)key->pid,
@@ -665,6 +693,7 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
 static ucs_status_t
 uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
                             CUdevice cu_dev, CUdeviceptr *mapped_addr,
+                            CUmemGenericAllocationHandle *handle_p,
                             ucs_log_level_t log_level)
 {
     uct_cuda_ipc_rkey_t *key = &ext_key->super;
@@ -679,7 +708,7 @@ uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
 #if HAVE_CUDA_FABRIC
     case UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM:
         return uct_cuda_ipc_open_memhandle_vmm(
-                key->b_len, cu_dev, mapped_addr,
+                key->b_len, cu_dev, mapped_addr, handle_p,
                 (void*)&key->ph.handle.fabric_handle, CU_MEM_HANDLE_TYPE_FABRIC,
                 log_level);
     case UCT_CUDA_IPC_KEY_HANDLE_TYPE_MEMPOOL:
@@ -689,7 +718,7 @@ uct_cuda_ipc_open_memhandle(uct_cuda_ipc_extended_rkey_t *ext_key,
 #if HAVE_DECL_SYS_PIDFD_GETFD
     case UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD:
         return uct_cuda_ipc_open_memhandle_posix_fd(ext_key, cu_dev, mapped_addr,
-                                                    log_level);
+                                                    handle_p, log_level);
 #endif
     case UCT_CUDA_IPC_KEY_HANDLE_TYPE_NO_IPC:
         level = UCS_LOG_LEVEL_DEBUG;
@@ -953,14 +982,16 @@ uct_cuda_ipc_multi_view_get(uct_cuda_ipc_cache_t *cache,
         return UCS_OK;
     }
 
-    view = ucs_malloc(sizeof(*view), "uct_cuda_ipc_cache_view");
+    view = ucs_malloc(sizeof(*view) + (key->ph.vmm_multi.num_chunks *
+                                       sizeof(*view->handles)),
+                      "uct_cuda_ipc_cache_view");
     if (view == NULL) {
         ucs_warn("failed to allocate uct_cuda_ipc_cache view");
         return UCS_ERR_NO_MEMORY;
     }
 
     status = uct_cuda_ipc_open_memhandle_vmm_multi(key, cu_dev, &mapped_addr,
-                                                   log_level);
+                                                   view->handles, log_level);
     if (status != UCS_OK) {
         ucs_debug("%s: failed to open multi-chunk key addr:%p len:%lu",
                   cache->name, (void*)key->d_bptr, key->b_len);
@@ -1010,7 +1041,8 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
                               uct_cuda_ipc_cache_region_t **region_p,
                               ucs_log_level_t log_level)
 {
-    uct_cuda_ipc_rkey_t *key = &ext_key->super;
+    uct_cuda_ipc_rkey_t *key            = &ext_key->super;
+    CUmemGenericAllocationHandle handle = 0;
     ucs_pgt_region_t *pgt_region;
     uct_cuda_ipc_cache_region_t *region;
     ucs_status_t status;
@@ -1058,7 +1090,8 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
     }
 
     status = uct_cuda_ipc_open_memhandle(ext_key, cu_dev,
-                                         (CUdeviceptr*)mapped_addr, log_level);
+                                         (CUdeviceptr*)mapped_addr, &handle,
+                                         log_level);
     if (ucs_unlikely(status != UCS_OK)) {
         if (ucs_likely(status == UCS_ERR_ALREADY_EXISTS)) {
             /* unmap all overlapping regions and retry*/
@@ -1067,14 +1100,14 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
                                                                       key->b_len));
             status = uct_cuda_ipc_open_memhandle(ext_key, cu_dev,
                                                  (CUdeviceptr*)mapped_addr,
-                                                 log_level);
+                                                 &handle, log_level);
             if (ucs_unlikely(status != UCS_OK)) {
                 if (ucs_likely(status == UCS_ERR_ALREADY_EXISTS)) {
                     /* unmap all cache entries and retry */
                     uct_cuda_ipc_cache_purge(cache, 1);
                     status = uct_cuda_ipc_open_memhandle(
                             ext_key, cu_dev, (CUdeviceptr*)mapped_addr,
-                            log_level);
+                            &handle, log_level);
                     if (status != UCS_OK) {
                         ucs_fatal("%s: failed to open ipc mem handle. addr:%p "
                                   "len:%lu (%s)", cache->name,
@@ -1112,6 +1145,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
     region->mapped_addr = *mapped_addr;
     region->refcount    = 1;
     region->cu_dev      = cu_dev;
+    region->handle      = handle;
 
     status = UCS_PROFILE_CALL(ucs_pgtable_insert,
                               &cache->pgtable, &region->super);
