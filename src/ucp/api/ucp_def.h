@@ -130,8 +130,8 @@ typedef enum {
      * Guarantees that send requests are always completed (successfully or
      * error) even in case of remote failure, disables protocols and APIs which
      * may cause a hang or undefined behavior in case of peer failure, may
-     * affect performance and memory footprint. @note The guarantees of this
-     * mode do not apply to Device API operations.
+     * affect performance and memory footprint. @note This mode is not
+     * supported by the Device API.
      */
     UCP_ERR_HANDLING_MODE_PEER,
 
