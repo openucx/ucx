@@ -430,6 +430,9 @@ const std::vector<ucs_memory_type_t>&  mem_buffer::supported_mem_types()
             vec.push_back(UCS_MEMORY_TYPE_ZE_DEVICE);
             vec.push_back(UCS_MEMORY_TYPE_ZE_MANAGED);
         }
+        if (is_rdu_supported()) {
+            vec.push_back(UCS_MEMORY_TYPE_RDU);
+        }
     }
 
     return vec;

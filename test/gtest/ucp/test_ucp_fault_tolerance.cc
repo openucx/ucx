@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -28,6 +29,15 @@ extern "C" {
  */
 class test_ucp_fault_tolerance : public test_ucp_memheap {
 public:
+    /* Memory types without a protocol which can fail over for short GET: the
+     * GET zero-copy starts at cap.get.min_zcopy, and the memory has either no
+     * failover below it (CUDA) or no copy transport at all (RDU) */
+    static bool is_short_get_unsupported(ucs_memory_type_t mem_type)
+    {
+        return (mem_type == UCS_MEMORY_TYPE_CUDA) ||
+               (mem_type == UCS_MEMORY_TYPE_RDU);
+    }
+
     static void get_test_variants(std::vector<ucp_test_variant>& variants) {
         static constexpr unsigned msg_size_variants[] = {
             TEST_MSG_SIZE_SMALL, TEST_MSG_SIZE_MEDIUM, TEST_MSG_SIZE_LARGE
@@ -55,7 +65,7 @@ public:
                     /* TODO: close the short CUDA GET gap. Zcopy starts at
                      * the inline CQE size, and emulation has no failover. */
                     if ((rma_op == TEST_OP_GET) &&
-                        (mem_type == UCS_MEMORY_TYPE_CUDA) &&
+                        is_short_get_unsupported(mem_type) &&
                         (msg_size_variant == TEST_MSG_SIZE_SMALL)) {
                         continue;
                     }
@@ -371,14 +381,17 @@ protected:
         do {
             if (!ucp_proto_select_elem_query(worker, select_elem, range_start,
                                              &query_attr)) {
-                /* Short CUDA GET has no failover protocol below min_zcopy. */
+                /* Short device GET has no failover protocol below
+                 * min_zcopy. */
                 if ((op_id == UCP_OP_ID_GET) &&
-                    (mem_type() == UCS_MEMORY_TYPE_CUDA) &&
+                    is_short_get_unsupported(mem_type()) &&
                     (range_start == 1)) {
                     UCS_TEST_MESSAGE << "get: no protocol for message sizes "
                                      << range_start << ".."
                                      << query_attr.max_msg_length
-                                     << " (known limitation for CUDA memory)";
+                                     << " (known limitation for "
+                                     << ucs_memory_type_names[mem_type()]
+                                     << " memory)";
                 } else {
                     ADD_FAILURE() << ucp_operation_names[op_id]
                                   << ": no protocol for message sizes "

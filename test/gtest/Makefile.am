@@ -351,7 +351,8 @@ endif # HAVE_HIP
 
 if HAVE_RDU
 gtest_SOURCES += \
-	ucm/rdu_hooks.cc
+	ucm/rdu_hooks.cc \
+	ucp/test_ucp_rdu_memtype.cc
 endif
 
 if HAVE_ZE
