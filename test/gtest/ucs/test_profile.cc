@@ -6,6 +6,7 @@
 
 #include <common/test.h>
 extern "C" {
+#include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/time/time.h>
 #include <ucs/profile/profile.h>
@@ -236,7 +237,7 @@ void test_profile::test_locations(const ucs_profile_location_t *locations,
     std::set<std::string> loc_names;
     for (unsigned i = 0; i < num_locations; ++i) {
         const ucs_profile_location_t *loc = &locations[i];
-        EXPECT_EQ(std::string(basename(__FILE__)), std::string(loc->file));
+        EXPECT_EQ(std::string(ucs_basename(__FILE__)), std::string(loc->file));
         EXPECT_GE(loc->line, MIN_LINE);
         EXPECT_LE(loc->line, MAX_LINE);
         loc_names.insert(loc->name);

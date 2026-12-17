@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -8,7 +8,7 @@
 
 #include <algorithm>
 #include <sys/epoll.h>
-#include <sys/poll.h>
+#include <poll.h>
 
 
 class test_ucp_wakeup : public ucp_test {

@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2013. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) The University of Tennessee and The University
 *               of Tennessee Research Foundation. 2020. ALL RIGHTS RESERVED.
 * Copyright (C) Huawei Technologies Co., Ltd. 2021.  ALL RIGHTS RESERVED.
@@ -23,6 +23,7 @@
 #include <ucs/datastruct/khash.h>
 #include <ucs/sys/string.h>
 
+#include <signal.h>
 #include <sys/ioctl.h>
 #ifdef HAVE_LINUX_FUTEX_H
 #include <linux/futex.h>

@@ -269,6 +269,7 @@ typedef struct {
     const uct_md_mem_reg_params_t *params;
     uint64_t                      access_flags;
     struct ibv_mr                 **mrs;
+    int                           cpu_id; /* CPU to bind to, -1 for none */
 } uct_ib_md_mem_reg_thread_t;
 
 typedef struct {
@@ -352,7 +353,16 @@ void *uct_ib_md_mem_handle_thread_func(void *arg)
     ucs_time_t UCS_V_UNUSED t0      = ucs_get_time();
     void UCS_V_UNUSED *start        = ctx->address;
     size_t length                   = ctx->first_mr_size;
+    ucs_sys_cpuset_t cpuset;
     ucs_status_t status;
+
+    if (ctx->cpu_id >= 0) {
+        CPU_ZERO(&cpuset);
+        CPU_SET(ctx->cpu_id, &cpuset);
+        if (ucs_sys_setaffinity(&cpuset) == -1) {
+            ucs_diag("failed to set affinity: %m");
+        }
+    }
 
     while (ctx->length > 0) {
         if (ctx->params != NULL) {
@@ -395,11 +405,10 @@ uct_ib_md_handle_mr_list_mt(uct_ib_md_t *md, void *address, size_t length,
 {
     size_t chunk_size = md->config.mt_reg_chunk;
     int thread_num_mrs, thread_num, thread_idx, mr_idx, cpu_id;
-    ucs_sys_cpuset_t parent_set, thread_set;
+    ucs_sys_cpuset_t parent_set;
     uct_ib_md_mem_reg_context_t *context;
     uct_ib_md_mem_reg_thread_t *ctx;
     char UCS_V_UNUSED affinity_str[64];
-    pthread_attr_t attr;
     ucs_status_t status;
     void *thread_status;
     uint64_t offset;
@@ -426,8 +435,6 @@ uct_ib_md_handle_mr_list_mt(uct_ib_md_t *md, void *address, size_t length,
     if (context == NULL) {
         return UCS_ERR_NO_MEMORY;
     }
-
-    pthread_attr_init(&attr);
 
     status = UCS_OK;
     mr_idx = 0;
@@ -462,14 +469,12 @@ uct_ib_md_handle_mr_list_mt(uct_ib_md_t *md, void *address, size_t length,
                 cpu_id++;
             }
 
-            CPU_ZERO(&thread_set);
-            CPU_SET(cpu_id, &thread_set);
-            cpu_id++;
-            pthread_attr_setaffinity_np(&attr, sizeof(ucs_sys_cpuset_t),
-                                        &thread_set);
+            ctx->cpu_id = cpu_id++;
+        } else {
+            ctx->cpu_id = -1;
         }
 
-        ret = pthread_create(&ctx->thread, &attr,
+        ret = pthread_create(&ctx->thread, NULL,
                              uct_ib_md_mem_handle_thread_func, ctx);
         if (ret != 0) {
             ucs_error("pthread_create() failed: %m");
@@ -501,7 +506,6 @@ uct_ib_md_handle_mr_list_mt(uct_ib_md_t *md, void *address, size_t length,
     }
 
     ucs_free(context);
-    pthread_attr_destroy(&attr);
     return status;
 }
 
