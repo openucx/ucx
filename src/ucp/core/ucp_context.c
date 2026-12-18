@@ -772,7 +772,9 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Maximum number of HCAs to register GPU memory on.\n"
    " - inf  : register on all HCAs (default).\n"
    " - auto : register only on HCAs closest to the GPU.\n"
-   " - <N>  : register on up to N closest HCAs.",
+   " - <N>  : register on up to N closest HCAs.\n"
+   "With UCP_FEATURE_DEVICE, GPU memory is also registered on the HCAs of the\n"
+   "device lanes of its GPU, even if they exceed the limit or are not closest.",
    ucs_offsetof(ucp_context_config_t, max_hca_per_gpu),
    UCS_CONFIG_TYPE_ULUNITS},
 
@@ -2191,9 +2193,15 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
 ucp_md_map_t ucp_context_get_device_md_map(ucp_context_h context,
                                            ucs_sys_device_t mem_sys_dev)
 {
+    ucp_md_map_t md_map;
+
+    UCP_THREAD_CS_ENTER(&context->mt_lock);
     /* Device lanes without a controlling device may serve any memory */
-    return context->device_md_map[mem_sys_dev] |
-           context->device_md_map[UCS_SYS_DEVICE_ID_UNKNOWN];
+    md_map = context->device_md_map[mem_sys_dev] |
+             context->device_md_map[UCS_SYS_DEVICE_ID_UNKNOWN];
+    UCP_THREAD_CS_EXIT(&context->mt_lock);
+
+    return md_map;
 }
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context)
