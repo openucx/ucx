@@ -209,11 +209,10 @@ ucs_status_t uct_mm_md_open(uct_component_t *component, const char *md_name,
 
 void uct_mm_md_close(uct_md_h md);
 
-size_t uct_mm_md_pid_ns_addr_length();
-
 void uct_mm_md_pid_ns_addr_pack(void *buffer);
 
-int uct_mm_md_pid_ns_is_reachable(const void *addr, size_t addr_len);
+int uct_mm_md_pid_ns_is_reachable(const void *iface_addr, size_t iface_addr_len,
+                                  size_t pid_ns_offset);
 
 static inline void
 uct_mm_md_make_rkey(void *local_address, uintptr_t remote_address,

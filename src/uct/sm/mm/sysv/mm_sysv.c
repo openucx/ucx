@@ -201,7 +201,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_sysv_rkey_release, (component, rkey, handle),
 
 static size_t uct_sysv_iface_addr_length(uct_mm_md_t *md)
 {
-    return uct_mm_md_pid_ns_addr_length();
+    return sizeof(ucs_sys_ns_t);
 }
 
 static ucs_status_t uct_sysv_iface_addr_pack(uct_mm_md_t *md, void *buffer)
@@ -213,7 +213,7 @@ static ucs_status_t uct_sysv_iface_addr_pack(uct_mm_md_t *md, void *buffer)
 static int uct_sysv_is_reachable(uct_mm_md_t *md, uct_mm_seg_id_t seg_id,
                                  const void *iface_addr, size_t iface_addr_len)
 {
-    return uct_mm_md_pid_ns_is_reachable(iface_addr, iface_addr_len);
+    return uct_mm_md_pid_ns_is_reachable(iface_addr, iface_addr_len, 0);
 }
 
 static uct_mm_md_mapper_ops_t uct_sysv_md_ops = {

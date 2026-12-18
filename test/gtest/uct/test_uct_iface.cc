@@ -131,7 +131,9 @@ _UCT_INSTANTIATE_TEST_CASE(test_uct_iface_same_process, cuda_ipc)
 
 class test_uct_iface_mm_pid_ns : public test_uct_iface {
 protected:
-    bool is_reachable(const std::string &dev_addr, const std::string &iface_addr)
+    bool is_reachable(const std::string &dev_addr, const std::string &iface_addr,
+                      uint64_t iface_addr_length_field =
+                              UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH)
     {
         uct_iface_is_reachable_params_t params;
         char info_str[256] = {};
@@ -141,7 +143,7 @@ protected:
                                     UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
                                     UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH |
                                     UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
-                                    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH;
+                                    iface_addr_length_field;
         params.info_string        = info_str;
         params.info_string_length = sizeof(info_str);
         params.device_addr        = (const uct_device_addr_t*)dev_addr.data();
@@ -173,22 +175,20 @@ UCS_TEST_P(test_uct_iface_mm_pid_ns, other_pid_ns_unreachable)
                                         (uct_iface_addr_t*)&iface_addr[0]));
     EXPECT_TRUE(is_reachable(dev_addr, iface_addr));
 
+    /* The PID namespace is the last field of the address */
     std::string other_addr = iface_addr;
-    if (ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID)) {
-        other_addr.append((const char*)&other_ns, sizeof(other_ns));
-    } else {
-        /* The PID namespace is the last field of the address */
-        other_addr.replace(other_addr.size() - sizeof(other_ns),
-                           sizeof(other_ns), (const char*)&other_ns,
-                           sizeof(other_ns));
-
-        /* An address without a PID namespace is from the default one */
-        EXPECT_FALSE(is_reachable(dev_addr,
-                                  iface_addr.substr(0, iface_addr.size() -
-                                                       sizeof(other_ns))));
-    }
-
+    other_addr.replace(other_addr.size() - sizeof(other_ns), sizeof(other_ns),
+                       (const char*)&other_ns, sizeof(other_ns));
     EXPECT_FALSE(is_reachable(dev_addr, other_addr));
+
+    /* A peer of an older version does not pack its PID namespace */
+    EXPECT_TRUE(is_reachable(dev_addr,
+                             iface_addr.substr(0, iface_addr.size() -
+                                                  sizeof(other_ns))));
+
+    /* Without a length, the address may be from an older version, so the PID
+     * namespace is not read */
+    EXPECT_TRUE(is_reachable(dev_addr, other_addr, 0));
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_uct_iface_mm_pid_ns, sysv)
