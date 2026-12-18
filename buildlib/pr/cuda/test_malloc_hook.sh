@@ -93,25 +93,39 @@ test_malloc_hook() {
 }
 
 #
-# Transfer CUDA memory without the CUDA memory hooks module, in the default
-# memory type cache mode. The cache must be disabled, rather than reporting CUDA
-# memory as host memory.
+# Without the CUDA memory hooks module, UCP must fail to initialize rather than
+# detect CUDA memory as host memory, unless the user opts out of the memory type
+# cache for CUDA memory.
 #
 test_memtype_cache_without_hooks() {
-	echo "==== Running CUDA transfers without the CUDA memory hooks ===="
+	echo "==== Running UCP init without the CUDA memory hooks ===="
 	hidden_dir=$(mktemp -d)
 	mv ./modules/libucm_cuda.so* ${hidden_dir}/
+	ucx_info="./src/tools/info/ucx_info -p -u t"
+	log=${hidden_dir}/ucx_info.log
+	status="pass"
 
 	# Do not load the module from an installed tree either
-	UCX_MODULE_DIR=${hidden_dir}/none UCX_LOG_LEVEL=diag \
-		timeout 300 ./test/apps/test_cuda_memtype_cache && status="pass" ||
+	export UCX_MODULE_DIR=${hidden_dir}/none
+	if ${ucx_info} >& ${log} || \
+	   ! grep -q "memory events are not reported" ${log}
+	then
 		status="fail"
+	fi
+	cat ${log}
+	for opt_out in "UCX_MEMTYPE_CACHE=n" \
+	               "UCX_MEMTYPE_CACHE=y UCX_MEM_EVENTS=n" \
+	               "UCX_TLS=^cuda_copy"
+	do
+		env ${opt_out} ${ucx_info} > /dev/null || status="fail"
+	done
+	unset UCX_MODULE_DIR
 
 	mv ${hidden_dir}/libucm_cuda.so* ./modules/
-	rmdir ${hidden_dir}
+	rm -rf ${hidden_dir}
 	if [ ${status} != "pass" ]
 	then
-		echo "CUDA transfers without the CUDA memory hooks failed"
+		echo "UCP init without the CUDA memory hooks did not behave as expected"
 		exit 1
 	fi
 }

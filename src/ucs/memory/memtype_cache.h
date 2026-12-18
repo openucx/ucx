@@ -29,16 +29,6 @@ typedef struct ucs_memtype_cache_region  ucs_memtype_cache_region_t;
 extern ucs_memtype_cache_t *ucs_memtype_cache_global_instance;
 
 
-/* The global instance can be published or disabled while other threads read
- * it, so it must be read with an acquire load */
-static UCS_F_ALWAYS_INLINE ucs_memtype_cache_t *
-ucs_memtype_cache_global_load(void)
-{
-    return __atomic_load_n(&ucs_memtype_cache_global_instance,
-                           __ATOMIC_ACQUIRE);
-}
-
-
 /* Memory information record */
 typedef struct ucs_memory_info {
     ucs_memory_type_t type;          /**< Memory type */
@@ -65,29 +55,17 @@ void ucs_memtype_cache_global_create(void);
 
 
 /**
- * Create the global memory type cache if UCM reports the events of all given
- * memory types, otherwise disable it for the whole process. Without the events,
- * a lookup miss does not mean host memory, and a detected type could remain in
- * the cache after the memory is released.
+ * Get the memory types whose allocations the global memory type cache would
+ * miss, since UCM does not report their memory events. The cache returns such
+ * memory as not found, so it is detected as host memory. Creates the cache if
+ * @a mem_types is not empty.
  *
- * @param [in]  mem_types       Bitmap of non-host memory types in use.
+ * @param [in]  mem_types       Bitmap of memory types to check.
+ *
+ * @return Subset of @a mem_types whose events are not reported, or 0 if the
+ *         memory type cache is not used.
  */
-void ucs_memtype_cache_require_events(uint64_t mem_types);
-
-
-/**
- * Make @ref ucs_memtype_cache_require_events only create the cache, when it is
- * called by the current thread, until @ref ucs_memtype_cache_defer_events_end.
- * A caller which opens memory domains and then closes some of them uses it to
- * check the events only for the memory domains it keeps.
- */
-void ucs_memtype_cache_defer_events_start(void);
-
-
-/**
- * Stop deferring, see @ref ucs_memtype_cache_defer_events_start.
- */
-void ucs_memtype_cache_defer_events_end(void);
+uint64_t ucs_memtype_cache_unreported_mem_types(uint64_t mem_types);
 
 
 void ucs_memtype_cache_cleanup(void);
@@ -212,9 +190,8 @@ void ucs_memtype_map_unregister(const void *address, size_t size);
  */
 static UCS_F_ALWAYS_INLINE int ucs_memtype_cache_is_empty(void)
 {
-    const ucs_memtype_cache_t *cache = ucs_memtype_cache_global_load();
-
-    return (cache != NULL) && (cache->pgtable.num_regions == 0);
+    return (ucs_memtype_cache_global_instance != NULL) &&
+           (ucs_memtype_cache_global_instance->pgtable.num_regions == 0);
 }
 
 

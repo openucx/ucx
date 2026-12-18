@@ -46,8 +46,8 @@ is `api/ucm.h`; everything else is internal.
   set `.path_pattern` in the module's `ucm_event_installer_t` so existing
   allocations are reported by the shared `/proc/self/maps` scan in
   `event/event.c` rather than by a module-specific scan. Set `.mem_types` to
-  the memory types the hooks report, otherwise the memtype cache is disabled
-  when a memory domain detects them.
+  the memory types the hooks report, otherwise `ucp_init()` fails when a
+  memory domain detects them.
 - Per-arch bistro code uses raw machine-code emission; `docs/CodeStyle.md`
   applies but expect inline comments describing instruction encodings.
 - `CFLAGS_NO_DEPRECATED` is added to `libucm_la_CFLAGS`; do not rely on

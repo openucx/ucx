@@ -17,8 +17,6 @@ extern "C" {
 #include <ucm/event/event.h>
 }
 
-#include <thread>
-
 class test_memtype_cache : public ucs::test_with_param<ucs_memory_type_t> {
 protected:
     test_memtype_cache() {
@@ -26,13 +24,6 @@ protected:
 
     virtual void init() {
         ucs::test_with_param<ucs_memory_type_t>::init();
-        /* A previous test may have disabled the cache for the whole process */
-        memtype_map_guard::reset_cache();
-        create_cache();
-    }
-
-    /* Can be called from several threads, unlike init() */
-    void create_cache() const {
         // Trigger on-demand create of the global memtype cache instance
         test_lookup_notfound(NULL, ucs_get_page_size());
     }
@@ -539,7 +530,7 @@ protected:
         {
             mem_buffer b(buf_size, GetParam());
 
-            create_cache();
+            test_memtype_cache::init();
 
             test_unknown_region_found(b);
             test_region_not_found(b);
@@ -587,17 +578,14 @@ UCS_MT_TEST_P(test_memtype_cache_deferred_create, mt_cache_init, 8) {
 INSTANTIATE_TEST_SUITE_P(mem_type, test_memtype_cache_deferred_create,
                         ::testing::ValuesIn(mem_buffer::supported_mem_types()));
 
-/* Uses RDMA memory, since no UCM module reports its events */
-class test_memtype_cache_require_events : public ucs::test {
+/* No UCM module reports the memory events of RDMA memory */
+class test_memtype_cache_unreported : public ucs::test {
 protected:
+    static const uint64_t RDMA = UCS_BIT(UCS_MEMORY_TYPE_RDMA);
+
     virtual void init() {
         ucs::test::init();
-        modify_config("MEMTYPE_CACHE", "try");
         memtype_map_guard::reset_cache();
-        ucs_memtype_cache_global_create();
-        if (ucs_memtype_cache_global_instance == NULL) {
-            UCS_TEST_SKIP_R("memory type cache is not available");
-        }
     }
 
     virtual void cleanup() {
@@ -605,56 +593,50 @@ protected:
         ucs::test::cleanup();
     }
 
-    void require_with_external(int external_events) {
-        ucm_set_external_event(external_events);
-        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
-        ucm_unset_external_event(external_events);
+    void create_cache() {
+        modify_config("MEMTYPE_CACHE", "try");
+        ucs_memtype_cache_global_create();
+        if (ucs_memtype_cache_global_instance == NULL) {
+            UCS_TEST_SKIP_R("memory type cache is not available");
+        }
     }
 
-    void expect_disabled() const {
-        const void *base = reinterpret_cast<void*>(0x39000);
-        ucs_memory_info_t info;
+    uint64_t unreported_with_external(int events) const {
+        uint64_t mem_types;
 
-        EXPECT_TRUE(ucs_memtype_cache_global_instance == NULL);
-        EXPECT_FALSE(ucs_memtype_cache_is_empty());
-
-        /* A detected type is not cached, and the cache is not created again */
-        ucs_memtype_cache_update(base, 0x1000, UCS_MEMORY_TYPE_CUDA,
-                                 UCS_SYS_DEVICE_ID_UNKNOWN, 1);
-        ucs_memtype_cache_remove(base, 0x1000);
-        EXPECT_EQ(UCS_ERR_UNSUPPORTED, ucs_memtype_lookup(base, 0x100, &info));
-        EXPECT_TRUE(ucs_memtype_cache_global_instance == NULL);
+        ucm_set_external_event(events);
+        mem_types = ucs_memtype_cache_unreported_mem_types(RDMA);
+        ucm_unset_external_event(events);
+        return mem_types;
     }
 };
 
-UCS_TEST_F(test_memtype_cache_require_events, missing) {
-    ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
-    expect_disabled();
+const uint64_t test_memtype_cache_unreported::RDMA;
+
+UCS_TEST_F(test_memtype_cache_unreported, missing) {
+    create_cache();
+    EXPECT_EQ(RDMA, ucs_memtype_cache_unreported_mem_types(RDMA));
+    EXPECT_EQ(RDMA, unreported_with_external(UCM_EVENT_MEM_TYPE_ALLOC));
 }
 
-UCS_TEST_F(test_memtype_cache_require_events, external) {
-    require_with_external(UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE);
-    EXPECT_TRUE(ucs_memtype_cache_global_instance != NULL);
+UCS_TEST_F(test_memtype_cache_unreported, external) {
+    create_cache();
+    EXPECT_EQ(0ul, unreported_with_external(UCM_EVENT_MEM_TYPE_ALLOC |
+                                            UCM_EVENT_MEM_TYPE_FREE));
 }
 
-UCS_TEST_F(test_memtype_cache_require_events, external_alloc_only) {
-    require_with_external(UCM_EVENT_MEM_TYPE_ALLOC);
-    expect_disabled();
-}
+UCS_TEST_F(test_memtype_cache_unreported, cache_not_used) {
+    memtype_map_guard guard;
 
-UCS_TEST_F(test_memtype_cache_require_events, deferred) {
-    ucs_memtype_cache_defer_events_start();
-    ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
-    ucs_memtype_cache_defer_events_end();
-    EXPECT_TRUE(ucs_memtype_cache_global_instance != NULL);
+    EXPECT_EQ(0ul, ucs_memtype_cache_unreported_mem_types(0));
+    EXPECT_TRUE(ucs_memtype_cache_global_instance == NULL);
 
-    /* Deferring is per thread */
-    ucs_memtype_cache_defer_events_start();
-    std::thread([]() {
-        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
-    }).join();
-    ucs_memtype_cache_defer_events_end();
-    expect_disabled();
+    modify_config("MEMTYPE_CACHE", "n");
+    EXPECT_EQ(0ul, ucs_memtype_cache_unreported_mem_types(RDMA));
+
+    modify_config("MEMTYPE_CACHE", "y");
+    guard.enable();
+    EXPECT_EQ(0ul, ucs_memtype_cache_unreported_mem_types(RDMA));
 }
 
 class test_memtype_map : public ucs::test {

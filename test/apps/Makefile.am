@@ -98,14 +98,6 @@ test_cuda_hook_dynamic_LDADD    = $(top_builddir)/src/ucp/libucp.la \
                                   $(top_builddir)/src/ucm/libucm.la \
                                   $(CUDA_LIBS) $(CUDART_LIBS)
 
-noinst_PROGRAMS                 += test_cuda_memtype_cache
-test_cuda_memtype_cache_SOURCES  = test_cuda_memtype_cache.c
-test_cuda_memtype_cache_CPPFLAGS = $(BASE_CPPFLAGS) $(CUDA_CPPFLAGS)
-test_cuda_memtype_cache_CFLAGS   = $(BASE_CFLAGS)
-test_cuda_memtype_cache_LDFLAGS  = $(CUDA_LDFLAGS)
-test_cuda_memtype_cache_LDADD    = $(top_builddir)/src/ucp/libucp.la \
-                                   $(CUDART_LIBS)
-
 noinst_PROGRAMS          += test_no_cuda_ctx
 test_no_cuda_ctx_SOURCES  = test_no_cuda_ctx.c
 test_no_cuda_ctx_CPPFLAGS = $(BASE_CPPFLAGS) $(CUDA_CPPFLAGS)

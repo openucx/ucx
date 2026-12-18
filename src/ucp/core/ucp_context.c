@@ -1919,6 +1919,47 @@ static ucs_status_t ucp_check_resources(ucp_context_h context,
     return ucp_check_tl_names(context);
 }
 
+/* Without the memory events of a detected memory type, the memory type cache
+ * misses its allocations, and they are detected as host memory */
+static ucs_status_t
+ucp_check_mem_type_events(ucp_context_h context, ucp_md_index_t md_index)
+{
+    const ucp_tl_md_t *tl_md = &context->tl_mds[md_index];
+    UCS_STRING_BUFFER_ONSTACK(mem_types_strb, 64);
+    UCS_STRING_BUFFER_ONSTACK(tls_strb, 64);
+    const char *tl_name, *prev_tl_name = "";
+    uint64_t mem_types;
+    ucp_rsc_index_t i;
+
+    mem_types = ucs_memtype_cache_unreported_mem_types(
+            tl_md->attr.detect_mem_types & ~UCS_BIT(UCS_MEMORY_TYPE_HOST));
+    if (mem_types == 0) {
+        return UCS_OK;
+    }
+
+    for (i = 0; i < context->num_tls; ++i) {
+        tl_name = context->tl_rscs[i].tl_rsc.tl_name;
+        if ((context->tl_rscs[i].md_index == md_index) &&
+            strcmp(tl_name, prev_tl_name)) {
+            ucs_string_buffer_appendf(&tls_strb, "%s,", tl_name);
+            prev_tl_name = tl_name;
+        }
+    }
+    ucs_string_buffer_rtrim(&tls_strb, ",");
+    ucs_string_buffer_append_flags(&mem_types_strb, mem_types,
+                                   ucs_memory_type_names);
+
+    ucs_error("%s memory is detected by %s but its memory events are not "
+              "reported (no UCM module for it is loaded). Fix the "
+              "installation, or set: UCX_MEMTYPE_CACHE=y UCX_MEM_EVENTS=n to "
+              "use the explicit memtype map (map these buffers with "
+              "ucp_mem_map()), UCX_MEMTYPE_CACHE=n for slow-path detection, "
+              "or UCX_TLS=^%s if this memory is not used",
+              ucs_string_buffer_cstr(&mem_types_strb), tl_md->rsc.md_name,
+              ucs_string_buffer_cstr(&tls_strb));
+    return UCS_ERR_UNSUPPORTED;
+}
+
 static ucs_status_t
 ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
                             ucs_string_set_t avail_devices[],
@@ -1953,10 +1994,6 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
     /* Open all memory domains */
     detect_mem_type_mask = UCS_BIT(UCS_MEMORY_TYPE_HOST);
     alloc_mem_type_mask  = UCS_BIT(UCS_MEMORY_TYPE_HOST);
-
-    /* Some of the memory domains may be closed below, so check the memory
-     * events only for the ones which are kept */
-    ucs_memtype_cache_defer_events_start();
     for (i = 0; i < tl_cmpt->attr.md_resource_count; ++i) {
         if (avail_mds == 0) {
             ucs_debug("only first %zu domains kept for component %s with %u "
@@ -1983,7 +2020,7 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
                                       all_rscs);
         if (status != UCS_OK) {
             uct_md_close(context->tl_mds[md_index].md);
-            goto out_defer_events_end;
+            goto out;
         }
 
         if (num_tl_resources == 0) {
@@ -2007,21 +2044,17 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
         alloc_mem_type_mask  |= md_attr->alloc_mem_types;
 
         ++context->num_mds;
+
+        status = ucp_check_mem_type_events(context, md_index);
+        if (status != UCS_OK) {
+            goto out;
+        }
     }
-    ucs_memtype_cache_defer_events_end();
 
     context->supported_mem_type_mask |= (detect_mem_type_mask |
                                          alloc_mem_type_mask);
 
-    detect_mem_type_mask &= ~UCS_BIT(UCS_MEMORY_TYPE_HOST);
-    if (detect_mem_type_mask != 0) {
-        ucs_memtype_cache_require_events(detect_mem_type_mask);
-    }
-
-    return UCS_OK;
-
-out_defer_events_end:
-    ucs_memtype_cache_defer_events_end();
+    status = UCS_OK;
 out:
     return status;
 }
