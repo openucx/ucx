@@ -163,6 +163,8 @@ RUN=${RUN_DIR:-${script%/contrib/*}/ucx-checkpoint}/$$
 UCX_PERFTEST=$(command -v ${UCX_PERFTEST:-ucx_perftest})
 BATCH=${2:-${UCX_PERFTEST%/bin/*}/share/ucx/perftest/test_types_ucp_checkpoint}
 PERFTEST="stdbuf -oL $UCX_PERFTEST --checkpoint"
+# Not a terminal, stdin makes an MPI build use MPI, which --checkpoint rejects
+$UCX_PERFTEST -h </dev/null 2>&1 | grep -q 'MPI mode' && PERFTEST+=" -P 0"
 PORT=$((13500 + RANDOM % 1000))
 SRUN="srun -N1 -n1 --overlap"
 CRIU=${CRIU:-criu}
@@ -244,6 +246,19 @@ done
 
 rc=0
 grep -q '^EXIT 0$' app.log || rc=1
+
+# Every test must see the node it runs on, not the identity cached before
+for k in $(seq 0 $((TESTS - 1)))
+do
+	host=$(cat host.$k) boot_id=$(cat boot_id.$k)
+	id=$(grep -m1 "^CHECKPOINT IDENTITY .* seq=$k " app.log)
+	if [[ "$id " != *" host=$host "* ]] || [[ "$id " != *" boot_id=$boot_id "* ]]
+	then
+		echo "test $k on $host boot_id=$boot_id saw: ${id:-no identity}"
+		rc=1
+	fi
+done
+
 log=app.log
 if [ -n "$CLIENT" ]
 then

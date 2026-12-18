@@ -123,6 +123,9 @@ void UCS_F_CTOR ucs_init()
     ucs_debug("%s loaded at 0x%lx", ucs_sys_get_lib_path(),
               ucs_sys_get_lib_base_addr());
     ucs_debug("cmd line: %s", ucs_get_process_cmdline());
+    /* Before the modules, so their threads, e.g. VFS, are stopped before the
+     * identity caches are cleared */
+    ucs_sys_process_state_init();
     ucs_modules_load();
 }
 

@@ -23,6 +23,19 @@
 #include <unistd.h>
 
 
+/* The last 6 bytes of the boot id, in their order in the string form */
+static uint64_t checkpoint_boot_id_node(uint64_t boot_id_high)
+{
+    uint64_t node = 0;
+    int i;
+
+    for (i = 0; i < 6; ++i) {
+        node = (node << 8) | ((boot_id_high >> (16 + (i * 8))) & 0xff);
+    }
+
+    return node;
+}
+
 /* Printed while the test holds its UCP context, so UCS releases the identity it
  * caches with the context, before a checkpoint */
 static void checkpoint_print_identity(struct perftest_context *ctx)
@@ -36,10 +49,14 @@ static void checkpoint_print_identity(struct perftest_context *ctx)
 
     ctx->identity_test = ctx->num_tests;
     ucs_sys_get_boot_id(&boot_id_high, &boot_id_low);
+    /* The boot id as in /proc/sys/kernel/random/boot_id */
     printf("CHECKPOINT IDENTITY pid=%d seq=%u host=%s system_id=0x%" PRIx64
-           " boot_id=%016" PRIx64 "%016" PRIx64 " netns=%u\n", getpid(),
+           " boot_id=%08x-%04x-%04x-%04x-%012" PRIx64 " netns=%u\n", getpid(),
            ctx->num_tests - 1, ucs_get_host_name(), ucs_get_system_id(),
-           boot_id_high, boot_id_low, ucs_sys_get_ns(UCS_SYS_NS_TYPE_NET));
+           (uint32_t)boot_id_low, (uint16_t)(boot_id_low >> 32),
+           (uint16_t)(boot_id_low >> 48), (uint16_t)boot_id_high,
+           checkpoint_boot_id_node(boot_id_high),
+           ucs_sys_get_ns(UCS_SYS_NS_TYPE_NET));
     fflush(stdout);
 }
 

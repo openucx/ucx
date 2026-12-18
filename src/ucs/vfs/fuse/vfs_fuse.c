@@ -508,15 +508,20 @@ again:
     vfs_msg_out.action = UCS_VFS_SOCK_ACTION_MOUNT;
     ret                = ucs_vfs_sock_send(connfd, &vfs_msg_out);
     if (ret < 0) {
-        ucs_warn("failed to send mount action to vfs daemon: %s",
-                 strerror(-ret));
+        /* Stopping the thread shuts the socket down */
+        if (!ucs_vfs_fuse_is_stopped()) {
+            ucs_warn("failed to send mount action to vfs daemon: %s",
+                     strerror(-ret));
+        }
         goto out_close;
     }
 
     ret = ucs_vfs_sock_recv(connfd, &vfs_msg_in);
     if (ret < 0) {
-        ucs_warn("failed to receive mount reply from vfs daemon: %s",
-                 strerror(-ret));
+        if (!ucs_vfs_fuse_is_stopped()) {
+            ucs_warn("failed to receive mount reply from vfs daemon: %s",
+                     strerror(-ret));
+        }
         goto out_close;
     }
 

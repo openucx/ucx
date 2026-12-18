@@ -2026,7 +2026,8 @@ static ucs_process_state_handler_t ucs_sys_process_state_handler = {
     .cleanup = ucs_sys_global_cleanup
 };
 
-UCS_STATIC_INIT {
+void ucs_sys_process_state_init(void)
+{
     ucs_process_state_register(&ucs_sys_process_state_handler);
 }
 

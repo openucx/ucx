@@ -788,6 +788,13 @@ int ucs_sys_is_dynamic_lib(void);
  */
 const char *ucs_sys_dmi_product_name();
 
+
+/**
+ * Register the cleanup of the system information caches with the process
+ * state, before the handlers of the UCS modules.
+ */
+void ucs_sys_process_state_init(void);
+
 END_C_DECLS
 
 #endif
