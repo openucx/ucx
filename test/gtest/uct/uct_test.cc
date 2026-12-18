@@ -1561,10 +1561,9 @@ void uct_test::mapped_buffer::reset()
 uct_test::mapped_buffer::mapped_buffer(size_t size, uint64_t seed,
                                        const entity &entity, size_t offset,
                                        ucs_memory_type_t mem_type,
-                                       unsigned mem_flags, unsigned num_retries,
+                                       unsigned mem_flags,
                                        mem_buffer::alloc_mode alloc_mode) :
-    mapped_buffer(size, entity, offset, mem_type, mem_flags, num_retries,
-                  alloc_mode)
+    mapped_buffer(size, entity, offset, mem_type, mem_flags, alloc_mode)
 {
     pattern_fill(seed);
 }
@@ -1572,7 +1571,7 @@ uct_test::mapped_buffer::mapped_buffer(size_t size, uint64_t seed,
 uct_test::mapped_buffer::mapped_buffer(size_t size,
                                        const entity &entity, size_t offset,
                                        ucs_memory_type_t mem_type,
-                                       unsigned mem_flags, unsigned num_retries,
+                                       unsigned mem_flags,
                                        mem_buffer::alloc_mode alloc_mode) :
     m_entity(entity)
 {

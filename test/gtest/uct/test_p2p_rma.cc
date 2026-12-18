@@ -79,31 +79,11 @@ void uct_p2p_rma_test::test_xfer(send_func_t send, size_t length,
     }
 
     mapped_buffer sendbuf(length, SEED1, sender(), 1, src_mem_type,
-                          UCT_MD_MEM_ACCESS_ALL, 0, m_alloc_mode);
+                          UCT_MD_MEM_ACCESS_ALL, m_alloc_mode);
     mapped_buffer recvbuf(length, SEED2, receiver(), 3, mem_type,
-                          UCT_MD_MEM_ACCESS_ALL, 0, m_alloc_mode);
+                          UCT_MD_MEM_ACCESS_ALL, m_alloc_mode);
     blocking_send(send, sender_ep(), sendbuf, recvbuf, true);
     check_buf(sendbuf, recvbuf, flags);
-}
-
-void uct_p2p_rma_test::test_xfer_multi_vmm(send_func_t send, size_t min_length,
-                                           size_t max_length, unsigned flags)
-{
-    bool tested = false;
-
-    m_alloc_mode = mem_buffer::alloc_mode::VMM;
-    for (auto mem_type : mem_buffer::supported_mem_types()) {
-        if (mem_buffer::is_vmm_supported(mem_type) &&
-            is_md_mem_type_supported(mem_type, flags)) {
-            test_xfer_multi_mem_type(send, min_length, max_length, flags,
-                                     mem_type);
-            tested = true;
-        }
-    }
-
-    if (!tested) {
-        UCS_TEST_SKIP_R("no VMM memory type supported");
-    }
 }
 
 void uct_p2p_rma_test::check_buf(mapped_buffer &sendbuf, mapped_buffer &recvbuf,
@@ -166,32 +146,32 @@ UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_zcopy,
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, put_short_vmm,
                      !check_caps(UCT_IFACE_FLAG_PUT_SHORT)) {
-    test_xfer_multi_vmm(
-            static_cast<send_func_t>(&uct_p2p_rma_test::put_short), 0ul,
-            sender().iface_attr().cap.put.max_short, TEST_UCT_FLAG_SEND_ZCOPY);
+    test_xfer_multi(static_cast<send_func_t>(&uct_p2p_rma_test::put_short), 0ul,
+                    sender().iface_attr().cap.put.max_short,
+                    TEST_UCT_FLAG_SEND_ZCOPY, mem_buffer::alloc_mode::VMM);
 }
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_short_vmm,
                      !check_caps(UCT_IFACE_FLAG_GET_SHORT)) {
-    test_xfer_multi_vmm(
-            static_cast<send_func_t>(&uct_p2p_rma_test::get_short), 0ul,
-            sender().iface_attr().cap.get.max_short, TEST_UCT_FLAG_RECV_ZCOPY);
+    test_xfer_multi(static_cast<send_func_t>(&uct_p2p_rma_test::get_short), 0ul,
+                    sender().iface_attr().cap.get.max_short,
+                    TEST_UCT_FLAG_RECV_ZCOPY, mem_buffer::alloc_mode::VMM);
 }
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, put_zcopy_vmm,
                      !check_caps(UCT_IFACE_FLAG_PUT_ZCOPY)) {
-    test_xfer_multi_vmm(
-            static_cast<send_func_t>(&uct_p2p_rma_test::put_zcopy),
-            sender().iface_attr().cap.put.min_zcopy,
-            sender().iface_attr().cap.put.max_zcopy, TEST_UCT_FLAG_SEND_ZCOPY);
+    test_xfer_multi(static_cast<send_func_t>(&uct_p2p_rma_test::put_zcopy),
+                    sender().iface_attr().cap.put.min_zcopy,
+                    sender().iface_attr().cap.put.max_zcopy,
+                    TEST_UCT_FLAG_SEND_ZCOPY, mem_buffer::alloc_mode::VMM);
 }
 
 UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_zcopy_vmm,
                      !check_caps(UCT_IFACE_FLAG_GET_ZCOPY)) {
-    test_xfer_multi_vmm(
-            static_cast<send_func_t>(&uct_p2p_rma_test::get_zcopy),
-            ucs_max(1ull, sender().iface_attr().cap.get.min_zcopy),
-            sender().iface_attr().cap.get.max_zcopy, TEST_UCT_FLAG_RECV_ZCOPY);
+    test_xfer_multi(static_cast<send_func_t>(&uct_p2p_rma_test::get_zcopy),
+                    ucs_max(1ull, sender().iface_attr().cap.get.min_zcopy),
+                    sender().iface_attr().cap.get.max_zcopy,
+                    TEST_UCT_FLAG_RECV_ZCOPY, mem_buffer::alloc_mode::VMM);
 }
 
 UCT_INSTANTIATE_TEST_CASE(uct_p2p_rma_test)
