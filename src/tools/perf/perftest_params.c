@@ -982,6 +982,25 @@ ucs_status_t check_validation_params(ucx_perf_params_t *params)
     return UCS_OK;
 }
 
+static ucs_status_t check_op_attr_params(const ucx_perf_params_t *params)
+{
+    if (!params->ucp.op_attr_set) {
+        return UCS_OK;
+    }
+
+    if (params->flags & UCX_PERF_TEST_FLAG_DEVICE) {
+        ucs_error("request flags (-J) are not supported with device API");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    if (params->ucp.is_daemon_mode) {
+        ucs_error("request flags (-J) are not supported in offloaded mode");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    return UCS_OK;
+}
+
 ucs_status_t check_params(perftest_params_t *params)
 {
     ucs_status_t status;
@@ -992,6 +1011,11 @@ ucs_status_t check_params(perftest_params_t *params)
     }
 
     status = check_validation_params(&params->super);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    status = check_op_attr_params(&params->super);
     if (status != UCS_OK) {
         return status;
     }
