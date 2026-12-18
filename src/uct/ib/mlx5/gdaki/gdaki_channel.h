@@ -20,6 +20,11 @@ typedef struct {
     uct_ib_mlx5_cq_t   cq;
     uct_ib_mlx5_txwq_t qp;
     unsigned           cq_arm_sn;
+    /* With failover, the ready WQE index when the channel was moved to
+     * another endpoint, and the WQE index on that endpoint after the moved
+     * WQEs, UINT64_MAX if none */
+    uint64_t           moved_ready;
+    uint64_t           moved_end;
 } uct_rc_gdaki_channel_t;
 
 

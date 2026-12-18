@@ -64,6 +64,7 @@ typedef struct {
     struct {
         CUstream stream;
         void     *buf;
+        size_t   buf_size;
     } failover;
 } uct_rc_gdaki_iface_t;
 

@@ -524,6 +524,7 @@ static uct_rc_iface_ops_t uct_rc_gdaki_internal_ops = {
                                              ucs_empty_function_return_unsupported,
                              .ep_failover_pause =
                                      uct_rc_gdaki_ep_failover_pause,
+                             .ep_failover_move = uct_rc_gdaki_ep_failover_move,
                              .ep_failover_fail = uct_rc_gdaki_ep_failover_fail},
                     .create_cq  = uct_rc_gdaki_create_cq,
                     .destroy_cq = (uct_ib_iface_destroy_cq_func_t)
@@ -709,6 +710,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     self->cuda.alloc_granularity = SIZE_MAX;
     self->failover.stream        = NULL;
     self->failover.buf           = NULL;
+    self->failover.buf_size      = 0;
 
     return UCS_OK;
 
