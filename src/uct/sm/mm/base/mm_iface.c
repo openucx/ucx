@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Huawei Technologies Co., Ltd. 2023. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
@@ -132,6 +132,7 @@ uct_mm_iface_is_reachable_v2(const uct_iface_h tl_iface,
     uct_mm_iface_t *iface = ucs_derived_of(tl_iface, uct_mm_iface_t);
     uct_mm_md_t *md       = ucs_derived_of(iface->super.super.md, uct_mm_md_t);
     uct_mm_iface_addr_t *iface_addr;
+    size_t iface_addr_len;
 
     if (!uct_iface_is_reachable_params_addrs_valid(params)) {
         return 0;
@@ -143,10 +144,26 @@ uct_mm_iface_is_reachable_v2(const uct_iface_h tl_iface,
         return 0;
     }
 
-    return uct_sm_iface_is_reachable(tl_iface, params) &&
-           uct_mm_md_mapper_ops(md)->is_reachable(md, iface_addr->fifo_seg_id,
-                                                  iface_addr + 1) &&
-           uct_iface_scope_is_reachable(tl_iface, params);
+    iface_addr_len = UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params,
+                                     iface_addr_length, IFACE_ADDR_LENGTH,
+                                     sizeof(*iface_addr) + md->iface_addr_len);
+    if (iface_addr_len < sizeof(*iface_addr)) {
+        uct_iface_fill_info_str_buf(params, "iface address is too short");
+        return 0;
+    }
+
+    if (!uct_sm_iface_is_reachable(tl_iface, params)) {
+        return 0;
+    }
+
+    if (!uct_mm_md_mapper_ops(md)->is_reachable(
+                md, iface_addr->fifo_seg_id, iface_addr + 1,
+                iface_addr_len - sizeof(*iface_addr))) {
+        uct_iface_fill_info_str_buf(params, "remote segment is not reachable");
+        return 0;
+    }
+
+    return uct_iface_scope_is_reachable(tl_iface, params);
 }
 
 void uct_mm_iface_release_desc(uct_recv_desc_t *self, void *desc)

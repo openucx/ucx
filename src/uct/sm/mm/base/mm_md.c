@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -12,6 +12,7 @@
 #include "mm_md.h"
 
 #include <ucs/debug/log.h>
+#include <ucs/sys/sys.h>
 #include <inttypes.h>
 #include <limits.h>
 
@@ -134,4 +135,34 @@ void uct_mm_md_close(uct_md_h md)
                                    md->component->md_config.table);
     ucs_free(mm_md->config);
     ucs_free(mm_md);
+}
+
+/* The PID namespace is packed only if it is not the default one, so the
+ * address of a process in the default PID namespace does not change */
+size_t uct_mm_md_pid_ns_addr_length()
+{
+    return ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID) ? 0 :
+                                                         sizeof(ucs_sys_ns_t);
+}
+
+void uct_mm_md_pid_ns_addr_pack(void *buffer)
+{
+    if (!ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID)) {
+        *(ucs_sys_ns_t*)buffer = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
+    }
+}
+
+/* An mm endpoint checks that the peer is alive by its PID, which is visible
+ * only from the same PID namespace */
+int uct_mm_md_pid_ns_is_reachable(const void *addr, size_t addr_len)
+{
+    ucs_sys_ns_t remote_pid_ns;
+
+    if (addr_len >= sizeof(ucs_sys_ns_t)) {
+        remote_pid_ns = *(const ucs_sys_ns_t*)addr;
+    } else {
+        remote_pid_ns = ucs_sys_get_default_ns(UCS_SYS_NS_TYPE_PID);
+    }
+
+    return remote_pid_ns == ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
 }

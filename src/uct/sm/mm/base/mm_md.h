@@ -98,12 +98,13 @@ typedef ucs_status_t
 
 
 /* Check if memory may be attached using mem_attach. seg_id is from
- * 'uct_mm_seg_t' structure, and iface_addr is from iface_addr_pack() on the
- * remote process
+ * 'uct_mm_seg_t' structure, and iface_addr of length iface_addr_len is from
+ * iface_addr_pack() on the remote process
  */
 typedef int
 (*uct_mm_mapper_is_reachable_func_t)(uct_mm_md_t *md, uct_mm_seg_id_t seg_id,
-                                     const void *iface_addr);
+                                     const void *iface_addr,
+                                     size_t iface_addr_len);
 
 
 /* Clean up the remote segment handle created by mem_attach() */
@@ -207,6 +208,12 @@ ucs_status_t uct_mm_md_open(uct_component_t *component, const char *md_name,
                             const uct_md_config_t *config, uct_md_h *md_p);
 
 void uct_mm_md_close(uct_md_h md);
+
+size_t uct_mm_md_pid_ns_addr_length();
+
+void uct_mm_md_pid_ns_addr_pack(void *buffer);
+
+int uct_mm_md_pid_ns_is_reachable(const void *addr, size_t addr_len);
 
 static inline void
 uct_mm_md_make_rkey(void *local_address, uintptr_t remote_address,

@@ -1,11 +1,12 @@
 /**
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * See file LICENSE for terms.
  */
 
 extern "C" {
 #include <uct/api/uct.h>
+#include <ucs/sys/sys.h>
 }
 #include "uct_test.h"
 
@@ -127,3 +128,68 @@ UCS_TEST_P(test_uct_iface_same_process, is_reachable)
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_uct_iface_same_process, cuda_ipc)
+
+class test_uct_iface_mm_pid_ns : public test_uct_iface {
+protected:
+    bool is_reachable(const std::string &dev_addr, const std::string &iface_addr)
+    {
+        uct_iface_is_reachable_params_t params;
+        char info_str[256] = {};
+
+        params.field_mask         = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
+                                    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
+                                    UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
+                                    UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH |
+                                    UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR_LENGTH |
+                                    UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR_LENGTH;
+        params.info_string        = info_str;
+        params.info_string_length = sizeof(info_str);
+        params.device_addr        = (const uct_device_addr_t*)dev_addr.data();
+        params.device_addr_length = dev_addr.size();
+        params.iface_addr         = (const uct_iface_addr_t*)iface_addr.data();
+        params.iface_addr_length  = iface_addr.size();
+
+        bool reachable = uct_iface_is_reachable_v2(get_entity().iface(),
+                                                   &params);
+        if (!reachable) {
+            EXPECT_FALSE(std::string(info_str).empty());
+        }
+        return reachable;
+    }
+};
+
+/* An mm endpoint checks the peer process by its PID, so a peer in another PID
+ * namespace must not be reachable even if it shares the IPC namespace */
+UCS_TEST_P(test_uct_iface_mm_pid_ns, other_pid_ns_unreachable)
+{
+    const auto &iface_attr = get_entity().iface_attr();
+    std::string dev_addr(iface_attr.device_addr_len, '\0');
+    std::string iface_addr(iface_attr.iface_addr_len, '\0');
+    ucs_sys_ns_t other_ns = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID) + 1;
+
+    ASSERT_UCS_OK(uct_iface_get_device_address(get_entity().iface(),
+                                               (uct_device_addr_t*)&dev_addr[0]));
+    ASSERT_UCS_OK(uct_iface_get_address(get_entity().iface(),
+                                        (uct_iface_addr_t*)&iface_addr[0]));
+    EXPECT_TRUE(is_reachable(dev_addr, iface_addr));
+
+    std::string other_addr = iface_addr;
+    if (ucs_sys_ns_is_default(UCS_SYS_NS_TYPE_PID)) {
+        other_addr.append((const char*)&other_ns, sizeof(other_ns));
+    } else {
+        /* The PID namespace is the last field of the address */
+        other_addr.replace(other_addr.size() - sizeof(other_ns),
+                           sizeof(other_ns), (const char*)&other_ns,
+                           sizeof(other_ns));
+
+        /* An address without a PID namespace is from the default one */
+        EXPECT_FALSE(is_reachable(dev_addr,
+                                  iface_addr.substr(0, iface_addr.size() -
+                                                       sizeof(other_ns))));
+    }
+
+    EXPECT_FALSE(is_reachable(dev_addr, other_addr));
+}
+
+_UCT_INSTANTIATE_TEST_CASE(test_uct_iface_mm_pid_ns, sysv)
+_UCT_INSTANTIATE_TEST_CASE(test_uct_iface_mm_pid_ns, xpmem)

@@ -459,7 +459,7 @@ uct_posix_mem_attach_common(uct_mm_seg_id_t seg_id, size_t length,
 
 static int
 uct_posix_is_reachable(uct_mm_md_t *md, uct_mm_seg_id_t seg_id,
-                       const void *iface_addr)
+                       const void *iface_addr, size_t iface_addr_len)
 {
     int fd;
     ucs_status_t status;
