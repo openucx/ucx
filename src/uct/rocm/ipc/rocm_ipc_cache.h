@@ -1,6 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2018. ALL RIGHTS RESERVED.
- * Copyright (C) Advanced Micro Devices, Inc. 2019. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -53,6 +53,14 @@ void uct_rocm_ipc_destroy_cache(uct_rocm_ipc_cache_t *cache);
 ucs_status_t
 uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
                                  uct_rocm_ipc_cache_region_t **region_p);
+
+/**
+ * Map a VMM @a key outside the cache. The region is returned pinned and is
+ * detached by its @ref uct_rocm_ipc_cache_unpin.
+ */
+ucs_status_t
+uct_rocm_ipc_cache_map_private(uct_rocm_ipc_key_t *key, void **mapped_addr,
+                               uct_rocm_ipc_cache_region_t **region_p);
 
 void uct_rocm_ipc_cache_unpin(uct_rocm_ipc_cache_region_t *region);
 
