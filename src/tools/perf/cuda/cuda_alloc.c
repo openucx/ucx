@@ -595,7 +595,7 @@ ucx_perf_cuda_vmm_mem_alloc_chunks(size_t length, unsigned max_chunks,
 
     /* A key may be packed only for the range of one message, so a message
      * which fits in a single chunk would be packed as a single-chunk key */
-    if (msg_size != 0) {
+    if (max_chunks > 1) {
         if (msg_size <= granularity) {
             ucs_error("cuda vmm message of %zu bytes must be larger than the "
                       "allocation granularity of %zu bytes to span several "
