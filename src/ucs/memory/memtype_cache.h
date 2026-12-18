@@ -29,6 +29,16 @@ typedef struct ucs_memtype_cache_region  ucs_memtype_cache_region_t;
 extern ucs_memtype_cache_t *ucs_memtype_cache_global_instance;
 
 
+/* The global instance can be published or disabled while other threads read
+ * it, so it must be read with an acquire load */
+static UCS_F_ALWAYS_INLINE ucs_memtype_cache_t *
+ucs_memtype_cache_global_load(void)
+{
+    return __atomic_load_n(&ucs_memtype_cache_global_instance,
+                           __ATOMIC_ACQUIRE);
+}
+
+
 /* Memory information record */
 typedef struct ucs_memory_info {
     ucs_memory_type_t type;          /**< Memory type */
@@ -187,7 +197,7 @@ void ucs_memtype_map_unregister(const void *address, size_t size);
  */
 static UCS_F_ALWAYS_INLINE int ucs_memtype_cache_is_empty(void)
 {
-    const ucs_memtype_cache_t *cache = ucs_memtype_cache_global_instance;
+    const ucs_memtype_cache_t *cache = ucs_memtype_cache_global_load();
 
     return (cache != NULL) && (cache->pgtable.num_regions == 0);
 }

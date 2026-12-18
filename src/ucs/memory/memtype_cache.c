@@ -118,15 +118,17 @@ static UCS_F_ALWAYS_INLINE ucs_memtype_cache_t *ucs_memtype_cache_get_global()
         return NULL;
     }
 
-    /* Double-check lock scheme */
-    if (ucs_unlikely(ucs_memtype_cache_global_instance == NULL) &&
-        !ucs_memtype_cache_failed) {
+    /* Double-check lock scheme. The instance and the failed flag are written
+     * under the lock with release stores, and read here with acquire loads, so
+     * a reader which finds the instance disabled also finds the flag set. */
+    if (ucs_unlikely(ucs_memtype_cache_global_load() == NULL) &&
+        !__atomic_load_n(&ucs_memtype_cache_failed, __ATOMIC_ACQUIRE)) {
         /* Create the memtype cache outside the lock, to avoid a Coverity error
            of lock inversion with UCS_INIT_ONCE from ucm_set_event_handler() */
         status = UCS_CLASS_NEW(ucs_memtype_cache_t, &memtype_cache);
         if (status != UCS_OK) {
             /* If we failed to create the memtype cache once, do not try again */
-            ucs_memtype_cache_failed = 1;
+            __atomic_store_n(&ucs_memtype_cache_failed, 1, __ATOMIC_RELEASE);
             if (ucs_global_opts.enable_memtype_cache == UCS_YES) {
                 ucs_warn("failed to create memtype cache: %s",
                          ucs_status_string(status));
@@ -137,7 +139,8 @@ static UCS_F_ALWAYS_INLINE ucs_memtype_cache_t *ucs_memtype_cache_get_global()
         ucs_spin_lock(&ucs_memtype_cache_global_instance_lock);
         if ((ucs_memtype_cache_global_instance == NULL) &&
             !ucs_memtype_cache_failed) {
-            ucs_memtype_cache_global_instance = memtype_cache;
+            __atomic_store_n(&ucs_memtype_cache_global_instance, memtype_cache,
+                             __ATOMIC_RELEASE);
         } else {
             /* In case of a race, the memtype cache could already created or
              * disabled by another thread, so discard the one created by this
@@ -148,7 +151,7 @@ static UCS_F_ALWAYS_INLINE ucs_memtype_cache_t *ucs_memtype_cache_get_global()
         ucs_spin_unlock(&ucs_memtype_cache_global_instance_lock);
     }
 
-    return ucs_memtype_cache_global_instance;
+    return ucs_memtype_cache_global_load();
 }
 
 void ucs_memtype_cache_global_create()
@@ -161,6 +164,7 @@ void ucs_memtype_cache_require_events(uint64_t mem_types)
     UCS_STRING_BUFFER_ONSTACK(strb, 128);
     ucs_memtype_cache_t *disabled = NULL;
     uint64_t missing_mem_types;
+    ucs_log_level_t log_level;
 
     if (ucs_memtype_cache_get_global() == NULL) {
         return;
@@ -173,11 +177,13 @@ void ucs_memtype_cache_require_events(uint64_t mem_types)
 
     ucs_spin_lock(&ucs_memtype_cache_global_instance_lock);
     if (ucs_memtype_cache_global_instance != NULL) {
-        /* Other threads may still use the instance, so keep it until cleanup */
-        ucs_memtype_cache_failed          = 1;
-        disabled                          = ucs_memtype_cache_global_instance;
-        ucs_memtype_cache_disabled        = disabled;
-        ucs_memtype_cache_global_instance = NULL;
+        /* Other threads may still use the instance, so keep it until cleanup.
+         * Set the failed flag first, so the instance is not created again. */
+        disabled                   = ucs_memtype_cache_global_instance;
+        ucs_memtype_cache_disabled = disabled;
+        __atomic_store_n(&ucs_memtype_cache_failed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&ucs_memtype_cache_global_instance, NULL,
+                         __ATOMIC_RELEASE);
     }
     ucs_spin_unlock(&ucs_memtype_cache_global_instance_lock);
 
@@ -188,11 +194,12 @@ void ucs_memtype_cache_require_events(uint64_t mem_types)
     ucm_unset_event_handler(UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE,
                             ucs_memtype_cache_event_callback, disabled);
 
+    log_level = (ucs_global_opts.enable_memtype_cache == UCS_YES) ?
+                        UCS_LOG_LEVEL_WARN :
+                        UCS_LOG_LEVEL_DIAG;
     ucs_string_buffer_append_flags(&strb, missing_mem_types,
                                    ucs_memory_type_names);
-    ucs_log((ucs_global_opts.enable_memtype_cache == UCS_YES) ?
-                    UCS_LOG_LEVEL_WARN :
-                    UCS_LOG_LEVEL_DIAG,
+    ucs_log(log_level,
             "memory events of %s are not reported, disabling memtype cache",
             ucs_string_buffer_cstr(&strb));
 }
@@ -376,7 +383,7 @@ void ucs_memtype_cache_update(const void *address, size_t size,
                               ucs_memory_type_t mem_type,
                               ucs_sys_device_t sys_dev, uint8_t mem_flags)
 {
-    ucs_memtype_cache_t *memtype_cache = ucs_memtype_cache_global_instance;
+    ucs_memtype_cache_t *memtype_cache = ucs_memtype_cache_global_load();
 
     if (memtype_cache == NULL) {
         return;
@@ -389,7 +396,7 @@ void ucs_memtype_cache_update(const void *address, size_t size,
 
 void ucs_memtype_cache_remove(const void *address, size_t size)
 {
-    ucs_memtype_cache_t *memtype_cache = ucs_memtype_cache_global_instance;
+    ucs_memtype_cache_t *memtype_cache = ucs_memtype_cache_global_load();
 
     if (memtype_cache == NULL) {
         return;
