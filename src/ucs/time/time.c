@@ -23,17 +23,19 @@ static void ucs_cpu_clocks_per_sec_update(void)
 }
 
 /* The clock frequency is detected again by the next user, since the process
- * may be restored from a checkpoint on a host with another CPU */
-static void ucs_cpu_clocks_per_sec_reset(void)
+ * may be restored from a checkpoint on a host with another CPU. Threads which
+ * do not hold the process state keep reading the clock in the meantime, so the
+ * previous frequency stays valid until the new one replaces it. */
+static void ucs_cpu_clocks_per_sec_detect(void)
 {
 #if defined(__x86_64__)
-    ucs_x86_reset_tsc_freq();
+    ucs_x86_init_tsc_freq();
 #endif
+    ucs_cpu_clocks_per_sec_update();
 }
 
 static ucs_process_state_handler_t ucs_cpu_clocks_process_state_handler = {
-    .init    = ucs_cpu_clocks_per_sec_update,
-    .cleanup = ucs_cpu_clocks_per_sec_reset
+    .init = ucs_cpu_clocks_per_sec_detect
 };
 
 void ucs_init_cpu_clocks_per_sec()

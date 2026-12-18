@@ -491,14 +491,15 @@ UCS_TEST_P(test_cuda_ipc_md, rkey_outlives_md)
 {
 #if HAVE_CUDA_FABRIC || HAVE_DECL_SYS_PIDFD_GETFD
     mem_buffer buf(4096, UCS_MEMORY_TYPE_CUDA, mem_buffer::alloc_mode::ASYNC);
-    ucs_process_state_handler_t handler    = {NULL,
-                                              test_cuda_ipc_md_state_cleanup,
-                                              {}};
     uct_rkey_unpack_params_t unpack_params = {0};
     uct_component_h component              = md()->component;
+    uct_cuda_ipc_cache_region_t *region;
+    uct_cuda_ipc_unpacked_rkey_t *unpacked;
     uct_cuda_ipc_extended_rkey_t rkey;
     uct_rkey_bundle_t rkey_bundle;
     uct_mem_h memh;
+    CUdevice cu_dev;
+    void *mapped;
 
     ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL,
                                      &memh));
@@ -509,15 +510,32 @@ UCS_TEST_P(test_cuda_ipc_md, rkey_outlives_md)
     mem_dereg(memh);
 
     test_cuda_ipc_md_num_state_cleanups = 0;
-    ucs_process_state_register(&handler);
+    {
+        ucs::scoped_process_state_handler handler(
+                NULL, test_cuda_ipc_md_state_cleanup);
 
-    m_md.reset();
-    EXPECT_EQ(0u, test_cuda_ipc_md_num_state_cleanups);
+        m_md.reset();
+        EXPECT_EQ(0u, test_cuda_ipc_md_num_state_cleanups);
 
+        uct_rkey_release(component, &rkey_bundle);
+        EXPECT_EQ(1u, test_cuda_ipc_md_num_state_cleanups);
+    }
+
+    /* The released caches are created again by the next memory domain */
+    ASSERT_NO_FATAL_FAILURE(test_md::open_md(m_md));
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxGetDevice(&cu_dev));
+    ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), buf.size(), NULL,
+                                     &memh));
+    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), buf.size(),
+                                       NULL, &rkey));
+    mem_dereg(memh);
+    ASSERT_UCS_OK(uct_rkey_unpack_v2(component, &rkey, &unpack_params,
+                                     &rkey_bundle));
+    unpacked = (uct_cuda_ipc_unpacked_rkey_t*)rkey_bundle.rkey;
+    EXPECT_UCS_OK(uct_cuda_ipc_map_memhandle(&unpacked->super, cu_dev, &mapped,
+                                             &region, UCS_LOG_LEVEL_ERROR));
+    EXPECT_EQ((void*)unpacked->super.super.d_bptr, mapped);
     uct_rkey_release(component, &rkey_bundle);
-    EXPECT_EQ(1u, test_cuda_ipc_md_num_state_cleanups);
-
-    ucs_process_state_unregister(&handler);
 #else
     UCS_TEST_SKIP_R("built without fabric or pidfd support");
 #endif

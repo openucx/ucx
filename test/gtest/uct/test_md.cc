@@ -671,17 +671,13 @@ static void test_md_state_cleanup()
 }
 
 UCS_TEST_P(test_md, process_state) {
-    ucs_process_state_handler_t handler = {NULL, test_md_state_cleanup, {}};
-
     test_md_num_state_cleanups = 0;
-    ucs_process_state_register(&handler);
+    ucs::scoped_process_state_handler handler(NULL, test_md_state_cleanup);
 
     /* The memory domain holds the process state */
     ucs_process_state_hold();
     ucs_process_state_release();
     EXPECT_EQ(0u, test_md_num_state_cleanups);
-
-    ucs_process_state_unregister(&handler);
 }
 
 UCS_TEST_P(test_md, mem_query) {

@@ -590,8 +590,16 @@ uct_ze_base_query_md_resources(uct_component_h component,
                                uct_md_resource_desc_t **resources_p,
                                unsigned *num_resources_p)
 {
-    if ((uct_ze_base_init() != ZE_RESULT_SUCCESS) ||
-        (ze_num_subdevices == 0)) {
+    int num_subdevices;
+
+    /* Querying the resources of a component does not require a memory
+     * domain, so the last release could reset the initialization meanwhile */
+    ucs_process_state_hold();
+    num_subdevices = (uct_ze_base_init() == ZE_RESULT_SUCCESS) ?
+                     ze_num_subdevices : 0;
+    ucs_process_state_release();
+
+    if (num_subdevices == 0) {
         ucs_debug("ze initialization failed or no sub-devices, "
                   "returning empty resources");
         return uct_md_query_empty_md_resource(resources_p, num_resources_p);

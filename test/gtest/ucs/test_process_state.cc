@@ -100,8 +100,8 @@ protected:
     }
 
     /* The VFS thread is stopped even if the daemon does not reply to the mount
-     * request */
-    static int vfs_daemon_no_reply_child()
+     * request, or does not accept the connection */
+    static int vfs_daemon_child(bool accept_conn)
     {
         const std::string sock_path = "/tmp/ucx_test_process_state_" +
                                       std::to_string(getpid()) + ".sock";
@@ -121,8 +121,9 @@ protected:
         addr.sun_family = AF_UNIX;
         ucs_strncpy_zero(addr.sun_path, sock_path.c_str(),
                          sizeof(addr.sun_path));
+        /* A backlog of 0 still queues one connection */
         if ((bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) ||
-            (listen(listen_fd, 1) != 0)) {
+            (listen(listen_fd, 0) != 0)) {
             ret = child_error(std::string("failed to listen: ") +
                               strerror(errno));
             goto out;
@@ -143,18 +144,29 @@ protected:
             goto out;
         }
 
-        conn_fd = accept(listen_fd, NULL, NULL);
-        wait_readable(conn_fd);
-
-        /* The child is killed if the release waits for the reply */
+        /* The child is killed if the release waits for the daemon */
         alarm(10);
         {
             scoped_log_handler slh(hide_warns_logger);
+
+            if (accept_conn) {
+                conn_fd = accept(listen_fd, NULL, NULL);
+                wait_readable(conn_fd);
+            } else {
+                /* The connection which is not accepted fills the backlog, so
+                 * the thread of the next user cannot connect */
+                conn_fd = -1;
+                ucs_process_state_release();
+                ucs_process_state_hold();
+            }
+
             ucs_process_state_release();
         }
         alarm(0);
 
-        close(conn_fd);
+        if (conn_fd >= 0) {
+            close(conn_fd);
+        }
         ret = 0;
 
     out:
@@ -210,6 +222,16 @@ protected:
         return 0;
     }
 
+    static int vfs_daemon_no_reply_child()
+    {
+        return vfs_daemon_child(true);
+    }
+
+    static int vfs_daemon_no_accept_child()
+    {
+        return vfs_daemon_child(false);
+    }
+
     static void init_a()
     {
         m_events.push_back("init_a");
@@ -260,10 +282,8 @@ unsigned test_process_state::m_num_errors  = 0;
 
 
 UCS_TEST_F(test_process_state, first_and_last_user) {
-    ucs_process_state_handler_t handler = {init_a, cleanup_a, {}};
-
     skip_if_users();
-    ucs_process_state_register(&handler);
+    ucs::scoped_process_state_handler handler(init_a, cleanup_a);
 
     ucs_process_state_hold();
     ucs_process_state_hold();
@@ -278,53 +298,40 @@ UCS_TEST_F(test_process_state, first_and_last_user) {
     EXPECT_EQ(std::vector<std::string>(
                       {"init_a", "cleanup_a", "init_a", "cleanup_a"}),
               m_events);
-
-    ucs_process_state_unregister(&handler);
 }
 
 UCS_TEST_F(test_process_state, order) {
-    ucs_process_state_handler_t handler_a = {init_a, cleanup_a, {}};
-    ucs_process_state_handler_t handler_b = {init_b, cleanup_b, {}};
-
     skip_if_users();
-    ucs_process_state_register(&handler_a);
-    ucs_process_state_register(&handler_b);
+    ucs::scoped_process_state_handler handler_a(init_a, cleanup_a);
+    ucs::scoped_process_state_handler handler_b(init_b, cleanup_b);
 
     cycle_users();
     EXPECT_EQ(std::vector<std::string>(
                       {"init_a", "init_b", "cleanup_b", "cleanup_a"}),
               m_events);
-
-    ucs_process_state_unregister(&handler_b);
-    ucs_process_state_unregister(&handler_a);
 }
 
 UCS_TEST_F(test_process_state, register_with_users) {
-    ucs_process_state_handler_t handler_a = {init_a, cleanup_a, {}};
-    ucs_process_state_handler_t handler_b = {init_b, cleanup_b, {}};
-
     skip_if_users();
-    ucs_process_state_register(&handler_a);
+    ucs::scoped_process_state_handler handler_a(init_a, cleanup_a);
 
     ucs_process_state_hold();
-    ucs_process_state_register(&handler_b);
-    EXPECT_EQ(std::vector<std::string>({"init_a", "init_b"}), m_events);
+    {
+        ucs::scoped_process_state_handler handler_b(init_b, cleanup_b);
+        EXPECT_EQ(std::vector<std::string>({"init_a", "init_b"}), m_events);
+    }
 
     /* A removed handler is not called anymore */
-    ucs_process_state_unregister(&handler_b);
     ucs_process_state_release();
     EXPECT_EQ(std::vector<std::string>({"init_a", "init_b", "cleanup_a"}),
               m_events);
-
-    ucs_process_state_unregister(&handler_a);
 }
 
 /* Users which hold and release the process state at once never see it
  * released, and the handlers alternate */
 UCS_TEST_F(test_process_state, concurrent_hold_release) {
-    const int num_threads               = 4;
-    const int num_iterations            = 1000;
-    ucs_process_state_handler_t handler = {init_active, cleanup_active, {}};
+    const int num_threads    = 4;
+    const int num_iterations = 1000;
     std::atomic<int> num_failures(0);
     std::vector<std::thread> threads;
 
@@ -333,7 +340,7 @@ UCS_TEST_F(test_process_state, concurrent_hold_release) {
     m_num_init    = 0;
     m_num_cleanup = 0;
     m_num_errors  = 0;
-    ucs_process_state_register(&handler);
+    ucs::scoped_process_state_handler handler(init_active, cleanup_active);
 
     for (int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&]() {
@@ -348,8 +355,6 @@ UCS_TEST_F(test_process_state, concurrent_hold_release) {
     for (std::thread &thread : threads) {
         thread.join();
     }
-
-    ucs_process_state_unregister(&handler);
 
     EXPECT_EQ(0, num_failures.load());
     EXPECT_EQ(0u, m_num_errors);
@@ -452,5 +457,10 @@ UCS_TEST_F(test_process_state, identity_change) {
 
 UCS_TEST_F(test_process_state, vfs_daemon_no_reply) {
     run_in_child(vfs_daemon_no_reply_child,
+                 "UCX users exist, or VFS is disabled");
+}
+
+UCS_TEST_F(test_process_state, vfs_daemon_no_accept) {
+    run_in_child(vfs_daemon_no_accept_child,
                  "UCX users exist, or VFS is disabled");
 }

@@ -30,6 +30,9 @@
 #endif
 
 
+#define UCS_VFS_FUSE_CONNECT_RETRY_USEC 100000
+
+
 typedef struct {
     void            *buf;
     fuse_fill_dir_t filler;
@@ -412,6 +415,26 @@ static int ucs_vfs_fuse_is_stopped()
     return stop;
 }
 
+/* A non-blocking connect() fails with EAGAIN while the backlog of the daemon
+ * is full, and the socket cannot be polled for it, so retry until stopped */
+static int ucs_vfs_fuse_connect(int connfd, const struct sockaddr_un *un_addr)
+{
+    int ret;
+
+    do {
+        ret = connect(connfd, (const struct sockaddr*)un_addr,
+                      sizeof(*un_addr));
+        if ((ret == 0) || (errno != EAGAIN)) {
+            return ret;
+        }
+
+        usleep(UCS_VFS_FUSE_CONNECT_RETRY_USEC);
+    } while (!ucs_vfs_fuse_is_stopped());
+
+    errno = ECANCELED;
+    return -1;
+}
+
 static void *ucs_vfs_fuse_thread_func(void *arg)
 {
     ucs_vfs_sock_message_t vfs_msg_in, vfs_msg_out;
@@ -432,6 +455,11 @@ static void *ucs_vfs_fuse_thread_func(void *arg)
         goto out;
     }
 
+    status = ucs_sys_fcntl_modfl(connfd, O_NONBLOCK, 0);
+    if (status != UCS_OK) {
+        goto out_close;
+    }
+
     /* Stopping the thread shuts the socket down, to wake it while it waits for
      * the daemon */
     pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
@@ -442,7 +470,7 @@ again:
     ucs_vfs_sock_get_address(&un_addr);
     ucs_debug("connecting vfs socket %d to daemon on '%s'", connfd,
               un_addr.sun_path);
-    ret = connect(connfd, (const struct sockaddr*)&un_addr, sizeof(un_addr));
+    ret = ucs_vfs_fuse_connect(connfd, &un_addr);
     if (ret < 0) {
         /* VFS daemon is not listening. Set up a file watch on the unix socket
          * path, to retry when the daemon is started.
@@ -459,7 +487,7 @@ again:
                 ucs_diag("failed to watch on '%s': %s, VFS will be disabled",
                          un_addr.sun_path, ucs_status_string(status));
             }
-        } else {
+        } else if (errno != ECANCELED) {
             ucs_diag("failed to connect to vfs socket '%s': %m",
                      un_addr.sun_path);
         }
@@ -468,6 +496,11 @@ again:
 
     /* Shutting down the socket before it was connected does not wake it */
     if (ucs_vfs_fuse_is_stopped()) {
+        goto out_close;
+    }
+
+    status = ucs_sys_fcntl_modfl(connfd, 0, O_NONBLOCK);
+    if (status != UCS_OK) {
         goto out_close;
     }
 
@@ -520,13 +553,8 @@ static void ucs_fuse_replace_fd_devnull()
 static void ucs_fuse_thread_stop()
 {
     struct sigaction sigact, orig_sigact;
+    int sigusr1_replaced = 0;
     int ret;
-
-    /* Restore the flags and mask of the application handler too */
-    sigact.sa_handler = (sighandler_t)ucs_empty_function;
-    sigact.sa_flags   = SA_RESTART;
-    sigemptyset(&sigact.sa_mask);
-    sigaction(SIGUSR1, &sigact, &orig_sigact);
 
     pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
 
@@ -552,6 +580,15 @@ static void ucs_fuse_thread_stop()
 
     /* If the thread is in fuse loop, terminate it */
     if (ucs_vfs_fuse_context.fuse != NULL) {
+        /* Restore the flags and mask of the application handler too. Replace
+         * it only to wake the fuse loop, so that the application does not
+         * lose a signal while the thread waits for the daemon. */
+        sigact.sa_handler = (sighandler_t)ucs_empty_function;
+        sigact.sa_flags   = SA_RESTART;
+        sigemptyset(&sigact.sa_mask);
+        sigaction(SIGUSR1, &sigact, &orig_sigact);
+        sigusr1_replaced = 1;
+
         fuse_exit(ucs_vfs_fuse_context.fuse);
         ucs_fuse_replace_fd_devnull();
         pthread_kill(ucs_vfs_fuse_context.thread_id, SIGUSR1);
@@ -565,7 +602,9 @@ static void ucs_fuse_thread_stop()
                  ucs_vfs_fuse_context.thread_id);
     }
 
-    sigaction(SIGUSR1, &orig_sigact, NULL);
+    if (sigusr1_replaced) {
+        sigaction(SIGUSR1, &orig_sigact, NULL);
+    }
 }
 
 static void ucs_vfs_fuse_atfork_child()

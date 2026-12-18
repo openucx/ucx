@@ -992,6 +992,18 @@ scoped_mutex_lock::~scoped_mutex_lock()
     pthread_mutex_unlock(&m_mutex);
 }
 
+scoped_process_state_handler::scoped_process_state_handler(
+        void (*init)(void), void (*cleanup)(void)) :
+    m_handler({init, cleanup, {}})
+{
+    ucs_process_state_register(&m_handler);
+}
+
+scoped_process_state_handler::~scoped_process_state_handler()
+{
+    ucs_process_state_unregister(&m_handler);
+}
+
 const std::vector<std::vector<ucs_memory_type_t> >& supported_mem_type_pairs()
 {
     static std::vector<std::vector<ucs_memory_type_t> > result;

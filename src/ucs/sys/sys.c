@@ -128,11 +128,15 @@ const char *ucs_get_tmpdir()
 const char *ucs_get_host_name()
 {
     char host_name[UCS_HOST_NAME_MAX] = {0};
+    char *dot;
 
     /* Truncate before publishing, since readers do not take a lock */
     if (*ucs_sys_host_name == 0) {
         gethostname(host_name, sizeof(host_name) - 1);
-        strtok(host_name, ".");
+        dot = strchr(host_name, '.');
+        if (dot != NULL) {
+            *dot = '\0';
+        }
         ucs_strncpy_zero(ucs_sys_host_name, host_name,
                          sizeof(ucs_sys_host_name));
     }
