@@ -2008,6 +2008,11 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
     context->supported_mem_type_mask |= (detect_mem_type_mask |
                                          alloc_mem_type_mask);
 
+    detect_mem_type_mask &= ~UCS_BIT(UCS_MEMORY_TYPE_HOST);
+    if (detect_mem_type_mask != 0) {
+        ucs_memtype_cache_require_events(detect_mem_type_mask);
+    }
+
     status = UCS_OK;
 out:
     return status;

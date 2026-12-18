@@ -36,6 +36,8 @@ typedef struct ucm_event_installer {
     /* Prefix of the mapped device file path (as in /proc/self/maps) used to
      * report existing allocations, or NULL if the module has none */
     const char            *path_pattern;
+    /* Bitmap of memory types whose events are reported by this module */
+    uint64_t              mem_types;
     ucs_list_link_t       list;
 } ucm_event_installer_t;
 

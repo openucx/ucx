@@ -54,6 +54,17 @@ void ucs_memtype_cache_global_init(void);
 void ucs_memtype_cache_global_create(void);
 
 
+/**
+ * Create the global memory type cache if UCM reports the events of all given
+ * memory types, otherwise disable it for the whole process. Without the events,
+ * a lookup miss does not mean host memory, and a detected type could remain in
+ * the cache after the memory is released.
+ *
+ * @param [in]  mem_types       Bitmap of non-host memory types in use.
+ */
+void ucs_memtype_cache_require_events(uint64_t mem_types);
+
+
 void ucs_memtype_cache_cleanup(void);
 
 
@@ -176,8 +187,9 @@ void ucs_memtype_map_unregister(const void *address, size_t size);
  */
 static UCS_F_ALWAYS_INLINE int ucs_memtype_cache_is_empty(void)
 {
-    return (ucs_memtype_cache_global_instance != NULL) &&
-           (ucs_memtype_cache_global_instance->pgtable.num_regions == 0);
+    const ucs_memtype_cache_t *cache = ucs_memtype_cache_global_instance;
+
+    return (cache != NULL) && (cache->pgtable.num_regions == 0);
 }
 
 

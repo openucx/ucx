@@ -106,6 +106,58 @@ UCS_TEST_P(test_ucp_mem_type_alloc_before_init, xfer) {
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_mem_type_alloc_before_init, all, "all")
 
+/* The memory type cache is disabled when UCM does not report the events of all
+ * detected memory types, so every buffer must be detected by the MDs */
+class test_ucp_mem_type_no_events : public test_ucp_mem_type {
+public:
+    virtual void init() {
+        modify_config("MEMTYPE_CACHE", "try");
+        test_ucp_mem_type::init();
+        /* No UCM module reports the events of RDMA memory */
+        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
+        sender().connect(&receiver(), get_ep_params());
+    }
+
+    virtual void cleanup() {
+        test_ucp_mem_type::cleanup();
+        memtype_map_guard::reset_cache();
+    }
+
+protected:
+    static const uint64_t SEED = 0x3333333333333333lu;
+
+    void test_xfer(size_t size) {
+        ucp_request_param_t param;
+        ucp_memory_info_t mem_info;
+
+        mem_buffer send_buf(size, mem_type());
+        mem_buffer recv_buf(size, mem_type());
+        mem_buffer::pattern_fill(send_buf.ptr(), size, SEED, mem_type());
+        mem_buffer::pattern_fill(recv_buf.ptr(), size, 0, mem_type());
+
+        ucp_memory_detect(sender().ucph(), send_buf.ptr(), size, &mem_info);
+        EXPECT_EQ(mem_type(), mem_info.type);
+
+        param.op_attr_mask = 0;
+        void *rreq         = ucp_tag_recv_nbx(receiver().worker(),
+                                              recv_buf.ptr(), size, 1, 1,
+                                              &param);
+        void *sreq         = ucp_tag_send_nbx(sender().ep(), send_buf.ptr(),
+                                              size, 1, &param);
+        ASSERT_UCS_OK(request_wait(sreq));
+        ASSERT_UCS_OK(request_wait(rreq));
+
+        mem_buffer::pattern_check(recv_buf.ptr(), size, SEED, mem_type());
+    }
+};
+
+UCS_TEST_P(test_ucp_mem_type_no_events, xfer) {
+    test_xfer(8);
+    test_xfer(64 * UCS_KBYTE);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_mem_type_no_events, all, "all")
+
 /* Memory type cache without UCM events: only ranges mapped by ucp_mem_map() are
  * cached, and they are removed by ucp_mem_unmap() */
 class test_ucp_memtype_map : public test_ucp_mem_type {

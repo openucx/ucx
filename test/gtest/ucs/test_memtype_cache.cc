@@ -578,6 +578,61 @@ UCS_MT_TEST_P(test_memtype_cache_deferred_create, mt_cache_init, 8) {
 INSTANTIATE_TEST_SUITE_P(mem_type, test_memtype_cache_deferred_create,
                         ::testing::ValuesIn(mem_buffer::supported_mem_types()));
 
+/* Uses RDMA memory, since no UCM module reports its events */
+class test_memtype_cache_require_events : public ucs::test {
+protected:
+    virtual void init() {
+        ucs::test::init();
+        modify_config("MEMTYPE_CACHE", "try");
+        memtype_map_guard::reset_cache();
+        ucs_memtype_cache_global_create();
+        if (ucs_memtype_cache_global_instance == NULL) {
+            UCS_TEST_SKIP_R("memory type cache is not available");
+        }
+    }
+
+    virtual void cleanup() {
+        memtype_map_guard::reset_cache();
+        ucs::test::cleanup();
+    }
+
+    void require_with_external(int external_events) {
+        ucm_set_external_event(external_events);
+        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
+        ucm_unset_external_event(external_events);
+    }
+
+    void expect_disabled() const {
+        const void *base = reinterpret_cast<void*>(0x39000);
+        ucs_memory_info_t info;
+
+        EXPECT_TRUE(ucs_memtype_cache_global_instance == NULL);
+        EXPECT_FALSE(ucs_memtype_cache_is_empty());
+
+        /* A detected type is not cached, and the cache is not created again */
+        ucs_memtype_cache_update(base, 0x1000, UCS_MEMORY_TYPE_CUDA,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN, 1);
+        ucs_memtype_cache_remove(base, 0x1000);
+        EXPECT_EQ(UCS_ERR_UNSUPPORTED, ucs_memtype_lookup(base, 0x100, &info));
+        EXPECT_TRUE(ucs_memtype_cache_global_instance == NULL);
+    }
+};
+
+UCS_TEST_F(test_memtype_cache_require_events, missing) {
+    ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
+    expect_disabled();
+}
+
+UCS_TEST_F(test_memtype_cache_require_events, external) {
+    require_with_external(UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE);
+    EXPECT_TRUE(ucs_memtype_cache_global_instance != NULL);
+}
+
+UCS_TEST_F(test_memtype_cache_require_events, external_alloc_only) {
+    require_with_external(UCM_EVENT_MEM_TYPE_ALLOC);
+    expect_disabled();
+}
+
 class test_memtype_map : public ucs::test {
 protected:
     virtual void init() {

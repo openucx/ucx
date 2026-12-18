@@ -160,6 +160,10 @@ UCS_TEST_F(cuda_hooks, test_cuMem_Alloc_Free) {
     CUresult ret;
     CUdeviceptr dptr, dptr1;
 
+    EXPECT_TRUE(ucs_test_all_flags(ucm_get_installed_mem_types(),
+                                   UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
+                                   UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED)));
+
     /* small allocation */
     ret = cuMemAlloc(&dptr, 64);
     ASSERT_EQ(ret, CUDA_SUCCESS);

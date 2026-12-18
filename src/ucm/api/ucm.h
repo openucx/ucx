@@ -353,6 +353,16 @@ void ucm_unset_external_event(int events);
 
 
 /**
+ * @brief Get the memory types whose allocation and release are reported.
+ *
+ * @return Bitmap of @ref ucs_memory_type_t for which the hooks that report
+ *         UCM_EVENT_MEM_TYPE_ALLOC and UCM_EVENT_MEM_TYPE_FREE are installed,
+ *         or all memory types if both events are external.
+ */
+uint64_t ucm_get_installed_mem_types(void);
+
+
+/**
  * @brief Test event handlers
  *
  * This routine checks if event handlers are called when corresponding system API
