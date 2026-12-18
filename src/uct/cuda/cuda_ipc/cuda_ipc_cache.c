@@ -1089,6 +1089,16 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
         }
     }
 
+    ret = ucs_posix_memalign((void **)&region,
+                             ucs_max(sizeof(void *), UCS_PGT_ENTRY_MIN_ALIGN),
+                             sizeof(uct_cuda_ipc_cache_region_t),
+                             "uct_cuda_ipc_cache_region");
+    if (ret != 0) {
+        ucs_warn("failed to allocate uct_cuda_ipc_cache region");
+        status = UCS_ERR_NO_MEMORY;
+        goto err;
+    }
+
     status = uct_cuda_ipc_open_memhandle(ext_key, cu_dev,
                                          (CUdeviceptr*)mapped_addr, &handle,
                                          log_level);
@@ -1122,21 +1132,11 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
         } else {
             ucs_debug("%s: failed to open ipc mem handle. addr:%p len:%lu",
                       cache->name, (void *)key->d_bptr, key->b_len);
-            goto err;
+            goto err_free_region;
         }
     }
 
     /*create new cache entry */
-    ret = ucs_posix_memalign((void **)&region,
-                             ucs_max(sizeof(void *), UCS_PGT_ENTRY_MIN_ALIGN),
-                             sizeof(uct_cuda_ipc_cache_region_t),
-                             "uct_cuda_ipc_cache_region");
-    if (ret != 0) {
-        ucs_warn("failed to allocate uct_cuda_ipc_cache region");
-        status = UCS_ERR_NO_MEMORY;
-        goto err;
-    }
-
     region->super.start = ucs_align_down_pow2((uintptr_t)key->d_bptr,
                                                UCS_PGT_ADDR_ALIGN);
     region->super.end   = ucs_align_up_pow2  ((uintptr_t)key->d_bptr + key->b_len,
@@ -1162,8 +1162,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
         ucs_error("%s: failed to insert region:"UCS_PGT_REGION_FMT" size:%lu :%s",
                   cache->name, UCS_PGT_REGION_ARG(&region->super), key->b_len,
                   ucs_status_string(status));
-        ucs_free(region);
-        goto err;
+        goto err_close_memhandle;
     }
 
     uct_cuda_ipc_cache_lru_add(cache, region);
@@ -1176,8 +1175,13 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
               cache->num_regions, uct_cuda_ipc_remote_cache.max_regions,
               cache->total_size, uct_cuda_ipc_remote_cache.max_size);
 
-    status = UCS_OK;
+    pthread_rwlock_unlock(&cache->lock);
+    return UCS_OK;
 
+err_close_memhandle:
+    uct_cuda_ipc_close_memhandle(region);
+err_free_region:
+    ucs_free(region);
 err:
     pthread_rwlock_unlock(&cache->lock);
     return status;
