@@ -527,6 +527,7 @@ UCS_TEST_P(test_cuda_ipc_md, mempool_unmap_releases_import)
 
     /* Map the key as another process would */
     rkey.super.pid = getpid() + 100000;
+    rkey.pid_ns    = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
     ASSERT_UCS_OK(uct_cuda_ipc_map_memhandle(&rkey, cu_dev, &mapped, &region,
                                              UCS_LOG_LEVEL_ERROR));
     EXPECT_TRUE(region == NULL);
