@@ -127,10 +127,7 @@ int main(int argc, char **argv)
         .field_mask  = UCP_WORKER_PARAM_FIELD_THREAD_MODE,
         .thread_mode = UCS_THREAD_MODE_SINGLE
     };
-    ucp_request_param_t close_param   = {
-        .op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS,
-        .flags        = UCP_EP_CLOSE_FLAG_FORCE
-    };
+    ucp_request_param_t close_param   = {.op_attr_mask = 0};
     ucp_ep_params_t ep_params;
     ucp_context_h context;
     ucp_worker_h worker;
@@ -164,7 +161,7 @@ int main(int argc, char **argv)
 
 out_close_ep:
     close_req = ucp_ep_close_nbx(ep, &close_param);
-    wait_request(worker, close_req);
+    UCS_CALL(wait_request(worker, close_req), ret = EXIT_FAILURE);
 out_release_address:
     ucp_worker_release_address(worker, address);
 out_destroy_worker:

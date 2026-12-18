@@ -26,6 +26,8 @@ protected:
 
     virtual void init() {
         ucs::test_with_param<ucs_memory_type_t>::init();
+        /* A previous test may have disabled the cache for the whole process */
+        memtype_map_guard::reset_cache();
         // Trigger on-demand create of the global memtype cache instance
         test_lookup_notfound(NULL, ucs_get_page_size());
     }

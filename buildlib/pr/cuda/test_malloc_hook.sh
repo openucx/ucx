@@ -1,4 +1,10 @@
 #!/bin/bash -eExl
+#
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2022-2026. ALL RIGHTS RESERVED.
+#
+# See file LICENSE for terms.
+#
+
 realdir=$(realpath $(dirname $0))
 source ${realdir}/../../az-helpers.sh
 
