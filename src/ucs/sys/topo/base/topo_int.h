@@ -49,7 +49,7 @@ typedef struct {
 
     ucs_numa_node_t         numa_node;
     ucs_sys_pci_id_t        pci_id;
-    ucs_sys_pci_id_t        pf_pci_id; /* valid if the device is a VF */
+    ucs_sys_pci_id_t        pf_pci_id; /* valid for a VF whose PF is visible */
     uintptr_t               user_value;
     ucs_topo_device_class_t device_class;
     unsigned                flags; /* ucs_topo_device_flags_t */

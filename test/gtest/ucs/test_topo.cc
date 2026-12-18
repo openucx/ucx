@@ -335,7 +335,9 @@ UCS_TEST_F(test_topo, pci_id_equal) {
 
 UCS_TEST_F(test_topo, pci_id) {
     static const char *pci_devices_path = "/sys/bus/pci/devices";
-    std::string bdf;
+    long expected_pf_vendor             = UCS_SYS_PCI_ID_VALUE_UNDEFINED;
+    long expected_pf_device             = UCS_SYS_PCI_ID_VALUE_UNDEFINED;
+    std::string bdf, pf_path;
     long expected_vendor, expected_device;
     ucs_sys_device_t sys_dev;
     ucs_sys_pci_id_t pci_id;
@@ -370,6 +372,19 @@ UCS_TEST_F(test_topo, pci_id) {
     pci_id = ucs_topo_sys_device_get_pci_id(sys_dev);
     EXPECT_EQ(expected_vendor, pci_id.vendor);
     EXPECT_EQ(expected_device, pci_id.device);
+
+    /* A VF also has the PCI identifiers of its PF, and a PF has none */
+    pf_path = std::string(pci_devices_path) + "/" + bdf + "/physfn";
+    if (access(pf_path.c_str(), F_OK) == 0) {
+        ASSERT_UCS_OK(ucs_read_file_number(&expected_pf_vendor, 1, "%s/vendor",
+                                           pf_path.c_str()));
+        ASSERT_UCS_OK(ucs_read_file_number(&expected_pf_device, 1, "%s/device",
+                                           pf_path.c_str()));
+    }
+
+    pci_id = ucs_topo_sys_device_get_pf_pci_id(sys_dev);
+    EXPECT_EQ(expected_pf_vendor, pci_id.vendor);
+    EXPECT_EQ(expected_pf_device, pci_id.device);
 }
 
 UCS_TEST_F(test_topo, pci_id_nonexistent_bdf) {

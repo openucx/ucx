@@ -126,6 +126,7 @@ TEST(test_ib_md_device_spec, match)
         {mlx5_vf, {}, "32.43.2402", "BlueField 3 VF", 61, true},
         {mlx5_vf, {}, "22.47.1026", "ConnectX-6 DX VF", 60, false},
         {mlx5_vf, {}, "99.48.1000", "MLX5 VF", 60, false},
+        {mlx5_vf, {}, "820.1.0", "MLX5 VF", 60, false},
         {mlx5_vf, {}, "", "MLX5 VF", 60, false},
         {{0x15b3, 0x1021}, {}, "82.48.1688", "ConnectX-7", 70, false},
         /* A VF whose PF is visible gets the entry of the PF */
