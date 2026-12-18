@@ -102,7 +102,8 @@ restore() { # k
 server() { # k
 	local k=$1
 
-	hostname > $RUN/host.$k
+	# Short form, as UCX reports it
+	hostname -s > $RUN/host.$k
 	cat /proc/sys/kernel/random/boot_id > $RUN/boot_id.$k
 
 	# With a writer, ucx_perftest waits for the next test instead of reading
