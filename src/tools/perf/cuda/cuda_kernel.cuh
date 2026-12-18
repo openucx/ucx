@@ -215,7 +215,12 @@ public:
                 last_completed = completed;
             }
 
-            progress();
+            /* Progress the host while the kernel runs, for example to handle
+             * a failure of a device lane */
+            if (m_perf.params.api == UCX_PERF_API_UCP) {
+                ucp_worker_progress(m_perf.ucp.worker);
+            }
+
             if (!kernel_running) {
                 break;
             }
@@ -231,15 +236,6 @@ protected:
     ucx_perf_cuda_context *m_gpu_ctx;
 
 private:
-    /* Host progress is needed while a kernel runs, for example to handle a
-     * failure of a device lane */
-    void progress()
-    {
-        if (m_perf.params.api == UCX_PERF_API_UCP) {
-            ucp_worker_progress(m_perf.ucp.worker);
-        }
-    }
-
     void init_ctx()
     {
         CUDA_CALL(, UCS_LOG_LEVEL_FATAL, cudaHostAlloc, &m_cpu_ctx,
