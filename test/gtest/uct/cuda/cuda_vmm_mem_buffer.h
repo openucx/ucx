@@ -332,6 +332,17 @@ public:
     }
 };
 
+#if HAVE_CUDA_FABRIC
+/* Device memory from a stream-ordered pool exportable by fabric handle */
+class cuda_fabric_mem_pool_buffer : public cuda_mem_pool_buffer {
+public:
+    cuda_fabric_mem_pool_buffer(size_t size)
+    {
+        alloc(size, CU_MEM_HANDLE_TYPE_FABRIC, CU_MEM_LOCATION_TYPE_DEVICE);
+    }
+};
+#endif
+
 #if HAVE_DECL_CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
 /* Device memory from a pool localized to a GPU locality domain */
 class cuda_localized_mem_pool_buffer : public cuda_mem_pool_buffer {
