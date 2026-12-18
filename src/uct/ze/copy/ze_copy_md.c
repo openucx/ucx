@@ -774,7 +774,8 @@ uct_ze_copy_md_open(uct_component_h component, const char *md_name,
 
     *md_p = (uct_md_h)md;
 
-    /* Install the memtype cache handler before Level Zero allocations. */
+    /* Install the memtype cache handler before Level Zero allocations.
+     * UCP defers the events check to the memory domains it keeps. */
     ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_ZE_HOST)   |
                                      UCS_BIT(UCS_MEMORY_TYPE_ZE_DEVICE) |
                                      UCS_BIT(UCS_MEMORY_TYPE_ZE_MANAGED));

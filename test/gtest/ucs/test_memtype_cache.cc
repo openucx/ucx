@@ -17,6 +17,8 @@ extern "C" {
 #include <ucm/event/event.h>
 }
 
+#include <thread>
+
 class test_memtype_cache : public ucs::test_with_param<ucs_memory_type_t> {
 protected:
     test_memtype_cache() {
@@ -630,6 +632,21 @@ UCS_TEST_F(test_memtype_cache_require_events, external) {
 
 UCS_TEST_F(test_memtype_cache_require_events, external_alloc_only) {
     require_with_external(UCM_EVENT_MEM_TYPE_ALLOC);
+    expect_disabled();
+}
+
+UCS_TEST_F(test_memtype_cache_require_events, deferred) {
+    ucs_memtype_cache_defer_events_start();
+    ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
+    ucs_memtype_cache_defer_events_end();
+    EXPECT_TRUE(ucs_memtype_cache_global_instance != NULL);
+
+    /* Deferring is per thread */
+    ucs_memtype_cache_defer_events_start();
+    std::thread([]() {
+        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
+    }).join();
+    ucs_memtype_cache_defer_events_end();
     expect_disabled();
 }
 

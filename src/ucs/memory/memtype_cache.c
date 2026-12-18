@@ -31,6 +31,7 @@ static ucs_interval_map_t ucs_memtype_map;
 static int ucs_memtype_cache_failed                    = 0;
 static ucs_memtype_cache_t *ucs_memtype_cache_disabled = NULL;
 ucs_memtype_cache_t *ucs_memtype_cache_global_instance = NULL;
+static __thread unsigned ucs_memtype_cache_defer_events = 0;
 
 
 /* Attributes of a memory range, kept by both the memtype cache and map */
@@ -159,6 +160,17 @@ void ucs_memtype_cache_global_create()
     ucs_memtype_cache_get_global();
 }
 
+void ucs_memtype_cache_defer_events_start(void)
+{
+    ++ucs_memtype_cache_defer_events;
+}
+
+void ucs_memtype_cache_defer_events_end(void)
+{
+    ucs_assert(ucs_memtype_cache_defer_events > 0);
+    --ucs_memtype_cache_defer_events;
+}
+
 void ucs_memtype_cache_require_events(uint64_t mem_types)
 {
     UCS_STRING_BUFFER_ONSTACK(strb, 128);
@@ -166,7 +178,8 @@ void ucs_memtype_cache_require_events(uint64_t mem_types)
     uint64_t missing_mem_types;
     ucs_log_level_t log_level;
 
-    if (ucs_memtype_cache_get_global() == NULL) {
+    if ((ucs_memtype_cache_get_global() == NULL) ||
+        (ucs_memtype_cache_defer_events > 0)) {
         return;
     }
 

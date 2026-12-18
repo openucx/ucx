@@ -1155,7 +1155,8 @@ uct_cuda_copy_md_open(uct_component_t *component, const char *md_name,
 
     *md_p = (uct_md_h)md;
 
-    /* Keep the global cache lazy, but install its handler before CUDA events. */
+    /* Keep the global cache lazy, but install its handler before CUDA events.
+     * UCP defers the events check to the memory domains it keeps. */
     ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
                                      UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
 

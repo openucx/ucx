@@ -1953,6 +1953,10 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
     /* Open all memory domains */
     detect_mem_type_mask = UCS_BIT(UCS_MEMORY_TYPE_HOST);
     alloc_mem_type_mask  = UCS_BIT(UCS_MEMORY_TYPE_HOST);
+
+    /* Some of the memory domains may be closed below, so check the memory
+     * events only for the ones which are kept */
+    ucs_memtype_cache_defer_events_start();
     for (i = 0; i < tl_cmpt->attr.md_resource_count; ++i) {
         if (avail_mds == 0) {
             ucs_debug("only first %zu domains kept for component %s with %u "
@@ -1979,7 +1983,7 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
                                       all_rscs);
         if (status != UCS_OK) {
             uct_md_close(context->tl_mds[md_index].md);
-            goto out;
+            goto out_defer_events_end;
         }
 
         if (num_tl_resources == 0) {
@@ -2004,6 +2008,7 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
 
         ++context->num_mds;
     }
+    ucs_memtype_cache_defer_events_end();
 
     context->supported_mem_type_mask |= (detect_mem_type_mask |
                                          alloc_mem_type_mask);
@@ -2013,7 +2018,10 @@ ucp_add_component_resources(ucp_context_h context, ucp_rsc_index_t cmpt_index,
         ucs_memtype_cache_require_events(detect_mem_type_mask);
     }
 
-    status = UCS_OK;
+    return UCS_OK;
+
+out_defer_events_end:
+    ucs_memtype_cache_defer_events_end();
 out:
     return status;
 }

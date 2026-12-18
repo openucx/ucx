@@ -75,6 +75,21 @@ void ucs_memtype_cache_global_create(void);
 void ucs_memtype_cache_require_events(uint64_t mem_types);
 
 
+/**
+ * Make @ref ucs_memtype_cache_require_events only create the cache, when it is
+ * called by the current thread, until @ref ucs_memtype_cache_defer_events_end.
+ * A caller which opens memory domains and then closes some of them uses it to
+ * check the events only for the memory domains it keeps.
+ */
+void ucs_memtype_cache_defer_events_start(void);
+
+
+/**
+ * Stop deferring, see @ref ucs_memtype_cache_defer_events_start.
+ */
+void ucs_memtype_cache_defer_events_end(void);
+
+
 void ucs_memtype_cache_cleanup(void);
 
 
