@@ -738,6 +738,17 @@ UCS_TEST_P(test_mem_alloc_device,
     test_gdr_vmm_multi_handle_not_gdr_capable();
 }
 
+/* Without dmabuf the NIC pins the range, which fails across allocations */
+UCS_TEST_P(test_mem_alloc_device,
+           gdr_vmm_multi_handle_not_registrable_without_dmabuf,
+           "CUDA_COPY_DMABUF=no")
+{
+    cuda_gdr_vmm_mem_buffer buffer(4 * UCS_MBYTE, UCS_MEMORY_TYPE_CUDA, 2);
+
+    query_registrable_gdr_capable(buffer.ptr(), buffer.chunk_size(), 1, 1);
+    query_registrable_gdr_capable(buffer.ptr(), buffer.size(), 0, 0);
+}
+
 /* gdr_copy only registers CUDA device memory, so managed memory is never
  * reported as GDR capable */
 UCS_TEST_P(test_mem_alloc_device, managed_mem_not_gdr_capable)

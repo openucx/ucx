@@ -340,6 +340,8 @@ typedef struct {
     int is_gdr_over_pcie;
     /* Stream-ordered memory allocated from a memory pool */
     int is_pool;
+    /* VMM range backed by several physical allocations */
+    int is_multi_alloc;
 } uct_cuda_copy_alloc_props_t;
 
 
@@ -504,11 +506,12 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
     }
 
     /* For multi-handle VMM, the physical allocation containing the address
-     * may not cover the whole requested range. The driver pins GPUDirect RDMA
-     * capable memory only within a single allocation, so such a range is not
-     * GDR capable even when every allocation is. */
+     * may not cover the whole requested range */
     if (is_vmm && ((base_address + alloc_length) < (address + length))) {
-        props->is_gdr_capable = 0;
+        ucs_trace("range 0x%llx..0x%llx spans several allocations, the first "
+                  "is 0x%llx..0x%llx", address, address + length, base_address,
+                  base_address + alloc_length);
+        props->is_multi_alloc = 1;
         goto out_ctx_pop;
     }
 
@@ -587,6 +590,7 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
     props->is_gdr_capable   = 0;
     props->is_gdr_over_pcie = 0;
     props->is_pool          = 0;
+    props->is_multi_alloc   = 0;
 
     is_vmm = uct_cuda_copy_detect_vmm(address, &mem_info->type, &cuda_device,
                                       props);
@@ -857,6 +861,14 @@ uct_cuda_copy_md_is_localized_rdma_supported(ucs_sys_device_t sys_dev)
     return 0;
 }
 
+/* The driver pins GPUDirect RDMA capable memory only within a single
+ * allocation, while a dmabuf can span several */
+static int
+uct_cuda_copy_md_is_pinnable(const uct_cuda_copy_alloc_props_t *props)
+{
+    return props->is_gdr_capable && !props->is_multi_alloc;
+}
+
 static int
 uct_cuda_copy_md_is_registrable(uct_cuda_copy_md_t *md,
                                 const ucs_memory_info_t *mem_info,
@@ -885,7 +897,7 @@ uct_cuda_copy_md_is_registrable(uct_cuda_copy_md_t *md,
     if (!md->config.dmabuf_supported) {
         /* Without dmabuf the NIC pins the pages behind the virtual address,
          * which the driver only allows for GPUDirect RDMA capable memory. */
-        return props->is_gdr_capable;
+        return uct_cuda_copy_md_is_pinnable(props);
     }
 
     if (dmabuf != NULL) {
@@ -941,7 +953,8 @@ uct_cuda_copy_md_detect_mem_flags(uct_cuda_copy_md_t *md,
      * allocated for GPUDirect RDMA over PCIe, and any memory allocated under
      * an MPS MLOPart device. Memory is assumed capable when the CUDA headers
      * cannot report it. */
-    if ((mem_info->type == UCS_MEMORY_TYPE_CUDA) && props->is_gdr_capable) {
+    if ((mem_info->type == UCS_MEMORY_TYPE_CUDA) &&
+        uct_cuda_copy_md_is_pinnable(props)) {
         mem_flags |= UCS_MEM_FLAG_GDR_CAPABLE;
     }
 
