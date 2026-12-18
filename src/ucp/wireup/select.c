@@ -378,21 +378,26 @@ ucp_wireup_init_select_info(double score, double tiebreak, double bandwidth,
 
 /*
  * Compare the transport affinity of two candidates, which is comparable only
- * between interfaces of the same transport.
+ * between interfaces of the same transport. Candidates of different transports
+ * are ordered by the transport, which both peers name the same way, so that
+ * the comparison stays transitive.
  */
 static int
 ucp_wireup_select_info_affinity_cmp(ucp_context_h context,
                                     const ucp_wireup_select_info_t *info1,
                                     const ucp_wireup_select_info_t *info2)
 {
-    if (context->tl_rscs[info1->rsc_index].tl_name_csum !=
-        context->tl_rscs[info2->rsc_index].tl_name_csum) {
-        return 0;
+    uint16_t tl_name_csum1 = context->tl_rscs[info1->rsc_index].tl_name_csum;
+    uint16_t tl_name_csum2 = context->tl_rscs[info2->rsc_index].tl_name_csum;
+
+    if (tl_name_csum1 != tl_name_csum2) {
+        return ucs_signum((int)tl_name_csum1 - (int)tl_name_csum2);
     }
 
     return ucs_signum((int)info1->affinity - (int)info2->affinity);
 }
 
+/* The peer with the smaller UUID compares its local index first */
 static int
 ucp_wireup_select_is_local(const ucp_wireup_select_params_t *select_params)
 {
@@ -410,23 +415,20 @@ ucp_wireup_select_info_index_cmp(const ucp_wireup_select_info_t *info1,
                                  const ucp_wireup_select_info_t *info2,
                                  int is_local)
 {
-    int key_cmp1, key_cmp2;
+    int key_cmp1 = info1->addr_index - info2->addr_index;
+    int key_cmp2 = info1->rsc_index - info2->rsc_index;
 
     if (is_local) {
-        key_cmp1 = info1->rsc_index - info2->rsc_index;
-        key_cmp2 = info1->addr_index - info2->addr_index;
-    } else {
-        key_cmp1 = info1->addr_index - info2->addr_index;
-        key_cmp2 = info1->rsc_index - info2->rsc_index;
+        ucs_swap(&key_cmp1, &key_cmp2);
     }
 
     return (key_cmp1 != 0) ? key_cmp1 : key_cmp2;
 }
 
 /*
- * Break the tie between candidates of equal score: by the transport affinity,
- * then by the smaller resource and address indexes. Both peers must select the
- * same lanes, and they get the same affinity for a pair of devices.
+ * Break the tie between candidates of equal score: by the transport and its
+ * affinity, then by the smaller resource and address indexes. Both peers must
+ * select the same lanes, and they get the same affinity for a pair of devices.
  */
 static int ucp_wireup_select_info_tiebreak_cmp(
         const ucp_wireup_select_params_t *select_params,
@@ -447,7 +449,7 @@ static int ucp_wireup_select_info_tiebreak_cmp(
         return affinity_cmp;
     }
 
-    return -ucp_wireup_select_info_index_cmp(
+    return (-1) * ucp_wireup_select_info_index_cmp(
             info1, info2, ucp_wireup_select_is_local(select_params));
 }
 
