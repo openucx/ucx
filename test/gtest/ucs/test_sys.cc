@@ -246,6 +246,31 @@ UCS_TEST_F(test_sys, pidfd_getfd) {
               ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
 }
 
+UCS_TEST_F(test_sys, pidfd_getfd_attempts_syscalls) {
+#if defined(__linux__) && defined(__LP64__) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+    int fd;
+    ucs_status_t status;
+
+    /* An invalid fd lets pidfd_open() succeed and makes pidfd_getfd() fail
+     * with EBADF, so both syscall attempts are observable. A helper built
+     * without the syscall numbers returns UCS_ERR_UNSUPPORTED immediately. */
+    errno  = 0;
+    status = ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd);
+    if ((status == UCS_ERR_UNSUPPORTED) && (errno == ENOSYS)) {
+        UCS_TEST_SKIP_R("pidfd syscalls are not available in this kernel");
+    }
+    if ((status == UCS_ERR_IO_ERROR) && (errno == EPERM)) {
+        UCS_TEST_SKIP_R("pidfd access denied by system policy");
+    }
+
+    EXPECT_EQ(UCS_ERR_IO_ERROR, status);
+    EXPECT_EQ(EBADF, errno);
+#else
+    UCS_TEST_SKIP_R("pidfd syscall numbers are not known for this target");
+#endif
+}
+
 UCS_TEST_F(test_sys, memory) {
     size_t phys_size = ucs_get_phys_mem_size();
     UCS_TEST_MESSAGE << "Physical memory size: " << ucs::size_value(phys_size);
