@@ -86,9 +86,34 @@ test_malloc_hook() {
 	unset UCX_MEM_BISTRO_FORCE_FAR_JUMP
 }
 
+#
+# Transfer CUDA memory without the CUDA memory hooks module, in the default
+# memory type cache mode. The cache must be disabled, rather than reporting CUDA
+# memory as host memory.
+#
+test_memtype_cache_without_hooks() {
+	echo "==== Running CUDA transfers without the CUDA memory hooks ===="
+	hidden_dir=$(mktemp -d)
+	mv ./modules/libucm_cuda.so* ${hidden_dir}/
+
+	# Do not load the module from an installed tree either
+	UCX_MODULE_DIR=${hidden_dir}/none UCX_LOG_LEVEL=diag \
+		timeout 300 ./test/apps/test_cuda_memtype_cache && status="pass" ||
+		status="fail"
+
+	mv ${hidden_dir}/libucm_cuda.so* ./modules/
+	rmdir ${hidden_dir}
+	if [ ${status} != "pass" ]
+	then
+		echo "CUDA transfers without the CUDA memory hooks failed"
+		exit 1
+	fi
+}
+
 check_gpu 'gpu'
 prepare
 build
 check_ucm_no_ucs_symbols
 check_cuda_driver
 test_malloc_hook
+test_memtype_cache_without_hooks
