@@ -1209,6 +1209,13 @@ UCT_INSTANTIATE_TEST_CASE(test_uct_purge_outstanding)
 
 class test_uct_purge_sgl : public test_uct_purge_outstanding {
 public:
+    void init() override
+    {
+        /* DDP may suppress the injected remote access error. */
+        set_config("RC_MLX5_DDP_ENABLE?=n");
+        test_uct_purge_outstanding::init();
+    }
+
     static std::vector<const resource*>
     enum_resources(const std::string &tl_name)
     {
@@ -1325,7 +1332,8 @@ protected:
                       ctx.comp.status);
         }
         if (remote_error) {
-            for (size_t i = 0; i < count; ++i) {
+            /* Later elements may be modified by out-of-order placement. */
+            for (size_t i = 0; i <= failed; ++i) {
                 (is_put ? remote[i] : local[i]).pattern_check(
                         (((i < failed) && (lengths[i] != 0)) ? SEND_SEED :
                                                              RECV_SEED) + i);
