@@ -28,6 +28,11 @@ protected:
         ucs::test_with_param<ucs_memory_type_t>::init();
         /* A previous test may have disabled the cache for the whole process */
         memtype_map_guard::reset_cache();
+        create_cache();
+    }
+
+    /* Can be called from several threads, unlike init() */
+    void create_cache() const {
         // Trigger on-demand create of the global memtype cache instance
         test_lookup_notfound(NULL, ucs_get_page_size());
     }
@@ -534,7 +539,7 @@ protected:
         {
             mem_buffer b(buf_size, GetParam());
 
-            test_memtype_cache::init();
+            create_cache();
 
             test_unknown_region_found(b);
             test_region_not_found(b);
