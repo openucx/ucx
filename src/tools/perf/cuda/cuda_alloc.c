@@ -692,7 +692,8 @@ static void
 ucx_perf_cuda_vmm_mem_free(const ucx_perf_context_t *UCS_V_UNUSED perf,
                            void *address)
 {
-    ucx_perf_cuda_vmm_alloc_t *alloc, *found = NULL;
+    ucx_perf_cuda_vmm_alloc_t *found = NULL;
+    ucx_perf_cuda_vmm_alloc_t *alloc;
 
     pthread_mutex_lock(&ucx_perf_cuda_vmm_allocs_lock);
     ucs_list_for_each(alloc, &ucx_perf_cuda_vmm_allocs, list) {

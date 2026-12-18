@@ -776,6 +776,7 @@ run_ucx_perftest() {
 						      "$cuda_vmm_test_args -m cuda-vmm -s 8" \
 						      "$(hostname)" 0 0
 				# gdr_copy cannot register a multi-chunk buffer
+				# TODO: remove once openucx/ucx#12665 is merged
 				export UCX_TLS=^gdr_copy
 				run_client_server_app "$ucx_perftest" \
 						      "$cuda_vmm_test_args -m cuda-vmm-multi -s 8388608" \
