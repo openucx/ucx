@@ -625,6 +625,27 @@ UCS_TEST_F(test_topo, get_distance_no_sysfs_entry) {
     EXPECT_EQ(ucs_topo_default_distance.bandwidth, distance.bandwidth);
 }
 
+UCS_TEST_F(test_topo, pf_pci_id_no_sysfs_entry) {
+    ucs_sys_device_t sys_dev;
+    ucs_sys_bus_id_t bus_id;
+    ucs_sys_pci_id_t pci_id;
+
+    /* A fake bus id has no sysfs entry, so it has no physical function */
+    bus_id.domain   = 0xf1a7;
+    bus_id.bus      = 0x04;
+    bus_id.slot     = 0x1c;
+    bus_id.function = 0;
+    ASSERT_UCS_OK(ucs_topo_find_device_by_bus_id(&bus_id, &sys_dev));
+
+    pci_id = ucs_topo_sys_device_get_pf_pci_id(sys_dev);
+    EXPECT_EQ(0, pci_id.vendor);
+    EXPECT_EQ(0, pci_id.device);
+
+    pci_id = ucs_topo_sys_device_get_pf_pci_id(UCS_SYS_DEVICE_ID_UNKNOWN);
+    EXPECT_EQ(0, pci_id.vendor);
+    EXPECT_EQ(0, pci_id.device);
+}
+
 UCS_TEST_F(test_topo, get_distance_pci_devices) {
     static constexpr int num_iters = 1000;
     ucs_time_t distance_time       = 0;

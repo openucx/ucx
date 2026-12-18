@@ -414,19 +414,6 @@ ucs_sys_pci_id_t ucs_topo_get_sysfs_pci_id(const char *dev_name,
                                            const char *sysfs_path);
 
 /**
- * Read the PCI identifier of the physical function of a virtual function from
- * sysfs, through its "physfn" link.
- *
- * @param [in]  dev_name    Device name, used for logging.
- * @param [in]  sysfs_path  sysfs path of the virtual function, or NULL.
- *
- * @return PCI identifier of the physical function, or UCS_SYS_PCI_ID_UNDEFINED
- *         if @a sysfs_path is NULL or has no "physfn" link.
- */
-ucs_sys_pci_id_t
-ucs_topo_get_sysfs_pf_pci_id(const char *dev_name, const char *sysfs_path);
-
-/**
  * Return system device name in BDF format: "<domain>:<bus>:<device>.<function>".
  *
  * @param [in]  sys_dev  System device id, as returned from
@@ -603,6 +590,19 @@ ucs_numa_node_t ucs_topo_sys_device_get_numa_node(ucs_sys_device_t sys_dev);
  *         invalid or its PCI identifier is unavailable.
  */
 ucs_sys_pci_id_t ucs_topo_sys_device_get_pci_id(ucs_sys_device_t sys_dev);
+
+
+/**
+ * Get the PCI identifier of the physical function of a system device which is
+ * a virtual function.
+ *
+ * @param [in] sys_dev System device index.
+ *
+ * @return PCI identifier of the physical function, or UCS_SYS_PCI_ID_UNDEFINED
+ *         if the system device is invalid, is not a virtual function, or its
+ *         physical function is not visible in sysfs.
+ */
+ucs_sys_pci_id_t ucs_topo_sys_device_get_pf_pci_id(ucs_sys_device_t sys_dev);
 
 
 /**

@@ -517,6 +517,7 @@ static void ucs_topo_read_device_sysfs_info(const ucs_sys_bus_id_t *bus_id,
                                             const char *dev_name,
                                             ucs_numa_node_t *numa_node_p,
                                             ucs_sys_pci_id_t *pci_id_p,
+                                            ucs_sys_pci_id_t *pf_pci_id_p,
                                             char **sysfs_path_p,
                                             ucs_bus_id_bit_rep_t *root_port_p)
 {
@@ -525,6 +526,7 @@ static void ucs_topo_read_device_sysfs_info(const ucs_sys_bus_id_t *bus_id,
 
     *numa_node_p  = UCS_NUMA_NODE_UNDEFINED;
     *pci_id_p     = UCS_SYS_PCI_ID_UNDEFINED;
+    *pf_pci_id_p  = UCS_SYS_PCI_ID_UNDEFINED;
     *sysfs_path_p = NULL;
     *root_port_p  = UCS_TOPO_ROOT_PORT_NONE;
 
@@ -540,6 +542,7 @@ static void ucs_topo_read_device_sysfs_info(const ucs_sys_bus_id_t *bus_id,
 
     *numa_node_p  = ucs_numa_node_of_device(path);
     *pci_id_p     = ucs_topo_get_sysfs_pci_id(dev_name, path);
+    *pf_pci_id_p  = ucs_topo_get_sysfs_pf_pci_id(dev_name, path);
     *sysfs_path_p = ucs_strdup(path, "sys_dev_sysfs_path");
     *root_port_p  = ucs_topo_sysfs_get_root_port(path);
 
@@ -595,6 +598,7 @@ ucs_topo_find_device_by_bus_id_value(const ucs_sys_bus_id_t *bus_id,
     ucs_topo_sys_device_info_t *device;
     ucs_topo_bus_value_key_t key;
     ucs_sys_pci_id_t pci_id;
+    ucs_sys_pci_id_t pf_pci_id;
     ucs_numa_node_t numa_node;
     ucs_bus_id_bit_rep_t root_port;
     int kh_put_status;
@@ -630,7 +634,7 @@ ucs_topo_find_device_by_bus_id_value(const ucs_sys_bus_id_t *bus_id,
         ucs_topo_bus_id_str(bus_id, 1, name, UCS_SYS_BDF_NAME_MAX);
 
         ucs_topo_read_device_sysfs_info(bus_id, name, &numa_node, &pci_id,
-                                        &sysfs_path, &root_port);
+                                        &pf_pci_id, &sysfs_path, &root_port);
 
         *sys_dev_p = ucs_topo_global_ctx.num_devices++;
         device     = &ucs_topo_global_ctx.devices[*sys_dev_p];
@@ -641,6 +645,7 @@ ucs_topo_find_device_by_bus_id_value(const ucs_sys_bus_id_t *bus_id,
         device->sysfs_path    = sysfs_path;
         device->numa_node     = numa_node;
         device->pci_id        = pci_id;
+        device->pf_pci_id     = pf_pci_id;
         device->user_value    = user_value;
         device->device_class  = UCS_TOPO_DEVICE_CLASS_UNKNOWN;
         device->flags         = 0;
@@ -1383,6 +1388,12 @@ ucs_numa_node_t ucs_topo_sys_device_get_numa_node(ucs_sys_device_t sys_dev)
 ucs_sys_pci_id_t ucs_topo_sys_device_get_pci_id(ucs_sys_device_t sys_dev)
 {
     return UCS_TOPO_SYS_DEVICE_GET_FIELD(sys_dev, pci_id,
+                                         UCS_SYS_PCI_ID_UNDEFINED);
+}
+
+ucs_sys_pci_id_t ucs_topo_sys_device_get_pf_pci_id(ucs_sys_device_t sys_dev)
+{
+    return UCS_TOPO_SYS_DEVICE_GET_FIELD(sys_dev, pf_pci_id,
                                          UCS_SYS_PCI_ID_UNDEFINED);
 }
 
