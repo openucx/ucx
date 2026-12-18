@@ -564,8 +564,8 @@ int ucs_sys_ptrace_enable_peers();
  *                         close-on-exec set.
  *
  * @return UCS_OK, UCS_ERR_UNSUPPORTED if either system call is missing at
- *         build time or returns ENOSYS at runtime, or UCS_ERR_IO_ERROR. On
- *         failure, errno is set by the failing system call.
+ *         build time or returns ENOSYS at runtime, or UCS_ERR_IO_ERROR. When
+ *         a system call fails, errno is set by the failing call.
  */
 ucs_status_t
 ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p);
