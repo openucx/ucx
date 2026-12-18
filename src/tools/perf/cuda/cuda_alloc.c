@@ -20,6 +20,7 @@
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/type/init_once.h>
 
+#include <pthread.h>
 #include <string.h>
 
 
@@ -512,8 +513,8 @@ static void ucx_perf_cuda_localized_uct_free(const ucx_perf_context_t *perf,
 
 #if HAVE_CUDA_FABRIC
 
-/* Number of chunks cuda-vmm-multi aims for, so a transfer of the whole buffer
- * spans many chunks */
+/* Number of chunks cuda-vmm-multi aims for, as long as every message still
+ * spans several chunks */
 #define UCX_PERF_CUDA_VMM_MULTI_CHUNKS 16
 
 /* A buffer made of fabric-exportable chunks mapped back to back in a single
@@ -530,6 +531,10 @@ typedef struct {
  * return the range of a single chunk, so the layout of every buffer is kept
  * here until it is freed */
 static UCS_LIST_HEAD(ucx_perf_cuda_vmm_allocs);
+
+/* Protects ucx_perf_cuda_vmm_allocs, which is shared by concurrent runs */
+static pthread_mutex_t ucx_perf_cuda_vmm_allocs_lock =
+        PTHREAD_MUTEX_INITIALIZER;
 
 /* Unmap all the mapped chunks before releasing their handles, so the
  * allocations stay referenced until their last mapping is gone */
@@ -558,7 +563,7 @@ static void ucx_perf_cuda_vmm_destroy(ucx_perf_cuda_vmm_alloc_t *alloc,
 
 static ucs_status_t
 ucx_perf_cuda_vmm_mem_alloc_chunks(size_t length, unsigned max_chunks,
-                                   void **address_p)
+                                   size_t msg_size, void **address_p)
 {
     CUmemAllocationProp prop    = {};
     CUmemAccessDesc access_desc = {};
@@ -584,20 +589,26 @@ ucx_perf_cuda_vmm_mem_alloc_chunks(size_t length, unsigned max_chunks,
 
     /* Split the buffer into up to max_chunks chunks, which cannot be smaller
      * than the granularity */
-    chunk_size   = ucs_max(ucs_align_up(ucs_div_round_up(length, max_chunks),
-                                        granularity),
-                           granularity);
+    chunk_size = ucs_max(ucs_align_up(ucs_div_round_up(length, max_chunks),
+                                      granularity),
+                         granularity);
+
+    /* A key may be packed only for the range of one message, so a message
+     * which fits in a single chunk would be packed as a single-chunk key */
+    if (msg_size != 0) {
+        if (msg_size <= granularity) {
+            ucs_error("cuda vmm message of %zu bytes must be larger than the "
+                      "allocation granularity of %zu bytes to span several "
+                      "chunks", msg_size, granularity);
+            return UCS_ERR_INVALID_PARAM;
+        }
+
+        chunk_size = ucs_min(chunk_size,
+                             ucs_align_down(msg_size - 1, granularity));
+    }
+
     num_chunks   = ucs_max(ucs_div_round_up(length, chunk_size), 1);
     total_length = chunk_size * num_chunks;
-
-    /* Only the requested length is registered, so a buffer which fits in a
-     * single chunk would be packed as a single-chunk key */
-    if ((max_chunks > 1) && (num_chunks < 2)) {
-        ucs_error("cuda vmm buffer of %zu bytes fits in a single chunk of "
-                  "%zu bytes, a multi-chunk buffer needs a larger size",
-                  length, chunk_size);
-        return UCS_ERR_INVALID_PARAM;
-    }
 
     alloc = ucs_calloc(1, sizeof(*alloc) +
                                   (num_chunks * sizeof(*alloc->handles)),
@@ -649,7 +660,10 @@ ucx_perf_cuda_vmm_mem_alloc_chunks(size_t length, unsigned max_chunks,
               "of %zu bytes", (void*)alloc->dptr, total_length, num_chunks,
               chunk_size);
 
+    pthread_mutex_lock(&ucx_perf_cuda_vmm_allocs_lock);
     ucs_list_add_tail(&ucx_perf_cuda_vmm_allocs, &alloc->list);
+    pthread_mutex_unlock(&ucx_perf_cuda_vmm_allocs_lock);
+
     *address_p = (void*)alloc->dptr;
     return UCS_OK;
 
@@ -662,34 +676,41 @@ static ucs_status_t
 ucx_perf_cuda_vmm_mem_alloc(const ucx_perf_context_t *UCS_V_UNUSED perf,
                             size_t length, void **address_p)
 {
-    return ucx_perf_cuda_vmm_mem_alloc_chunks(length, 1, address_p);
+    return ucx_perf_cuda_vmm_mem_alloc_chunks(length, 1, 0, address_p);
 }
 
 static ucs_status_t
-ucx_perf_cuda_vmm_multi_mem_alloc(const ucx_perf_context_t *UCS_V_UNUSED perf,
+ucx_perf_cuda_vmm_multi_mem_alloc(const ucx_perf_context_t *perf,
                                   size_t length, void **address_p)
 {
-    return ucx_perf_cuda_vmm_mem_alloc_chunks(length,
-                                              UCX_PERF_CUDA_VMM_MULTI_CHUNKS,
-                                              address_p);
+    return ucx_perf_cuda_vmm_mem_alloc_chunks(
+            length, UCX_PERF_CUDA_VMM_MULTI_CHUNKS,
+            ucx_perf_get_message_size(&perf->params), address_p);
 }
 
 static void
 ucx_perf_cuda_vmm_mem_free(const ucx_perf_context_t *UCS_V_UNUSED perf,
                            void *address)
 {
-    ucx_perf_cuda_vmm_alloc_t *alloc;
+    ucx_perf_cuda_vmm_alloc_t *alloc, *found = NULL;
 
+    pthread_mutex_lock(&ucx_perf_cuda_vmm_allocs_lock);
     ucs_list_for_each(alloc, &ucx_perf_cuda_vmm_allocs, list) {
         if (alloc->dptr == (CUdeviceptr)address) {
             ucs_list_del(&alloc->list);
-            ucx_perf_cuda_vmm_destroy(alloc, alloc->num_chunks,
-                                      alloc->num_chunks);
-            return;
+            found = alloc;
+            break;
         }
     }
+    pthread_mutex_unlock(&ucx_perf_cuda_vmm_allocs_lock);
 
-    ucs_error("cuda vmm memory at %p was not allocated by perftest", address);
+    if (found == NULL) {
+        ucs_error("cuda vmm memory at %p was not allocated by perftest",
+                  address);
+        return;
+    }
+
+    ucx_perf_cuda_vmm_destroy(found, found->num_chunks, found->num_chunks);
 }
 
 static ucs_status_t
