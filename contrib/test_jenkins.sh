@@ -1260,6 +1260,14 @@ test_no_cuda_context() {
 	fi
 }
 
+test_rocm_ipc_exit() {
+	echo "==== Running ROCm IPC exit test ===="
+	if [ -e /dev/kfd ] && [ -x ./test/apps/test_rocm_ipc_exit ]
+	then
+		UCX_TLS=self,rocm_copy,rocm_ipc ./test/apps/test_rocm_ipc_exit
+	fi
+}
+
 run_gtest_watchdog_test() {
 	watchdog_timeout=$1
 	sleep_time=$2
@@ -1633,6 +1641,7 @@ run_tests() {
 	do_distributed_task 2 4 test_init_mt
 	do_distributed_task 3 4 run_ucp_client_server
 	do_distributed_task 0 4 test_no_cuda_context
+	do_distributed_task 1 4 test_rocm_ipc_exit
 	do_distributed_task 1 4 run_ucx_perftest_with_daemon
 	do_distributed_task 1 4 run_ucx_perftest_cuda_device
 	do_distributed_task 2 4 run_ucx_perftest_sgl
