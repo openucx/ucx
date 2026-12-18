@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2017. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
 #include <ucm/api/ucm.h>
@@ -8,6 +8,10 @@
 #include <common/test.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+
+extern "C" {
+#include <ucm/event/event.h>
+}
 
 
 class cuda_hooks : public ucs::test {

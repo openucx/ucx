@@ -22,6 +22,7 @@
 #include <ucs/sys/sys.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucm/api/ucm.h>
+#include <ucm/event/event.h>
 
 
 static ucs_spinlock_t ucs_memtype_cache_global_instance_lock;

@@ -113,9 +113,10 @@ public:
     virtual void init() {
         modify_config("MEMTYPE_CACHE", "try");
         test_ucp_mem_type::init();
-        /* No UCM module reports the events of RDMA memory */
-        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
         sender().connect(&receiver(), get_ep_params());
+        /* No UCM module reports the events of RDMA memory. Disable the cache
+         * last, since cleanup() is not called if init() throws. */
+        ucs_memtype_cache_require_events(UCS_BIT(UCS_MEMORY_TYPE_RDMA));
     }
 
     virtual void cleanup() {
