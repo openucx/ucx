@@ -986,6 +986,7 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
     int sgl_is_put;
     size_t min_length;
     size_t max_frag, min_end_offset, min_chunk;
+    double min_lane_bw, max_lane_bw;
     uint32_t weight_sum;
     ucp_rsc_index_t rsc_index;
     ucp_lane_index_t lane;
@@ -1006,6 +1007,8 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
     perf->max_frag      = 0;
     weight_sum          = 0;
     min_end_offset      = 0;
+    min_lane_bw         = DBL_MAX;
+    max_lane_bw         = 0;
 
     ucs_for_each_bit(lane, selection->lane_map) {
         lpriv     = &mpriv->lanes[mpriv->num_lanes++];
@@ -1076,6 +1079,8 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
         weight_sum           += lpriv->weight;
         perf->min_length      = ucs_max(perf->min_length, min_length);
         min_end_offset       += min_chunk;
+        min_lane_bw           = ucs_min(min_lane_bw, lane_perf->bandwidth);
+        max_lane_bw           = ucs_max(max_lane_bw, lane_perf->bandwidth);
         mpriv->min_frag       = ucs_max(mpriv->min_frag, lane_perf->min_length);
         mpriv->max_frag_sum  += lpriv->max_frag;
         lpriv->weight_sum     = weight_sum;
@@ -1105,6 +1110,12 @@ ucp_proto_multi_init_priv(const ucp_proto_multi_init_params_t *params,
         }
     }
     ucs_assert(mpriv->num_lanes == ucs_popcount(selection->lane_map));
+    /* RMA requests rotate their start lane only on lanes of nearly the same
+     * bandwidth, which take equal fragments in turn */
+    mpriv->min_chunk  = params->super.super.worker->context->config.ext
+                                .rma_rotate_chunk_size;
+    mpriv->rma_rotate = (mpriv->min_chunk > 0) && (mpriv->num_lanes > 1) &&
+                        ((8 * min_lane_bw) >= (7 * max_lane_bw));
 
     if (params->use_single_lane_min_length) {
         perf->min_length = mpriv->min_frag;
