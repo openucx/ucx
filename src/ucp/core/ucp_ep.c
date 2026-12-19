@@ -33,6 +33,7 @@
 #include <ucp/rma/rma.inl>
 #include <ucp/rma/rma.h>
 
+#include <uct/base/uct_iface.h>
 #include <ucs/datastruct/queue.h>
 #include <ucs/type/init_once.h>
 #include <ucs/debug/memtrack_int.h>
@@ -1877,6 +1878,7 @@ ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
     ucp_worker_cfg_index_t old_cfg_index;
     ucp_worker_cfg_index_t new_cfg_index;
     ucp_lane_index_t lane;
+    uct_ep_h uct_ep;
     ucs_status_t status;
     ucs_string_buffer_t strb;
 
@@ -1910,6 +1912,15 @@ ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
     }
 
     ucp_ep_set_cfg_index(ep, new_cfg_index, 1);
+    ucs_for_each_bit(lane, lanes) {
+        uct_ep = ucp_ep_get_lane(ep, lane);
+        /* An already switched lane can probe as soon as FAILED is cleared.
+         * A lane still behind a proxy is enabled by the proxy switch. */
+        if (!ucp_wireup_ep_test(uct_ep)) {
+            uct_ep_update_flags(uct_ep, 0, UCT_BASE_EP_FLAG_RECOVERY);
+        }
+    }
+
     ucs_debug("ep %p: cleared FAILED states for lanes 0x%" PRIx64
               " (cfg_index %u -> %u, am_lane=%d)",
               ep, (uint64_t)lanes, old_cfg_index, ep->cfg_index, ep->am_lane);
@@ -1980,16 +1991,23 @@ ucp_ep_recovery_set_next_ep(ucp_ep_h ep, ucp_lane_index_t lane,
 
     if (ae == NULL) {
         ucs_assert(ucp_ep_is_lane_p2p(ep, lane));
-        return ucp_wireup_ep_connect(proxy, 0, rsc_index, path_index, 0, NULL);
+        status = ucp_wireup_ep_connect(proxy, 0, rsc_index, path_index, 0,
+                                       NULL);
+        if (status != UCS_OK) {
+            return status;
+        }
+    } else {
+        status = ucp_wireup_iface_ep_create(ucp_worker_iface(ep->worker,
+                                                             rsc_index),
+                                            ae, path_index, &next_ep);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        ucp_wireup_ep_set_next_ep(proxy, next_ep, rsc_index);
     }
 
-    status = ucp_wireup_iface_ep_create(ucp_worker_iface(ep->worker, rsc_index),
-                                        ae, path_index, &next_ep);
-    if (status != UCS_OK) {
-        return status;
-    }
-
-    ucp_wireup_ep_set_next_ep(proxy, next_ep, rsc_index);
+    uct_ep_update_flags(wireup_ep->super.uct_ep, UCT_BASE_EP_FLAG_RECOVERY, 0);
     return UCS_OK;
 }
 

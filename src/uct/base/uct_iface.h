@@ -352,6 +352,8 @@ typedef struct uct_iface_internal_ops {
     uct_ep_get_sgl_zcopy_func_t      ep_get_sgl_zcopy;
     uct_ep_outstanding_purge_func_t  ep_outstanding_purge;
     uct_iface_set_ep_event_func_t    iface_set_ep_event_handler;
+    void (*ep_update_flags)(uct_ep_h ep, uint32_t flags_add,
+                            uint32_t flags_remove);
 } uct_iface_internal_ops_t;
 
 
@@ -1081,6 +1083,30 @@ void uct_ep_keepalive_check(uct_ep_h ep, uct_keepalive_info_t *ka, pid_t pid,
                             unsigned flags, uct_completion_t *comp);
 
 void uct_ep_set_iface(uct_ep_h ep, uct_iface_t *iface);
+
+/*
+ * Generic endpoint state flags for uct_ep_update_flags(). Each transport
+ * maps them to its internal ep flags; unsupported flags are ignored.
+ */
+enum {
+    /* EP is recovering from a failure: the upper layer is restoring its
+     * data path, so provider-generated path probing is gated */
+    UCT_BASE_EP_FLAG_RECOVERY = UCS_BIT(0)
+};
+
+/* Add and remove generic endpoint state flags. The endpoint must be a
+ * transport endpoint, not a proxy. */
+static UCS_F_ALWAYS_INLINE void
+uct_ep_update_flags(uct_ep_h ep, uint32_t flags_add, uint32_t flags_remove)
+{
+    uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+    ucs_assert((flags_add & flags_remove) == 0);
+
+    if (iface->internal_ops->ep_update_flags != NULL) {
+        iface->internal_ops->ep_update_flags(ep, flags_add, flags_remove);
+    }
+}
 
 ucs_status_t uct_base_ep_stats_reset(uct_base_ep_t *ep, uct_base_iface_t *iface);
 

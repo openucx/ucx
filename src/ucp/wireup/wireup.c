@@ -23,6 +23,7 @@
 #include <ucs/sys/iovec.h>
 #include <ucp/tag/eager.h>
 #include <ucp/rndv/proto_rndv.h>
+#include <uct/base/uct_iface.h>
 
 #include <ucp/core/ucp_request.inl>
 #include <ucp/proto/proto_am.inl>
@@ -695,6 +696,7 @@ unsigned ucp_wireup_eps_progress(void *arg)
     ucp_wireup_ep_t *wireup_ep;
     ucs_queue_head_t tmp_pending_queue;
     ucp_lane_index_t lane;
+    uct_ep_h next_ep;
 
     UCS_ASYNC_BLOCK(&ucp_ep->worker->async);
 
@@ -731,7 +733,11 @@ unsigned ucp_wireup_eps_progress(void *arg)
                   wireup_ep);
 
         /* Switch to real transport and destroy proxy endpoint (aux_ep as well) */
+        next_ep = wireup_ep->super.uct_ep;
         ucp_proxy_ep_replace(&wireup_ep->super);
+        if (!(ucp_ep_get_failed_lanes(ucp_ep) & UCS_BIT(lane))) {
+            uct_ep_update_flags(next_ep, 0, UCT_BASE_EP_FLAG_RECOVERY);
+        }
     }
 
     /* Replay pending requests */
