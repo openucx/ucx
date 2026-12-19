@@ -95,6 +95,9 @@ static uint32_t ucs_log_thread_count         = 0;
 static char __thread ucs_log_thread_name[32] = {0};
 static ucs_log_func_t ucs_log_handlers[UCS_MAX_LOG_HANDLERS];
 static ucs_spinlock_t ucs_log_global_filter_lock;
+/* Protects the log file against being written while it is rotated. Recursive,
+ * because an error found during rotation is logged by the same thread. */
+static ucs_recursive_spinlock_t ucs_log_file_lock;
 static khash_t(ucs_log_filter) ucs_log_global_filter;
 
 static inline int ucs_log_get_pid()
@@ -120,14 +123,48 @@ static const char *ucs_log_get_thread_name()
     return name;
 }
 
+/* A size-limited log file is rotated by the thread which fills it up, so all
+ * the threads have to access it under ucs_log_file_lock. A file of unlimited
+ * size (and stdout/stderr) is never rotated, so it needs no lock. */
+static inline int ucs_log_file_is_limited()
+{
+    return ucs_log_file_close &&
+           (ucs_global_opts.log_file_size != UCS_MEMUNITS_INF);
+}
+
+/* Returns nonzero if the lock was taken, to be passed to
+ * ucs_log_file_release(), so the lock is released iff it was acquired. */
+static inline int ucs_log_file_acquire()
+{
+    if (!ucs_log_file_is_limited()) {
+        return 0;
+    }
+
+    ucs_recursive_spin_lock(&ucs_log_file_lock);
+    return 1;
+}
+
+static inline void ucs_log_file_release(int locked)
+{
+    if (locked) {
+        ucs_recursive_spin_unlock(&ucs_log_file_lock);
+    }
+}
+
 void ucs_log_flush()
 {
+    int locked;
+
     if (ucs_log_file != NULL) {
+        locked = ucs_log_file_acquire();
+
         fflush(ucs_log_file);
 
         if (ucs_log_file_close) { /* non-stdout/stderr */
             fsync(fileno(ucs_log_file));
         }
+
+        ucs_log_file_release(locked);
     }
 }
 
@@ -152,15 +189,9 @@ static void ucs_log_get_file_name(char *log_file_name, size_t max, int idx)
 
 static void ucs_log_file_rotate()
 {
-    char *old_log_file_name, *new_log_file_name;
+    /* Not allocated on demand, see ucs_log_handle_file_max_size() */
+    static char old_log_file_name[PATH_MAX], new_log_file_name[PATH_MAX];
     int idx, ret;
-    ucs_status_t status;
-
-    status = ucs_string_alloc_path_buffer(&old_log_file_name,
-                                          "old_log_file_name");
-    if (status != UCS_OK) {
-        goto out;
-    }
 
     if (ucs_log_file_last_idx == ucs_global_opts.log_file_rotate) {
         /* remove the last file and log rotation from the
@@ -173,12 +204,6 @@ static void ucs_log_file_rotate()
     }
 
     ucs_assert(ucs_log_file_last_idx <= ucs_global_opts.log_file_rotate);
-
-    status = ucs_string_alloc_path_buffer(&new_log_file_name,
-                                          "new_log_file_name");
-    if (status != UCS_OK) {
-        goto out_free_old_log_file_name;
-    }
 
     for (idx = ucs_log_file_last_idx - 1; idx >= 0; --idx) {
         ucs_log_get_file_name(old_log_file_name, PATH_MAX, idx);
@@ -204,24 +229,28 @@ static void ucs_log_file_rotate()
             ucs_fatal("unable to write to %s", new_log_file_name);
         }
     }
-
-    ucs_free(new_log_file_name);
-out_free_old_log_file_name:
-    ucs_free(old_log_file_name);
-out:
-    return;
 }
 
+/* Make the log file use a static stream buffer, so that writing to it does not
+ * allocate one */
+static void ucs_log_file_set_buffer()
+{
+    static char buffer[BUFSIZ];
+
+    setvbuf(ucs_log_file, buffer, _IOFBF, sizeof(buffer));
+}
+
+/* The caller holds ucs_log_file_lock, and may be logging from a memory event,
+ * with the memory allocator lock held. Therefore nothing here may allocate or
+ * release memory. */
 static void ucs_log_handle_file_max_size(int log_entry_len)
 {
-    const char *next_token;
+    FILE *stream;
 
     /* check if it is necessary to find a new storage for logs */
     if ((log_entry_len + ftell(ucs_log_file)) < ucs_global_opts.log_file_size) {
         return;
     }
-
-    fclose(ucs_log_file);
 
     if (ucs_global_opts.log_file_rotate != 0) {
         ucs_log_file_rotate();
@@ -229,9 +258,16 @@ static void ucs_log_handle_file_max_size(int log_entry_len)
         unlink(ucs_log_file_base_name);
     }
 
-    ucs_open_output_stream(ucs_log_file_base_name, UCS_LOG_LEVEL_FATAL,
-                           &ucs_log_file, &ucs_log_file_close,
-                           &next_token, NULL);
+    /* Unlike fclose() and fopen(), freopen() keeps the FILE object */
+    stream = freopen(ucs_log_file_base_name, "w", ucs_log_file);
+    if (stream == NULL) {
+        ucs_log_file       = stderr;
+        ucs_log_file_close = 0;
+        ucs_fatal("failed to open '%s' for writing: %m",
+                  ucs_log_file_base_name);
+    }
+
+    ucs_log_file_set_buffer();
 }
 
 void ucs_log_print_compact(const char *str)
@@ -241,6 +277,7 @@ void ucs_log_print_compact(const char *str)
     struct timeval tv;
     char prefix[256];
     int UCS_V_UNUSED prefix_len;
+    int locked;
 
     gettimeofday(&tv, NULL);
 
@@ -279,12 +316,14 @@ void ucs_log_print_compact(const char *str)
     if (RUNNING_ON_VALGRIND) {
         VALGRIND_PRINTF("%s", output_cstr);
     } else if (ucs_log_initialized) {
+        locked = ucs_log_file_acquire();
         if (ucs_log_file_close) { /* non-stdout/stderr */
             ucs_log_handle_file_max_size(
                     (int)ucs_string_buffer_length(&output));
         }
 
         fprintf(ucs_log_file, "%s", output_cstr);
+        ucs_log_file_release(locked);
     } else {
         fprintf(stdout, "%s", output_cstr);
     }
@@ -299,6 +338,7 @@ static void ucs_log_print(const char *short_file, int line,
 {
     size_t buffer_size;
     int log_entry_len;
+    int locked;
     char *log_buf;
 
     if (RUNNING_ON_VALGRIND) {
@@ -309,6 +349,7 @@ static void ucs_log_print(const char *short_file, int line,
                                   comp_conf, tv, message));
         VALGRIND_PRINTF("%s", log_buf);
     } else if (ucs_log_initialized) {
+        locked = ucs_log_file_acquire();
         if (ucs_log_file_close) { /* non-stdout/stderr */
             /* get log entry size */
             log_entry_len = snprintf(NULL, 0, UCS_LOG_FMT,
@@ -320,6 +361,7 @@ static void ucs_log_print(const char *short_file, int line,
         fprintf(ucs_log_file, UCS_LOG_FMT,
                 UCS_LOG_ARG(short_file, line, level,
                             comp_conf, tv, message));
+        ucs_log_file_release(locked);
     } else {
         fprintf(stdout, UCS_LOG_SHORT_FMT,
                 UCS_LOG_SHORT_ARG(short_file, line, level,
@@ -566,6 +608,14 @@ static void ucs_log_atfork_post()
     ucs_log_pid = getpid();
 }
 
+static void ucs_log_atfork_child()
+{
+    ucs_log_atfork_post();
+
+    /* The lock may be held by a thread which does not exist in the child */
+    ucs_recursive_spinlock_init(&ucs_log_file_lock, 0);
+}
+
 void ucs_log_init()
 {
     const char *next_token;
@@ -588,6 +638,7 @@ void ucs_log_init()
     }
 
     ucs_spinlock_init(&ucs_log_global_filter_lock, 0);
+    ucs_recursive_spinlock_init(&ucs_log_file_lock, 0);
     kh_init_inplace(ucs_log_filter, &ucs_log_global_filter);
 
     strcpy(ucs_log_hostname, ucs_get_host_name());
@@ -602,10 +653,13 @@ void ucs_log_init()
         ucs_open_output_stream(ucs_global_opts.log_file, UCS_LOG_LEVEL_FATAL,
                                &ucs_log_file, &ucs_log_file_close,
                                &next_token, &ucs_log_file_base_name);
+        if (ucs_log_file_close) {
+            ucs_log_file_set_buffer();
+        }
     }
 
     pthread_atfork(ucs_log_atfork_prepare, ucs_log_atfork_post,
-                   ucs_log_atfork_post);
+                   ucs_log_atfork_child);
 }
 
 void ucs_log_cleanup()
@@ -620,6 +674,7 @@ void ucs_log_cleanup()
     }
 
     ucs_spinlock_destroy(&ucs_log_global_filter_lock);
+    ucs_recursive_spinlock_destroy(&ucs_log_file_lock);
 
     kh_foreach_key(&ucs_log_global_filter, filename,
                    { ucs_free((void*)filename); })

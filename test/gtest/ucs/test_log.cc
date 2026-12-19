@@ -4,10 +4,12 @@
 */
 
 #include <common/test.h>
+#include <ucm/api/ucm.h>
 #include <fstream>
 #include <set>
 #include <vector>
 #include <dirent.h>
+#include <malloc.h>
 
 extern "C" {
 #include <ucs/debug/log.h>
@@ -334,6 +336,82 @@ UCS_TEST_F(log_test_file_size, large_files, "LOG_FILE_SIZE=8k",
     test_log_file_max_size();
 }
 
+class log_test_file_size_mt : public log_test_file_size {
+protected:
+    virtual void check_log_file()
+    {
+        log_test_file_size::check_log_file();
+        /* the file was rotated so many times that all the files exist */
+        EXPECT_EQ(ucs_global_opts.log_file_rotate + 1, m_log_files_set.size());
+    }
+};
+
+UCS_MT_TEST_F(log_test_file_size_mt, rotation, 8,
+              "LOG_FILE_SIZE=" + small_file_size, "LOG_FILE_ROTATE=2") {
+    const unsigned num_entries = 2000;
+
+    for (unsigned i = 0; i < num_entries; ++i) {
+        ucs_info("log entry %u", i);
+    }
+}
+
+
+class log_test_file_size_mem_event : public log_test_file_size {
+protected:
+    static void *empty_thread(void *arg)
+    {
+        return NULL;
+    }
+
+    /* Log enough to rotate the file from within the memory event */
+    static void
+    unmapped_cb(ucm_event_type_t event_type, ucm_event_t *event, void *arg)
+    {
+        for (unsigned i = 0; i < 200; ++i) {
+            ucs_info("memory unmapped, log entry %u", i);
+        }
+
+        ++*reinterpret_cast<unsigned *>(arg);
+    }
+};
+
+/* The allocator holds its lock while releasing memory, so rotating the log
+ * file from the memory event must not use the allocator */
+UCS_TEST_F(log_test_file_size_mem_event, rotation, "LOG_FILE_SIZE=4k",
+           "LOG_FILE_ROTATE=2") {
+    const size_t size       = 64 * UCS_KBYTE;
+    const size_t large_size = 64 * UCS_MBYTE; /* always allocated by mmap */
+    unsigned count          = 0;
+    pthread_t thread;
+
+    /* A process which never had a second thread does not take the lock */
+    ASSERT_EQ(0, pthread_create(&thread, NULL, empty_thread, NULL));
+    pthread_join(thread, NULL);
+
+    /* The first message of a source file allocates a log filter entry */
+    ucs_info("register the memory event handler");
+    ASSERT_UCS_OK(ucm_set_event_handler(UCM_EVENT_VM_UNMAPPED, 0, unmapped_cb,
+                                        &count));
+
+    /* Allocate only now: with relocation hooks, setting the handler replaces
+     * the allocator, which does not release blocks allocated before */
+    void *block = malloc(size);
+    void *large = malloc(large_size);
+    EXPECT_TRUE((block != NULL) && (large != NULL));
+    if (block != NULL) {
+        memset(block, 0, size);
+    }
+
+    /* The events have to be raised with the allocator lock held. glibc does
+     * that when releasing the small block, and the allocator of the relocation
+     * hooks when unmapping the large one */
+    free(large);
+    free(block);
+    malloc_trim(0);
+
+    ucm_unset_event_handler(UCM_EVENT_VM_UNMAPPED, unmapped_cb, &count);
+    EXPECT_GT(count, 0u);
+}
 
 class log_test_backtrace : public log_test {
     virtual void check_log_file() {
