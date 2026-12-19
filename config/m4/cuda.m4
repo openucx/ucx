@@ -250,12 +250,13 @@ AS_IF([test "x$cuda_checked" != "xyes"],
                         [AC_DEFINE([HAVE_CUDA_FABRIC], 1, [Enable CUDA fabric handle support])],
                         [], [[#include <cuda.h>]])
 
-         # POSIX FD export requires the CUDA driver API; import falls back
-         # when pidfd_getfd() is not available.
+         # POSIX FD IPC needs the memory pool attribute and
+         # cuMemRetainAllocationHandle. ucs_sys_pidfd_getfd() checks
+         # pidfd availability at runtime.
          AS_IF([test "x$ac_cv_lib_cuda_cuMemRetainAllocationHandle" = xyes],
                [AC_CHECK_DECL([CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE],
-                               [AC_DEFINE([HAVE_CUDA_IPC_POSIX_FD], 1,
-                                          [Enable CUDA POSIX FD IPC])],
+                               [AC_DEFINE([HAVE_CUDA_MEMPOOL], 1,
+                                          [Enable CUDA memory pool support])],
                                [], [[#include <cuda.h>]])])
 
          AC_CHECK_DECLS([CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED],
