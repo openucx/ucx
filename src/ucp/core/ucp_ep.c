@@ -351,7 +351,6 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
     ucp_ep_peer_mem_data_t *data;
     ucp_ep_h mem_type_ep;
     ucp_md_map_t md_map;
-    unsigned rkey_index;
     khiter_t iter;
     ucs_status_t status;
     int ret;
@@ -374,16 +373,18 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
     }
 
     data->size = size;
-    ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0, UCS_BIT(rkey_ptr_md_index), 0,
-                                UCS_SYS_DEVICE_ID_UNKNOWN, 0, &data->rkey);
-    rkey_index = ucs_bitmap2idx(data->rkey->md_map, rkey_ptr_md_index);
-    status     = uct_rkey_ptr(data->rkey->tl_rkey[rkey_index].cmpt,
-                              &data->rkey->tl_rkey[rkey_index].rkey, address,
-                              &data->local_ptr);
+    status     = ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0,
+                                             UCS_BIT(rkey_ptr_md_index), 0,
+                                             UCS_SYS_DEVICE_ID_UNKNOWN, 0,
+                                             &data->rkey);
+    if (status != UCS_OK) {
+        goto err;
+    }
+
+    status = ucp_rkey_ptr(data->rkey, address, &data->local_ptr);
     if (status != UCS_OK) {
         ucp_rkey_destroy(data->rkey);
-        data->size = 0; /* Make sure hash element is updated next time */
-        return NULL;
+        goto err;
     }
 
     /* Register remote memory segment with memtype ep MD. Without
@@ -410,6 +411,10 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
     }
 
     return data;
+
+err:
+    kh_del(ucp_ep_peer_mem_hash, peer_mem, iter);
+    return NULL;
 }
 
 ucs_status_t ucp_ep_create_base(ucp_worker_h worker, unsigned ep_init_flags,

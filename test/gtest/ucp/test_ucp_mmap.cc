@@ -1336,6 +1336,46 @@ UCS_TEST_P(test_ucp_mmap, rkey_api_lanes_distance)
     }
 }
 
+UCS_TEST_P(test_ucp_mmap, peer_mem_get_unreachable, "ALLOC_PRIO=md:sysv")
+{
+    ucp_mem_map_params_t params;
+    ucp_mem_h memh;
+    void *rkey_buffer;
+    size_t rkey_size;
+
+    params.field_mask = UCP_MEM_MAP_PARAM_FIELD_LENGTH |
+                        UCP_MEM_MAP_PARAM_FIELD_FLAGS;
+    params.length     = 4096;
+    params.flags      = UCP_MEM_MAP_ALLOCATE;
+    if (ucp_mem_map(receiver().ucph(), &params, &memh) != UCS_OK) {
+        UCS_TEST_SKIP_R("sysv allocation is not supported");
+    }
+
+    ucp_md_index_t md_index = memh->alloc_md_index;
+    uint64_t address        = (uintptr_t)ucp_memh_address(memh);
+    size_t length           = ucp_memh_length(memh);
+    if (!(ucp_ep_config(sender().ep())->key.reachable_md_map &
+          UCS_BIT(md_index))) {
+        ASSERT_UCS_OK(ucp_mem_unmap(receiver().ucph(), memh));
+        UCS_TEST_SKIP_R("sysv md is not reachable");
+    }
+
+    ASSERT_UCS_OK(ucp_rkey_pack(receiver().ucph(), memh, &rkey_buffer,
+                                &rkey_size));
+
+    /* Remove the segment, so the sender cannot attach it */
+    ASSERT_UCS_OK(ucp_mem_unmap(receiver().ucph(), memh));
+
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(nullptr,
+                  ucp_ep_peer_mem_get(sender().ucph(), sender().ep(), address,
+                                      length, rkey_buffer,
+                                      UCS_MEMORY_TYPE_HOST, md_index));
+    }
+
+    ucp_rkey_buffer_release(rkey_buffer);
+}
+
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_mmap)
 
 class test_ucp_mmap_atomic : public test_ucp_mmap {
