@@ -35,18 +35,25 @@ int access(const char *path, int mode)
 
 musaError_t musaGetDeviceCount(int *count)
 {
-    *count = 1;
+    *count = 2;
     return musaSuccess;
 }
 
 musaError_t musaDeviceGetPCIBusId(char *id, int length, int device)
 {
-    static const char bdf[] = "0000:3b:00.2";
+    static const char bdf[][16] = {
+        "fffa:00:00.0",
+        "fffa:00:00.1"
+    };
 
-    if ((device != 0) || (length < (int)sizeof(bdf))) {
+    if ((device < 0) || (device >= 2)) {
+        return musaErrorInvalidDevice;
+    }
+
+    if (length < (int)sizeof(bdf[device])) {
         return musaErrorInvalidValue;
     }
 
-    memcpy(id, bdf, sizeof(bdf));
+    memcpy(id, bdf[device], sizeof(bdf[device]));
     return musaSuccess;
 }
