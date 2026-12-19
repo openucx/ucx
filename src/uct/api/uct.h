@@ -1,6 +1,6 @@
 /**
  * @file        uct.h
- * @date        2014-2020
+ * @date        2014-2026
  * @copyright   NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
  * @copyright   Oak Ridge National Laboratory. All rights received.
  * @copyright   Advanced Micro Devices, Inc. All rights received.
@@ -18,6 +18,7 @@
 #include <ucs/datastruct/callbackq_compat.h>
 #include <ucs/datastruct/linear_func.h>
 #include <ucs/memory/memory_type.h>
+#include <ucs/type/perf_hint.h>
 #include <ucs/type/status.h>
 #include <ucs/type/thread_mode.h>
 #include <ucs/type/cpu_set.h>
@@ -692,7 +693,10 @@ enum uct_iface_params_field {
     UCT_IFACE_PARAM_FIELD_AM_ALIGN_OFFSET    = UCS_BIT(17),
 
     /** Enables @ref uct_iface_params_t::features */
-    UCT_IFACE_PARAM_FIELD_FEATURES           = UCS_BIT(18)
+    UCT_IFACE_PARAM_FIELD_FEATURES           = UCS_BIT(18),
+
+    /** Enables @ref uct_iface_params_t::perf_hints */
+    UCT_IFACE_PARAM_FIELD_PERF_HINTS         = UCS_BIT(19)
 };
 
 /**
@@ -1317,6 +1321,12 @@ struct uct_iface_params {
      * initialization.
      */
     uint64_t                                     features;
+
+    /**
+     * Bit mask of @ref ucs_perf_hint_t values. If the field mask does not
+     * include @ref UCT_IFACE_PARAM_FIELD_PERF_HINTS, no hints are provided.
+     */
+    uint64_t                                     perf_hints;
 };
 
 

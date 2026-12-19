@@ -75,6 +75,7 @@ nobase_dist_libucs_la_HEADERS = \
 	time/time_def.h \
 	type/class.h \
 	type/param.h \
+	type/perf_hint.h \
 	type/init_once.h \
 	type/spinlock.h \
 	type/status.h \

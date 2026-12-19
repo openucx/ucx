@@ -12,6 +12,7 @@
 #include <ucp/api/ucp_def.h>
 #include <ucp/api/ucp_compat.h>
 #include <ucp/api/ucp_version.h>
+#include <ucs/type/perf_hint.h>
 #include <ucs/type/thread_mode.h>
 #include <ucs/type/cpu_set.h>
 #include <ucs/config/types.h>
@@ -126,7 +127,8 @@ enum ucp_params_field {
     UCP_PARAM_FIELD_ESTIMATED_NUM_EPS = UCS_BIT(6), /**< estimated_num_eps */
     UCP_PARAM_FIELD_ESTIMATED_NUM_PPN = UCS_BIT(7), /**< estimated_num_ppn */
     UCP_PARAM_FIELD_NAME              = UCS_BIT(8), /**< name */
-    UCP_PARAM_FIELD_NODE_LOCAL_ID     = UCS_BIT(9)
+    UCP_PARAM_FIELD_NODE_LOCAL_ID     = UCS_BIT(9),
+    UCP_PARAM_FIELD_PERF_HINTS        = UCS_BIT(10) /**< perf_hints */
 };
 
 
@@ -1322,6 +1324,13 @@ typedef struct ucp_params {
      * A numeric UCX_NODE_LOCAL_ID environment value overrides @e node_local_id.
      */
     size_t                             node_local_id;
+
+    /**
+     * Bit mask of @ref ucs_perf_hint_t values. If the field mask does not
+     * include @ref UCP_PARAM_FIELD_PERF_HINTS, no hints are provided.
+     * Setting UCX_FIXED_DEST to y or n overrides @ref UCS_PERF_HINT_FIXED_DEST.
+     */
+    uint64_t                           perf_hints;
 } ucp_params_t;
 
 
