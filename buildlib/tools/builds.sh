@@ -465,7 +465,7 @@ build_ze() {
 
 build_musa() {
 	local preload="LD_PRELOAD=${ucx_build_dir}/libmusamock.so"
-	local info
+	local info hide_sysfs
 
 	echo "==== Build with MUSA ===="
 	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
@@ -483,15 +483,18 @@ build_musa() {
 		exit 1
 	fi
 
-	# The mock library reports one MUSA device.
+	# With /dev/dri present, discovery must also work without sysfs.
 	$MAKE -f "${WORKSPACE}/contrib/musamock/Makefile"
-	info=$(env "${preload}" "${ucx_inst}/bin/ucx_info" -d)
-	if ! grep -q musa_cpy <<< "${info}"; then
-		azure_log_error "musa_cpy MD not found with the MUSA mock"
-		exit 1
-	fi
+	for hide_sysfs in 0 1; do
+		info=$(env "${preload}" MUSAMOCK_HIDE_SYSFS=$hide_sysfs \
+			"${ucx_inst}/bin/ucx_info" -d)
+		if ! grep -q musa_cpy <<< "${info}"; then
+			azure_log_error "musa_cpy MD not found with MUSAMOCK_HIDE_SYSFS=$hide_sysfs"
+			exit 1
+		fi
+	done
 	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
-		UCX_HANDLE_ERRORS=bt GTEST_FILTER='musa_cpy/test_md.*'
+		UCX_HANDLE_ERRORS=bt GTEST_FILTER='*musa*'
 	make_clean distclean
 
 	echo "==== Build without MUSA ===="

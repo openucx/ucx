@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019-2026. ALL RIGHTS RESERVED.
+* Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -1117,8 +1118,7 @@ ucs_topo_sys_device_bdf_name(ucs_sys_device_t sys_dev, char *buffer, size_t max)
     return buffer;
 }
 
-/* Parse a bus ID "<domain>:<bus>:<device>.<function>" */
-static int ucs_topo_parse_bus_id(const char *name, ucs_sys_bus_id_t *bus_id)
+int ucs_topo_parse_bus_id(const char *name, ucs_sys_bus_id_t *bus_id)
 {
     return sscanf(name, "%hx:%hhx:%hhx.%hhx", &bus_id->domain, &bus_id->bus,
                   &bus_id->slot, &bus_id->function) == 4;
