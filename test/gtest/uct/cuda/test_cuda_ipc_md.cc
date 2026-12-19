@@ -977,12 +977,18 @@ UCS_TEST_P(test_cuda_ipc_md, vmm_multi_import_round_trip) {
             vmm_multi_key(memh,
                           UCS_PTR_BYTE_OFFSET(alloc.ptr(), alloc.chunk_size()),
                           2 * alloc.chunk_size(), &key));
+    std::vector<CUmemGenericAllocationHandle> handles(
+            key.ph.vmm_multi.num_chunks);
     ASSERT_UCS_OK(uct_cuda_ipc_open_memhandle_vmm_multi(&key, cu_dev, &mapped,
+                                                        handles.data(),
                                                         UCS_LOG_LEVEL_ERROR));
     EXPECT_EQ(vmm_multi_expected(sent, alloc, key),
               read_device((void*)mapped, key.b_len));
 
     EXPECT_EQ(CUDA_SUCCESS, cuMemUnmap(mapped, key.b_len));
+    for (CUmemGenericAllocationHandle handle : handles) {
+        EXPECT_EQ(CUDA_SUCCESS, cuMemRelease(handle));
+    }
     EXPECT_EQ(CUDA_SUCCESS, cuMemAddressFree(mapped, key.b_len));
     mem_dereg(memh);
 #else
@@ -1007,12 +1013,15 @@ UCS_TEST_P(test_cuda_ipc_md, vmm_multi_import_without_context) {
     ASSERT_EQ(CUDA_SUCCESS, cuCtxGetDevice(&cu_dev));
     ASSERT_NO_FATAL_FAILURE(
             vmm_multi_key(memh, alloc.ptr(), alloc.size(), &key));
+    std::vector<CUmemGenericAllocationHandle> handles(
+            key.ph.vmm_multi.num_chunks);
 
     /* Like ucp_rkey_ptr() from a thread which never made a context current:
      * the key is opened for cu_dev while no context is current */
     std::thread([&]() {
         cuCtxGetCurrent(&thread_ctx);
         status = uct_cuda_ipc_open_memhandle_vmm_multi(&key, cu_dev, &mapped,
+                                                       handles.data(),
                                                        UCS_LOG_LEVEL_DEBUG);
     }).join();
 
@@ -1022,6 +1031,9 @@ UCS_TEST_P(test_cuda_ipc_md, vmm_multi_import_without_context) {
               read_device((void*)mapped, key.b_len));
 
     EXPECT_EQ(CUDA_SUCCESS, cuMemUnmap(mapped, key.b_len));
+    for (CUmemGenericAllocationHandle handle : handles) {
+        EXPECT_EQ(CUDA_SUCCESS, cuMemRelease(handle));
+    }
     EXPECT_EQ(CUDA_SUCCESS, cuMemAddressFree(mapped, key.b_len));
     mem_dereg(memh);
 #else
