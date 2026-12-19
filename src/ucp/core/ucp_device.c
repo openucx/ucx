@@ -537,6 +537,7 @@ static ucs_status_t ucp_device_remote_mem_list_element_pack(
     uint8_t rkey_index;
     uct_rkey_t uct_rkey;
     uct_ep_h uct_ep;
+    uct_ep_get_device_ep_params_t device_ep_params;
     uct_device_ep_h device_ep;
     void *release_handle;
     ucs_status_t status;
@@ -558,7 +559,8 @@ static ucs_status_t ucp_device_remote_mem_list_element_pack(
         return UCS_ERR_NOT_CONNECTED;
     }
 
-    status = uct_ep_get_device_ep(uct_ep, &device_ep);
+    device_ep_params.field_mask = 0;
+    status = uct_ep_get_device_ep(uct_ep, &device_ep_params, &device_ep);
     if (status != UCS_OK) {
         ucs_error("failed to get device_ep for lane=%u", lane);
         return status;
