@@ -7,6 +7,7 @@
 # Copyright (C) ARM Ltd. 2020.  ALL RIGHTS RESERVED.
 # Copyright (C) NextSilicon Ltd. 2021.  ALL RIGHTS RESERVED.
 # Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
+# Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -347,6 +348,11 @@ gtest_LDADD += \
 	$(top_builddir)/src/uct/rocm/libuct_rocm.la
 endif # HAVE_GNUXX11
 endif # HAVE_HIP
+
+if HAVE_RDU
+gtest_SOURCES += \
+	ucm/rdu_hooks.cc
+endif
 
 if HAVE_ZE
 gtest_SOURCES += \
