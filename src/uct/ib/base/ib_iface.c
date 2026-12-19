@@ -1127,12 +1127,53 @@ static int uct_ib_iface_dev_addr_is_reachable(
     }
 }
 
+/* The affinity of RoCEv2 peers is the number of leading IP address bits they
+ * have in common, scaled to 128 bits for IPv4, so a peer on the same rail
+ * subnet gets a larger one with either address family. Peers of different
+ * address families get none. */
+static void
+uct_ib_iface_roce_affinity(const uct_ib_iface_t *iface,
+                           const uct_ib_address_t *ib_addr,
+                           unsigned *affinity_p)
+{
+    const union ibv_gid *local_gid  = &iface->gid_info.gid;
+    sa_family_t local_af            = iface->gid_info.roce_info.addr_family;
+    const union ibv_gid *remote_gid = (const union ibv_gid*)(ib_addr + 1);
+    uint64_t prefix_diff, id_diff;
+    uint32_t ipv4_diff;
+
+    if (!(ib_addr->flags & UCT_IB_ADDRESS_FLAG_LINK_LAYER_ETH) ||
+        (iface->gid_info.roce_info.ver != UCT_IB_DEVICE_ROCE_V2) ||
+        (uct_ib_address_flags_get_roce_version(ib_addr->flags) !=
+         UCT_IB_DEVICE_ROCE_V2)) {
+        return;
+    }
+
+    if (uct_ib_address_flags_get_roce_af(ib_addr->flags) != local_af) {
+        *affinity_p = 0;
+    } else if (local_af == AF_INET) {
+        /* The IPv4 address is in the last 32 bits of an IPv4-mapped GID */
+        ipv4_diff   = (uint32_t)be64toh(local_gid->global.interface_id ^
+                                        remote_gid->global.interface_id);
+        *affinity_p = ucs_count_leading_zero_bits(ipv4_diff) * 4;
+    } else {
+        prefix_diff = be64toh(local_gid->global.subnet_prefix ^
+                              remote_gid->global.subnet_prefix);
+        id_diff     = be64toh(local_gid->global.interface_id ^
+                              remote_gid->global.interface_id);
+        *affinity_p = (prefix_diff != 0) ?
+                              ucs_count_leading_zero_bits(prefix_diff) :
+                              64 + ucs_count_leading_zero_bits(id_diff);
+    }
+}
+
 int uct_ib_iface_is_reachable_v2(const uct_iface_h tl_iface,
                                  const uct_iface_is_reachable_params_t *params)
 {
     uct_ib_iface_t *iface = ucs_derived_of(tl_iface, uct_ib_iface_t);
     const uct_ib_address_t *device_addr;
     uct_iface_reachability_scope_t scope;
+    unsigned *affinity_p;
 
     if (!uct_iface_is_reachable_params_valid(
                 params, UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR)) {
@@ -1160,6 +1201,12 @@ int uct_ib_iface_is_reachable_v2(const uct_iface_h tl_iface,
         uct_iface_fill_info_str_buf(
                 params, "same device is expected in device reachability scope");
         return 0;
+    }
+
+    affinity_p = UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params, affinity,
+                                 AFFINITY, NULL);
+    if ((affinity_p != NULL) && uct_ib_iface_is_roce(iface)) {
+        uct_ib_iface_roce_affinity(iface, device_addr, affinity_p);
     }
 
     return 1;
