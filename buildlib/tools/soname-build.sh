@@ -200,7 +200,9 @@ build_soname_suffix() {
 		"${ucx_build_dir}/test/apps/.libs/libtest_ucx_isolation_plugin.so" \
 		"$suffix" deepbind
 
+	# gtest links the CUDA transport, but the CUDA memory hooks are a module
 	UCX_MODULES= \
+	UCX_MEMTYPE_CACHE=n \
 	UCX_HANDLE_ERRORS=bt \
 	GTEST_FILTER=test_sys.module_file_suffix \
 		$MAKE -C test/gtest test
