@@ -1452,11 +1452,19 @@ protected:
 UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
 {
     const ssize_t huge_page_size = ucs_get_huge_page_size();
+    ucs_status_t status;
     uint32_t effective;
+    long num_pages;
     int shmid;
 
     if (huge_page_size <= 0) {
         UCS_TEST_SKIP_R("huge pages are not supported");
+    }
+
+    /* A surplus page may disappear as soon as the probe releases it. */
+    status = ucs_read_file_number(&num_pages, 1, "/proc/sys/vm/nr_hugepages");
+    if ((status == UCS_OK) && (num_pages == 0)) {
+        UCS_TEST_SKIP_R("no huge pages are reserved");
     }
 
     /* Without capability detection UCX can only use the HugeTLB group. */
@@ -1468,8 +1476,8 @@ UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
         std::vector<gid_t> groups(count);
         ASSERT_EQ(count, getgroups(count, groups.data()));
         groups.push_back(getegid());
-        ucs_status_t status = ucs_read_file_number(
-                &gid, 1, "/proc/sys/vm/hugetlb_shm_group");
+        status = ucs_read_file_number(&gid, 1,
+                                      "/proc/sys/vm/hugetlb_shm_group");
         if ((status != UCS_OK) ||
             (std::find(groups.begin(), groups.end(), gid) == groups.end())) {
             UCS_TEST_SKIP_R("cannot verify HugeTLB group membership");
