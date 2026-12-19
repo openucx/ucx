@@ -71,6 +71,15 @@ protected:
         return rkey;
     }
 
+    static std::vector<uint8_t> read_device(const void *ptr, size_t length)
+    {
+        std::vector<uint8_t> data(length);
+
+        EXPECT_EQ(CUDA_SUCCESS,
+                  cuMemcpyDtoH(data.data(), (CUdeviceptr)ptr, length));
+        return data;
+    }
+
 #if HAVE_CUDA_FABRIC
     static void alloc_mempool(CUdeviceptr *ptr, CUmemoryPool *mpool,
                               CUstream *cu_stream, size_t size)
@@ -203,15 +212,6 @@ protected:
 
         EXPECT_EQ(CUDA_SUCCESS, cuMemRelease(handle));
         return true;
-    }
-
-    static std::vector<uint8_t> read_device(const void *ptr, size_t length)
-    {
-        std::vector<uint8_t> data(length);
-
-        EXPECT_EQ(CUDA_SUCCESS,
-                  cuMemcpyDtoH(data.data(), (CUdeviceptr)ptr, length));
-        return data;
     }
 
     /* Fill the buffer with bytes tagged by their chunk, so that a chunk mapped
@@ -1515,6 +1515,85 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
     dereg_params.field_mask = UCT_MD_MEM_DEREG_FIELD_MEMH;
     dereg_params.memh       = memh;
     EXPECT_UCS_OK(uct_md_mem_dereg_v2(md(), &dereg_params));
+#else
+    UCS_TEST_SKIP_R("built without pidfd support");
+#endif
+}
+
+/* Over MNNVL, exporters on different hosts can share pid, pid namespace, VA and
+ * buffer_id. Keys that differ only by the exporter GPU UUID must not share a
+ * remote cache entry. */
+UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
+{
+#if HAVE_DECL_SYS_PIDFD_GETFD
+    static const uint8_t patterns[] = {0xAA, 0xBB};
+    const size_t size               = 4096;
+    cuda_posix_fd_mem_buffer buf_a(size, UCS_MEMORY_TYPE_CUDA);
+    cuda_posix_fd_mem_buffer buf_b(size, UCS_MEMORY_TYPE_CUDA);
+    cuda_posix_fd_mem_buffer *bufs[]      = {&buf_a, &buf_b};
+    /* Packing writes pid_ns past the base rkey in a non-default pid ns */
+    uct_cuda_ipc_extended_rkey_t rkeys[2]  = {};
+    uct_rkey_unpack_params_t unpack_params = {};
+    uct_rkey_bundle_t bundles[2]           = {};
+    uct_cuda_ipc_unpacked_rkey_t *unpacked[2];
+    uct_cuda_ipc_cache_region_t *regions[2];
+    uct_mem_h memhs[2];
+    void *mapped[2];
+    CUdevice cu_dev;
+
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxGetDevice(&cu_dev));
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8((CUdeviceptr)bufs[i]->ptr(),
+                                           patterns[i], size));
+        ASSERT_UCS_OK(pack_posix_fd_key(*bufs[i], size, &memhs[i],
+                                        &rkeys[i].super));
+        ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD,
+                  rkeys[i].super.ph.handle_type);
+    }
+
+    /* Same exporter identity as seen by the cache, different GPU */
+    rkeys[1].super.pid          = rkeys[0].super.pid;
+    rkeys[1].super.d_bptr       = rkeys[0].super.d_bptr;
+    rkeys[1].super.ph.buffer_id = rkeys[0].super.ph.buffer_id;
+    rkeys[1].pid_ns             = rkeys[0].pid_ns;
+    tamper_rkey_uuid(&rkeys[0].super, 0x1234LL, 0x5678LL);
+    tamper_rkey_uuid(&rkeys[1].super, 0x1234LL, 0x9abcLL);
+
+    for (int i = 0; i < 2; i++) {
+        ASSERT_UCS_OK(uct_rkey_unpack_v2(md()->component, &rkeys[i],
+                                         &unpack_params, &bundles[i]));
+    }
+
+    /* Map both before unmapping either, as a consumer holding both peers'
+     * rkeys does */
+    for (int i = 0; i < 2; i++) {
+        unpacked[i] = (uct_cuda_ipc_unpacked_rkey_t*)bundles[i].rkey;
+        ASSERT_UCS_OK(uct_cuda_ipc_map_memhandle(&unpacked[i]->super, cu_dev,
+                                                 &mapped[i], &regions[i],
+                                                 UCS_LOG_LEVEL_ERROR));
+    }
+
+    EXPECT_NE(mapped[0], mapped[1]);
+    for (int i = 0; i < 2; i++) {
+        EXPECT_EQ(std::vector<uint8_t>(size, patterns[i]),
+                  read_device(mapped[i], size))
+                << "key " << i;
+    }
+
+    /* Release the rkeys first, so that unmapping with cache disabled drops the
+     * last reference and the mapping does not outlive the test */
+    for (int i = 0; i < 2; i++) {
+        uct_cuda_ipc_mapping_t mapping;
+
+        uct_cuda_ipc_mapping_init(&mapping, &unpacked[i]->super, mapped[i],
+                                  regions[i]);
+        EXPECT_UCS_OK(uct_rkey_release(md()->component, &bundles[i]));
+        uct_cuda_ipc_unmap_memhandle(&mapping, cu_dev, 0);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        mem_dereg(memhs[i]);
+    }
 #else
     UCS_TEST_SKIP_R("built without pidfd support");
 #endif
