@@ -1428,6 +1428,53 @@ UCS_TEST_P(test_md_dmabuf, mem_query_dmabuf)
 
 UCT_MD_INSTANTIATE_TEST_CASE(test_md_dmabuf)
 
+#ifdef SHM_HUGETLB
+class test_md_sysv : public test_md {
+protected:
+    void check_small_alloc(size_t expected_length)
+    {
+        constexpr uct_alloc_method_t method = UCT_ALLOC_METHOD_MD;
+        uct_md_h md_ref                     = md();
+        uct_mem_alloc_params_t params       = {};
+        uct_allocated_memory_t mem;
+
+        params.field_mask = UCT_MEM_ALLOC_PARAM_FIELD_MDS;
+        params.mds.mds    = &md_ref;
+        params.mds.count  = 1;
+        ASSERT_UCS_OK(uct_mem_alloc(ucs_get_page_size(), &method, 1, &params,
+                                    &mem));
+        EXPECT_EQ(expected_length, mem.length);
+        EXPECT_UCS_OK(uct_mem_free(&mem));
+    }
+};
+
+UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
+{
+    const ssize_t huge_page_size = ucs_get_huge_page_size();
+    int shmid;
+
+    if (huge_page_size <= 0) {
+        UCS_TEST_SKIP_R("huge pages are not supported");
+    }
+
+    /* Probe the kernel independently of UCX's permission and size checks. */
+    shmid = shmget(IPC_PRIVATE, huge_page_size, IPC_CREAT | SHM_HUGETLB | 0600);
+    if (shmid < 0) {
+        UCS_TEST_SKIP_R("cannot allocate a SysV huge page");
+    }
+
+    ASSERT_EQ(0, shmctl(shmid, IPC_RMID, nullptr));
+    check_small_alloc(huge_page_size);
+}
+
+UCS_TEST_P(test_md_sysv, try_hugetlb, "SYSV_HUGETLB_MODE=try")
+{
+    check_small_alloc(ucs_get_page_size());
+}
+
+_UCT_MD_INSTANTIATE_TEST_CASE(test_md_sysv, sysv)
+#endif
+
 class test_rocm_copy : public test_md {
 };
 

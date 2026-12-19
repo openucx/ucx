@@ -90,7 +90,11 @@ uct_sysv_mem_alloc(uct_md_h tl_md, size_t *length_p, void **address_p,
 
 #ifdef SHM_HUGETLB
     if (md->config->hugetlb_mode != UCS_NO) {
-        status = ucs_sysv_alloc(&seg->length, seg->length * 2, &seg->address,
+        /* Limit padding only when regular pages are an option. */
+        size_t max_size = (md->config->hugetlb_mode == UCS_YES) ?
+                          SIZE_MAX : seg->length * 2;
+
+        status = ucs_sysv_alloc(&seg->length, max_size, &seg->address,
                                 UCT_MM_SYSV_MSTR | SHM_HUGETLB, alloc_name,
                                 &shmid);
         if (status == UCS_OK) {
