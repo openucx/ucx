@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -183,22 +183,28 @@ void uct_cuda_ipc_copy_level<UCS_DEVICE_LEVEL_BLOCK>(void *dst, const void *src,
     auto d1  = reinterpret_cast<char *>(dst);
     const vec4 *s4;
     vec4 *d4;
-    int warp, num_warps, idx;
+    constexpr unsigned tile_size = UCT_CUDA_IPC_WARP_SIZE *
+                                   UCT_CUDA_IPC_COPY_LOOP_UNROLL;
+    const unsigned tid = threadIdx.x + blockDim.x *
+                         (threadIdx.y + blockDim.y * threadIdx.z);
+    const unsigned num_threads = blockDim.x * blockDim.y * blockDim.z;
+    const unsigned warp        = tid / UCT_CUDA_IPC_WARP_SIZE;
+    const unsigned lane        = tid % UCT_CUDA_IPC_WARP_SIZE;
+    const unsigned first       = warp * tile_size + lane;
+    const unsigned stride      = num_threads * UCT_CUDA_IPC_COPY_LOOP_UNROLL;
+    /* A partial warp cannot cover a tile. Use the strided loops instead. */
+    const bool full_warps = (num_threads % UCT_CUDA_IPC_WARP_SIZE) == 0;
     size_t num_lines;
 
     if (UCS_DEVICE_IS_ALIGNED_POW2((intptr_t)s1, sizeof(vec4)) &&
         UCS_DEVICE_IS_ALIGNED_POW2((intptr_t)d1, sizeof(vec4))) {
         vec4 tmp[UCT_CUDA_IPC_COPY_LOOP_UNROLL];
-        warp      = threadIdx.x / UCT_CUDA_IPC_WARP_SIZE;
-        num_warps = blockDim.x / UCT_CUDA_IPC_WARP_SIZE;
-        idx       = threadIdx.x % UCT_CUDA_IPC_WARP_SIZE;
         s4        = reinterpret_cast<const vec4*>(s1);
         d4        = reinterpret_cast<vec4*>(d1);
-        num_lines = (len / (UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL * sizeof(vec4))) *
-                    (UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL);
+        num_lines = full_warps ?
+                    (len / (tile_size * sizeof(vec4))) * tile_size : 0;
 
-        for (size_t line = warp * UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL + idx; line < num_lines;
-             line += num_warps * UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL) {
+        for (size_t line = first; line < num_lines; line += stride) {
 #pragma unroll
             for (int i = 0; i < UCT_CUDA_IPC_COPY_LOOP_UNROLL; i++) {
                 tmp[i] = uct_cuda_ipc_ld_global_cg(s4 + (line + UCT_CUDA_IPC_WARP_SIZE * i));
@@ -217,7 +223,7 @@ void uct_cuda_ipc_copy_level<UCS_DEVICE_LEVEL_BLOCK>(void *dst, const void *src,
         s4 = s4 + num_lines;
         d4 = d4 + num_lines;
         num_lines = len / sizeof(vec4);
-        for (size_t line = threadIdx.x; line < num_lines; line += blockDim.x) {
+        for (size_t line = tid; line < num_lines; line += num_threads) {
             vec4 v = uct_cuda_ipc_ld_global_cg(s4 + line);
             uct_cuda_ipc_st_global_cg(d4 + line, v);
         }
@@ -238,16 +244,12 @@ void uct_cuda_ipc_copy_level<UCS_DEVICE_LEVEL_BLOCK>(void *dst, const void *src,
         vec2 *d2;
         vec2 tmp2[UCT_CUDA_IPC_COPY_LOOP_UNROLL];
 
-        warp      = threadIdx.x / UCT_CUDA_IPC_WARP_SIZE;
-        num_warps = blockDim.x / UCT_CUDA_IPC_WARP_SIZE;
-        idx       = threadIdx.x % UCT_CUDA_IPC_WARP_SIZE;
         s2        = reinterpret_cast<const vec2*>(s1);
         d2        = reinterpret_cast<vec2*>(d1);
-        num_lines = (len / (UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL * sizeof(vec2))) *
-                    (UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL);
+        num_lines = full_warps ?
+                    (len / (tile_size * sizeof(vec2))) * tile_size : 0;
 
-        for (size_t line = warp * UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL + idx; line < num_lines;
-             line += num_warps * UCT_CUDA_IPC_WARP_SIZE * UCT_CUDA_IPC_COPY_LOOP_UNROLL) {
+        for (size_t line = first; line < num_lines; line += stride) {
 #pragma unroll
             for (int i = 0; i < UCT_CUDA_IPC_COPY_LOOP_UNROLL; i++) {
                 tmp2[i] = uct_cuda_ipc_ld_global_cg(s2 + (line + UCT_CUDA_IPC_WARP_SIZE * i));
@@ -267,7 +269,7 @@ void uct_cuda_ipc_copy_level<UCS_DEVICE_LEVEL_BLOCK>(void *dst, const void *src,
         s2 = s2 + num_lines;
         d2 = d2 + num_lines;
         num_lines = len / sizeof(vec2);
-        for (size_t line = threadIdx.x; line < num_lines; line += blockDim.x) {
+        for (size_t line = tid; line < num_lines; line += num_threads) {
             vec2 v2 = uct_cuda_ipc_ld_global_cg(s2 + line);
             uct_cuda_ipc_st_global_cg(d2 + line, v2);
         }
@@ -281,7 +283,7 @@ void uct_cuda_ipc_copy_level<UCS_DEVICE_LEVEL_BLOCK>(void *dst, const void *src,
         d1 = reinterpret_cast<char*>(d2 + num_lines);
     }
 
-    for (size_t line = threadIdx.x; line < len; line += blockDim.x) {
+    for (size_t line = tid; line < len; line += num_threads) {
         d1[line] = s1[line];
     }
 }
