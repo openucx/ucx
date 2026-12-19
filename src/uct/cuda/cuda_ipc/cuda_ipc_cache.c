@@ -227,7 +227,7 @@ uct_cuda_ipc_cache_region_remove(uct_cuda_ipc_cache_t *cache,
 {
     ucs_status_t status;
 
-    if (region->in_pgtable) {
+    if (region->in_cache) {
         status = ucs_pgtable_remove(&cache->pgtable, &region->super);
         if (status != UCS_OK) {
             ucs_warn("failed to remove address:%p from cache (%s)",
@@ -235,7 +235,7 @@ uct_cuda_ipc_cache_region_remove(uct_cuda_ipc_cache_t *cache,
             return;
         }
 
-        region->in_pgtable = 0;
+        region->in_cache = 0;
     }
 
     if (region->refcount == 0) {
@@ -297,9 +297,9 @@ static void uct_cuda_ipc_multi_view_retire(uct_cuda_ipc_cache_t *cache,
 {
     uct_cuda_ipc_cache_region_t *region = &view->super;
 
-    if (view->in_map) {
+    if (region->in_cache) {
         ucs_interval_map_remove(&cache->views, &view->node);
-        view->in_map = 0;
+        region->in_cache = 0;
     }
 
     if (region->refcount == 0) {
@@ -358,8 +358,7 @@ static void uct_cuda_ipc_cache_evict_lru(uct_cuda_ipc_cache_t *cache)
     }
 }
 
-static void uct_cuda_ipc_cache_purge(uct_cuda_ipc_cache_t *cache,
-                                     int close_handles)
+static void uct_cuda_ipc_cache_purge(uct_cuda_ipc_cache_t *cache)
 {
     uct_cuda_ipc_cache_region_t *region, *tmp;
     ucs_list_link_t region_list;
@@ -368,15 +367,13 @@ static void uct_cuda_ipc_cache_purge(uct_cuda_ipc_cache_t *cache,
     ucs_pgtable_purge(&cache->pgtable, uct_cuda_ipc_cache_region_collect_callback,
                       &region_list);
     ucs_list_for_each_safe(region, tmp, &region_list, list) {
-        region->in_pgtable = 0;
-        if ((region->refcount != 0) && close_handles) {
+        region->in_cache = 0;
+        if (region->refcount != 0) {
             continue;
         }
 
         uct_cuda_ipc_cache_lru_remove(cache, region);
-        if (close_handles) {
-            uct_cuda_ipc_close_memhandle(region);
-        }
+        uct_cuda_ipc_close_memhandle(region);
 
         ucs_free(region);
     }
@@ -801,36 +798,23 @@ out:
     return UCS_OK;
 }
 
-#if HAVE_CUDA_FABRIC
-/* A view may be wider than the key, and a replaced view is no longer found by
- * address, so it is released by the reference the mapping holds */
 static void
-uct_cuda_ipc_multi_view_release(uct_cuda_ipc_cache_t *cache,
-                                uct_cuda_ipc_cache_region_t *region,
-                                const void *mapped_addr, int cache_enabled)
+uct_cuda_ipc_cache_assert_mapped_addr(uct_cuda_ipc_cache_region_t *region,
+                                      const void *mapped_addr)
 {
-    uct_cuda_ipc_cache_view_t *view;
-
-    ucs_assert(region->key.ph.handle_type ==
-               UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI);
-    view = ucs_derived_of(region, uct_cuda_ipc_cache_view_t);
-
-    pthread_rwlock_wrlock(&cache->lock);
-    ucs_assertv((mapped_addr >= region->mapped_addr) &&
-                (mapped_addr < UCS_PTR_BYTE_OFFSET(region->mapped_addr,
-                                                   region->key.b_len)),
-                "mapped_addr=%p view=%p len=%zu", mapped_addr,
-                region->mapped_addr, region->key.b_len);
-    ucs_assert(region->refcount >= 1);
-    region->refcount--;
-
-    if ((region->refcount == 0) && (!view->in_map || !cache_enabled)) {
-        uct_cuda_ipc_multi_view_retire(cache, view);
+#if HAVE_CUDA_FABRIC
+    if (region->key.ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) {
+        ucs_assertv((mapped_addr >= region->mapped_addr) &&
+                    (mapped_addr < UCS_PTR_BYTE_OFFSET(region->mapped_addr,
+                                                       region->key.b_len)),
+                    "mapped_addr=%p view=%p len=%zu", mapped_addr,
+                    region->mapped_addr, region->key.b_len);
+        return;
     }
-
-    pthread_rwlock_unlock(&cache->lock);
-}
 #endif
+    ucs_assertv(region->mapped_addr == mapped_addr,
+                "mapped_addr=%p region=%p", mapped_addr, region->mapped_addr);
+}
 
 static void
 uct_cuda_ipc_cache_destroy_region(uct_cuda_ipc_cache_t *cache, uintptr_t d_bptr,
@@ -861,9 +845,9 @@ release:
         region->refcount--;
     }
 
-    if (!region->refcount && (!cache_enabled || !region->in_pgtable)) {
+    if (!region->refcount && (!cache_enabled || !region->in_cache)) {
         if (mapped_addr != NULL) {
-            ucs_assert(region->mapped_addr == mapped_addr);
+            uct_cuda_ipc_cache_assert_mapped_addr(region, mapped_addr);
         }
 
         uct_cuda_ipc_cache_region_destroy(cache, region);
@@ -894,16 +878,6 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
                   mapping->pid_ns, cu_dev);
         goto out;
     }
-
-#if HAVE_CUDA_FABRIC
-    if ((mapping->cache_region != NULL) &&
-        (mapping->cache_region->key.ph.handle_type ==
-         UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI)) {
-        uct_cuda_ipc_multi_view_release(cache, mapping->cache_region,
-                                        mapping->mapped_addr, cache_enabled);
-        goto out;
-    }
-#endif
 
     uct_cuda_ipc_cache_destroy_region(cache, mapping->d_bptr,
                                       mapping->mapped_addr, cache_enabled,
@@ -998,6 +972,7 @@ uct_cuda_ipc_multi_view_get(uct_cuda_ipc_cache_t *cache,
     region->mapped_addr = (void*)mapped_addr;
     region->refcount    = 1;
     region->cu_dev      = cu_dev;
+    region->in_cache    = 0;
 
     /* Retire views of other metadata buffers, and views contained in the new
      * view */
@@ -1011,7 +986,7 @@ uct_cuda_ipc_multi_view_get(uct_cuda_ipc_cache_t *cache,
 
     ucs_interval_map_insert(&cache->views, &view->node, key->d_bptr,
                             key->d_bptr + key->b_len);
-    view->in_map = 1;
+    region->in_cache = 1;
     uct_cuda_ipc_cache_lru_add(cache, region);
 
     uct_cuda_ipc_cache_evict_lru(cache);
@@ -1095,7 +1070,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
             if (ucs_unlikely(status != UCS_OK)) {
                 if (ucs_likely(status == UCS_ERR_ALREADY_EXISTS)) {
                     /* unmap all cache entries and retry */
-                    uct_cuda_ipc_cache_purge(cache, 1);
+                    uct_cuda_ipc_cache_purge(cache);
                     status = uct_cuda_ipc_open_memhandle(
                             ext_key, cu_dev, (CUdeviceptr*)mapped_addr,
                             log_level);
@@ -1138,7 +1113,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
     region->mapped_addr = *mapped_addr;
     region->refcount    = 1;
     region->cu_dev      = cu_dev;
-    region->in_pgtable  = 0;
+    region->in_cache    = 0;
 
     status = UCS_PROFILE_CALL(ucs_pgtable_insert,
                               &cache->pgtable, &region->super);
@@ -1159,7 +1134,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
         goto err;
     }
 
-    region->in_pgtable = 1;
+    region->in_cache = 1;
     *region_p          = region;
     uct_cuda_ipc_cache_lru_add(cache, region);
 
