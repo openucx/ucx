@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019-2026. ALL RIGHTS RESERVED.
+* Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -1119,27 +1120,8 @@ ucs_topo_sys_device_bdf_name(ucs_sys_device_t sys_dev, char *buffer, size_t max)
 
 int ucs_topo_parse_bus_id(const char *name, ucs_sys_bus_id_t *bus_id)
 {
-    unsigned domain;
-    unsigned bus;
-    unsigned slot;
-    unsigned function;
-    char trailing;
-
-    if (sscanf(name, "%4x:%2x:%2x.%1x%c", &domain, &bus, &slot, &function,
-               &trailing) != 4) {
-        return 0;
-    }
-
-    if ((domain > UINT16_MAX) || (bus > UINT8_MAX) ||
-        (slot > 31) || (function > 7)) {
-        return 0;
-    }
-
-    bus_id->domain   = (uint16_t)domain;
-    bus_id->bus      = (uint8_t)bus;
-    bus_id->slot     = (uint8_t)slot;
-    bus_id->function = (uint8_t)function;
-    return 1;
+    return sscanf(name, "%hx:%hhx:%hhx.%hhx", &bus_id->domain, &bus_id->bus,
+                  &bus_id->slot, &bus_id->function) == 4;
 }
 
 ucs_status_t

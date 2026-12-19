@@ -42,9 +42,11 @@ UCS_TEST_F(test_musa_contract, device_mapping)
 UCS_TEST_F(test_musa_contract, rejects_unknown_and_non_musa_devices)
 {
     ucs_sys_device_t non_musa_sys_dev;
+    ucs_sys_bus_id_t non_musa_bus_id;
 
-    ASSERT_UCS_OK(ucs_topo_find_device_by_bdf_name("fffb:00:00.0",
-                                                   &non_musa_sys_dev));
+    ASSERT_TRUE(ucs_topo_parse_bus_id("fffb:00:00.0", &non_musa_bus_id));
+    ASSERT_UCS_OK(ucs_topo_find_device_by_bus_id_and_user_value(
+            &non_musa_bus_id, 100, &non_musa_sys_dev));
     EXPECT_EQ(-1, uct_musa_base_get_device_by_sys_dev(non_musa_sys_dev));
     EXPECT_EQ(-1, uct_musa_base_get_device_by_sys_dev(
                          UCS_SYS_DEVICE_ID_UNKNOWN));

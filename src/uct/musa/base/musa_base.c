@@ -159,13 +159,17 @@ ucs_sys_device_t uct_musa_base_get_sys_dev(unsigned device)
 
 int uct_musa_base_get_device_by_sys_dev(ucs_sys_device_t sys_dev)
 {
-    uintptr_t user_value = ucs_topo_sys_device_get_user_value(sys_dev);
+    const uct_musa_base_devices_t *devices = uct_musa_base_init_devices();
+    unsigned i;
 
-    if (user_value == UCS_SYS_DEVICE_USER_VALUE_EMPTY) {
-        return -1;
+    for (i = 0; i < devices->num_devices; ++i) {
+        if ((devices->sys_devices[i] != UCS_SYS_DEVICE_ID_UNKNOWN) &&
+            (devices->sys_devices[i] == sys_dev)) {
+            return (int)i;
+        }
     }
 
-    return (int)user_value;
+    return -1;
 }
 
 ucs_status_t

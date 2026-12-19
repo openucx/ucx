@@ -376,8 +376,10 @@ UCS_TEST_F(test_topo, pci_id_nonexistent_bdf) {
     static const char *bdf = "ffff:ff:ff.1";
     ucs_sys_device_t sys_dev;
     ucs_sys_pci_id_t pci_id;
+    ucs_sys_bus_id_t bus_id;
 
     /* NOTE: Nonexistent BDF is still registered as a sys_dev */
+    ASSERT_TRUE(ucs_topo_parse_bus_id(bdf, &bus_id));
     ASSERT_UCS_OK(ucs_topo_find_device_by_bdf_name(bdf, &sys_dev));
     ASSERT_NE(UCS_SYS_DEVICE_ID_UNKNOWN, sys_dev);
 
@@ -742,7 +744,9 @@ UCS_TEST_F(test_topo, bdf_name) {
     static const char *dev_name = "test_bdf_name";
 
     ucs_sys_device_t sys_dev    = UCS_SYS_DEVICE_ID_UNKNOWN;
+    ucs_sys_bus_id_t bus_id;
 
+    ASSERT_TRUE(ucs_topo_parse_bus_id(bdf_name, &bus_id));
     ucs_status_t status = ucs_topo_find_device_by_bdf_name(bdf_name, &sys_dev);
     ASSERT_UCS_OK(status);
     ASSERT_NE(UCS_SYS_DEVICE_ID_UNKNOWN, sys_dev);
@@ -1727,11 +1731,13 @@ UCS_TEST_F(test_topo_p2p_redirect, not_peers) {
 
 UCS_TEST_F(test_topo_p2p_redirect, root_port) {
     add_topology(1, 2);
+    std::string root_port_child = m_root_port + "/0000:01:00.0";
 
     /* Bus IDs of the root ports 0000:00:01.0 and 0000:00:02.0 */
     EXPECT_EQ(0x100, ucs_topo_sysfs_get_root_port(m_nic.c_str()));
     EXPECT_EQ(0x100, ucs_topo_sysfs_get_root_port(m_peer.c_str()));
     EXPECT_EQ(0x200, ucs_topo_sysfs_get_root_port(m_other_nic.c_str()));
+    EXPECT_EQ(0x100, ucs_topo_sysfs_get_root_port(root_port_child.c_str()));
 
     /* The host bridge and the root port itself are not behind a root port */
     for (const auto &path : {host_bridge(), m_root_port}) {
