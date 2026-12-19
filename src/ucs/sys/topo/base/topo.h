@@ -593,6 +593,19 @@ ucs_sys_pci_id_t ucs_topo_sys_device_get_pci_id(ucs_sys_device_t sys_dev);
 
 
 /**
+ * Get the PCI identifier of the physical function of a system device which is
+ * a virtual function.
+ *
+ * @param [in] sys_dev System device index.
+ *
+ * @return PCI identifier of the physical function, or UCS_SYS_PCI_ID_UNDEFINED
+ *         if the system device is invalid, is not a virtual function, or its
+ *         physical function is not visible in sysfs.
+ */
+ucs_sys_pci_id_t ucs_topo_sys_device_get_pf_pci_id(ucs_sys_device_t sys_dev);
+
+
+/**
  * Set the closest NUMA node for a given system device.
  *
  * @param [in] sys_dev   System device index.
