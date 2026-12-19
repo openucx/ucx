@@ -1,6 +1,7 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
+* Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -43,6 +44,11 @@ void test_ucp_tag::get_test_variants(std::vector<ucp_test_variant>& variants)
 void test_ucp_tag::init()
 {
     ucp_test::init();
+    init_eps();
+}
+
+void test_ucp_tag::init_eps()
+{
     sender().connect(&receiver(), get_ep_params());
 
     ctx_attr.field_mask = 0;
