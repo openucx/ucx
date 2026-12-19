@@ -133,6 +133,7 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
                       "it without an IPC handle", address, length);
         } else if (uct_rocm_base_vmm_export_fd(vmm_base, &key->vmm.fd) !=
                    UCS_OK) {
+            /* The fd is undefined after a failed export */
             key->vmm.fd = -1;
         } else {
             key->vmm.reg_id = vmm_reg_id;
@@ -212,7 +213,7 @@ uct_rocm_ipc_mem_dereg(uct_md_h md,
     /* The IPC signal is owned by the export table and stays until free. */
     mem_hndl = params->memh;
     /* The exported dmabuf fd is owned by this registration. */
-    if (mem_hndl->is_vmm && uct_rocm_ipc_key_has_handle(mem_hndl)) {
+    if (mem_hndl->is_vmm && (mem_hndl->vmm.fd >= 0)) {
         close(mem_hndl->vmm.fd);
     }
     ucs_free(mem_hndl);

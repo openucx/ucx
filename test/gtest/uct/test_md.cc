@@ -1466,7 +1466,7 @@ protected:
     /* Reserves a VA range and maps it as separate hipMemMap() chunks */
     class vmm_chunks {
     public:
-        vmm_chunks() : m_base(NULL), m_size(0)
+        vmm_chunks() : m_base(NULL), m_size(0), m_chunk(0)
         {
         }
 
@@ -1486,7 +1486,8 @@ protected:
                                           hipMemAllocationGranularityMinimum));
             ASSERT_EQ(hipSuccess, hipMemAddressReserve(&m_base, count * chunk,
                                                        0, 0, 0));
-            m_size = count * chunk;
+            m_size  = count * chunk;
+            m_chunk = chunk;
 
             for (size_t i = 0; i < count; ++i) {
                 hipMemGenericAllocationHandle_t handle;
@@ -1506,10 +1507,8 @@ protected:
 
         ~vmm_chunks()
         {
-            size_t chunk = m_handles.empty() ? 0 : m_size / m_handles.size();
-
             for (void *ptr : m_mapped) {
-                EXPECT_EQ(hipSuccess, hipMemUnmap(ptr, chunk));
+                EXPECT_EQ(hipSuccess, hipMemUnmap(ptr, m_chunk));
             }
             for (hipMemGenericAllocationHandle_t handle : m_handles) {
                 EXPECT_EQ(hipSuccess, hipMemRelease(handle));
@@ -1525,6 +1524,7 @@ protected:
     private:
         void                                         *m_base;
         size_t                                       m_size;
+        size_t                                       m_chunk;
         std::vector<hipMemGenericAllocationHandle_t> m_handles;
         std::vector<void*>                           m_mapped;
     };
