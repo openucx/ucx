@@ -366,7 +366,9 @@ ucp_datatype_iter_cleanup(ucp_datatype_iter_t *dt_iter, int dereg,
 static UCS_F_ALWAYS_INLINE int
 ucp_datatype_iter_is_begin(const ucp_datatype_iter_t *dt_iter)
 {
-    return dt_iter->offset == 0;
+    return (dt_iter->offset == 0) &&
+           ((dt_iter->dt_class != UCP_DATATYPE_SGL) ||
+            (dt_iter->type.sgl.frag_offset == 0));
 }
 
 static UCS_F_ALWAYS_INLINE void

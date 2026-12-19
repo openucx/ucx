@@ -354,6 +354,30 @@ static int ucp_flush_check_completion(ucp_request_t *req)
     return 1;
 }
 
+static int ucp_ep_flush_wait_for_rma(ucp_request_t *req)
+{
+    ucp_ep_h ep = req->send.ep;
+
+    if (!req->send.flush.wait_rma_reqs || !ep->ext->flush_wait_rma ||
+        ucs_hlist_is_empty(&ep->ext->pending_rma_reqs)) {
+        return 0;
+    }
+
+    ucp_trace_req(req, "flush ep %p wait for pending RMA requests", ep);
+    req->send.lane = UCP_NULL_LANE;
+    ucp_ep_pending_rma_reqs_add(req);
+    return 1;
+}
+
+/* A flush pending on a surviving lane must wait for replay before
+ * flushing the new set of lanes. */
+static int ucp_ep_flush_wait_for_replay(ucp_request_t *req)
+{
+    return (req->send.flush.lane_generation !=
+            req->send.ep->ext->lane_generation) &&
+           ucp_ep_flush_wait_for_rma(req);
+}
+
 static unsigned ucp_ep_flush_resume_slow_path_callback(void *arg)
 {
     ucp_request_t *req = arg;
@@ -361,8 +385,10 @@ static unsigned ucp_ep_flush_resume_slow_path_callback(void *arg)
     ucp_trace_req(req, "resume slow path callback comp %d",
                   req->send.state.uct_comp.count);
 
-    ucp_ep_flush_progress(req);
-    ucp_flush_check_completion(req);
+    if (!ucp_ep_flush_wait_for_replay(req)) {
+        ucp_ep_flush_progress(req);
+        ucp_flush_check_completion(req);
+    }
     return 0;
 }
 
@@ -434,11 +460,11 @@ ucs_status_t ucp_ep_flush_progress_pending(uct_pending_req_t *self)
     ucp_lane_index_t lane = req->send.lane;
     ucp_ep_h ep           = req->send.ep;
     ucs_status_t status;
-    int completed;
 
     ucs_assert(!(req->flags & UCP_REQUEST_FLAG_COMPLETED));
 
-    if (req->send.flush.sw_state == UCP_FLUSH_SW_STATE_RESTART_PENDING) {
+    if ((req->send.flush.sw_state == UCP_FLUSH_SW_STATE_RESTART_PENDING) ||
+        ucp_ep_flush_wait_for_replay(req)) {
         return UCS_OK;
     }
 
@@ -458,33 +484,25 @@ ucs_status_t ucp_ep_flush_progress_pending(uct_pending_req_t *self)
         ucp_ep_flush_request_update_uct_comp(req, -1, UCS_BIT(lane));
     } else if (status == UCS_INPROGRESS) {
         ucp_ep_flush_request_update_uct_comp(req, 0, UCS_BIT(lane));
-    } else if (UCS_STATUS_IS_ERR(status) && (status != UCS_ERR_NO_RESOURCE)) {
+    } else if (status != UCS_ERR_NO_RESOURCE) {
         ucp_ep_flush_error(req, lane, status);
-        /* UCT removes the pending request after a hard error. */
-        req->send.lane = UCP_NULL_LANE;
     }
 
-    /* A pending callback owns its lane until it returns. The marker may be
-     * cleared above when the callback was removed.
-     */
+    /* Keep ownership through progress so another lane cannot queue the
+     * same pending request. Completion may release it. */
     ucp_ep_flush_progress(req);
-    completed = ucp_flush_check_completion(req);
-
-    /* If the operation has not completed, and not started on all selected lanes,
-     * add slow-path progress to resume */
-    if (!completed &&
-        (req->send.flush.all_lanes & req->send.flush.lane_mask &
-         ~req->send.flush.started_lanes)) {
-        ucp_ep_flush_request_resched(ep, req);
+    if (ucp_flush_check_completion(req)) {
+        return UCS_OK;
     }
 
     if (status == UCS_ERR_NO_RESOURCE) {
-        return UCS_ERR_NO_RESOURCE;
-    } else if (!UCS_STATUS_IS_ERR(status)) {
-        /* flushed callback might release the request */
-        if (!completed) {
-            req->send.lane = UCP_NULL_LANE;
-        }
+        return status;
+    }
+
+    req->send.lane = UCP_NULL_LANE;
+    if (req->send.flush.all_lanes & req->send.flush.lane_mask &
+        ~req->send.flush.started_lanes) {
+        ucp_ep_flush_request_resched(ep, req);
     }
 
     return UCS_OK;
@@ -517,11 +535,7 @@ static unsigned ucp_ep_flush_failover_oneshot_cb(void *arg)
     ucp_ep_flush_request_reset(req);
 
     /* The requests restarted by the lane failure may be queued again */
-    if (req->send.flush.wait_rma_reqs &&
-        !ucs_hlist_is_empty(&req->send.ep->ext->pending_rma_reqs)) {
-        ucp_trace_req(req, "flush ep %p restart after RMA requests",
-                      req->send.ep);
-        ucp_ep_pending_rma_reqs_add(req);
+    if (ucp_ep_flush_wait_for_rma(req)) {
         return 1;
     }
 
@@ -544,6 +558,9 @@ void ucp_ep_flush_completion(uct_completion_t *self)
     req->status = status;
 
     if (status == UCS_OK) {
+        if (ucp_ep_flush_wait_for_replay(req)) {
+            return;
+        }
         ucp_ep_flush_progress(req);
     } else {
         /* In case of lane failure the flush operation should be resubmitted
@@ -808,13 +825,11 @@ ucs_status_ptr_t ucp_ep_flush_internal(ucp_ep_h ep, unsigned req_flags,
     }
 
     req->send.flush.wait_rma_reqs = 1;
-    if (ucs_hlist_is_empty(&ep->ext->pending_rma_reqs)) {
-        return ucp_ep_flush_request_start(req, param);
+    if (ucp_ep_flush_wait_for_rma(req)) {
+        return req + 1;
     }
 
-    ucp_trace_req(req, "flush ep %p wait for pending RMA requests", ep);
-    ucp_ep_pending_rma_reqs_add(req);
-    return req + 1;
+    return ucp_ep_flush_request_start(req, param);
 }
 
 static void ucp_ep_flushed_callback(ucp_request_t *req)

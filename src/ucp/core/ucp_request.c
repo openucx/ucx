@@ -336,7 +336,6 @@ void ucp_request_pending_rma_add(ucp_request_t *req)
     /* A request with an id may be linked in the endpoint proto_reqs list, and
      * the remote completion counters track it */
     if (!(req->flags & UCP_REQUEST_FLAG_PROTO_SEND) ||
-        (req->flags & UCP_REQUEST_FLAG_PENDING_RMA) ||
         (req->id != UCS_PTR_MAP_KEY_INVALID)) {
         return;
     }
@@ -345,7 +344,10 @@ void ucp_request_pending_rma_add(ucp_request_t *req)
      * flushed, also after a restart selects a multi-lane protocol */
     op_id = ucp_proto_select_op_id(&req->send.proto_config->select_param);
     if ((op_id == UCP_OP_ID_PUT) || (op_id == UCP_OP_ID_GET)) {
-        ucp_ep_pending_rma_reqs_add(req);
+        req->send.ep->ext->flush_wait_rma = 1;
+        if (!(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
+            ucp_ep_pending_rma_reqs_add(req);
+        }
     }
 }
 

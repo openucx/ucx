@@ -889,6 +889,70 @@ void ucp_proto_request_restart(ucp_request_t *req)
     }
 }
 
+static unsigned ucp_proto_request_restart_progress(void *arg)
+{
+    ucp_request_t *req  = arg;
+    ucp_worker_h worker = req->send.ep->worker;
+
+    UCS_ASYNC_BLOCK(&worker->async);
+    ucp_worker_flush_ops_count_add(worker, -1);
+    if (req->send.ep->flags & UCP_EP_FLAG_FAILED) {
+        ucp_proto_request_zcopy_complete(req, UCS_ERR_CANCELED);
+    } else {
+        ucp_proto_request_restart(req);
+    }
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return 1;
+}
+
+/* Keep operation lookup off the successful completion path. */
+void UCS_F_NOINLINE
+ucp_proto_request_restart_from_completion(ucp_request_t *req)
+{
+    ucp_ep_h ep = req->send.ep;
+
+    ucp_request_pending_rma_add(req);
+    if (!(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
+        ucp_proto_request_restart(req);
+        return;
+    }
+
+    /* A queued restart has no UCT work for worker flush to observe. */
+    ucp_worker_flush_ops_count_add(ep->worker, +1);
+    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                              ucp_proto_request_restart_progress, req);
+    ucp_worker_signal_internal(ep->worker);
+}
+
+static int ucp_proto_request_restart_remove_filter(
+        const ucs_callbackq_elem_t *elem, void *arg)
+{
+    ucp_request_t *req = elem->arg;
+
+    if (elem->cb != ucp_proto_request_restart_progress) {
+        return 0;
+    }
+
+    ucp_request_purge_enqueue_cb(&req->send.uct, arg);
+    return 1;
+}
+
+void ucp_proto_request_restart_purge(ucp_ep_h ep, ucs_status_t status)
+{
+    ucs_queue_head_t queue;
+    ucp_request_t *req;
+
+    ucs_queue_head_init(&queue);
+    ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
+                                  ucp_proto_request_restart_remove_filter,
+                                  &queue);
+    /* Complete outside the callback queue lock: completion can resume flush. */
+    ucs_queue_for_each_extract(req, &queue, send.uct.priv, 1) {
+        ucp_worker_flush_ops_count_add(ep->worker, -1);
+        ucp_proto_request_zcopy_complete(req, status);
+    }
+}
+
 void ucp_proto_request_abort(ucp_request_t *req, ucs_status_t status)
 {
     ucs_assert(UCS_STATUS_IS_ERR(status));
@@ -929,6 +993,7 @@ ucs_status_t ucp_proto_request_bcopy_id_reset(ucp_request_t *req)
 
 void ucp_proto_request_zcopy_abort(ucp_request_t *req, ucs_status_t status)
 {
+    ucp_request_pending_rma_add(req);
     ucp_invoke_uct_completion(&req->send.state.uct_comp, status);
 }
 
@@ -976,9 +1041,32 @@ void ucp_proto_fatal_invalid_stage(ucp_request_t *req, const char *func_name)
               func_name);
 }
 
+static void ucp_proto_offload_zcopy_reset_completion(uct_completion_t *self)
+{
+    ucp_request_t *req = ucs_container_of(self, ucp_request_t,
+                                          send.state.uct_comp);
+
+    if (self->status == UCS_OK) {
+        ucp_proto_request_restart_from_completion(req);
+    } else {
+        ucp_proto_request_zcopy_completion(self);
+    }
+}
+
 ucs_status_t ucp_proto_offload_zcopy_reset(ucp_request_t *req)
 {
     ucs_status_t status;
+
+    if ((req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED) &&
+        (req->send.state.uct_comp.count > 1)) {
+        /* Drop the posting reference; registrations stay valid until every
+         * outstanding operation completes. Restart from worker progress. */
+        req->send.state.uct_comp.func =
+                ucp_proto_offload_zcopy_reset_completion;
+        ucp_request_pending_rma_add(req);
+        ucp_invoke_uct_completion(&req->send.state.uct_comp, UCS_OK);
+        return UCS_ERR_CANCELED;
+    }
 
     status = ucp_proto_request_zcopy_reset(req);
     if (status != UCS_OK) {
@@ -986,6 +1074,5 @@ ucs_status_t ucp_proto_offload_zcopy_reset(ucp_request_t *req)
     }
 
     ucp_datatype_iter_rewind(&req->send.state.dt_iter, UCP_DT_MASK_ALL);
-    req->flags &= ~UCP_REQUEST_FLAG_PROTO_INITIALIZED;
     return UCS_OK;
 }

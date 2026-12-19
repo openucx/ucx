@@ -292,6 +292,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
     ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
+    ep->ext->flush_wait_rma = 1;
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
 #if ENABLE_DEBUG_DATA
@@ -1820,6 +1821,11 @@ ucp_ep_reconfig_internal(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
     ucp_worker_iface_t *wiface;
     ucp_worker_cfg_index_t new_cfg_index;
     ucs_status_t status;
+
+    /* A posted SGL may need replay before its completion arrives. */
+    if (failed_lanes != 0) {
+        ep->ext->flush_wait_rma = 1;
+    }
 
     for (lane = 0; lane < cfg_key.num_lanes; lane++) {
         if (failed_lanes & UCS_BIT(lane)) {
@@ -5739,6 +5745,11 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
     ucp_ep_flush_state_t *flush_state;
     ucp_request_t *req;
 
+    if (ucp_ep->flags & UCP_EP_FLAG_FAILED) {
+        /* A detached lane can still hold operations until its token arrives. */
+        ucp_ep_tf_cleanup(ucp_ep);
+        ucp_proto_request_restart_purge(ucp_ep, status);
+    }
     ucp_proto_rndv_mtype_fc_ep_purge(ucp_ep, status);
 
     while (!ucs_hlist_is_empty(proto_reqs)) {
