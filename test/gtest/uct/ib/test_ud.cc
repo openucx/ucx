@@ -1192,6 +1192,54 @@ UCS_TEST_SKIP_COND_P(test_ud, ep_check_simultaneous_creq_cancel,
     EXPECT_EQ(UCT_UD_EP_NULL_ID, ep(m_e2)->dest_ep_id);
     iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
 }
+
+UCS_TEST_P(test_ud, flush_cancel_unconnected) {
+    disable_async(m_e1);
+    disable_async(m_e2);
+
+    iface(m_e2)->rx.hook = drop_all;
+    m_e1->connect_to_iface(0, *m_e2);
+    /* Do not progress before the flush: the CREQ was posted synchronously,
+     * but its send completion is polled only after the endpoint is purged */
+    ASSERT_FALSE(uct_ud_ep_is_connected(ep(m_e1)));
+    EXPECT_FALSE(ucs_queue_is_empty(&ep(m_e1)->tx.window));
+
+    /* Used to return UCS_INPROGRESS and wait for the handshake forever */
+    EXPECT_UCS_OK(uct_ep_flush(m_e1->ep(0), UCT_FLUSH_FLAG_CANCEL, NULL));
+    EXPECT_TRUE(ucs_queue_is_empty(&ep(m_e1)->tx.window));
+
+    /* A repeated cancel is a no-op */
+    EXPECT_UCS_OK(uct_ep_flush(m_e1->ep(0), UCT_FLUSH_FLAG_CANCEL, NULL));
+
+    short_progress_loop(); /* late send completions land here */
+    m_e1->destroy_ep(0);
+    iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
+}
+
+UCS_TEST_SKIP_COND_P(test_ud, ep_check_unconnected_cancel,
+                     !check_caps(UCT_IFACE_FLAG_EP_CHECK)) {
+    disable_async(m_e1);
+    disable_async(m_e2);
+
+    ep_check_comp.func   = ep_check_done;
+    ep_check_comp.count  = 1;
+    ep_check_comp.status = UCS_OK;
+    ep_check_count       = 0;
+    ep_check_status      = UCS_OK;
+
+    iface(m_e2)->rx.hook = drop_all;
+    m_e1->connect_to_iface(0, *m_e2);
+    ASSERT_EQ(UCS_INPROGRESS, uct_ep_check(m_e1->ep(0), 0, &ep_check_comp));
+    ASSERT_FALSE(uct_ud_ep_is_connected(ep(m_e1)));
+
+    EXPECT_UCS_OK(uct_ep_flush(m_e1->ep(0), UCT_FLUSH_FLAG_CANCEL, NULL));
+    EXPECT_EQ(1u, ep_check_count);
+    EXPECT_EQ(UCS_ERR_CANCELED, ep_check_status);
+
+    short_progress_loop();
+    m_e1->destroy_ep(0);
+    iface(m_e2)->rx.hook = uct_ud_iface_null_hook;
+}
 #endif
 
 UCT_INSTANTIATE_UD_TEST_CASE(test_ud)

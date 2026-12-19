@@ -1324,10 +1324,13 @@ ucs_status_t uct_ud_ep_flush(uct_ep_h ep_h, unsigned flags,
 
     uct_ud_enter(iface);
 
-    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
-        uct_ud_ep_reset_max_psn(ep);
-        ep->tx.acked_psn = (uct_ud_psn_t)(ep->tx.psn - 1);
-        uct_ud_ep_comp_psn_move(ep, ep->tx.psn, ep->tx.acked_psn);
+    if (ucs_unlikely((flags & UCT_FLUSH_FLAG_CANCEL) &&
+                     !uct_ud_ep_is_connected(ep))) {
+        /* No peer endpoint is available to acknowledge CREQ. Purge locally
+         * so cancel completes any checks waiting for the handshake. */
+        uct_ud_ep_purge(ep, UCS_ERR_CANCELED);
+        status = UCS_OK;
+        goto complete;
     }
 
     if (ucs_unlikely(uct_ud_iface_has_pending_async_ev(iface))) {
@@ -1335,7 +1338,14 @@ ucs_status_t uct_ud_ep_flush(uct_ep_h ep_h, unsigned flags,
         goto out;
     }
 
+    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
+        uct_ud_ep_reset_max_psn(ep);
+        ep->tx.acked_psn = (uct_ud_psn_t)(ep->tx.psn - 1);
+        uct_ud_ep_comp_psn_move(ep, ep->tx.psn, ep->tx.acked_psn);
+    }
+
     status = uct_ud_ep_flush_nolock(iface, ep, flags, comp);
+complete:
     if (status == UCS_OK) {
         UCT_TL_EP_STAT_FLUSH(&ep->super);
         ucs_assert(ucs_queue_is_empty(&ep->tx.window));
