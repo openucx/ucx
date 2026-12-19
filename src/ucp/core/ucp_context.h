@@ -593,6 +593,10 @@ typedef struct ucp_tl_iface_atomic_flags {
                              UCS_BIT(UCT_ATOMIC_OP_SWAP) | \
                              UCS_BIT(UCT_ATOMIC_OP_CSWAP))
 
+#define UCP_ATOMIC64_BASIC_OP_MASK  UCS_BIT(UCT_ATOMIC_OP_ADD)
+#define UCP_ATOMIC64_BASIC_FOP_MASK (UCS_BIT(UCT_ATOMIC_OP_ADD) | \
+                                     UCS_BIT(UCT_ATOMIC_OP_CSWAP))
+
 
 /*
  * Define UCP active message handler helper macro.
