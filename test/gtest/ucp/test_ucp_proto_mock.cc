@@ -3158,6 +3158,58 @@ protected:
         m_bandwidth[nic_name(index)] = bandwidth;
     }
 
+    void check_rndv_get_lane_swap(unsigned first_net_slot,
+                                 const char *first_net_device = nullptr)
+    {
+        const auto key        = make_select_key(
+                UCP_OP_ID_RNDV_RECV, UCS_MEMORY_TYPE_HOST, UCP_DATATYPE_CONTIG,
+                UCS_SYS_DEVICE_ID_UNKNOWN, 1);
+        const auto *selection = select_direct(key.param);
+        const auto *candidate = find_protocol_candidate(selection,
+                                                         "rndv/get/zcopy");
+        ASSERT_NE(nullptr, candidate);
+
+        const auto *priv       =
+                reinterpret_cast<const ucp_proto_rndv_bulk_priv_t*>(
+                        &ucs_array_elem(&selection->proto_init.priv_buf,
+                                        candidate->priv_offset));
+        const auto &mpriv      = priv->mpriv;
+        const auto ep          = sender().ep();
+        unsigned selected_slot = (first_net_device == nullptr) ? 2 : 3;
+        std::vector<ucp_lane_index_t> expected_lanes;
+        ucp_lane_index_t lane;
+
+        ASSERT_EQ(3, mpriv.num_lanes);
+        ASSERT_EQ(3, ucs_popcount(mpriv.lane_map));
+        ucs_for_each_bit(lane, mpriv.lane_map) {
+            if ((first_net_device != nullptr) &&
+                (strcmp(ucp_ep_get_tl_rsc(ep, lane)->dev_name,
+                        first_net_device) == 0)) {
+                selected_slot = expected_lanes.size();
+            }
+            expected_lanes.push_back(lane);
+        }
+        ASSERT_LT(selected_slot, expected_lanes.size());
+        std::swap(expected_lanes.at(first_net_slot),
+                  expected_lanes.at(selected_slot));
+
+        uint32_t weight_sum   = 0;
+        size_t max_frag_sum   = 0;
+        size_t min_end_offset = 0;
+
+        for (unsigned i = 0; i < mpriv.num_lanes; ++i) {
+            const auto &lpriv = mpriv.lanes[i];
+
+            weight_sum   += lpriv.weight;
+            max_frag_sum += lpriv.max_frag;
+            EXPECT_EQ(expected_lanes[i], lpriv.super.lane);
+            EXPECT_EQ(weight_sum, lpriv.weight_sum);
+            EXPECT_EQ(max_frag_sum, lpriv.max_frag_sum);
+            EXPECT_GT(lpriv.min_end_offset, min_end_offset);
+            min_end_offset = lpriv.min_end_offset;
+        }
+    }
+
     void set_nic_sys_dev(unsigned index, ucs_sys_device_t sys_dev)
     {
         set_mock_sys_dev(sender().ucph(), nic_name(index), sys_dev);
@@ -3693,6 +3745,12 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, host_memory_keeps_all_lanes)
                              UCS_MEMORY_TYPE_HOST);
 }
 
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, rndv_get_rank_swaps_net_lanes,
+           "NODE_LOCAL_ID=5")
+{
+    check_rndv_get_lane_swap(0);
+}
+
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
            partial_assignment_uses_available_nic)
 {
@@ -3894,6 +3952,32 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_positive_registration_limit,
     set_failed_lanes({0});
     expect_direct_candidates(mapped_gpu(), {nics[1]});
 }
+
+class test_ucp_proto_mock_rcx_gpu_nic_mixed
+    : public test_ucp_proto_mock_rcx_gpu_nic {
+protected:
+    void post_ucp_init() override
+    {
+        test_ucp_proto_mock_rcx_gpu_nic::post_ucp_init();
+        set_non_net_device(0);
+        set_nic_bandwidth(1, 10e9);
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
+           rndv_get_rank_uses_first_net_slot, "NODE_LOCAL_ID=1")
+{
+    check_rndv_get_lane_swap(1, "mock_2:1");
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
+           rndv_get_rank_skips_slower_net_lane, "NODE_LOCAL_ID=0")
+{
+    check_rndv_get_lane_swap(1, "mock_2:1");
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_mixed, rcx,
+                              "rc_x")
 
 class test_ucp_proto_mock_rcx_gpu_nic_cuda :
     public test_ucp_proto_mock_rcx_gpu_nic {
