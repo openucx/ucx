@@ -1905,6 +1905,27 @@ static void ucp_worker_iface_remove_event_handler(ucp_worker_iface_t *wiface)
     }
 }
 
+/*
+ * Record the MD of a device lane interface on the context, so that GPU memory
+ * is registered on it regardless of UCX_MAX_HCA_PER_GPU.
+ */
+static void ucp_worker_iface_add_device_md(ucp_worker_h worker,
+                                           ucp_rsc_index_t tl_id,
+                                           const ucp_worker_iface_t *wiface)
+{
+    ucp_context_h context = worker->context;
+
+    if (!(context->config.features & UCP_FEATURE_DEVICE) ||
+        !ucp_worker_iface_is_tl_device(&wiface->attr)) {
+        return;
+    }
+
+    UCP_THREAD_CS_ENTER(&context->mt_lock);
+    context->device_md_map[wiface->attr.ctl_device] |=
+            UCS_BIT(context->tl_rscs[tl_id].md_index);
+    UCP_THREAD_CS_EXIT(&context->mt_lock);
+}
+
 ucs_status_t ucp_worker_iface_init(ucp_worker_h worker, ucp_rsc_index_t tl_id,
                                    ucp_worker_iface_t *wiface)
 {
@@ -1954,6 +1975,7 @@ ucs_status_t ucp_worker_iface_init(ucp_worker_h worker, ucp_rsc_index_t tl_id,
         }
     }
 
+    ucp_worker_iface_add_device_md(worker, tl_id, wiface);
     return UCS_OK;
 
 err_unset_handler:

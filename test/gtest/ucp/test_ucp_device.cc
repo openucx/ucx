@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 #include <ucp/ucp_test.h>
+#include <ucp/core/ucp_mm.h>
+#include <ucp/core/ucp_worker.inl>
 
 #include <ucp/api/device/ucp_device_types.h>
 extern "C" {
@@ -329,6 +331,78 @@ UCS_TEST_P(test_ucp_device, create_success)
     mem_list list(*this, 4 * UCS_MBYTE, 4);
     EXPECT_NE(nullptr, list.local_handle());
     EXPECT_NE(nullptr, list.remote_handle());
+}
+
+UCS_TEST_P(test_ucp_device, create_local_max_hca, "MAX_HCA_PER_GPU=1")
+{
+    if (!has_transport("rc_gda")) {
+        UCS_TEST_SKIP_R("no device transport selecting its own HCAs");
+    }
+
+    const size_t size     = 4096;
+    ucp_context_h context = sender().ucph();
+    ucp_worker_h worker   = sender().worker();
+    scoped_cuda_device device_guard;
+
+    for (int gpu = 0; gpu < mem_buffer::get_device_count(); ++gpu) {
+        mem_buffer::set_device(gpu);
+        void *ptr = mem_buffer::allocate(size, UCS_MEMORY_TYPE_CUDA);
+
+        ucp_mem_map_params_t params;
+        params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                            UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+        params.address    = ptr;
+        params.length     = size;
+
+        ucp_mem_h memh;
+        ASSERT_UCS_OK(ucp_mem_map(context, &params, &memh));
+
+        /* The memory must be registered on the HCAs of all the device lanes
+         * of its GPU, whichever HCAs MAX_HCA_PER_GPU selects */
+        ucp_rsc_index_t tl_id;
+        UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, &context->tl_bitmap) {
+            ucp_worker_iface_t *wiface = ucp_worker_iface(worker, tl_id);
+            if ((wiface == NULL) ||
+                !ucp_worker_iface_is_tl_device(&wiface->attr) ||
+                (wiface->attr.ctl_device != memh->sys_dev)) {
+                continue;
+            }
+
+            EXPECT_TRUE(memh->md_map &
+                        UCS_BIT(context->tl_rscs[tl_id].md_index))
+                    << "GPU " << gpu << ": "
+                    << context->tl_rscs[tl_id].tl_rsc.dev_name
+                    << " md is not in memh md_map 0x" << std::hex
+                    << memh->md_map;
+        }
+
+        ucp_device_mem_list_elem_t elem;
+        elem.field_mask = UCP_DEVICE_MEM_LIST_ELEM_FIELD_MEMH |
+                          UCP_DEVICE_MEM_LIST_ELEM_FIELD_LOCAL_ADDR;
+        elem.memh       = memh;
+        elem.local_addr = ptr;
+
+        ucp_device_mem_list_params_t list_params;
+        list_params.field_mask   = UCP_DEVICE_MEM_LIST_PARAMS_FIELD_ELEMENTS |
+                                   UCP_DEVICE_MEM_LIST_PARAMS_FIELD_NUM_ELEMENTS |
+                                   UCP_DEVICE_MEM_LIST_PARAMS_FIELD_WORKER |
+                                   UCP_DEVICE_MEM_LIST_PARAMS_FIELD_ELEMENT_SIZE;
+        list_params.element_size = sizeof(elem);
+        list_params.num_elements = 1;
+        list_params.elements     = &elem;
+        list_params.worker       = worker;
+
+        ucp_device_local_mem_list_h handle = nullptr;
+        EXPECT_EQ(UCS_OK,
+                  ucp_device_local_mem_list_create(&list_params, &handle))
+                << "GPU " << gpu;
+        if (handle != nullptr) {
+            ucp_device_mem_list_release(handle);
+        }
+
+        ASSERT_UCS_OK(ucp_mem_unmap(context, memh));
+        mem_buffer::release(ptr, UCS_MEMORY_TYPE_CUDA);
+    }
 }
 
 UCS_TEST_P(test_ucp_device, create_local_fail)
