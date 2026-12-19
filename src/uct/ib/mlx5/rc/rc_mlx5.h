@@ -49,7 +49,8 @@ enum {
     /* EP address includes flush_rkey value */
     UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY       = UCS_BIT(0),
     /* atomic key has no offset */
-    UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET = UCS_BIT(1)
+    UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET = UCS_BIT(1),
+    UCT_RC_MLX5_EP_ADDR_FLAG_PROVIDER_KEY     = UCS_BIT(2)
 };
 
 
@@ -108,6 +109,15 @@ typedef struct uct_rc_mlx5_ep_ext_address {
     uct_rc_mlx5_ep_address_t super;
     uint8_t                  flags;
 } UCS_S_PACKED uct_rc_mlx5_ep_ext_address_t;
+
+
+static UCS_F_ALWAYS_INLINE int
+uct_rc_mlx5_iface_has_provider_key(uct_rc_mlx5_iface_common_t *iface)
+{
+    return (iface->ext_ctx != NULL) && (iface->ext_ops != NULL) &&
+           (iface->ext_ops->ep_get_key != NULL) &&
+           (iface->ext_ops->ep_set_remote_key != NULL);
+}
 
 
 UCS_CLASS_DECLARE(uct_rc_mlx5_ep_t, const uct_ep_params_t *);
