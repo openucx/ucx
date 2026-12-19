@@ -29,6 +29,9 @@ typedef struct {
     uct_cuda_copy_ctx_rsc_t *ctx_rsc;
 } uct_cuda_copy_ep_ctx_t;
 
+#define UCT_CUDA_COPY_PUT 0
+#define UCT_CUDA_COPY_GET 1
+
 static UCS_CLASS_INIT_FUNC(uct_cuda_copy_ep_t, const uct_ep_params_t *params)
 {
     uct_cuda_copy_iface_t *iface = ucs_derived_of(params->iface,
@@ -70,6 +73,56 @@ uct_cuda_copy_get_stream(uct_cuda_copy_ctx_rsc_t *ctx_rsc,
     }
 
     return stream;
+}
+
+static UCS_F_ALWAYS_INLINE ucs_status_t
+uct_cuda_copy_get_stream_and_event(uct_cuda_copy_ep_ctx_t *ctx,
+                                   uct_cuda_queue_desc_t **q_desc_p,
+                                   CUstream **stream_p,
+                                   uct_cuda_event_desc_t **cuda_event_p)
+{
+    *q_desc_p = &ctx->ctx_rsc->queue_desc[ctx->src_type][ctx->dst_type];
+    *stream_p = uct_cuda_copy_get_stream(ctx->ctx_rsc, ctx->src_type,
+                                         ctx->dst_type);
+    if (ucs_unlikely(*stream_p == NULL)) {
+        ucs_error("stream for src %s dst %s not available",
+                  ucs_memory_type_names[ctx->src_type],
+                  ucs_memory_type_names[ctx->dst_type]);
+        return UCS_ERR_IO_ERROR;
+    }
+
+    *cuda_event_p = uct_cuda_base_event_desc_mpool_get(
+            &ctx->ctx_rsc->super.event_mp);
+    if (ucs_unlikely(*cuda_event_p == NULL)) {
+        ucs_error("failed to allocate cuda event object");
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    return UCS_OK;
+}
+
+static UCS_F_ALWAYS_INLINE ucs_status_t
+uct_cuda_copy_event_record_and_enqueue(uct_cuda_copy_iface_t *iface,
+                                       uct_cuda_queue_desc_t *q_desc,
+                                       uct_cuda_event_desc_t *cuda_event,
+                                       CUstream stream,
+                                       uct_completion_t *comp)
+{
+    ucs_status_t status;
+
+    status = UCT_CUDADRV_FUNC_LOG_ERR(
+            cuEventRecord(cuda_event->event, stream));
+    if (ucs_unlikely(status != UCS_OK)) {
+        return status;
+    }
+
+    if (ucs_queue_is_empty(&q_desc->event_queue)) {
+        ucs_queue_push(&iface->super.active_queue, &q_desc->queue);
+    }
+
+    ucs_queue_push(&q_desc->event_queue, &cuda_event->queue);
+    cuda_event->comp = comp;
+    return UCS_OK;
 }
 
 static UCS_F_ALWAYS_INLINE ucs_memory_type_t
@@ -294,7 +347,6 @@ uct_cuda_copy_post_cuda_async_copy(uct_ep_h tl_ep, void *dst, void *src,
     uct_cuda_copy_ep_ctx_t ctx;
     ucs_status_t status;
     uct_cuda_queue_desc_t *q_desc;
-    ucs_queue_head_t *event_q;
     CUstream *stream;
     uct_cuda_event_desc_t *cuda_event;
 
@@ -307,22 +359,9 @@ uct_cuda_copy_post_cuda_async_copy(uct_ep_h tl_ep, void *dst, void *src,
         goto out;
     }
 
-    q_desc  = &ctx.ctx_rsc->queue_desc[ctx.src_type][ctx.dst_type];
-    event_q = &q_desc->event_queue;
-    stream = uct_cuda_copy_get_stream(ctx.ctx_rsc, ctx.src_type, ctx.dst_type);
-    if (ucs_unlikely(stream == NULL)) {
-        ucs_error("stream for src %s dst %s not available",
-                  ucs_memory_type_names[ctx.src_type],
-                  ucs_memory_type_names[ctx.dst_type]);
-        status = UCS_ERR_IO_ERROR;
-        goto out_pop_and_release;
-    }
-
-    cuda_event = uct_cuda_base_event_desc_mpool_get(
-            &ctx.ctx_rsc->super.event_mp);
-    if (ucs_unlikely(cuda_event == NULL)) {
-        ucs_error("failed to allocate cuda event object");
-        status = UCS_ERR_NO_MEMORY;
+    status = uct_cuda_copy_get_stream_and_event(&ctx, &q_desc, &stream,
+                                                &cuda_event);
+    if (ucs_unlikely(status != UCS_OK)) {
         goto out_pop_and_release;
     }
 
@@ -332,18 +371,11 @@ uct_cuda_copy_post_cuda_async_copy(uct_ep_h tl_ep, void *dst, void *src,
         goto err_mpool_put;
     }
 
-    status = UCT_CUDADRV_FUNC_LOG_ERR(
-            cuEventRecord(cuda_event->event, *stream));
-    if (ucs_unlikely(UCS_OK != status)) {
+    status = uct_cuda_copy_event_record_and_enqueue(iface, q_desc, cuda_event,
+                                                    *stream, comp);
+    if (ucs_unlikely(status != UCS_OK)) {
         goto err_mpool_put;
     }
-
-    if (ucs_queue_is_empty(event_q)) {
-        ucs_queue_push(&iface->super.active_queue, &q_desc->queue);
-    }
-
-    ucs_queue_push(event_q, &cuda_event->queue);
-    cuda_event->comp = comp;
 
     UCS_STATIC_BITMAP_SET(&iface->streams_to_sync,
                           uct_cuda_copy_flush_bitmap_idx(ctx.src_type,
@@ -403,6 +435,199 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_zcopy,
     uct_cuda_copy_trace_data("PUT_ZCOPY", remote_addr, iov, iovcnt);
     return status;
 }
+
+#if CUDA_VERSION >= 13000
+static UCS_F_ALWAYS_INLINE ucs_status_t
+uct_cuda_copy_post_cuda_sgl_async_copy(
+        uct_ep_h tl_ep, void *const *buffers, const size_t *lengths,
+        const uint64_t *remote_addrs, const size_t *counts,
+        const size_t *strides, size_t count, uct_completion_t *comp,
+        int direction, size_t *total_length_p)
+{
+    uct_cuda_copy_iface_t *iface = ucs_derived_of(tl_ep->iface,
+                                                  uct_cuda_copy_iface_t);
+    uct_cuda_event_desc_t *cuda_event;
+    uct_cuda_copy_ep_ctx_t ctx;
+    uct_cuda_queue_desc_t *q_desc;
+    CUmemcpyAttributes attr;
+    CUdeviceptr *buffer_addrs;
+    CUdeviceptr *remote_ptrs;
+    CUdeviceptr *dsts, *srcs;
+    CUdeviceptr *batch_dsts, *batch_srcs;
+    CUstream *stream;
+    size_t *batch_lengths;
+    size_t attrs_idx;
+    size_t batch_count, first, i, num_nonempty, total_length;
+    ucs_status_t status;
+    void *batch_data;
+
+    if (ucs_unlikely((counts != NULL) || (strides != NULL))) {
+        ucs_error("cuda_copy sgl_zcopy does not support strided elements");
+        return UCS_ERR_UNSUPPORTED;
+    }
+
+    first        = 0;
+    num_nonempty = 0;
+    total_length = 0;
+    for (i = 0; i < count; ++i) {
+        first        += (num_nonempty == 0) & (lengths[i] == 0);
+        num_nonempty += (lengths[i] != 0);
+        total_length += lengths[i];
+    }
+
+    if (ucs_unlikely(num_nonempty == 0)) {
+        ucs_trace_data("Zero length sgl_zcopy: skip it");
+        *total_length_p = 0;
+        return UCS_OK;
+    }
+
+    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*buffers));
+    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*remote_addrs));
+    buffer_addrs = (CUdeviceptr *)buffers;
+    remote_ptrs  = (CUdeviceptr *)remote_addrs;
+    if (direction == UCT_CUDA_COPY_PUT) {
+        dsts = remote_ptrs;
+        srcs = buffer_addrs;
+    } else {
+        dsts = buffer_addrs;
+        srcs = remote_ptrs;
+    }
+
+    status = uct_cuda_copy_ep_get_ctx(iface, (void *)srcs[first],
+                                      (void *)dsts[first], lengths[first],
+                                      &ctx);
+    if (ucs_unlikely(status != UCS_OK)) {
+        return status;
+    }
+
+    status = uct_cuda_copy_get_stream_and_event(&ctx, &q_desc, &stream,
+                                                &cuda_event);
+    if (ucs_unlikely(status != UCS_OK)) {
+        goto out_pop_and_release;
+    }
+
+    memset(&attr, 0, sizeof(attr));
+    attr.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+    attrs_idx           = 0;
+
+    batch_data = NULL;
+    if (num_nonempty == count) {
+        batch_dsts    = dsts;
+        batch_srcs    = srcs;
+        batch_lengths = (size_t *)lengths;
+        batch_count   = count;
+    } else {
+        /* cuMemcpyBatchAsync does not accept zero-length copies. Compact only
+         * this uncommon case, keeping the all-nonempty fast path allocation
+         * free. */
+        batch_data = ucs_malloc(num_nonempty * (2 * sizeof(*batch_dsts) +
+                                                sizeof(*batch_lengths)),
+                                "cuda_copy_sgl_batch");
+        if (ucs_unlikely(batch_data == NULL)) {
+            status = UCS_ERR_NO_MEMORY;
+            goto err_mpool_put;
+        }
+
+        batch_dsts    = batch_data;
+        batch_srcs    = batch_dsts + num_nonempty;
+        batch_lengths = (size_t *)(batch_srcs + num_nonempty);
+        batch_count   = 0;
+        for (i = 0; i < count; ++i) {
+            if (lengths[i] != 0) {
+                if (direction == UCT_CUDA_COPY_PUT) {
+                    batch_dsts[batch_count] = remote_addrs[i];
+                    batch_srcs[batch_count] = (CUdeviceptr)buffers[i];
+                } else {
+                    batch_dsts[batch_count] = (CUdeviceptr)buffers[i];
+                    batch_srcs[batch_count] = remote_addrs[i];
+                }
+                batch_lengths[batch_count] = lengths[i];
+                ++batch_count;
+            }
+        }
+    }
+
+    status = UCT_CUDADRV_FUNC_LOG_ERR(
+            cuMemcpyBatchAsync(batch_dsts, batch_srcs, batch_lengths,
+                               batch_count, &attr, &attrs_idx, 1, *stream));
+    ucs_free(batch_data);
+    if (ucs_unlikely(status != UCS_OK)) {
+        goto err_mpool_put;
+    }
+
+    status = uct_cuda_copy_event_record_and_enqueue(iface, q_desc, cuda_event,
+                                                    *stream, comp);
+    if (ucs_unlikely(status != UCS_OK)) {
+        goto err_mpool_put;
+    }
+
+    UCS_STATIC_BITMAP_SET(&iface->streams_to_sync,
+                          uct_cuda_copy_flush_bitmap_idx(ctx.src_type,
+                                                         ctx.dst_type));
+
+    ucs_trace("cuMemcpyBatchAsync issued: count=%zu total_length=%zu", count,
+              total_length);
+    *total_length_p = total_length;
+    status          = UCS_INPROGRESS;
+
+out_pop_and_release:
+    uct_cuda_ctx_pop_and_release(ctx.cuda_device, ctx.cuda_context);
+    return status;
+
+err_mpool_put:
+    ucs_mpool_put(cuda_event);
+    goto out_pop_and_release;
+}
+
+UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_sgl_zcopy,
+                 (tl_ep, buffers, lengths, memhs, remote_addrs, rkeys, counts,
+                  strides, count, comp),
+                 uct_ep_h tl_ep, void *const *buffers, const size_t *lengths,
+                 uct_mem_h const *memhs UCS_V_UNUSED,
+                 const uint64_t *remote_addrs,
+                 uct_rkey_t const *rkeys UCS_V_UNUSED, const size_t *counts,
+                 const size_t *strides, size_t count, uct_completion_t *comp)
+{
+    size_t total_length = 0;
+    ucs_status_t status;
+
+    status = uct_cuda_copy_post_cuda_sgl_async_copy(
+            tl_ep, buffers, lengths, remote_addrs, counts, strides, count, comp,
+            UCT_CUDA_COPY_PUT, &total_length);
+    UCT_TL_EP_STAT_OP_IF_SUCCESS(status,
+                                 ucs_derived_of(tl_ep, uct_base_ep_t), PUT,
+                                 ZCOPY, total_length);
+    return status;
+}
+
+UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_get_sgl_zcopy,
+                 (tl_ep, buffers, lengths, memhs, remote_addrs, rkeys, counts,
+                  strides, count, comp),
+                 uct_ep_h tl_ep, void *const *buffers, const size_t *lengths,
+                 uct_mem_h const *memhs UCS_V_UNUSED,
+                 const uint64_t *remote_addrs,
+                 uct_rkey_t const *rkeys UCS_V_UNUSED, const size_t *counts,
+                 const size_t *strides, size_t count, uct_completion_t *comp)
+{
+    size_t total_length = 0;
+    ucs_status_t status;
+    size_t i;
+
+    status = uct_cuda_copy_post_cuda_sgl_async_copy(
+            tl_ep, buffers, lengths, remote_addrs, counts, strides, count, comp,
+            UCT_CUDA_COPY_GET, &total_length);
+    if (!UCS_STATUS_IS_ERR(status)) {
+        for (i = 0; i < count; ++i) {
+            VALGRIND_MAKE_MEM_DEFINED(buffers[i], lengths[i]);
+        }
+    }
+
+    UCT_TL_EP_STAT_OP_IF_SUCCESS(status,
+                                 ucs_derived_of(tl_ep, uct_base_ep_t), GET,
+                                 ZCOPY, total_length);
+    return status;
+}
+#endif
 
 static UCS_F_ALWAYS_INLINE ucs_status_t uct_cuda_copy_ep_rma_short(
         uct_ep_h tl_ep, CUdeviceptr dst, CUdeviceptr src, unsigned length)

@@ -12,6 +12,9 @@
 #include <algorithm>
 
 extern "C" {
+#if HAVE_CUDA
+#  include <cuda_runtime_api.h>
+#endif
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_mm.h> /* for UCP_MEM_IS_ACCESSIBLE_FROM_CPU */
 #include <ucp/core/ucp_ep.inl>
@@ -2822,9 +2825,57 @@ UCS_TEST_P(test_ucp_rma_sgl_contig, with_callback) {
     test_sgl(10, UCS_KBYTE, true, true);
 }
 
+#if CUDART_VERSION >= 13000
+class test_ucp_rma_sgl_cuda_copy : public test_ucp_rma_sgl {
+public:
+    test_ucp_rma_sgl_cuda_copy()
+    {
+        modify_config("PROTOS", "put/sgl/offload,get/sgl/offload");
+    }
+
+protected:
+    void check_posted_request(ucs_status_ptr_t sptr) override
+    {
+        ASSERT_TRUE(UCS_PTR_IS_PTR(sptr));
+
+        const ucp_request_t *req = (const ucp_request_t*)sptr - 1;
+        EXPECT_STREQ((op() == SGL_OP_PUT) ? "put/sgl/offload" :
+                                            "get/sgl/offload",
+                     req->send.proto_config->proto->name);
+
+        const ucp_proto_multi_priv_t *mpriv =
+                static_cast<const ucp_proto_multi_priv_t*>(
+                        req->send.proto_config->priv);
+        ASSERT_EQ(1, mpriv->num_lanes);
+        EXPECT_EQ(1, req->send.state.uct_comp.count);
+
+        ucp_lane_index_t lane = mpriv->lanes[0].super.lane;
+        ucp_rsc_index_t rsc_index =
+                ucp_ep_config(sender().ep())->key.lanes[lane].rsc_index;
+        ASSERT_NE(UCP_NULL_RESOURCE, rsc_index);
+        EXPECT_STREQ("cuda_copy",
+                     sender().ucph()->tl_rscs[rsc_index].tl_rsc.tl_name);
+        EXPECT_GT(mpriv->lanes[0].max_sgl_zcopy_count, 0ul);
+    }
+};
+
+UCS_TEST_P(test_ucp_rma_sgl_cuda_copy, native_offload)
+{
+    if (src_mem_type() != UCS_MEMORY_TYPE_CUDA) {
+        UCS_TEST_SKIP_R("CUDA memory variant is required");
+    }
+
+    test_sgl({64, 256, UCS_KBYTE, 4 * UCS_KBYTE});
+}
+#endif
+
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl, all, "all")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl, tcp, "tcp")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_contig, ib, "ib")
+#if CUDART_VERSION >= 13000
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl_cuda_copy, self_cuda_copy,
+                              "self,cuda_copy")
+#endif
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl_data, all, "all")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_data, tcp, "tcp")
