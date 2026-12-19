@@ -31,7 +31,7 @@ struct uct_cuda_ipc_cache_region {
     void                    *mapped_addr; /**< Local mapped address */
     uint64_t                refcount;     /**< Track in-flight ops before unmapping*/
     CUdevice                cu_dev;       /**< CUDA device */
-    uint8_t                 in_pgtable;  /**< Region is available for lookup */
+    uint8_t                 in_cache;    /**< Region is in the cache index */
 };
 
 
@@ -39,7 +39,6 @@ struct uct_cuda_ipc_cache_region {
 typedef struct {
     uct_cuda_ipc_cache_region_t super;
     ucs_interval_map_node_t     node;   /**< Entry in the multi-chunk views */
-    uint8_t                     in_map; /**< Whether the view is in the map */
 } uct_cuda_ipc_cache_view_t;
 #endif
 
