@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -9,6 +10,8 @@
 #endif
 
 #include "reloc.h"
+
+#include <ucm/event/event.h>
 
 #include <ucm/util/khash_safe.h>
 #include <ucm/util/sys.h>
@@ -449,6 +452,7 @@ close_module:
 
 void *ucm_dlopen(const char *filename, int flag)
 {
+    ucm_event_installer_t *event_installer;
     void *handle;
     ucm_reloc_patch_t *patch;
     Dl_serinfo *serinfo;
@@ -536,6 +540,12 @@ out_apply_patches:
         ucm_reloc_apply_patch(patch, 0);
     }
     pthread_mutex_unlock(&ucm_reloc_patch_list_lock);
+
+    ucs_list_for_each(event_installer, &ucm_event_installer_list, list) {
+        if (event_installer->dlopen_cb != NULL) {
+            event_installer->dlopen_cb();
+        }
+    }
 
     return handle;
 }
