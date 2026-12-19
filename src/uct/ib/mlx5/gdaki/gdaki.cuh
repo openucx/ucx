@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -31,6 +31,14 @@ UCS_F_DEVICE T uct_rc_mlx5_load_const(const T *ptr) {
 #else
     return *ptr;
 #endif
+}
+
+UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_time_ns()
+{
+    uint64_t time_ns;
+
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(time_ns));
+    return time_ns;
 }
 
 UCS_F_DEVICE uint32_t uct_rc_mlx5_gda_wqe_idx_inc_mask(uint32_t wqe_idx,
@@ -91,16 +99,57 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_max_alloc_wqe_base(
         uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
 {
     uint16_t wqe_cnt;
-    uint64_t pi;
+    uint8_t opcode;
+    const uint64_t pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, &opcode);
 
-    pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
+    /* With failover, the counter of an error completion is the failed or a
+     * flushed WQE, not the last completed one. The slots of the WQEs the host
+     * moves must not be reused, so there is no room. The opcode is read with
+     * the counter, in case the completion turned to an error after
+     * uct_rc_mlx5_gda_failover_blocked(). */
+    if ((opcode == MLX5_CQE_REQ_ERR) &&
+        uct_rc_mlx5_load_const(&ep->failover) && !READ_ONCE(ep->error)) {
+        return 0;
+    }
+
     return pi + ep->sq_wqe_num + 1 - count;
+}
+
+/*
+ * With failover, the host moves the WQEs of a failed endpoint to another one.
+ * Stop posting to a QP once its error completion shows, and to every QP while
+ * the host pauses the endpoint, so the WQEs the host moves are not
+ * overwritten.
+ */
+UCS_F_DEVICE bool
+uct_rc_mlx5_gda_failover_blocked(uct_rc_gdaki_dev_ep_t *ep, unsigned cid)
+{
+    if (!uct_rc_mlx5_load_const(&ep->failover)) {
+        return false;
+    }
+
+    uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
+    auto *cqe64               = reinterpret_cast<mlx5_cqe64*>(qp->cq_buff);
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> cqe_ref(
+            *reinterpret_cast<uint32_t*>(&cqe64->wqe_counter));
+
+    if ((cqe_ref.load(cuda::std::memory_order_acquire) >> 28) ==
+        MLX5_CQE_REQ_ERR) {
+        return !READ_ONCE(ep->error);
+    }
+
+    return READ_ONCE(ep->paused);
 }
 
 UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
         uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
 {
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
+
+    if (uct_rc_mlx5_gda_failover_blocked(ep, cid)) {
+        return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+    }
+
     /* Do not attempt to reserve if the available space is less than the
      * requested count, to avoid starvation of threads trying to rollback the
      * reservation with atomicCAS. */
@@ -220,7 +269,7 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_nop(
 
 UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                                      uint64_t wqe_base, unsigned count,
-                                     uint64_t flags)
+                                     unsigned num_packets, uint64_t flags)
 {
     auto qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device> ref(
@@ -228,6 +277,12 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
     const uint64_t wqe_next = wqe_base + count;
     const bool skip_db      = !(flags & UCT_DEVICE_FLAG_NODELAY) &&
                               !((wqe_base ^ wqe_next) & 128);
+
+    /* Counted before the WQEs become ready, so the counter is final once
+     * every reserved WQE is ready */
+    if (uct_rc_mlx5_load_const(&ep->failover)) {
+        atomicAdd(&qp->sq_ready_psn, num_packets);
+    }
 
     if (skip_db) {
         doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
@@ -255,6 +310,20 @@ UCS_F_DEVICE bool
 uct_rc_mlx5_gda_fc(const uct_rc_gdaki_dev_ep_t *ep, uint16_t wqe_idx)
 {
     return !(wqe_idx & ep->sq_fc_mask);
+}
+
+/* Number of packets the WQE is sent in */
+UCS_F_DEVICE unsigned
+uct_rc_mlx5_gda_num_packets(uct_rc_gdaki_dev_ep_t *ep, size_t length,
+                            bool is_atomic)
+{
+    const unsigned log_mtu = uct_rc_mlx5_load_const(&ep->log_path_mtu);
+
+    if (is_atomic || (length == 0)) {
+        return 1;
+    }
+
+    return (length + (UCS_BIT(log_mtu) - 1)) >> log_mtu;
 }
 
 template<ucs_device_level_t level>
@@ -297,7 +366,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1, flags);
+        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1,
+                           uct_rc_mlx5_gda_num_packets(ep, length, is_atomic),
+                           flags);
     }
 
     uct_dev_sync<level>();
@@ -385,6 +456,25 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
         return UCS_OK;
     }
 
+    /* With failover, wait until the host moves the lost WQEs, and the
+     * completions it writes replace the error completion, unless the host
+     * finds an error that failover does not handle */
+    if (uct_rc_mlx5_load_const(&ep->failover)) {
+        const uint64_t timeout_ns = uct_rc_mlx5_load_const(
+                &ep->failover_timeout_ns);
+        const uint64_t start_ns   = uct_rc_mlx5_gda_time_ns();
+        do {
+            if (READ_ONCE(ep->error)) {
+                break;
+            }
+
+            pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, &opcode);
+            if (opcode != MLX5_CQE_REQ_ERR) {
+                return (pi < margin) ? UCS_INPROGRESS : UCS_OK;
+            }
+        } while ((uct_rc_mlx5_gda_time_ns() - start_ns) < timeout_ns);
+    }
+
     wqe_idx = wqe_cnt & (ep->sq_wqe_num - 1);
     wqe_ptr = uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx);
     uct_rc_mlx5_gda_qedump("WQE", wqe_ptr, 64);
@@ -434,7 +524,8 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1,
+        /* A NOP is not sent, so it takes no PSN */
+        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1, 0,
                            flags | UCT_DEVICE_FLAG_NODELAY);
 
         do {

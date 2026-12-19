@@ -10,11 +10,29 @@
 #include "gdaki_channel.h"
 #include "gdaki_iface.h"
 
+/* Progress of uct_ep_failover_move() */
+enum {
+    UCT_RC_GDAKI_MOVE_STATE_NONE,
+    UCT_RC_GDAKI_MOVE_STATE_PAUSING, /* Waiting for the device on to_ep */
+    UCT_RC_GDAKI_MOVE_STATE_POSTED,  /* Waiting for the moved WQEs */
+    UCT_RC_GDAKI_MOVE_STATE_DONE
+};
+
+
 typedef struct uct_rc_gdaki_ep {
     uct_base_ep_t                    super;
     uint8_t                          dev_ep_init;
     /* An error event was received, and reporting it was scheduled */
     uint8_t                          error_scheduled;
+    /* The device endpoint was obtained with
+     * UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER */
+    uint8_t                          failover;
+    /* Log2 of the path MTU in bytes, set when connected */
+    uint8_t                          log_path_mtu;
+    /* Paused by uct_ep_failover_pause(), until moved or failed */
+    uint8_t                          paused;
+    /* Progress of uct_ep_failover_move() */
+    uint8_t                          move_state;
     uct_rc_gdaki_channel_block_mem_t mem;
     uct_rc_gdaki_channel_block_t     *channel_block;
 } uct_rc_gdaki_ep_t;
@@ -54,6 +72,8 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg);
 
 
 ucs_status_t
-uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p);
+uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p);
 
 #endif /* UCT_GDAKI_EP_H */

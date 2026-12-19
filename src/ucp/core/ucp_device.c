@@ -16,6 +16,7 @@
 #include <ucp/api/device/ucp_host.h>
 #include <ucp/api/device/ucp_device_types.h>
 #include <ucs/type/param.h>
+#include <ucp/wireup/wireup.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <uct/api/v2/uct_v2.h>
 
@@ -31,10 +32,21 @@ typedef struct {
 UCS_ARRAY_DECLARE_TYPE(ucp_device_mem_elem_release_handles_t, unsigned,
                        ucp_device_mem_elem_release_handle_t);
 
+/* Host copy of the keys of a memory list, to translate the keys of a failed
+ * device lane to the keys of another lane */
+typedef struct {
+    void            *handle;    /* Host copy of the memory list */
+    size_t          elem_size;  /* Size of an element */
+    int             is_remote;  /* Remote or local memory list */
+    unsigned        num_lanes;  /* Number of lanes of an element */
+    ucp_rsc_index_t rscs[UCP_MAX_LANES]; /* Resource of each lane */
+} ucp_device_mem_list_keys_t;
+
 typedef struct {
     uct_allocated_memory_t                mem;
     uint32_t                              mem_list_length;
     ucp_device_mem_elem_release_handles_t release_handles;
+    ucp_device_mem_list_keys_t            keys;
 } ucp_device_handle_info_t;
 
 #define ucp_device_handle_hash_key(_handle) \
@@ -102,7 +114,8 @@ static void ucp_device_mem_elem_release_handles_cleanup(
 
 static ucs_status_t ucp_device_mem_handle_hash_insert(
         const uct_allocated_memory_t *mem_handle, uint32_t mem_list_length,
-        ucp_device_mem_elem_release_handles_t *release_handles)
+        ucp_device_mem_elem_release_handles_t *release_handles,
+        ucp_device_mem_list_keys_t *keys)
 {
     ucs_status_t status;
     khiter_t iter;
@@ -112,6 +125,7 @@ static ucs_status_t ucp_device_mem_handle_hash_insert(
     info.mem             = *mem_handle;
     info.mem_list_length = mem_list_length;
     info.release_handles = *release_handles;
+    info.keys            = *keys;
 
     ucs_spin_lock(&ucp_device_handle_hash_lock);
     iter = kh_put(ucp_device_handle_allocs, &ucp_device_handle_hash,
@@ -125,8 +139,9 @@ static ucs_status_t ucp_device_mem_handle_hash_insert(
     } else {
         kh_value(&ucp_device_handle_hash, iter) = info;
         status                                  = UCS_OK;
-        /* Ownership of the array moved to the hash */
+        /* Ownership of the array and the keys moved to the hash */
         ucs_array_init_dynamic(release_handles);
+        keys->handle = NULL;
     }
 
     ucs_spin_unlock(&ucp_device_handle_hash_lock);
@@ -221,6 +236,35 @@ ucp_device_get_tl_bitmap(const ucp_worker_h worker,
     }
 }
 
+/* Keep the host copy of a memory list, the lanes of an element are the
+ * resources of the bitmap, in order, repeated up to num_lanes */
+static void ucp_device_mem_list_keys_init(ucp_device_mem_list_keys_t *keys,
+                                          void *handle, size_t header_size,
+                                          size_t elem_size, int is_remote,
+                                          unsigned num_lanes,
+                                          const ucp_tl_bitmap_t *tl_bitmap)
+{
+    unsigned i = 0;
+    ucp_rsc_index_t tl_id;
+
+    keys->handle    = handle;
+    keys->elem_size = elem_size;
+    keys->is_remote = is_remote;
+    keys->num_lanes = ucs_min(num_lanes, UCP_MAX_LANES);
+    while (i < keys->num_lanes) {
+        UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, tl_bitmap) {
+            if (i < keys->num_lanes) {
+                keys->rscs[i++] = tl_id;
+            }
+        }
+    }
+
+    /* The elements follow the header */
+    ucs_assert(header_size == (is_remote ?
+                               sizeof(ucp_device_remote_mem_list_t) :
+                               sizeof(ucp_device_local_mem_list_t)));
+}
+
 static ucs_status_t ucp_device_local_mem_list_element_pack(
         const ucp_worker_h worker, const ucp_worker_iface_t *wiface,
         const ucp_device_mem_list_elem_t *element,
@@ -293,7 +337,8 @@ static ucs_status_t ucp_device_mem_list_export_handle(
 static ucs_status_t ucp_device_local_mem_list_create_handle(
         const ucp_device_mem_list_params_t *params, ucs_memory_type_t mem_type,
         ucs_sys_device_t local_sys_dev, uct_allocated_memory_t *mem,
-        ucp_device_mem_elem_release_handles_t *release_handles)
+        ucp_device_mem_elem_release_handles_t *release_handles,
+        ucp_device_mem_list_keys_t *keys)
 {
     const ucp_worker_h worker   = UCS_PARAM_VALUE(
             UCP_DEVICE_MEM_LIST_PARAMS_FIELD, params, worker, WORKER, NULL);
@@ -357,6 +402,12 @@ static ucs_status_t ucp_device_local_mem_list_create_handle(
     status          = ucp_device_mem_list_export_handle(
             worker, handle, handle_size, mem_type, local_sys_dev, mem,
             "ucp_device_local_mem_list_handle_t");
+    if (status == UCS_OK) {
+        ucp_device_mem_list_keys_init(keys, handle, sizeof(*handle),
+                                      uct_elem_size, 0, num_lanes,
+                                      &tl_bitmap[tl_type]);
+        return UCS_OK;
+    }
 
 out:
     ucs_free(handle);
@@ -435,6 +486,7 @@ ucp_device_local_mem_list_create(const ucp_device_mem_list_params_t *params,
             UCS_ARRAY_DYNAMIC_INITIALIZER;
     const ucp_worker_h worker = UCS_PARAM_VALUE(UCP_DEVICE_MEM_LIST_PARAMS_FIELD,
                                                params, worker, WORKER, NULL);
+    ucp_device_mem_list_keys_t keys = {};
     ucs_memory_type_t export_mem_type;
     ucs_sys_device_t local_sys_dev;
     uct_allocated_memory_t mem;
@@ -462,7 +514,7 @@ ucp_device_local_mem_list_create(const ucp_device_mem_list_params_t *params,
 
     status = ucp_device_local_mem_list_create_handle(params, export_mem_type,
                                                      local_sys_dev, &mem,
-                                                     &release_handles);
+                                                     &release_handles, &keys);
     if (status != UCS_OK) {
         ucs_error("failed to create local mem list handle: %s",
                   ucs_status_string(status));
@@ -471,7 +523,7 @@ ucp_device_local_mem_list_create(const ucp_device_mem_list_params_t *params,
 
     /* Track memory allocator for later release */
     status = ucp_device_mem_handle_hash_insert(&mem, params->num_elements,
-                                               &release_handles);
+                                               &release_handles, &keys);
     if (status != UCS_OK) {
         uct_mem_free(&mem);
         goto err;
@@ -482,6 +534,7 @@ ucp_device_local_mem_list_create(const ucp_device_mem_list_params_t *params,
 
 err:
     ucp_device_mem_elem_release_handles_cleanup(&release_handles);
+    ucs_free(keys.handle);
     return status;
 }
 
@@ -537,6 +590,7 @@ static ucs_status_t ucp_device_remote_mem_list_element_pack(
     uint8_t rkey_index;
     uct_rkey_t uct_rkey;
     uct_ep_h uct_ep;
+    uct_ep_get_device_ep_params_t device_ep_params;
     uct_device_ep_h device_ep;
     void *release_handle;
     ucs_status_t status;
@@ -558,7 +612,12 @@ static ucs_status_t ucp_device_remote_mem_list_element_pack(
         return UCS_ERR_NOT_CONNECTED;
     }
 
-    status = uct_ep_get_device_ep(uct_ep, &device_ep);
+    device_ep_params.field_mask = UCT_EP_GET_DEVICE_EP_FIELD_FLAGS;
+    device_ep_params.flags      = ucp_ep_err_mode_eq(
+                                          ep, UCP_ERR_HANDLING_MODE_FAILOVER) ?
+                                          UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER :
+                                          0;
+    status = uct_ep_get_device_ep(uct_ep, &device_ep_params, &device_ep);
     if (status != UCS_OK) {
         ucs_error("failed to get device_ep for lane=%u", lane);
         return status;
@@ -655,7 +714,8 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
         const ucp_device_mem_list_params_t *params, ucp_ep_h ep,
         ucs_memory_type_t mem_type, ucs_sys_device_t local_sys_dev,
         uct_allocated_memory_t *mem,
-        ucp_device_mem_elem_release_handles_t *release_handles)
+        ucp_device_mem_elem_release_handles_t *release_handles,
+        ucp_device_mem_list_keys_t *keys)
 {
     size_t uct_elem_size;
     size_t handle_size         = 0;
@@ -730,6 +790,13 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
     status            = ucp_device_mem_list_export_handle(
             ep->worker, handle, handle_size, mem_type, local_sys_dev, mem,
             "ucp_device_remote_mem_list_handle_t");
+    if ((status == UCS_OK) &&
+        UCS_STATIC_BITMAP_POPCOUNT(tl_bitmap[UCP_DEVICE_TL_TYPE_LKEY])) {
+        ucp_device_mem_list_keys_init(keys, handle, sizeof(*handle),
+                                      uct_elem_size, 1, num_lanes,
+                                      &tl_bitmap[UCP_DEVICE_TL_TYPE_LKEY]);
+        return UCS_OK;
+    }
 
 out:
     ucs_free(handle);
@@ -795,6 +862,7 @@ ucp_device_remote_mem_list_create(const ucp_device_mem_list_params_t *params,
     ucp_ep_h ep = ucp_device_remote_mem_list_get_first_ep(params);
     ucp_device_mem_elem_release_handles_t release_handles =
             UCS_ARRAY_DYNAMIC_INITIALIZER;
+    ucp_device_mem_list_keys_t keys = {};
     ucs_memory_type_t export_mem_type;
     ucs_sys_device_t sys_dev;
     uct_allocated_memory_t mem;
@@ -818,7 +886,8 @@ ucp_device_remote_mem_list_create(const ucp_device_mem_list_params_t *params,
 
     status = ucp_device_remote_mem_list_create_handle(params, ep,
                                                       export_mem_type, sys_dev,
-                                                      &mem, &release_handles);
+                                                      &mem, &release_handles,
+                                                      &keys);
     if (status != UCS_OK) {
         /*
          * Do not log error for UCS_ERR_NOT_CONNECTED because it is expected
@@ -833,7 +902,7 @@ ucp_device_remote_mem_list_create(const ucp_device_mem_list_params_t *params,
 
     /* Track memory allocator for later release */
     status = ucp_device_mem_handle_hash_insert(&mem, params->num_elements,
-                                               &release_handles);
+                                               &release_handles, &keys);
     if (status != UCS_OK) {
         uct_mem_free(&mem);
         goto err;
@@ -844,6 +913,7 @@ ucp_device_remote_mem_list_create(const ucp_device_mem_list_params_t *params,
 
 err:
     ucp_device_mem_elem_release_handles_cleanup(&release_handles);
+    ucs_free(keys.handle);
     return status;
 }
 
@@ -871,6 +941,7 @@ void ucp_device_mem_list_release(void *mem_list_h)
 
     info = ucp_device_mem_handle_hash_remove(mem_list_h);
     ucp_device_mem_elem_release_handles_cleanup(&info.release_handles);
+    ucs_free(info.keys.handle);
     uct_mem_free(&info.mem);
 }
 
@@ -930,4 +1001,536 @@ uint64_t ucp_device_counter_read(ucp_worker_h worker,
                        sizeof(counter_value), (ucs_memory_type_t)mem_info.type,
                        resolved, sizeof(counter_value));
     return counter_value;
+}
+
+/* Size of the buffers for the RX tokens of a device lane */
+#define UCP_DEVICE_LANE_TOKEN_MAX 1024
+
+/* How often a peer sends its RX token again, until it gets the token of the
+ * other peer, since a message on a failed lane may be lost */
+#define UCP_DEVICE_LANE_TOKEN_RESEND_SEC 1.0
+
+
+/*
+ * Failover of a failed device lane. Each peer pauses its transport endpoint
+ * and sends its RX token to the other one. With both, a peer moves what the
+ * other one did not receive to another device lane. A peer which receives a
+ * token before it noticed the failure joins the round. A peer without a lane
+ * to move to fails the lane, and sends an empty token, so the other one does
+ * not wait for its token. Rounds are counted by both peers alike, to drop late
+ * messages.
+ */
+typedef struct ucp_device_lane_reset {
+    ucp_ep_h         ep;
+    ucp_lane_index_t lane;
+    uint32_t         round;      /* Current round, or the last one */
+    uint8_t          active;     /* The round is in progress */
+    uint8_t          scheduled;  /* Progress is scheduled */
+    uint8_t          paused;     /* The endpoint is paused, token is set */
+    uint8_t          sent;       /* The token was sent to the peer */
+    uint8_t          has_peer;   /* The peer token is set */
+    uint8_t          failed;     /* Device operations on the lane fail */
+    ucp_lane_index_t to_lane;    /* Lane to move to, chosen once per round */
+    ucs_time_t       sent_time;  /* When the token was sent last */
+    size_t           token_length;
+    size_t           peer_token_length;
+    uint8_t          token[UCP_DEVICE_LANE_TOKEN_MAX];
+    uint8_t          peer_token[UCP_DEVICE_LANE_TOKEN_MAX];
+} ucp_device_lane_reset_t;
+
+
+struct ucp_device_lane_resets {
+    ucp_device_lane_reset_t *lanes[UCP_MAX_LANES];
+};
+
+
+static ucp_device_lane_reset_t *
+ucp_device_lane_reset_get(ucp_ep_h ep, ucp_lane_index_t lane)
+{
+    ucp_device_lane_reset_t *reset;
+
+    if (ep->ext->device_lane_resets == NULL) {
+        ep->ext->device_lane_resets = ucs_calloc(
+                1, sizeof(*ep->ext->device_lane_resets),
+                "ucp_device_lane_resets");
+        if (ep->ext->device_lane_resets == NULL) {
+            return NULL;
+        }
+    }
+
+    reset = ep->ext->device_lane_resets->lanes[lane];
+    if (reset == NULL) {
+        reset = ucs_calloc(1, sizeof(*reset), "ucp_device_lane_reset");
+        if (reset == NULL) {
+            return NULL;
+        }
+
+        reset->ep                                 = ep;
+        reset->lane                               = lane;
+        ep->ext->device_lane_resets->lanes[lane] = reset;
+    }
+
+    return reset;
+}
+
+void ucp_ep_device_lane_resets_free(ucp_ep_h ep)
+{
+    ucp_lane_index_t lane;
+
+    if (ep->ext->device_lane_resets == NULL) {
+        return;
+    }
+
+    for (lane = 0; lane < UCP_MAX_LANES; ++lane) {
+        /* Progress holds a reference to the endpoint */
+        ucs_assert((ep->ext->device_lane_resets->lanes[lane] == NULL) ||
+                   !ep->ext->device_lane_resets->lanes[lane]->scheduled);
+        ucs_free(ep->ext->device_lane_resets->lanes[lane]);
+    }
+
+    ucs_free(ep->ext->device_lane_resets);
+    ep->ext->device_lane_resets = NULL;
+}
+
+/* Lanes to translate the memory keys between, see ucp_device_failover_key() */
+typedef struct {
+    ucp_rsc_index_t from_rsc;
+    ucp_rsc_index_t to_rsc;
+} ucp_device_failover_key_arg_t;
+
+
+static int ucp_device_mem_list_keys_lane(const ucp_device_mem_list_keys_t *keys,
+                                         ucp_rsc_index_t rsc)
+{
+    unsigned i;
+
+    for (i = 0; i < keys->num_lanes; ++i) {
+        if (keys->rscs[i] == rsc) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/* Find the key in the memory lists, and return the key of the same element
+ * for the other lane */
+static ucs_status_t ucp_device_failover_key(void *arg, int is_remote,
+                                            uint32_t key, uint32_t *key_p)
+{
+    const ucp_device_failover_key_arg_t *key_arg = arg;
+    ucs_status_t status                         = UCS_ERR_NO_ELEM;
+    const uct_device_remote_mem_elem_t *remote_elem;
+    const uct_device_local_mem_elem_t *local_elem;
+    const ucp_device_mem_list_keys_t *keys;
+    ucp_device_handle_info_t *info;
+    int from, to;
+    uint32_t i, length;
+    const void *elem;
+    khiter_t iter;
+
+    ucs_spin_lock(&ucp_device_handle_hash_lock);
+    for (iter = kh_begin(&ucp_device_handle_hash);
+         iter != kh_end(&ucp_device_handle_hash); ++iter) {
+        if (!kh_exist(&ucp_device_handle_hash, iter)) {
+            continue;
+        }
+
+        info = &kh_value(&ucp_device_handle_hash, iter);
+        keys = &info->keys;
+        if ((keys->handle == NULL) || (keys->is_remote != is_remote)) {
+            continue;
+        }
+
+        from = ucp_device_mem_list_keys_lane(keys, key_arg->from_rsc);
+        to   = ucp_device_mem_list_keys_lane(keys, key_arg->to_rsc);
+        if ((from < 0) || (to < 0)) {
+            continue;
+        }
+
+        length = info->mem_list_length;
+        elem   = UCS_PTR_BYTE_OFFSET(keys->handle,
+                                     is_remote ?
+                                     sizeof(ucp_device_remote_mem_list_t) :
+                                     sizeof(ucp_device_local_mem_list_t));
+        for (i = 0; i < length;
+             ++i, elem = UCS_PTR_BYTE_OFFSET(elem, keys->elem_size)) {
+            if (is_remote) {
+                remote_elem = elem;
+                if ((remote_elem->tl[from].ep == NULL) ||
+                    (remote_elem->tl[from].uct.ib_md_mem_element.rkey != key)) {
+                    continue;
+                }
+
+                *key_p = remote_elem->tl[to].uct.ib_md_mem_element.rkey;
+            } else {
+                local_elem = elem;
+                if (local_elem->tl[from].ib_md_mem_element.lkey != key) {
+                    continue;
+                }
+
+                *key_p = local_elem->tl[to].ib_md_mem_element.lkey;
+            }
+
+            status = UCS_OK;
+            goto out;
+        }
+    }
+
+out:
+    ucs_spin_unlock(&ucp_device_handle_hash_lock);
+    if (status != UCS_OK) {
+        ucs_error("no %s key 0x%x of rsc %u in device memory lists",
+                  is_remote ? "remote" : "local", key, key_arg->from_rsc);
+    }
+
+    return status;
+}
+
+/*
+ * The lane a failed device lane moves to: the next one, in the order of the
+ * lanes of the memory lists, which did not fail, as in
+ * ucp_device_select_lane()
+ */
+static ucp_lane_index_t
+ucp_device_failover_target_lane(ucp_ep_h ep, ucp_lane_index_t failed_lane)
+{
+    ucp_rsc_index_t failed_rsc = ucp_ep_get_rsc_index(ep, failed_lane);
+    ucp_lane_index_t target    = UCP_NULL_LANE;
+    ucp_lane_index_t lane;
+    ucp_rsc_index_t rsc, best_rsc, wrap_rsc;
+    ucp_lane_index_t wrap      = UCP_NULL_LANE;
+
+    best_rsc = UCP_NULL_RESOURCE;
+    wrap_rsc = UCP_NULL_RESOURCE;
+    for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+        if ((lane == failed_lane) ||
+            !(ucp_ep_config(ep)->key.lanes[lane].lane_types &
+              UCS_BIT(UCP_LANE_TYPE_DEVICE)) ||
+            (ep->ext->failed_device_lanes & UCS_BIT(lane))) {
+            continue;
+        }
+
+        rsc = ucp_ep_get_rsc_index(ep, lane);
+        if (strcmp(ep->worker->context->tl_rscs[rsc].tl_rsc.tl_name,
+                   ep->worker->context->tl_rscs[failed_rsc].tl_rsc.tl_name)) {
+            continue;
+        }
+
+        if ((rsc > failed_rsc) &&
+            ((best_rsc == UCP_NULL_RESOURCE) || (rsc < best_rsc))) {
+            best_rsc = rsc;
+            target   = lane;
+        } else if ((rsc < failed_rsc) &&
+                   ((wrap_rsc == UCP_NULL_RESOURCE) || (rsc < wrap_rsc))) {
+            wrap_rsc = rsc;
+            wrap     = lane;
+        }
+    }
+
+    return (target != UCP_NULL_LANE) ? target : wrap;
+}
+
+static unsigned ucp_device_lane_reset_progress(void *arg);
+
+static void ucp_device_lane_reset_schedule(ucp_device_lane_reset_t *reset)
+{
+    ucp_worker_h worker = reset->ep->worker;
+
+    if (reset->scheduled) {
+        return;
+    }
+
+    reset->scheduled = 1;
+    ucp_ep_refcount_add(reset->ep, device_reset);
+    ucs_callbackq_add_oneshot(&worker->uct->progress_q, reset->ep,
+                              ucp_device_lane_reset_progress, reset);
+    ucp_worker_signal_internal(worker);
+}
+
+static void ucp_device_lane_reset_start(ucp_device_lane_reset_t *reset,
+                                        uint32_t round)
+{
+    reset->round        = round;
+    reset->active       = 1;
+    reset->paused       = 0;
+    reset->sent         = 0;
+    reset->has_peer     = 0;
+    reset->token_length = 0;
+    reset->to_lane      = UCP_NULL_LANE;
+    ucp_device_lane_reset_schedule(reset);
+}
+
+/* Make the device operations on a lane which cannot fail over fail */
+static void ucp_device_lane_fail(ucp_device_lane_reset_t *reset,
+                                 const char *reason, ucs_status_t status)
+{
+    ucp_ep_h ep           = reset->ep;
+    ucp_lane_index_t lane = reset->lane;
+    UCS_STRING_BUFFER_ONSTACK(strb, 64);
+    ucs_status_t fail_status;
+
+    reset->active                 = 0;
+    reset->failed                 = 1;
+    ep->ext->failed_device_lanes |= UCS_BIT(lane);
+
+    ucs_error(UCP_EP_LANE_FMT ": device lane cannot fail over in round %u, %s:"
+              " %s", UCP_EP_LANE_ARG(ep, lane, &strb), reset->round, reason,
+              ucs_status_string(status));
+
+    fail_status = uct_ep_failover_fail(ucp_ep_get_lane(ep, lane));
+    if (fail_status != UCS_OK) {
+        ucs_error(UCP_EP_LANE_FMT ": failed to fail device lane: %s",
+                  UCP_EP_LANE_ARG(ep, lane, &strb),
+                  ucs_status_string(fail_status));
+    }
+}
+
+/* An empty token tells the peer that this side failed the lane */
+static void
+ucp_device_lane_send_failed(ucp_device_lane_reset_t *reset, uint32_t round)
+{
+    (void)ucp_wireup_send_device_lane_reset(reset->ep, reset->lane, round,
+                                            reset->token, 0);
+}
+
+/* Fail a lane without a device lane to move to, and tell the peer */
+static void
+ucp_device_lane_fail_no_target(ucp_device_lane_reset_t *reset, uint32_t round)
+{
+    reset->round = round;
+    ucp_device_lane_fail(reset, "no device lane to fail over to",
+                         UCS_ERR_UNREACHABLE);
+    ucp_device_lane_send_failed(reset, round);
+}
+
+static ucs_status_t ucp_device_lane_reset_send(ucp_device_lane_reset_t *reset)
+{
+    ucs_status_t status;
+
+    status = ucp_wireup_send_device_lane_reset(reset->ep, reset->lane,
+                                               reset->round, reset->token,
+                                               reset->token_length);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    reset->sent      = 1;
+    reset->sent_time = ucs_get_time();
+    return UCS_OK;
+}
+
+static unsigned ucp_device_lane_reset_progress(void *arg)
+{
+    ucp_device_lane_reset_t *reset = arg;
+    ucp_ep_h ep                    = reset->ep;
+    ucp_lane_index_t lane          = reset->lane;
+    UCS_STRING_BUFFER_ONSTACK(strb, 64);
+    ucp_device_failover_key_arg_t key_arg;
+    ucp_lane_index_t to_lane;
+    uct_ep_h uct_ep;
+    ucs_status_t status;
+    size_t length;
+
+    UCS_ASYNC_BLOCK(&ep->worker->async);
+
+    reset->scheduled = 0;
+    if (ep->flags & (UCP_EP_FLAG_FAILED | UCP_EP_FLAG_CLOSED)) {
+        reset->active = 0;
+        goto out;
+    }
+
+    uct_ep = ucp_ep_get_lane(ep, lane);
+    if (!reset->paused) {
+        length = sizeof(reset->token);
+        status = uct_ep_failover_pause(uct_ep, reset->token, &length);
+        if (status == UCS_ERR_NO_RESOURCE) {
+            /* The device did not finish posting yet */
+            ucp_device_lane_reset_schedule(reset);
+            goto out;
+        } else if (status != UCS_OK) {
+            ucp_device_lane_fail(reset, "pause failed", status);
+            ucp_device_lane_send_failed(reset, reset->round);
+            goto out;
+        }
+
+        reset->paused       = 1;
+        reset->token_length = length;
+    }
+
+    if (!reset->sent ||
+        (!reset->has_peer &&
+         (ucs_get_time() - reset->sent_time) >
+                 ucs_time_from_sec(UCP_DEVICE_LANE_TOKEN_RESEND_SEC))) {
+        status = ucp_device_lane_reset_send(reset);
+        if (status != UCS_OK) {
+            ucp_device_lane_fail(reset, "sending the RX token failed",
+                                 status);
+            goto out;
+        }
+    }
+
+    if (!reset->has_peer) {
+        /* Continued by the token of the peer, send it again meanwhile */
+        ucp_device_lane_reset_schedule(reset);
+        goto out;
+    }
+
+    /* Fail over to another device lane, which device operations of the
+     * failed lane use from now on. Another lane may fail meanwhile. */
+    if (reset->to_lane == UCP_NULL_LANE) {
+        reset->to_lane = ucp_device_failover_target_lane(ep, lane);
+        if (reset->to_lane == UCP_NULL_LANE) {
+            ucp_device_lane_fail_no_target(reset, reset->round);
+            goto out;
+        }
+    }
+
+    to_lane = reset->to_lane;
+
+    key_arg.from_rsc = ucp_ep_get_rsc_index(ep, lane);
+    key_arg.to_rsc   = ucp_ep_get_rsc_index(ep, to_lane);
+    status           = uct_ep_failover_move(uct_ep,
+                                            ucp_ep_get_lane(ep, to_lane),
+                                            reset->peer_token,
+                                            reset->peer_token_length,
+                                            ucp_device_failover_key, &key_arg);
+    if (status == UCS_ERR_NO_RESOURCE) {
+        ucp_device_lane_reset_schedule(reset);
+        goto out;
+    } else if (status != UCS_OK) {
+        ucp_device_lane_fail(reset, "moving to another lane failed", status);
+        ucp_device_lane_send_failed(reset, reset->round);
+        goto out;
+    }
+
+    ucs_diag(UCP_EP_LANE_FMT ": device lane failed over to lane[%d] in round"
+             " %u", UCP_EP_LANE_ARG(ep, lane, &strb), to_lane, reset->round);
+
+    /* The lane stays failed until it recovers */
+    reset->active = 0;
+
+out:
+    UCS_ASYNC_UNBLOCK(&ep->worker->async);
+    ucp_ep_refcount_remove(ep, device_reset); /* may destroy the EP */
+    return 1;
+}
+
+void ucp_ep_device_lane_failed(ucp_ep_h ep, ucp_lane_index_t lane,
+                               ucs_status_t status)
+{
+    UCS_STRING_BUFFER_ONSTACK(strb, 64);
+    ucp_device_lane_reset_t *reset;
+
+    if (ep->ext->failed_device_lanes & UCS_BIT(lane)) {
+        return;
+    }
+
+    ep->ext->failed_device_lanes |= UCS_BIT(lane);
+    /* Only a lane whose transport retries ran out can fail over, see
+     * UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER */
+    if (!ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) ||
+        (status != UCS_ERR_ENDPOINT_TIMEOUT)) {
+        /* Device operations on this lane fail on the device */
+        ucs_diag(UCP_EP_LANE_FMT ": device lane failed: %s, not handled",
+                 UCP_EP_LANE_ARG(ep, lane, &strb), ucs_status_string(status));
+        return;
+    }
+
+    reset = ucp_device_lane_reset_get(ep, lane);
+    if (reset == NULL) {
+        ucs_error(UCP_EP_LANE_FMT ": failed to allocate device lane reset",
+                  UCP_EP_LANE_ARG(ep, lane, &strb));
+        return;
+    }
+
+    if (reset->active || reset->failed) {
+        /* The peer started the round already, or the lane failed */
+        return;
+    }
+
+    if (ucp_device_failover_target_lane(ep, lane) == UCP_NULL_LANE) {
+        ucp_device_lane_fail_no_target(reset, reset->round + 1);
+        return;
+    }
+
+    ucs_diag(UCP_EP_LANE_FMT ": device lane failed: %s, resetting it in round"
+             " %u", UCP_EP_LANE_ARG(ep, lane, &strb), ucs_status_string(status),
+             reset->round + 1);
+    ucp_device_lane_reset_start(reset, reset->round + 1);
+}
+
+void ucp_ep_device_lane_reset_received(ucp_ep_h ep, ucp_lane_index_t lane,
+                                       uint32_t round, const void *token,
+                                       size_t token_length)
+{
+    UCS_STRING_BUFFER_ONSTACK(strb, 64);
+    ucp_device_lane_reset_t *reset;
+
+    if ((lane >= ucp_ep_num_lanes(ep)) ||
+        !(ucp_ep_config(ep)->key.lanes[lane].lane_types &
+          UCS_BIT(UCP_LANE_TYPE_DEVICE)) ||
+        (token_length > UCP_DEVICE_LANE_TOKEN_MAX)) {
+        ucs_error("ep %p: invalid device lane reset message, lane %u token"
+                  " length %zu", ep, lane, token_length);
+        return;
+    }
+
+    reset = ucp_device_lane_reset_get(ep, lane);
+    if (reset == NULL) {
+        ucs_error(UCP_EP_LANE_FMT ": failed to allocate device lane reset",
+                  UCP_EP_LANE_ARG(ep, lane, &strb));
+        return;
+    }
+
+    if (reset->failed) {
+        if (token_length != 0) {
+            /* The peer did not get the message that the lane failed */
+            ucp_device_lane_send_failed(reset, round);
+        }
+        return;
+    }
+
+    if (token_length == 0) {
+        /* The peer failed the lane. Wait for its token no more, but finish
+         * moving to another lane once started, which the peer receives. */
+        if ((!reset->active && (round == (reset->round + 1))) ||
+            (reset->active && (round == reset->round) && !reset->has_peer)) {
+            reset->round = round;
+            ucp_device_lane_fail(reset, "the peer failed it",
+                                 UCS_ERR_CONNECTION_RESET);
+        }
+        return;
+    }
+
+    if (!reset->active && (round == (reset->round + 1))) {
+        /* The peer noticed the failure first */
+        if (ucp_device_failover_target_lane(ep, lane) == UCP_NULL_LANE) {
+            ucp_device_lane_fail_no_target(reset, round);
+            return;
+        }
+
+        ucs_diag(UCP_EP_LANE_FMT ": peer resets device lane in round %u",
+                 UCP_EP_LANE_ARG(ep, lane, &strb), round);
+        ep->ext->failed_device_lanes |= UCS_BIT(lane);
+        ucp_device_lane_reset_start(reset, round);
+    } else if (round != reset->round) {
+        ucs_debug(UCP_EP_LANE_FMT ": drop device lane reset of round %u, "
+                  "current round %u",
+                  UCP_EP_LANE_ARG(ep, lane, &strb), round, reset->round);
+        return;
+    } else if (!reset->active || reset->has_peer) {
+        /* The peer sends its token again, so it did not get ours */
+        if (reset->sent) {
+            (void)ucp_device_lane_reset_send(reset);
+        }
+        return;
+    }
+
+    memcpy(reset->peer_token, token, token_length);
+    reset->peer_token_length = token_length;
+    reset->has_peer          = 1;
+    if (reset->sent) {
+        ucp_device_lane_reset_schedule(reset);
+    }
 }

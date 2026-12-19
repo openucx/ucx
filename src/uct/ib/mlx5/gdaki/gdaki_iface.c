@@ -13,6 +13,7 @@
 #include "gdaki_channel.h"
 #include "gdaki_cuda.h"
 #include "gdaki_ep.h"
+#include "gdaki_failover.h"
 #include "gdaki_topo.h"
 
 #include <ucs/async/async.h>
@@ -45,6 +46,7 @@ typedef struct {
     uct_rc_gdaki_ep_alloc_mode_t      ep_alloc_mode;
     unsigned                          num_channels;
     unsigned                          num_eps;
+    double                            failover_timeout;
 } uct_rc_gdaki_iface_config_t;
 
 typedef struct {
@@ -84,6 +86,12 @@ ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
      "Expected number of pre-allocated endpoints. The channel pool grows if\n"
      "more are needed.",
      ucs_offsetof(uct_rc_gdaki_iface_config_t, num_eps), UCS_CONFIG_TYPE_UINT},
+
+    {"FAILOVER_TIMEOUT", "2m",
+     "How long device operations on a failed endpoint wait for failover, see\n"
+     "UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.",
+     ucs_offsetof(uct_rc_gdaki_iface_config_t, failover_timeout),
+     UCS_CONFIG_TYPE_TIME},
 
     {NULL}
 };
@@ -513,7 +521,11 @@ static uct_rc_iface_ops_t uct_rc_gdaki_internal_ops = {
                              .ep_get_device_ep = uct_rc_gdaki_ep_get_device_ep,
                              .ep_outstanding_purge =
                                      (uct_ep_outstanding_purge_func_t)
-                                             ucs_empty_function_return_unsupported},
+                                             ucs_empty_function_return_unsupported,
+                             .ep_failover_pause =
+                                     uct_rc_gdaki_ep_failover_pause,
+                             .ep_failover_move = uct_rc_gdaki_ep_failover_move,
+                             .ep_failover_fail = uct_rc_gdaki_ep_failover_fail},
                     .create_cq  = uct_rc_gdaki_create_cq,
                     .destroy_cq = (uct_ib_iface_destroy_cq_func_t)
                             ucs_empty_function_return_success,
@@ -617,8 +629,9 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
         return UCS_ERR_INVALID_PARAM;
     }
 
-    self->num_channels  = ucs_roundup_pow2(config->num_channels);
-    self->ep_alloc_mode = config->ep_alloc_mode;
+    self->num_channels        = ucs_roundup_pow2(config->num_channels);
+    self->ep_alloc_mode       = config->ep_alloc_mode;
+    self->failover_timeout_ns = config->failover_timeout * UCS_NSEC_PER_SEC;
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
@@ -695,6 +708,9 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     self->cuda.dev               = cuda_dev;
     self->cuda.ctx               = NULL;
     self->cuda.alloc_granularity = SIZE_MAX;
+    self->failover.stream        = NULL;
+    self->failover.buf           = NULL;
+    self->failover.buf_size      = 0;
 
     return UCS_OK;
 
@@ -733,6 +749,8 @@ static UCS_CLASS_CLEANUP_FUNC(uct_rc_gdaki_iface_t)
         uct_worker_tl_data_put(self->uar_wrap, uct_rc_gdaki_devx_uar_cleanup);
         self->uar_wrap = NULL;
     }
+
+    uct_rc_gdaki_iface_failover_cleanup(self);
 
     if (self->cuda.ctx != NULL) {
         (void)UCT_CUDADRV_FUNC_LOG_WARN(

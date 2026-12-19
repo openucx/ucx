@@ -10,6 +10,8 @@
 
 #include "gdaki_ep.h"
 
+#include "gdaki_failover.h"
+
 #include <ucs/async/async.h>
 #include <ucs/type/serialize.h>
 #include <uct/cuda/base/cuda_util.h>
@@ -324,6 +326,13 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg)
 
     (void)uct_rc_gdaki_ep_invalidate(tl_ep, NULL);
 
+    /* Failover handles transport errors and the operations it canceled by
+     * pausing the endpoint, the device reports other errors */
+    if (ep->failover && (status != UCS_ERR_ENDPOINT_TIMEOUT) &&
+        (status != UCS_ERR_CANCELED)) {
+        (void)uct_rc_gdaki_ep_failover_set_error(iface, ep);
+    }
+
     handler_status = uct_iface_handle_ep_err(tl_iface, tl_ep, status);
     if ((handler_status == UCS_OK) && (status == UCS_ERR_CANCELED)) {
         /* The endpoint was invalidated by its user */
@@ -355,6 +364,10 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_ep_t, const uct_ep_params_t *params)
 
     self->dev_ep_init     = 0;
     self->error_scheduled = 0;
+    self->failover        = 0;
+    self->log_path_mtu    = ucs_ilog2(uct_ib_mtu_value(IBV_MTU_4096));
+    self->paused          = 0;
+    self->move_state      = UCT_RC_GDAKI_MOVE_STATE_NONE;
     uct_rc_gdaki_ep_reset_channels(self);
 
     status = uct_rc_gdaki_ep_init_channels(iface, self);
@@ -453,6 +466,7 @@ uct_rc_gdaki_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     }
 
     ucs_assert(path_mtu != UCT_IB_ADDRESS_INVALID_PATH_MTU);
+    ep->log_path_mtu = ucs_ilog2(uct_ib_mtu_value(path_mtu));
 
     for (i = 0; i < iface->num_channels; i++) {
         dest_qp_num = uct_ib_unpack_uint24(
@@ -536,11 +550,17 @@ int uct_rc_gdaki_ep_is_connected(uct_ep_h tl_ep,
 }
 
 ucs_status_t
-uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
+uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p)
 {
     uct_rc_gdaki_ep_t *ep       = ucs_derived_of(tl_ep, uct_rc_gdaki_ep_t);
     uct_rc_gdaki_iface_t *iface = ucs_derived_of(ep->super.super.iface,
                                                  uct_rc_gdaki_iface_t);
+    const uint8_t failover      = (params->field_mask &
+                                   UCT_EP_GET_DEVICE_EP_FIELD_FLAGS) &&
+                                  (params->flags &
+                                   UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER);
     uct_rc_gdaki_dev_ep_t *dev_ep;
     uct_rc_gdaki_channel_t *channel;
     ucs_status_t status;
@@ -551,6 +571,13 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
     pthread_mutex_lock(&iface->ep_init_lock);
 
     if (!ep->dev_ep_init) {
+        if (failover) {
+            status = uct_rc_gdaki_iface_failover_init(iface);
+            if (status != UCS_OK) {
+                goto out_unlock;
+            }
+        }
+
         status = UCT_CUDADRV_FUNC_LOG_ERR(cuCtxPushCurrent(iface->cuda.ctx));
         if (status != UCS_OK) {
             goto out_unlock;
@@ -573,10 +600,14 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
                 iface->super.super.config.tx_qp_len);
         dev_ep->sq_fc_mask   = (dev_ep->sq_wqe_num >> 1) - 1;
         dev_ep->channel_mask = iface->num_channels - 1;
+        dev_ep->log_path_mtu = ep->log_path_mtu;
         dev_ep->sq_wqe_daddr = (uint8_t*)(ep->channel_block->gpu_ptr +
                                           UCT_GDAKI_DEV_EP_SIZE +
                                           iface->num_channels *
                                                   UCT_GDAKI_DEV_QP_SIZE);
+
+        dev_ep->failover            = failover;
+        dev_ep->failover_timeout_ns = iface->failover_timeout_ns;
 
         sq_db = iface->uar_wrap->device_ptr;
         for (i = 0; i < iface->num_channels; ++i) {
@@ -599,7 +630,13 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         ucs_free(dev_ep);
         (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
 
+        ep->failover    = failover;
         ep->dev_ep_init = 1;
+    } else if (failover != ep->failover) {
+        ucs_error("ep %p: failover=%u differs from failover=%u of the device "
+                  "endpoint", ep, failover, ep->failover);
+        status = UCS_ERR_INVALID_PARAM;
+        goto out_unlock;
     }
 
     *device_ep_p = &((uct_rc_gdaki_dev_ep_t*)ep->channel_block->gpu_ptr)->super;

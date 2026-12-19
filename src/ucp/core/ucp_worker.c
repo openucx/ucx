@@ -466,7 +466,6 @@ static ucs_status_t
 ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
                                        uct_ep_h uct_ep, ucs_status_t status)
 {
-    UCS_STRING_BUFFER_ONSTACK(strb, 64);
     ucp_wireup_ep_t *wireup_ep;
 
     if (ucp_ep->flags & UCP_EP_FLAG_FAILED) {
@@ -486,13 +485,10 @@ ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
     }
 
     /* Device code reaches the transport endpoint of a device lane through
-     * memory lists, so the host lane failure flows must not destroy it, and
-     * the device operations on the lane fail */
+     * memory lists, so the host lane failure flows must not destroy it */
     if (ucp_ep_config(ucp_ep)->key.lanes[lane].lane_types &
         UCS_BIT(UCP_LANE_TYPE_DEVICE)) {
-        ucs_diag(UCP_EP_LANE_FMT ": device lane failed: %s",
-                 UCP_EP_LANE_ARG(ucp_ep, lane, &strb),
-                 ucs_status_string(status));
+        ucp_ep_device_lane_failed(ucp_ep, lane, status);
         return UCS_OK;
     }
 

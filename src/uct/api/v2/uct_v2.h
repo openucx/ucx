@@ -464,6 +464,36 @@ typedef enum {
 
 /**
  * @ingroup UCT_RESOURCE
+ * @brief field mask of @ref uct_ep_get_device_ep_params_t
+ *
+ * The enumeration allows specifying which fields in @ref
+ * uct_ep_get_device_ep_params_t are present.
+ */
+typedef enum {
+    /** Device endpoint flags */
+    UCT_EP_GET_DEVICE_EP_FIELD_FLAGS = UCS_BIT(0)
+} uct_ep_get_device_ep_field_mask_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Device endpoint flags, used in @ref uct_ep_get_device_ep_params_t.
+ */
+typedef enum {
+    /**
+     * The caller handles a failure of the endpoint with
+     * @ref uct_ep_failover_pause and @ref uct_ep_failover_move, or with
+     * @ref uct_ep_failover_fail. Until then, device operations on an endpoint
+     * which failed with @ref UCS_ERR_ENDPOINT_TIMEOUT or
+     * @ref UCS_ERR_CANCELED wait instead of failing. Transports whose device
+     * operations do not fail over ignore this flag.
+     */
+    UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER = UCS_BIT(0)
+} uct_ep_get_device_ep_flags_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
  * @brief Endpoint attributes, capabilities and limitations.
  */
 struct uct_ep_attr {
@@ -778,6 +808,26 @@ typedef struct uct_ep_is_connected_params {
      */
     const uct_ep_addr_t     *ep_addr;
 } uct_ep_is_connected_params_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Parameters passed to @ref uct_ep_get_device_ep.
+ */
+typedef struct uct_ep_get_device_ep_params {
+    /**
+     * Mask of valid fields in this structure, using
+     * bits from @ref uct_ep_get_device_ep_field_mask_t. Fields not specified
+     * in this mask will be ignored. Provides ABI compatibility with respect to
+     * adding new fields.
+     */
+    uint64_t field_mask;
+
+    /**
+     * Device endpoint flags, bits from @ref uct_ep_get_device_ep_flags_t.
+     */
+    uint64_t flags;
+} uct_ep_get_device_ep_params_t;
 
 
 /**
@@ -1578,12 +1628,16 @@ int uct_ep_is_connected(uct_ep_h ep,
  * @brief Return the device endpoint associated with the given endpoint.
  *
  * @param [in]  ep          Endpoint to create a device endpoint from.
+ * @param [in]  params      Device endpoint parameters, see
+ *                          @ref uct_ep_get_device_ep_params_t.
  * @param [out] device_ep_p Filled with the handle to the device endpoint.
  *
  * @return UCS_OK           Device endpoint obtained successfully.
  *         Other            Error codes as defined by @ref ucs_status_t.
  */
-ucs_status_t uct_ep_get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p);
+ucs_status_t uct_ep_get_device_ep(uct_ep_h ep,
+                                  const uct_ep_get_device_ep_params_t *params,
+                                  uct_device_ep_h *device_ep_p);
 
 
 /**
@@ -2122,6 +2176,99 @@ typedef struct {
 ucs_status_t
 uct_ep_outstanding_purge(uct_ep_h ep,
                          const uct_ep_outstanding_purge_params_t *params);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Pause a failed endpoint, to fail it over.
+ *
+ * Stops the endpoint from sending and from receiving, and makes new device
+ * operations on it wait. The endpoint keeps the operations which the peer did
+ * not receive, to send them on another endpoint in
+ * @ref uct_ep_failover_move.
+ *
+ * Both peers pause their endpoints, and exchange the RX tokens, which tell
+ * what each one received from the other.
+ *
+ * @param [in]    ep                 Endpoint whose device endpoint, if
+ *                                   any, was obtained with
+ *                                   @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.
+ * @param [out]   rx_token           Filled with the RX token.
+ * @param [inout] rx_token_length_p  In: size of @a rx_token. Out: length of
+ *                                   the RX token.
+ *
+ * @return UCS_OK                when paused.
+ * @return UCS_ERR_NO_RESOURCE   when not paused yet, call again later.
+ * @return UCS_ERR_UNSUPPORTED   if the transport does not support it.
+ * @return UCS_ERR_INVALID_PARAM if the device endpoint was obtained without
+ *                               @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.
+ */
+ucs_status_t uct_ep_failover_pause(uct_ep_h ep, void *rx_token,
+                                   size_t *rx_token_length_p);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Translate a memory key of an endpoint to the key of the same memory
+ *        for another endpoint, see @ref uct_ep_failover_move.
+ *
+ * @param [in]  arg        User argument.
+ * @param [in]  is_remote  Whether @a key is a remote key or a local key.
+ * @param [in]  key        Key of the failed endpoint, as packed in its device
+ *                         memory element.
+ * @param [out] key_p      Key for the other endpoint.
+ *
+ * @return UCS_OK, or UCS_ERR_NO_ELEM if the key is unknown.
+ */
+typedef ucs_status_t (*uct_ep_failover_key_cb_t)(void *arg, int is_remote,
+                                                 uint32_t key,
+                                                 uint32_t *key_p);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Move the operations of a paused endpoint to another endpoint.
+ *
+ * Sends the operations the peer did not receive, according to its RX token,
+ * on @a to_ep instead, completes the operations of @a ep once they complete,
+ * and marks the device endpoint of @a ep with @ref UCT_DEVICE_EP_FLAG_FAILED,
+ * so device operations use @a to_ep. Each channel of @a ep moves to the same
+ * channel of @a to_ep, after the operations already posted there.
+ *
+ * @param [in] ep                    Endpoint paused by
+ *                                   @ref uct_ep_failover_pause.
+ * @param [in] to_ep                 Connected endpoint of the same transport.
+ * @param [in] peer_rx_token         RX token of the peer endpoint of @a ep.
+ * @param [in] peer_rx_token_length  Length of @a peer_rx_token.
+ * @param [in] key_cb                Translates the memory keys.
+ * @param [in] arg                   Argument for @a key_cb.
+ *
+ * @return UCS_OK                when moved and completed.
+ * @return UCS_ERR_NO_RESOURCE   when not done yet, call again later.
+ * @return Other error code on failure.
+ */
+ucs_status_t uct_ep_failover_move(uct_ep_h ep, uct_ep_h to_ep,
+                                  const void *peer_rx_token,
+                                  size_t peer_rx_token_length,
+                                  uct_ep_failover_key_cb_t key_cb, void *arg);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Fail a failed endpoint, which cannot fail over.
+ *
+ * Stops the endpoint from sending and from receiving, and makes device
+ * operations on it fail instead of waiting for failover. The endpoint may be
+ * paused by @ref uct_ep_failover_pause, but not moved.
+ *
+ * @param [in] ep  Endpoint whose device endpoint, if any, was obtained with
+ *                 @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER.
+ *
+ * @return UCS_OK on success, UCS_ERR_INVALID_PARAM if the device endpoint was
+ *         obtained without @ref UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER, or another
+ *         error code.
+ */
+ucs_status_t uct_ep_failover_fail(uct_ep_h ep);
 
 
 END_C_DECLS
