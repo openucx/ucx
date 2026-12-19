@@ -6,7 +6,7 @@
 #include "ucp_test.h"
 #include <common/test_helpers.h>
 #include <ifaddrs.h>
-#include <sys/poll.h>
+#include <poll.h>
 
 extern "C" {
 #include <ucp/core/ucp_worker.inl>

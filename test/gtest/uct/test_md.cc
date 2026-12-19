@@ -952,7 +952,7 @@ UCS_TEST_P(test_md, sockaddr_accessibility) {
 
     /* currently we don't have MDs with deprecated capability */
     ASSERT_FALSE(check_caps(UCT_MD_FLAG_SOCKADDR));
-    ASSERT_NE(NULL, uintptr_t(md()));
+    ASSERT_TRUE(md() != NULL);
     ASSERT_TRUE(getifaddrs(&ifaddr) != -1);
     /* go through a linked list of available interfaces */
     for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
