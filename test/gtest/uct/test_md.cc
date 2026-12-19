@@ -36,6 +36,7 @@ extern "C" {
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <net/if.h>
+#include <algorithm>
 
 
 #define UCT_MD_INSTANTIATE_TEST_CASE(_test_case) \
@@ -1451,10 +1452,28 @@ protected:
 UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
 {
     const ssize_t huge_page_size = ucs_get_huge_page_size();
+    uint32_t effective;
     int shmid;
 
     if (huge_page_size <= 0) {
         UCS_TEST_SKIP_R("huge pages are not supported");
+    }
+
+    /* Without capability detection UCX can only use the HugeTLB group. */
+    if (ucs_sys_get_proc_cap(&effective) != UCS_OK) {
+        long gid;
+        int count = getgroups(0, nullptr);
+
+        ASSERT_GE(count, 0);
+        std::vector<gid_t> groups(count);
+        ASSERT_EQ(count, getgroups(count, groups.data()));
+        groups.push_back(getegid());
+        ucs_status_t status = ucs_read_file_number(
+                &gid, 1, "/proc/sys/vm/hugetlb_shm_group");
+        if ((status != UCS_OK) ||
+            (std::find(groups.begin(), groups.end(), gid) == groups.end())) {
+            UCS_TEST_SKIP_R("cannot verify HugeTLB group membership");
+        }
     }
 
     /* Probe the kernel independently of UCX's permission and size checks. */
