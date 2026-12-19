@@ -1776,7 +1776,7 @@ UCS_TEST_F(test_cuda_ipc_cache_lru, destroy_with_views) {
     insert_region(0);
 
     /* Views in use: one in the cache, and one replaced but still mapped */
-    for (int in_map = 0; in_map <= 1; ++in_map) {
+    for (int in_cache = 0; in_cache <= 1; ++in_cache) {
         uct_cuda_ipc_cache_view_t *view = (uct_cuda_ipc_cache_view_t*)
                 ucs_calloc(1, sizeof(*view), "test_cuda_ipc_cache_view");
         ASSERT_TRUE(view != NULL);
@@ -1785,8 +1785,8 @@ UCS_TEST_F(test_cuda_ipc_cache_lru, destroy_with_views) {
         view->super.key.d_bptr         = BASE_ADDR;
         view->super.key.b_len          = REGION_SIZE;
         view->super.refcount           = 1;
-        view->in_map                   = in_map;
-        if (in_map) {
+        view->super.in_cache           = in_cache;
+        if (in_cache) {
             ucs_interval_map_insert(&m_cache->views, &view->node, BASE_ADDR,
                                     BASE_ADDR + REGION_SIZE);
         }
