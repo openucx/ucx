@@ -19,6 +19,7 @@
 #include <ucs/type/spinlock.h>
 #include <ucs/memory/rcache.h>
 #include <ucs/debug/log.h>
+#include <ucs/sys/sys.h>
 #include <uct/api/v2/uct_v2.h>
 
 
@@ -481,7 +482,7 @@ uct_xpmem_mkey_pack(uct_md_h tl_md, uct_mem_h memh, void *address,
 
 static size_t uct_xpmem_iface_addr_length(uct_mm_md_t *md)
 {
-    return sizeof(uct_xpmem_iface_addr_t);
+    return sizeof(uct_xpmem_iface_addr_t) + sizeof(ucs_sys_ns_t);
 }
 
 static ucs_status_t uct_xpmem_iface_addr_pack(uct_mm_md_t *md, void *buffer)
@@ -496,7 +497,15 @@ static ucs_status_t uct_xpmem_iface_addr_pack(uct_mm_md_t *md, void *buffer)
     }
 
     xpmem_iface_addr->xsegid = xsegid;
+    uct_mm_md_pid_ns_addr_pack(xpmem_iface_addr + 1);
     return UCS_OK;
+}
+
+static int uct_xpmem_is_reachable(uct_mm_md_t *md, uct_mm_seg_id_t seg_id,
+                                  const void *iface_addr, size_t iface_addr_len)
+{
+    return uct_mm_md_pid_ns_is_reachable(iface_addr, iface_addr_len,
+                                         sizeof(uct_xpmem_iface_addr_t));
 }
 
 static ucs_status_t uct_xpmem_mem_attach(uct_mm_md_t *md, uct_mm_seg_id_t seg_id,
@@ -584,7 +593,7 @@ static uct_mm_md_mapper_ops_t uct_xpmem_md_ops = {
     .iface_addr_pack   = uct_xpmem_iface_addr_pack,
     .mem_attach        = uct_xpmem_mem_attach,
     .mem_detach        = uct_xpmem_mem_detach,
-    .is_reachable      = (uct_mm_mapper_is_reachable_func_t)ucs_empty_function_return_one_int
+    .is_reachable      = uct_xpmem_is_reachable
 };
 
 static void uct_xpmem_global_init()

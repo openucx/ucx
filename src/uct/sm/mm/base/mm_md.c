@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -12,6 +12,7 @@
 #include "mm_md.h"
 
 #include <ucs/debug/log.h>
+#include <ucs/sys/sys.h>
 #include <inttypes.h>
 #include <limits.h>
 
@@ -134,4 +135,25 @@ void uct_mm_md_close(uct_md_h md)
                                    md->component->md_config.table);
     ucs_free(mm_md->config);
     ucs_free(mm_md);
+}
+
+void uct_mm_md_pid_ns_addr_pack(void *buffer)
+{
+    *(ucs_sys_ns_t*)buffer = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
+}
+
+/* An mm endpoint checks that the peer is alive by its PID, which is visible
+ * only from the same PID namespace. A peer of an older version does not pack
+ * its PID namespace, and is reachable as before to keep the reachability
+ * symmetric with it. */
+int uct_mm_md_pid_ns_is_reachable(const void *iface_addr, size_t iface_addr_len,
+                                  size_t pid_ns_offset)
+{
+    if (iface_addr_len < (pid_ns_offset + sizeof(ucs_sys_ns_t))) {
+        return 1;
+    }
+
+    return *(const ucs_sys_ns_t*)UCS_PTR_BYTE_OFFSET(iface_addr,
+                                                     pid_ns_offset) ==
+           ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
 }
