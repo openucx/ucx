@@ -24,6 +24,7 @@ libuct_ib_mlx5_gda_la_SOURCES = \
 	gdaki_channel.c \
 	gdaki_cuda.c \
 	gdaki_ep.c \
+	gdaki_failover.c \
 	gdaki_iface.c \
 	gdaki_topo.c
 
@@ -44,6 +45,7 @@ noinst_HEADERS = \
 	gdaki_channel.h \
 	gdaki_cuda.h \
 	gdaki_ep.h \
+	gdaki_failover.h \
 	gdaki_iface.h \
 	gdaki_topo.h
 

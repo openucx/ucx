@@ -1,6 +1,6 @@
 /*
  * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -227,7 +227,9 @@ ucs_status_t uct_rocm_ipc_ep_get_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, siz
 }
 
 ucs_status_t
-uct_rocm_ipc_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
+uct_rocm_ipc_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p)
 {
     uct_rocm_ipc_ep_t *const ep = ucs_derived_of(tl_ep, uct_rocm_ipc_ep_t);
     uct_device_ep_t device_ep;

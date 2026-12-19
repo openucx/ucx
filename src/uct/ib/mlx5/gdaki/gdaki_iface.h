@@ -44,6 +44,8 @@ typedef struct {
     uint64_t                   *atomic_buff;
     unsigned                   num_channels;
     unsigned                   ep_alloc_mode;
+    /* How long device operations wait for failover */
+    uint64_t                   failover_timeout_ns;
     pthread_mutex_t            ep_init_lock;
     ucs_mpool_t                channel_pool;
     uct_rc_gdaki_devx_uar_t    *uar_wrap;
@@ -57,6 +59,12 @@ typedef struct {
     /* Channel CQs subscribed to the error event channel, by CQ number,
      * protected by the async lock */
     khash_t(uct_rc_gdaki_cqs)        cqs;
+    /* Failover accesses device memory while kernels run, so it uses a
+     * non-blocking stream and a pinned buffer, created before kernels run */
+    struct {
+        CUstream stream;
+        void     *buf;
+    } failover;
 } uct_rc_gdaki_iface_t;
 
 
