@@ -200,13 +200,16 @@ ucs_status_t ucm_bistro_relocate_one(ucm_bistro_relocate_context_t *ctx)
         aarch64_ctx->avail_regs &= ~UCS_BIT(regno); /* Rt/Rd may be modified */
     } else if (/* ADRP | 1 immlo 1 0 0 0 0 immhi Rd */
                (inst & 0x9f000000) == 0x90000000) {
-        /* Translate ADRP to a 64-bit load immediate of the actual address */
+        /* Translate ADRP to a 64-bit load immediate of the actual address.
+           The offset is relative to the 4KB page of the instruction, not to
+           the instruction itself. */
         immlo = (inst >> 29) & UCS_MASK(2);
         immhi = (inst >> 5) & UCS_MASK(19);
         regno = inst & UCS_MASK(5);
         imm   = (immhi << 2) | immlo;
         ucm_bistro_init_load64(&load64, regno,
-                               inst_pc + ucm_bistro_sign_extend(imm << 12, 33));
+                               ucs_align_down_pow2(inst_pc, UCS_BIT(12)) +
+                                       ucm_bistro_sign_extend(imm << 12, 33));
 
         copy_src                 = &load64;
         dst_length               = sizeof(load64);
