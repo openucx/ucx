@@ -23,6 +23,7 @@ const struct option TEST_PARAMS_ARGS_LONG[] =
     {"daemon-remote", required_argument, 0, 'G'},
     {"device-api",    no_argument,       0, 'a'},
     {"buffer-count",  required_argument, 0, 'u'},
+    {"op-attr",       required_argument, 0, 'J'},
     {0, 0, 0, 0}
 };
 
@@ -190,6 +191,15 @@ static void usage(const struct perftest_context *ctx, const char *program)
     printf("     -y             do additional memcopy to the user memory in active message receive handler\n");
     printf("     -z             pass pre-registered memory handle\n");
     printf("     -V             validate data correctness for pingpong tests\n");
+    printf("     -J <flags>, --op-attr <flags>\n");
+    printf("                    comma-separated UCP request flags, replacing "
+           "the default ones\n");
+    printf("                    (multi_send for bandwidth tests, none "
+           "otherwise):\n");
+    printf("                        none       : no flag\n");
+    printf("                        multi_send : UCP_OP_ATTR_FLAG_MULTI_SEND\n");
+    printf("                        fast_cmpl  : UCP_OP_ATTR_FLAG_FAST_CMPL\n");
+    printf("                        no_imm_cmpl: UCP_OP_ATTR_FLAG_NO_IMM_CMPL\n");
     printf("     -u <count>, --buffer-count <count>\n");
     printf("                    number of message buffers that consecutive "
            "operations of\n");
@@ -355,6 +365,55 @@ static ucs_status_t parse_thread_params(const char *opt_arg,
         *block_count = 1;
     }
 
+    return UCS_OK;
+}
+
+static ucs_status_t parse_op_attr(const char *opt_arg, ucx_perf_params_t *params)
+{
+    static const struct {
+        const char *name;
+        uint32_t   flag;
+    } op_attrs[] = {
+        {"none",        0},
+        {"multi_send",  UCP_OP_ATTR_FLAG_MULTI_SEND},
+        {"fast_cmpl",   UCP_OP_ATTR_FLAG_FAST_CMPL},
+        {"no_imm_cmpl", UCP_OP_ATTR_FLAG_NO_IMM_CMPL}
+    };
+    uint32_t flags = 0;
+    char *str, *token, *saveptr;
+    unsigned i;
+
+    str = ucs_strdup(opt_arg, "op_attr");
+    if (str == NULL) {
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    for (token = strtok_r(str, ",", &saveptr); token != NULL;
+         token = strtok_r(NULL, ",", &saveptr)) {
+        for (i = 0; i < ucs_static_array_size(op_attrs); ++i) {
+            if (!strcmp(token, op_attrs[i].name)) {
+                flags |= op_attrs[i].flag;
+                break;
+            }
+        }
+
+        if (i == ucs_static_array_size(op_attrs)) {
+            ucs_error("invalid request flag '%s'", token);
+            ucs_free(str);
+            return UCS_ERR_INVALID_PARAM;
+        }
+    }
+
+    ucs_free(str);
+
+    if (ucs_test_all_flags(flags, UCP_OP_ATTR_FLAG_MULTI_SEND |
+                                  UCP_OP_ATTR_FLAG_FAST_CMPL)) {
+        ucs_error("multi_send and fast_cmpl are mutually exclusive");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    params->ucp.op_attr_set      = 1;
+    params->ucp.op_attr_flags    = flags;
     return UCS_OK;
 }
 
@@ -816,6 +875,8 @@ ucs_status_t parse_test_params(perftest_params_t *params, char opt,
         return UCS_OK;
     case 'u':
         return parse_buffer_count(opt_arg, &params->super.ucp.buffer_count);
+    case 'J':
+        return parse_op_attr(opt_arg, &params->super);
     default:
        return UCS_ERR_INVALID_PARAM;
     }
@@ -921,6 +982,25 @@ ucs_status_t check_validation_params(ucx_perf_params_t *params)
     return UCS_OK;
 }
 
+static ucs_status_t check_op_attr_params(const ucx_perf_params_t *params)
+{
+    if (!params->ucp.op_attr_set) {
+        return UCS_OK;
+    }
+
+    if (params->flags & UCX_PERF_TEST_FLAG_DEVICE) {
+        ucs_error("request flags (-J) are not supported with device API");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    if (params->ucp.is_daemon_mode) {
+        ucs_error("request flags (-J) are not supported in offloaded mode");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    return UCS_OK;
+}
+
 ucs_status_t check_params(perftest_params_t *params)
 {
     ucs_status_t status;
@@ -931,6 +1011,11 @@ ucs_status_t check_params(perftest_params_t *params)
     }
 
     status = check_validation_params(&params->super);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    status = check_op_attr_params(&params->super);
     if (status != UCS_OK) {
         return status;
     }

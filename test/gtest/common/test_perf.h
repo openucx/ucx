@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) ARM Ltd. 2020.  ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -45,6 +45,8 @@ protected:
         unsigned               test_flags;
         ucs_memory_type_t      send_mem_type;
         ucs_memory_type_t      recv_mem_type;
+        int                    op_attr_set;
+        uint32_t               op_attr_flags;
     };
 
     static std::vector<int> get_affinity();

@@ -338,6 +338,10 @@ typedef struct ucx_perf_params {
                                                  UCP_PERF_BUFFER_COUNT_AUTO -
                                                  derived from the message size */
         ucp_err_handling_mode_t err_mode;    /* UCP endpoint error handling mode */
+        int                     op_attr_set;     /* Whether op_attr_flags replace
+                                                    the default request flags */
+        uint32_t                op_attr_flags;   /* UCP_OP_ATTR_FLAG_* of the
+                                                    requests, if op_attr_set */
         int                     is_daemon_mode;  /* Whether DPU offloading daemon
                                                     is configured */
         struct sockaddr_storage dmn_local_addr;  /* IP and port of local daemon,
