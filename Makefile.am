@@ -91,6 +91,7 @@ EXTRA_DIST += debian/ucx.install
 EXTRA_DIST += debian/ucx-cuda.install
 EXTRA_DIST += debian/ucx-gaudi.install
 EXTRA_DIST += debian/ucx-gdrcopy.install
+EXTRA_DIST += debian/ucx-rdu.install
 EXTRA_DIST += debian/ucx-xpmem.install
 EXTRA_DIST += debian/ucx.prerm
 EXTRA_DIST += debian/rules

@@ -1,6 +1,7 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2016.  ALL RIGHTS RESERVED.
+* Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -247,6 +248,15 @@ private:
 
                 /* ODP is currently tested only for host memory */
                 if (get_variant_value() & ODP) {
+                    continue;
+                }
+
+                /* Operands and results are accessed by the CPU, and memory
+                 * which cannot be copied is the target only of atomics by
+                 * transports which register it directly */
+                if (!is_mem_type_copy_supported(send_mem_type) ||
+                    (!is_mem_type_copy_supported(recv_mem_type) &&
+                     !check_reg_mem_types(sender(), recv_mem_type))) {
                     continue;
                 }
 
