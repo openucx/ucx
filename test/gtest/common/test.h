@@ -60,6 +60,7 @@ public:
     void stats_activate();
     void stats_restore();
 protected:
+    // Returns false on syscall failure and aborts the test if pipe setup fails.
     static bool has_pidfd_getfd();
 
     class scoped_log_handler {
