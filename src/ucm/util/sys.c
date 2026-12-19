@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2016. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -77,14 +77,19 @@ static void *ucm_sys_complete_alloc(void *ptr, size_t size)
     return UCS_PTR_BYTE_OFFSET(ptr, sizeof(size_t));
 }
 
+/*
+ * The internal allocator runs with the relocation patch lock held, so it uses
+ * system calls directly: in reloc mode, the hooked functions and the lazy lookup
+ * of the original ones can call dlopen(), which takes the same lock.
+ */
 void *ucm_sys_malloc(size_t size)
 {
     size_t sys_size;
     void *ptr;
 
     sys_size = ucs_align_up_pow2(size + sizeof(size_t), ucm_get_page_size());
-    ptr = ucm_orig_mmap(NULL, sys_size, PROT_READ|PROT_WRITE,
-                        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    ptr = (void*)syscall(SYS_mmap, NULL, sys_size, PROT_READ|PROT_WRITE,
+                         MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     if (ptr == MAP_FAILED) {
         ucm_error("mmap(size=%zu) failed: %m", sys_size);
         return NULL;
@@ -120,7 +125,7 @@ void ucm_sys_free(void *ptr)
      * TODO: check for false positive on newer coverity. */
     ptr  = (char*)ptr - sizeof(size_t);
     size = *(size_t*)ptr;
-    munmap(ptr, size);
+    syscall(SYS_munmap, ptr, size);
 }
 
 void *ucm_sys_realloc(void *ptr, size_t size)
@@ -140,7 +145,8 @@ void *ucm_sys_realloc(void *ptr, size_t size)
         return ptr;
     }
 
-    newptr = ucm_orig_mremap(oldptr, oldsize, sys_size, MREMAP_MAYMOVE, NULL);
+    newptr = (void*)syscall(SYS_mremap, oldptr, oldsize, sys_size,
+                            MREMAP_MAYMOVE);
     if (newptr == MAP_FAILED) {
         ucm_error("mremap(oldptr=%p oldsize=%zu, newsize=%zu) failed: %m",
                   oldptr, oldsize, sys_size);

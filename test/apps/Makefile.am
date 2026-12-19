@@ -24,7 +24,8 @@ noinst_PROGRAMS = \
 	test_init_mt \
 	test_memtrack_limit \
 	test_hooks \
-	test_ucx_dlopen_isolation
+	test_ucx_dlopen_isolation \
+	test_ucm_event_handler
 
 noinst_LTLIBRARIES = libtest_ucx_isolation_plugin.la
 
@@ -42,6 +43,14 @@ test_hooks_CPPFLAGS = $(BASE_CPPFLAGS) \
                       -DLIB_PATH=$(abs_top_builddir)/src/ucs/$(objdir_apps)/libucs.so
 test_hooks_CFLAGS   = $(BASE_CFLAGS)
 test_hooks_LDADD    = -ldl
+
+# libucm is linked first, so it precedes the libraries with large symbol tables in
+# the load order, as it does with LD_PRELOAD=libucm.so
+test_ucm_event_handler_SOURCES  = test_ucm_event_handler.c
+test_ucm_event_handler_CPPFLAGS = $(BASE_CPPFLAGS)
+test_ucm_event_handler_CFLAGS   = $(BASE_CFLAGS)
+test_ucm_event_handler_LDADD    = $(top_builddir)/src/ucm/libucm.la \
+                                  $(top_builddir)/src/ucs/libucs.la
 
 test_ucs_dlopen_SOURCES  = test_ucs_dlopen.c
 test_ucs_dlopen_CPPFLAGS = $(BASE_CPPFLAGS) \
