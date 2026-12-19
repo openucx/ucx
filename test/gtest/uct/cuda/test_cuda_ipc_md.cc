@@ -106,6 +106,19 @@ protected:
         EXPECT_EQ(CUDA_SUCCESS, cuStreamDestroy(*cu_stream));
     }
 
+    static void skip_if_mempool_destroy_crashes()
+    {
+        int driver_version;
+
+        EXPECT_EQ(CUDA_SUCCESS, cuDriverGetVersion(&driver_version));
+        if (driver_version == 13000) {
+            UCS_TEST_SKIP_R("in CUDA 13.0, calling cuMemPoolDestroy results in "
+                            "a segmentation fault if "
+                            "cuMemPoolExportToShareableHandle returned an "
+                            "error before that");
+        }
+    }
+
     static uct_cuda_ipc_extended_rkey_t unpack_masync(uct_md_h md, int64_t uuid)
     {
         size_t size = 4 * UCS_MBYTE;
@@ -468,14 +481,7 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_legacy)
 UCS_TEST_P(test_cuda_ipc_md, mkey_pack_mempool)
 {
 #if HAVE_CUDA_FABRIC
-    int driver_version;
-    EXPECT_EQ(CUDA_SUCCESS, cuDriverGetVersion(&driver_version));
-    if (driver_version == 13000) {
-        UCS_TEST_SKIP_R("in CUDA 13.0, calling cuMemPoolDestroy results in a "
-                        "segmentation fault if "
-                        "cuMemPoolExportToShareableHandle returned an error "
-                        "before that");
-    }
+    skip_if_mempool_destroy_crashes();
 
     size_t size = 4 * UCS_MBYTE;
     CUdeviceptr ptr;
@@ -485,6 +491,54 @@ UCS_TEST_P(test_cuda_ipc_md, mkey_pack_mempool)
     alloc_mempool(&ptr, &mpool, &cu_stream, size);
     test_mkey_pack_on_thread((void*)ptr, size);
     free_mempool(&ptr, &mpool, &cu_stream);
+#else
+    UCS_TEST_SKIP_R("built without fabric support");
+#endif
+}
+
+/*
+ * Releasing the only mapping of a memory pool key must free its imported
+ * pointer, otherwise the imported pool cannot be destroyed.
+ */
+UCS_TEST_P(test_cuda_ipc_md, mempool_unmap_releases_import)
+{
+#if HAVE_CUDA_FABRIC
+    skip_if_mempool_destroy_crashes();
+
+    constexpr size_t size = UCS_MBYTE;
+    cuda_fabric_mem_pool_buffer buf(size);
+    uct_cuda_ipc_cache_region_t *region;
+    uct_cuda_ipc_extended_rkey_t rkey;
+    uct_cuda_ipc_mapping_t mapping;
+    size_t mapped_size;
+    CUdeviceptr base;
+    uct_mem_h memh;
+    CUdevice cu_dev;
+    void *mapped;
+
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxGetDevice(&cu_dev));
+    ASSERT_UCS_OK(md()->ops->mem_reg(md(), buf.ptr(), size, NULL, &memh));
+    ASSERT_UCS_OK(md()->ops->mkey_pack(md(), memh, buf.ptr(), size, NULL,
+                                       &rkey));
+    if (rkey.super.ph.handle_type != UCT_CUDA_IPC_KEY_HANDLE_TYPE_MEMPOOL) {
+        mem_dereg(memh);
+        UCS_TEST_SKIP_R("fabric memory pool export is unavailable");
+    }
+
+    /* Map the key as another process would */
+    rkey.super.pid = getpid() + 100000;
+    rkey.pid_ns    = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
+    ASSERT_UCS_OK(uct_cuda_ipc_map_memhandle(&rkey, cu_dev, &mapped, &region,
+                                             UCS_LOG_LEVEL_ERROR));
+    EXPECT_TRUE(region == NULL);
+    EXPECT_NE(buf.ptr(), mapped);
+
+    uct_cuda_ipc_mapping_init(&mapping, &rkey, mapped, region);
+    uct_cuda_ipc_unmap_memhandle(&mapping, cu_dev, 0);
+    EXPECT_EQ(CUDA_ERROR_NOT_FOUND,
+              cuMemGetAddressRange(&base, &mapped_size, (CUdeviceptr)mapped));
+
+    mem_dereg(memh);
 #else
     UCS_TEST_SKIP_R("built without fabric support");
 #endif
