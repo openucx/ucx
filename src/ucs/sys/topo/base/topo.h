@@ -427,7 +427,7 @@ ucs_topo_sys_device_bdf_name(ucs_sys_device_t sys_dev, char *buffer, size_t max)
 
 
 /**
- * Parse a PCI bus ID: "[<domain>:]<bus>:<device>.<function>".
+ * Parse a PCI bus ID: "<domain>:<bus>:<device>.<function>".
  *
  * @param [in]  name    PCI bus ID string.
  * @param [out] bus_id  Parsed PCI bus ID.
