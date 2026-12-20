@@ -613,25 +613,31 @@ ucp_proto_repost_submit(ucp_ep_h ep, const uct_ep_op_info_t *op_info)
     ucs_status_t status;
     uint8_t sg_count;
 
-    /* A memory flush completion is not in the origin request. The caller
-     * completes it; a later flush uses the reconfigured lanes. */
     if ((op_info->field_mask & UCT_EP_OP_INFO_FIELD_COMP) &&
-        (op_info->comp != NULL) &&
-        (op_info->comp->func == ucp_ep_flush_mem_completion)) {
-        return UCS_ERR_CANCELED;
-    }
+        (op_info->comp != NULL)) {
+        /* A memory flush completion is not embedded in a request. */
+        if (op_info->comp->func == ucp_ep_flush_mem_completion) {
+            return UCS_ERR_CANCELED;
+        }
 
-    /* This completion is the live repost request. Saving op_info again would
-     * replace the user completion with it. */
-    if ((op_info->field_mask & UCT_EP_OP_INFO_FIELD_COMP) &&
-        (op_info->comp != NULL) &&
-        (op_info->comp->func == ucp_proto_repost_completion)) {
         req = ucs_container_of(op_info->comp, ucp_request_t,
-                                              send.state.uct_comp);
-        ucp_trace_req(req, "repost restart op %s",
-                      uct_ep_operation_names[op_info->operation]);
-        ucp_proto_request_restart(req);
-        return UCS_OK;
+                               send.state.uct_comp);
+        if (op_info->comp->func == ucp_proto_repost_completion) {
+            /* Keep the original completion on a repeated failure. */
+            ucp_trace_req(req, "repost restart op %s",
+                          uct_ep_operation_names[op_info->operation]);
+            ucp_proto_request_restart(req);
+            return UCS_OK;
+        }
+
+        /* Native and emulated SGLs have per-element keys. Cancel the
+         * batch so the origin restarts from its original descriptors. */
+        if ((op_info->field_mask & UCT_EP_OP_INFO_FIELD_SGL) ||
+            (((op_info->operation == UCT_EP_OP_PUT_ZCOPY) ||
+              (op_info->operation == UCT_EP_OP_GET_ZCOPY)) &&
+             (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL))) {
+            return UCS_ERR_CANCELED;
+        }
     }
 
     config = ucp_proto_repost_config(ep);

@@ -329,7 +329,7 @@ ucs_mpool_ops_t ucp_rndv_get_mpool_ops = {
     .obj_str       = NULL
 };
 
-void ucp_request_pending_rma_add(ucp_request_t *req)
+int ucp_request_pending_rma_add(ucp_request_t *req)
 {
     ucp_operation_id_t op_id;
 
@@ -337,18 +337,24 @@ void ucp_request_pending_rma_add(ucp_request_t *req)
      * the remote completion counters track it */
     if (!(req->flags & UCP_REQUEST_FLAG_PROTO_SEND) ||
         (req->id != UCS_PTR_MAP_KEY_INVALID)) {
-        return;
+        return 0;
     }
 
     /* A queued put or get may send on lanes which a later flush has already
      * flushed, also after a restart selects a multi-lane protocol */
     op_id = ucp_proto_select_op_id(&req->send.proto_config->select_param);
-    if ((op_id == UCP_OP_ID_PUT) || (op_id == UCP_OP_ID_GET)) {
-        req->send.ep->ext->flush_wait_rma = 1;
-        if (!(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
-            ucp_ep_pending_rma_reqs_add(req);
-        }
+    if ((op_id != UCP_OP_ID_PUT) && (op_id != UCP_OP_ID_GET)) {
+        return 0;
     }
+
+    /* A posted request can already be on the list. Once it goes pending
+     * or needs replay, flushing the posted fragments is insufficient. */
+    req->send.ep->ext->flush_wait_rma = 1;
+    if (!(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
+        ucp_ep_pending_rma_reqs_add(req);
+    }
+
+    return 1;
 }
 
 int ucp_request_pending_add(ucp_request_t *req)

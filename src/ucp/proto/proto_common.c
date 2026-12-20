@@ -889,6 +889,19 @@ void ucp_proto_request_restart(ucp_request_t *req)
     }
 }
 
+static void ucp_proto_request_restart_cancel(ucp_request_t *req,
+                                             ucs_status_t status)
+{
+    /* Preserve the first transport error unless the user closed the EP.
+     * Force close must cancel all outstanding requests. */
+    if (!(req->send.ep->flags & UCP_EP_FLAG_CLOSED)) {
+        uct_completion_update_status(&req->send.state.uct_comp, status);
+        status = req->send.state.uct_comp.status;
+    }
+
+    ucp_request_complete_send(req, status);
+}
+
 static unsigned ucp_proto_request_restart_progress(void *arg)
 {
     ucp_request_t *req  = arg;
@@ -897,7 +910,7 @@ static unsigned ucp_proto_request_restart_progress(void *arg)
     UCS_ASYNC_BLOCK(&worker->async);
     ucp_worker_flush_ops_count_add(worker, -1);
     if (req->send.ep->flags & UCP_EP_FLAG_FAILED) {
-        ucp_proto_request_zcopy_complete(req, UCS_ERR_CANCELED);
+        ucp_proto_request_restart_cancel(req, UCS_ERR_CANCELED);
     } else {
         ucp_proto_request_restart(req);
     }
@@ -905,14 +918,11 @@ static unsigned ucp_proto_request_restart_progress(void *arg)
     return 1;
 }
 
-/* Keep operation lookup off the successful completion path. */
-void UCS_F_NOINLINE
-ucp_proto_request_restart_from_completion(ucp_request_t *req)
+void ucp_proto_request_restart_from_completion(ucp_request_t *req)
 {
     ucp_ep_h ep = req->send.ep;
 
-    ucp_request_pending_rma_add(req);
-    if (!(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
+    if (!ucp_request_pending_rma_add(req)) {
         ucp_proto_request_restart(req);
         return;
     }
@@ -944,12 +954,12 @@ void ucp_proto_request_restart_purge(ucp_ep_h ep, ucs_status_t status)
 
     ucs_queue_head_init(&queue);
     ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
-                                  ucp_proto_request_restart_remove_filter,
-                                  &queue);
+                                 ucp_proto_request_restart_remove_filter,
+                                 &queue);
     /* Complete outside the callback queue lock: completion can resume flush. */
     ucs_queue_for_each_extract(req, &queue, send.uct.priv, 1) {
         ucp_worker_flush_ops_count_add(ep->worker, -1);
-        ucp_proto_request_zcopy_complete(req, status);
+        ucp_proto_request_restart_cancel(req, status);
     }
 }
 
@@ -991,9 +1001,22 @@ ucs_status_t ucp_proto_request_bcopy_id_reset(ucp_request_t *req)
     return UCS_OK;
 }
 
+void ucp_proto_request_zcopy_reg_failed(ucp_request_t *req, ucs_status_t status)
+{
+    /* Retrying a local PUT/GET registration failure on the same lanes
+     * would repeat the error. Other protocols own their abort handling. */
+    if (ucp_proto_select_check_op(&req->send.proto_config->select_param,
+                                  UCS_BIT(UCP_OP_ID_PUT) |
+                                  UCS_BIT(UCP_OP_ID_GET))) {
+        ucp_datatype_iter_cleanup(&req->send.state.dt_iter, 1, UCP_DT_MASK_ALL);
+        ucp_request_complete_send(req, status);
+    } else {
+        ucp_proto_request_abort(req, status);
+    }
+}
+
 void ucp_proto_request_zcopy_abort(ucp_request_t *req, ucs_status_t status)
 {
-    ucp_request_pending_rma_add(req);
     ucp_invoke_uct_completion(&req->send.state.uct_comp, status);
 }
 
@@ -1047,6 +1070,9 @@ static void ucp_proto_offload_zcopy_reset_completion(uct_completion_t *self)
                                           send.state.uct_comp);
 
     if (self->status == UCS_OK) {
+        /* As on error, release registrations before deferring restart. */
+        ucp_datatype_iter_cleanup(&req->send.state.dt_iter, 1,
+                                  UCP_DT_MASK_ALL);
         ucp_proto_request_restart_from_completion(req);
     } else {
         ucp_proto_request_zcopy_completion(self);
@@ -1063,7 +1089,7 @@ ucs_status_t ucp_proto_offload_zcopy_reset(ucp_request_t *req)
          * outstanding operation completes. Restart from worker progress. */
         req->send.state.uct_comp.func =
                 ucp_proto_offload_zcopy_reset_completion;
-        ucp_request_pending_rma_add(req);
+        ucs_assert(req->flags & UCP_REQUEST_FLAG_PENDING_RMA);
         ucp_invoke_uct_completion(&req->send.state.uct_comp, UCS_OK);
         return UCS_ERR_CANCELED;
     }

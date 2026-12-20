@@ -433,25 +433,6 @@ ucp_proto_put_sgl_offload_send_func(ucp_request_t *req,
             req, lpriv, 0, next_iter, ucp_proto_put_sgl_offload_post);
 }
 
-static UCS_F_ALWAYS_INLINE ucs_status_t
-ucp_proto_put_sgl_offload_init(ucp_request_t *req)
-{
-    ucp_ep_h ep = req->send.ep;
-
-    /* Track posted PUTs in order, but let UCT flush them directly until
-     * a request runs out of resources or a lane fails. */
-    if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
-        !(req->flags & UCP_REQUEST_FLAG_PENDING_RMA) &&
-        (req->id == UCS_PTR_MAP_KEY_INVALID)) {
-        if (ucs_hlist_is_empty(&ep->ext->pending_rma_reqs)) {
-            ep->ext->flush_wait_rma = 0;
-        }
-        ucp_ep_pending_rma_reqs_add(req);
-    }
-
-    return ucp_proto_multi_rma_init_func(req);
-}
-
 static ucs_status_t
 ucp_proto_put_sgl_offload_progress(uct_pending_req_t *self)
 {
@@ -459,7 +440,7 @@ ucp_proto_put_sgl_offload_progress(uct_pending_req_t *self)
 
     /* coverity[tainted_data_downcast] */
     return ucp_proto_multi_zcopy_progress(
-            req, req->send.proto_config->priv, ucp_proto_put_sgl_offload_init,
+            req, req->send.proto_config->priv, ucp_proto_multi_rma_init_func,
             UCT_MD_MEM_ACCESS_LOCAL_READ, UCS_BIT(UCP_DATATYPE_SGL),
             ucp_proto_put_sgl_offload_send_func,
             ucp_request_invoke_uct_completion_success,
@@ -546,7 +527,7 @@ ucp_proto_put_sgl_offload_sw_progress(uct_pending_req_t *self)
 
     /* coverity[tainted_data_downcast] */
     return ucp_proto_multi_zcopy_progress(
-            req, req->send.proto_config->priv, ucp_proto_put_sgl_offload_init,
+            req, req->send.proto_config->priv, ucp_proto_multi_rma_init_func,
             UCT_MD_MEM_ACCESS_LOCAL_READ, UCS_BIT(UCP_DATATYPE_SGL),
             ucp_proto_put_sgl_offload_sw_send_func,
             ucp_request_invoke_uct_completion_success,

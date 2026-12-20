@@ -375,6 +375,7 @@ static int ucp_ep_flush_wait_for_replay(ucp_request_t *req)
 {
     return (req->send.flush.lane_generation !=
             req->send.ep->ext->lane_generation) &&
+           ucp_ep_err_mode_eq(req->send.ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
            ucp_ep_flush_wait_for_rma(req);
 }
 
@@ -382,6 +383,7 @@ static unsigned ucp_ep_flush_resume_slow_path_callback(void *arg)
 {
     ucp_request_t *req = arg;
 
+    ucs_assert(req->send.lane == UCP_NULL_LANE);
     ucp_trace_req(req, "resume slow path callback comp %d",
                   req->send.state.uct_comp.count);
 
@@ -495,6 +497,8 @@ ucs_status_t ucp_ep_flush_progress_pending(uct_pending_req_t *self)
         return UCS_OK;
     }
 
+    /* On NO_RESOURCE the UCT pending queue still owns the request.
+     * Rescheduling it could also put it on the pending RMA list. */
     if (status == UCS_ERR_NO_RESOURCE) {
         return status;
     }
