@@ -532,9 +532,6 @@ typedef struct ucp_context {
         /* Configuration supplied by the user */
         ucp_context_config_t      ext;
 
-        /* Use the control lane to estimate rendezvous RTR overhead */
-        int                       rndv_rtr_overhead_auto;
-
         /* Config environment prefix used to create the context */
         char                      *env_prefix;
 

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -565,8 +565,6 @@ ucs_status_t ucp_worker_discard_uct_ep_pending_cb(uct_pending_req_t *self);
 
 unsigned ucp_worker_discard_uct_ep_progress(void *arg);
 
-
-uint64_t ucp_worker_iface_get_perf_attr_flags(const ucp_worker_iface_t *wiface);
 
 ucs_status_t ucp_worker_iface_estimate_perf(const ucp_worker_iface_t *wiface,
                                             uct_perf_attr_t *perf_attr);

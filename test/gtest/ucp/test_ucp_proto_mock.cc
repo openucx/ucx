@@ -1815,20 +1815,16 @@ public:
         mock_transport("tcp");
         add_mock_iface("mock", [](uct_iface_attr_t &) {},
                        [this](uct_perf_attr_t &attr) {
-            if ((attr.field_mask & UCT_PERF_ATTR_FIELD_FLAGS) &&
-                get_variant_value()) {
-                attr.flags |= UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD;
-            }
-
             if (!(attr.field_mask & UCT_PERF_ATTR_FIELD_OPERATION) ||
-                (attr.operation != UCT_EP_OP_AM_BCOPY)) {
+                (attr.operation != UCT_EP_OP_AM_RNDV_RTR)) {
                 return;
             }
 
-            /* Isolate UCP's RTR overhead from UCT's per-message costs. */
-            attr.send_pre_overhead  = 0;
+            const double extra = get_variant_value() ? 280e-9 : 0.0;
+
+            attr.send_pre_overhead  = extra;
             attr.send_post_overhead = 0;
-            attr.recv_overhead      = 0;
+            attr.recv_overhead      = extra;
         });
         test_ucp_proto_mock::init();
     }
@@ -1881,9 +1877,9 @@ UCS_TEST_P(test_ucp_proto_mock_rtr, default_overhead, "RNDV_SCHEME=put_zcopy")
 
 UCS_TEST_P(test_ucp_proto_mock_rtr, explicit_overhead, "RNDV_SCHEME=put_zcopy",
            "PROTO_OVERHEAD=single:5ns,multi:10ns,rndv_offload:40ns,"
-           "rndv_rtr:40ns,rndv_rts:275ns,sw:40ns,rkey_ptr:0")
+           "rndv_rtr:120ns,rndv_rts:275ns,sw:40ns,rkey_ptr:0")
 {
-    check_rtr_overhead(40e-9);
+    check_rtr_overhead(get_variant_value() ? 400e-9 : 120e-9);
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rtr, tcp, "tcp")

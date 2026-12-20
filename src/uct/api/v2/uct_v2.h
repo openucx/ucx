@@ -52,6 +52,7 @@ typedef enum uct_ep_operation {
     UCT_EP_OP_ATOMIC_FETCH, /**< Atomic fetch */
     UCT_EP_OP_PUT_SGL_ZCOPY, /**< Scatter-gather zero-copy put */
     UCT_EP_OP_GET_SGL_ZCOPY, /**< Scatter-gather zero-copy get */
+    UCT_EP_OP_AM_RNDV_RTR,   /**< Estimate for a buffered ready-to-receive AM */
     UCT_EP_OP_LAST
 } uct_ep_operation_t;
 
@@ -174,10 +175,7 @@ enum uct_perf_attr_field {
  */
 typedef enum {
     /** TX operations can depend on unrelated RX operation completion */
-    UCT_PERF_ATTR_FLAGS_TX_RX_SHARED = UCS_BIT(0),
-
-    /** Ready-to-receive handshakes have higher per-message overhead */
-    UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD = UCS_BIT(1)
+    UCT_PERF_ATTR_FLAGS_TX_RX_SHARED = UCS_BIT(0)
 } uct_perf_attr_flags_t;
 
 /**

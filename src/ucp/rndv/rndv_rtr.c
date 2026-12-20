@@ -224,33 +224,13 @@ static ucs_status_t ucp_proto_rndv_rtr_progress(uct_pending_req_t *self)
     return status;
 }
 
-static double
-ucp_proto_rndv_rtr_overhead(const ucp_proto_rndv_ctrl_init_params_t *params)
-{
-    const ucp_proto_init_params_t *init_params = &params->super.super;
-    ucp_worker_h worker                        = init_params->worker;
-    double overhead                            =
-            worker->context->config.ext.proto_overhead_rndv_rtr;
-    ucp_rsc_index_t rsc_index;
-    uint64_t flags;
-
-    if (!worker->context->config.rndv_rtr_overhead_auto ||
-        (params->lane == UCP_NULL_LANE)) {
-        return overhead;
-    }
-
-    rsc_index = ucp_proto_common_get_rsc_index(init_params, params->lane);
-    flags     = ucp_worker_iface_get_perf_attr_flags(
-            ucp_worker_iface(worker, rsc_index));
-    return (flags & UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD) ? 320e-9 : overhead;
-}
-
 static void ucp_proto_rndv_rtr_probe(const ucp_proto_init_params_t *init_params)
 {
     ucp_context_h context                   = init_params->worker->context;
     ucp_proto_rndv_ctrl_init_params_t params = {
         .super.super         = *init_params,
         .super.latency       = 0,
+        .super.overhead      = context->config.ext.proto_overhead_rndv_rtr,
         .super.cfg_thresh    = ucp_proto_rndv_cfg_thresh(init_params,
                                UCS_BIT(UCP_RNDV_MODE_PUT_ZCOPY) |
                                UCS_BIT(UCP_RNDV_MODE_AM)),
@@ -261,7 +241,7 @@ static void ucp_proto_rndv_rtr_probe(const ucp_proto_init_params_t *init_params)
         .super.max_frag_offs = ucs_offsetof(uct_iface_attr_t, cap.am.max_bcopy),
         .super.max_iov_offs  = UCP_PROTO_COMMON_OFFSET_INVALID,
         .super.hdr_size      = sizeof(ucp_rndv_rtr_hdr_t),
-        .super.send_op       = UCT_EP_OP_AM_BCOPY,
+        .super.send_op       = UCT_EP_OP_AM_RNDV_RTR,
         .super.memtype_op    = UCT_EP_OP_LAST,
         .super.flags         = UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING,
         .super.exclude_map   = 0,
@@ -290,8 +270,7 @@ static void ucp_proto_rndv_rtr_probe(const ucp_proto_init_params_t *init_params)
     } else {
         rpriv.pack_cb = ucp_proto_rndv_rtr_pack_without_rkey;
     }
-    rpriv.data_received   = ucp_proto_rndv_rtr_data_received;
-    params.super.overhead = ucp_proto_rndv_rtr_overhead(&params);
+    rpriv.data_received = ucp_proto_rndv_rtr_data_received;
 
     ucp_proto_rndv_ctrl_probe(&params, &rpriv, sizeof(rpriv));
 }
@@ -487,6 +466,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
     ucp_proto_rndv_ctrl_init_params_t params = {
         .super.super         = *init_params,
         .super.latency       = 0,
+        .super.overhead      = context->config.ext.proto_overhead_rndv_rtr,
         .super.cfg_thresh    = ucp_proto_rndv_cfg_thresh(init_params,
                                UCS_BIT(UCP_RNDV_MODE_PUT_PIPELINE)),
         .super.cfg_priority  = 80,
@@ -495,7 +475,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
         .super.max_frag_offs = ucs_offsetof(uct_iface_attr_t, cap.am.max_bcopy),
         .super.max_iov_offs  = UCP_PROTO_COMMON_OFFSET_INVALID,
         .super.hdr_size      = sizeof(ucp_rndv_rtr_hdr_t),
-        .super.send_op       = UCT_EP_OP_AM_BCOPY,
+        .super.send_op       = UCT_EP_OP_AM_RNDV_RTR,
         .super.memtype_op    = UCT_EP_OP_LAST,
         .super.flags         = UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING |
                                UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER,
@@ -523,7 +503,6 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
         return;
     }
 
-    params.super.overhead = ucp_proto_rndv_rtr_overhead(&params);
     ucs_for_each_bit(frag_mem_type, context->config.ext.rndv_frag_mem_types) {
         status = ucp_proto_rndv_mtype_init(init_params, frag_mem_type,
                                            &dummy_md_map,

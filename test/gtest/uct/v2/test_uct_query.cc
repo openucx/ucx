@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -16,6 +16,9 @@ extern "C" {
 #include <uct/api/uct.h>
 #include <uct/api/v2/uct_v2.h>
 #include <uct/base/uct_iface.h>
+#if HAVE_IB
+#include <uct/ib/base/ib_iface.h>
+#endif
 }
 
 
@@ -116,6 +119,7 @@ UCS_TEST_P(test_uct_query, query_perf)
 
 UCT_INSTANTIATE_TEST_CASE(test_uct_query)
 
+#if HAVE_IB
 class test_uct_query_ib : public test_uct_query {
 public:
     double get_attr_latency_c() const;
@@ -127,15 +131,22 @@ double test_uct_query_ib::get_attr_latency_c() const
 }
 
 UCS_TEST_P(test_uct_query_ib, send_overhead,
+           "RC_MLX5_DDP_ENABLE?=n", "DC_MLX5_DDP_ENABLE?=n",
            "IB_SEND_OVERHEAD=bcopy:" UCS_PP_MAKE_STRING(IB_SEND_OVERHEAD_BCOPY)
            ",cqe:" UCS_PP_MAKE_STRING(IB_SEND_OVERHEAD_CQE) ",db:"
            UCS_PP_MAKE_STRING(IB_SEND_OVERHEAD_DB) ",wqe_fetch:"
            UCS_PP_MAKE_STRING(IB_SEND_OVERHEAD_WQE_FETCH) ",wqe_post:"
            UCS_PP_MAKE_STRING(IB_SEND_OVERHEAD_WQE_POST))
 {
-    auto perf_attr        = init_perf_attr();
+    auto *ib_iface     = ucs_derived_of(get_iface(), uct_ib_iface_t);
+    const double extra = (uct_ib_iface_port_is_xdr(ib_iface) ||
+                          uct_ib_iface_is_multiplane_xdr_bw(ib_iface)) ?
+                         280e-9 : 0.0;
+    auto perf_attr     = init_perf_attr();
+
     perf_attr.field_mask |= UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD |
                             UCT_PERF_ATTR_FIELD_SEND_POST_OVERHEAD |
+                            UCT_PERF_ATTR_FIELD_RECV_OVERHEAD |
                             UCT_PERF_ATTR_FIELD_LATENCY;
 
     for (auto i = int(UCT_EP_OP_AM_SHORT); i < int(UCT_EP_OP_LAST); ++i) {
@@ -154,13 +165,17 @@ UCS_TEST_P(test_uct_query_ib, send_overhead,
                 get_attr_latency_c() + IB_SEND_OVERHEAD_WQE_FETCH :
                 get_attr_latency_c();
 
+        const double rtr_extra = (op == UCT_EP_OP_AM_RNDV_RTR) ? extra : 0.0;
         EXPECT_FLOAT_EQ(perf_attr.send_post_overhead, post_overhead);
-        EXPECT_FLOAT_EQ(perf_attr.send_pre_overhead, pre_overhead);
+        EXPECT_DOUBLE_EQ(perf_attr.send_pre_overhead, pre_overhead + rtr_extra);
+        EXPECT_DOUBLE_EQ(perf_attr.recv_overhead,
+                         get_iface_attr().overhead + rtr_extra);
         EXPECT_FLOAT_EQ(perf_attr.latency.c, latency_c);
     }
 }
 
 UCT_INSTANTIATE_IB_TEST_CASE(test_uct_query_ib);
+#endif
 
 class test_uct_query_mm : public test_uct_query {
 };
@@ -181,10 +196,12 @@ UCS_TEST_P(test_uct_query_mm, send_recv_overhead,
     EXPECT_FLOAT_EQ(perf_attr.send_pre_overhead, MM_SEND_OVERHEAD_AM_SHORT);
     EXPECT_FLOAT_EQ(perf_attr.recv_overhead, MM_RECV_OVERHEAD_AM_SHORT);
 
-    perf_attr.operation = UCT_EP_OP_AM_BCOPY;
-    EXPECT_EQ(iface_estimate_perf(&perf_attr), UCS_OK);
-    EXPECT_FLOAT_EQ(perf_attr.send_pre_overhead, MM_SEND_OVERHEAD_AM_BCOPY);
-    EXPECT_FLOAT_EQ(perf_attr.recv_overhead, MM_RECV_OVERHEAD_AM_BCOPY);
+    for (auto op : {UCT_EP_OP_AM_BCOPY, UCT_EP_OP_AM_RNDV_RTR}) {
+        perf_attr.operation = op;
+        EXPECT_EQ(iface_estimate_perf(&perf_attr), UCS_OK);
+        EXPECT_DOUBLE_EQ(perf_attr.send_pre_overhead, MM_SEND_OVERHEAD_AM_BCOPY);
+        EXPECT_DOUBLE_EQ(perf_attr.recv_overhead, MM_RECV_OVERHEAD_AM_BCOPY);
+    }
 }
 
 UCT_INSTANTIATE_MM_TEST_CASE(test_uct_query_mm)

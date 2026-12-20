@@ -147,8 +147,7 @@ protected:
                                        UCT_PERF_ATTR_FIELD_LOCAL_SYS_DEVICE |
                                        UCT_PERF_ATTR_FIELD_REMOTE_SYS_DEVICE |
                                        UCT_PERF_ATTR_FIELD_BANDWIDTH |
-                                       UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH |
-                                       UCT_PERF_ATTR_FIELD_FLAGS;
+                                       UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH;
         perf_attr.operation          = op;
         perf_attr.local_memory_type  = UCS_MEMORY_TYPE_HOST;
         perf_attr.remote_memory_type = UCS_MEMORY_TYPE_HOST;
@@ -177,15 +176,10 @@ protected:
         const auto num_paths      = iface_attr.dev_num_paths;
         const bool xdr_port       = uct_ib_iface_port_is_xdr(iface);
         const bool multiplane_xdr = uct_ib_iface_is_multiplane_xdr_bw(iface);
-        const bool xdr_bw         = xdr_port || multiplane_xdr;
-        const auto rtr_flag       = UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD;
         const double put_bw       = put_perf.bandwidth.shared;
         double expected_get_bw    = put_bw;
 
-        EXPECT_EQ(xdr_bw, !!(get_perf.flags & rtr_flag));
-        EXPECT_EQ(xdr_bw, !!(put_perf.flags & rtr_flag));
-
-        if (xdr_bw) {
+        if (xdr_port || multiplane_xdr) {
             const double xdr_read_ratio = 0.4;
 
             if (!expect_equal_bandwidth) {
@@ -229,21 +223,6 @@ UCS_TEST_P(test_uct_ib_perf, get_path_bandwidth_explicit_num_paths,
            "IB_NUM_PATHS=4")
 {
     check_get_put_bandwidth(true);
-}
-
-UCS_TEST_P(test_uct_ib_perf, rtr_overhead_without_ddp,
-           "RC_MLX5_DDP_ENABLE?=n", "DC_MLX5_DDP_ENABLE?=n")
-{
-    auto *iface       = ucs_derived_of(m_e1->iface(), uct_ib_iface_t);
-    const bool xdr_bw = uct_ib_iface_port_is_xdr(iface) ||
-                        uct_ib_iface_is_multiplane_xdr_bw(iface);
-    uct_perf_attr_t perf_attr{};
-
-    /* UCP queries the control lane without specifying a payload operation. */
-    perf_attr.field_mask = UCT_PERF_ATTR_FIELD_FLAGS;
-    ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &perf_attr));
-    EXPECT_EQ(xdr_bw,
-              !!(perf_attr.flags & UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD));
 }
 
 UCT_INSTANTIATE_IB_TEST_CASE(test_uct_ib_perf);
