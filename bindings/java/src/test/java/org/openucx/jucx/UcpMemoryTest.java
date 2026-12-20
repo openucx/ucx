@@ -1,5 +1,5 @@
 /*
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 package org.openucx.jucx;
@@ -51,6 +51,21 @@ public class UcpMemoryTest extends UcxTest {
         mmapedMemory.deregister();
         fileChannel.close();
         context.close();
+    }
+
+    @Test
+    public void testMmapInvalidParams() {
+        UcpContext context = new UcpContext(new UcpParams().requestTagFeature());
+
+        try {
+            context.memoryMap(new UcpMemMapParams());
+            fail("memoryMap without length did not throw");
+        } catch (UcxException exception) {
+            assertEquals(exception.getStatus(),
+                         UcsConstants.STATUS.UCS_ERR_INVALID_PARAM);
+        } finally {
+            context.close();
+        }
     }
 
     @Test
