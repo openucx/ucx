@@ -1800,6 +1800,94 @@ UCS_TEST_P(test_ucp_proto_mock_tcp, am_send_1_lane)
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_tcp, tcp, "tcp")
 
+class test_ucp_proto_mock_rtr : public test_ucp_proto_mock {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_values(variants, test_ucp_proto_mock::get_test_variants,
+                           0, "normal_lane");
+        add_variant_values(variants, test_ucp_proto_mock::get_test_variants,
+                           1, "high_overhead_lane");
+    }
+
+    void init() override
+    {
+        mock_transport("tcp");
+        add_mock_iface("mock", [](uct_iface_attr_t &) {},
+                       [this](uct_perf_attr_t &attr) {
+            if ((attr.field_mask & UCT_PERF_ATTR_FIELD_FLAGS) &&
+                get_variant_value()) {
+                attr.flags |= UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD;
+            }
+
+            if (!(attr.field_mask & UCT_PERF_ATTR_FIELD_OPERATION) ||
+                (attr.operation != UCT_EP_OP_AM_BCOPY)) {
+                return;
+            }
+
+            /* Isolate UCP's RTR overhead from UCT's per-message costs. */
+            attr.send_pre_overhead  = 0;
+            attr.send_post_overhead = 0;
+            attr.recv_overhead      = 0;
+        });
+        test_ucp_proto_mock::init();
+    }
+
+    void check_rtr_overhead(double expected)
+    {
+        const size_t size                = 8 * UCS_KBYTE;
+        const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
+                                            UCS_SYS_DEVICE_ID_UNKNOWN,
+                                            UCS_MEM_FLAG_REGISTRABLE};
+        auto *ep_config                  = ucp_ep_config(sender().ep());
+        ucp_proto_select_param_t select_param;
+
+        ucp_proto_select_param_init(&select_param, UCP_OP_ID_RNDV_RECV,
+                                    UCP_OP_ATTR_FLAG_MULTI_SEND, 0,
+                                    UCP_DATATYPE_CONTIG, &mem_info, 1);
+        select_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
+        auto *elem = ucp_proto_select_lookup_slow(
+                sender().worker(), &ep_config->proto_select, 1,
+                ep_config_index(sender()), UCP_WORKER_CFG_INDEX_NULL,
+                &select_param);
+        ASSERT_NE(nullptr, elem);
+        const auto &config =
+                ucp_proto_thresholds_search_slow(elem->thresholds, size)
+                        ->proto_config;
+        ASSERT_STREQ("rndv/rtr", config.proto->name);
+        const auto *priv  = static_cast<const ucp_proto_rndv_ctrl_priv_t*>(
+                config.priv);
+        const auto *total = ucp_proto_perf_find_segment_lb(
+                config.init_elem->perf, size);
+        const auto *peer  = ucp_proto_perf_find_segment_lb(
+                priv->remote_proto_config.init_elem->perf, size);
+        ASSERT_NE(nullptr, total);
+        ASSERT_NE(nullptr, peer);
+
+        /* The peer data protocol contributes with its CPU roles swapped. */
+        const auto local  = UCP_PROTO_PERF_FACTOR_LOCAL_CPU;
+        const auto remote = UCP_PROTO_PERF_FACTOR_REMOTE_CPU;
+        EXPECT_DOUBLE_EQ(ucp_proto_perf_segment_func(peer, remote).c + expected,
+                         ucp_proto_perf_segment_func(total, local).c);
+        EXPECT_DOUBLE_EQ(ucp_proto_perf_segment_func(peer, local).c + expected,
+                         ucp_proto_perf_segment_func(total, remote).c);
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_rtr, default_overhead, "RNDV_SCHEME=put_zcopy")
+{
+    check_rtr_overhead(get_variant_value() ? 320e-9 : 40e-9);
+}
+
+UCS_TEST_P(test_ucp_proto_mock_rtr, explicit_overhead, "RNDV_SCHEME=put_zcopy",
+           "PROTO_OVERHEAD=single:5ns,multi:10ns,rndv_offload:40ns,"
+           "rndv_rtr:40ns,rndv_rts:275ns,sw:40ns,rkey_ptr:0")
+{
+    check_rtr_overhead(40e-9);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rtr, tcp, "tcp")
+
 class test_ucp_proto_mock_self : public test_ucp_proto_mock {
 public:
     test_ucp_proto_mock_self()

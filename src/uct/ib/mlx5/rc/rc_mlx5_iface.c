@@ -142,6 +142,23 @@ static unsigned uct_rc_mlx5_iface_progress_tm(void *arg)
                                            UCT_IB_MLX5_POLL_FLAG_CQE_ZIP);
 }
 
+static ucs_status_t
+uct_rc_mlx5_iface_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *attr)
+{
+    ucs_status_t status = uct_rc_iface_estimate_perf(tl_iface, attr);
+#if HAVE_DEVX
+    uct_rc_mlx5_iface_common_t *iface =
+            ucs_derived_of(tl_iface, uct_rc_mlx5_iface_common_t);
+
+    /* The plain verbs RC QP creation path cannot request DDP. */
+    if ((status == UCS_OK) && (attr->field_mask & UCT_PERF_ATTR_FIELD_FLAGS)) {
+        attr->flags |= uct_rc_mlx5_iface_common_perf_flags(
+                iface, UCT_IB_MLX5_MD_FLAG_DEVX_RC_QP);
+    }
+#endif
+    return status;
+}
+
 static ucs_status_t uct_rc_mlx5_iface_query(uct_iface_h tl_iface, uct_iface_attr_t *iface_attr)
 {
     uct_rc_mlx5_iface_common_t *iface = ucs_derived_of(tl_iface, uct_rc_mlx5_iface_common_t);
@@ -1282,7 +1299,7 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .super = {
         .super = {
             .iface_query_v2         = uct_rc_mlx5_iface_query_v2,
-            .iface_estimate_perf    = uct_rc_iface_estimate_perf,
+            .iface_estimate_perf    = uct_rc_mlx5_iface_estimate_perf,
             .iface_vfs_refresh      = uct_rc_iface_vfs_refresh,
             .ep_query               = uct_rc_mlx5_base_ep_query,
             .ep_invalidate          = uct_rc_mlx5_base_ep_invalidate,

@@ -174,7 +174,10 @@ enum uct_perf_attr_field {
  */
 typedef enum {
     /** TX operations can depend on unrelated RX operation completion */
-    UCT_PERF_ATTR_FLAGS_TX_RX_SHARED = UCS_BIT(0)
+    UCT_PERF_ATTR_FLAGS_TX_RX_SHARED = UCS_BIT(0),
+
+    /** Ready-to-receive handshakes have higher per-message overhead */
+    UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD = UCS_BIT(1)
 } uct_perf_attr_flags_t;
 
 /**

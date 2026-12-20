@@ -2238,21 +2238,6 @@ ucp_wireup_iface_flags_unset(ucp_wireup_criteria_t *criteria,
     criteria->remote_iface_flags.optional  &= ~remote_iface_flags->optional;
 }
 
-static uint64_t
-ucp_wireup_iface_get_perf_attr_flags(const ucp_worker_iface_t *wiface)
-{
-    uct_perf_attr_t perf_attr;
-    ucs_status_t status;
-
-    perf_attr.field_mask = UCT_PERF_ATTR_FIELD_FLAGS;
-    status               = uct_iface_estimate_perf(wiface->iface, &perf_attr);
-    if (status != UCS_OK) {
-        return 0;
-    }
-
-    return perf_attr.flags;
-}
-
 static int
 ucp_wireup_is_rma_bw_needed(ucp_context_h context, unsigned ep_init_flags)
 {
@@ -2387,7 +2372,7 @@ ucp_wireup_add_rma_bw_lanes(const ucp_wireup_select_params_t *select_params,
             }
 
             wiface = ucp_worker_iface(ep->worker, lane_desc->rsc_index);
-            flags  = ucp_wireup_iface_get_perf_attr_flags(wiface);
+            flags  = ucp_worker_iface_get_perf_attr_flags(wiface);
             if ((context->config.ext.am_lane_mode !=
                  UCP_AM_LANE_MODE_DEDICATED) &&
                 !(flags & UCT_PERF_ATTR_FLAGS_TX_RX_SHARED)) {

@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Huawei Technologies Co., Ltd. 2021.  ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -1131,6 +1131,26 @@ void uct_rc_mlx5_common_fill_dv_qp_attr(uct_rc_mlx5_iface_common_t *iface,
 #endif
 }
 #endif
+
+uint64_t
+uct_rc_mlx5_iface_common_perf_flags(uct_rc_mlx5_iface_common_t *iface,
+                                    uint64_t devx_qp_flags)
+{
+    uct_ib_iface_t *ib_iface = &iface->super.super;
+    uct_ib_mlx5_md_t *md     = uct_ib_mlx5_iface_md(ib_iface);
+
+    /* When DC mixes DevX and DV, both the initiator and the target must
+     * be configured for out-of-order SEND/RECV placement. */
+    if (!uct_ib_iface_is_ib(ib_iface) || !uct_ib_iface_port_is_xdr(ib_iface) ||
+        ((md->flags & devx_qp_flags) &&
+         (iface->config.dp_ordering_devx != UCT_IB_MLX5_DP_ORDERING_OOO_ALL)) ||
+        (!ucs_test_all_flags(md->flags, devx_qp_flags) &&
+         !iface->config.ddp_enabled_dv)) {
+        return 0;
+    }
+
+    return UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD;
+}
 
 void uct_rc_mlx5_iface_common_query(uct_ib_iface_t *ib_iface,
                                     uct_iface_attr_t *iface_attr,

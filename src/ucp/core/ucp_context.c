@@ -209,6 +209,32 @@ const char *ucp_extra_op_attr_flags_names[] = {
 static UCS_CONFIG_DEFINE_ARRAY(memunit_sizes, sizeof(size_t),
                                UCS_CONFIG_TYPE_MEMUNITS);
 
+static int ucp_config_sscanf_proto_overhead(const char *buf, void *dest,
+                                            const void *arg)
+{
+    if (!strcasecmp(buf, UCS_VALUE_AUTO_STR)) {
+        *(double*)dest = UCS_CONFIG_DBL_AUTO;
+        return 1;
+    }
+
+    return ucs_config_sscanf_time(buf, dest, arg);
+}
+
+static int ucp_config_sprintf_proto_overhead(char *buf, size_t max,
+                                             const void *src, const void *arg)
+{
+    if (*(const double*)src == UCS_CONFIG_DBL_AUTO) {
+        return snprintf(buf, max, "%s", UCS_VALUE_AUTO_STR);
+    }
+
+    return ucs_config_sprintf_time(buf, max, src, arg);
+}
+
+#define UCP_CONFIG_TYPE_PROTO_OVERHEAD \
+    {ucp_config_sscanf_proto_overhead, ucp_config_sprintf_proto_overhead, \
+     ucs_config_clone_double, ucs_config_release_nop, ucs_config_help_generic, \
+     ucs_config_doc_nop, "time value: <number>[m|s|ms|us|ns] or auto"}
+
 static ucs_config_field_t ucp_context_config_table[] = {
   {"SELECT_DISTANCE_MD", "cuda_cpy",
    "MD whose distance is queried when evaluating transport selection score",
@@ -662,17 +688,18 @@ static ucs_config_field_t ucp_context_config_table[] = {
    " 'n' : Select RMA/AMO lanes according to performance charasteristics",
    ucs_offsetof(ucp_context_config_t, prefer_offload), UCS_CONFIG_TYPE_BOOL},
 
-  {"PROTO_OVERHEAD", "single:5ns,multi:10ns,rndv_offload:40ns,rndv_rtr:40ns,"
+  {"PROTO_OVERHEAD", "single:5ns,multi:10ns,rndv_offload:40ns,rndv_rtr:auto,"
                      "rndv_rts:275ns,sw:40ns,rkey_ptr:0",
-   "Protocol overhead", 0,
-    UCS_CONFIG_TYPE_KEY_VALUE(UCS_CONFIG_TYPE_TIME,
+   "Estimated protocol overhead. Set a value to 'auto' to use its default.", 0,
+    UCS_CONFIG_TYPE_KEY_VALUE(UCP_CONFIG_TYPE_PROTO_OVERHEAD,
         {"single", "overhead of single-lane protocol",
          ucs_offsetof(ucp_context_config_t, proto_overhead_single)},
         {"multi", "overhead of managing multiple lanes",
          ucs_offsetof(ucp_context_config_t, proto_overhead_multi)},
         {"rndv_offload", "overhead of rendezvous offload protocol",
          ucs_offsetof(ucp_context_config_t, proto_overhead_rndv_offload)},
-        {"rndv_rtr", "overhead of rendezvous RTR protocol",
+        {"rndv_rtr", "overhead of rendezvous RTR protocol ('auto' uses the "
+                     "control lane to estimate the overhead)",
          ucs_offsetof(ucp_context_config_t, proto_overhead_rndv_rtr)},
         {"rndv_rts", "overhead of rendezvous RTS protocol",
          ucs_offsetof(ucp_context_config_t, proto_overhead_rndv_rts)},
@@ -2698,6 +2725,13 @@ static int ucp_context_resolve_rails(const char *env_prefix, const char *name,
     return 1;
 }
 
+static void ucp_context_set_default_overhead(double *overhead, double value)
+{
+    if (*overhead == UCS_CONFIG_DBL_AUTO) {
+        *overhead = value;
+    }
+}
+
 static ucs_status_t ucp_fill_config(ucp_context_h context,
                                     const ucp_params_t *params,
                                     const ucp_config_t *config)
@@ -2718,6 +2752,23 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
     if (status != UCS_OK) {
         goto err;
     }
+
+    context->config.rndv_rtr_overhead_auto =
+            context->config.ext.proto_overhead_rndv_rtr == UCS_CONFIG_DBL_AUTO;
+    ucp_context_set_default_overhead(&context->config.ext.proto_overhead_single,
+                                     5e-9);
+    ucp_context_set_default_overhead(&context->config.ext.proto_overhead_multi,
+                                     10e-9);
+    ucp_context_set_default_overhead(
+            &context->config.ext.proto_overhead_rndv_offload, 40e-9);
+    ucp_context_set_default_overhead(
+            &context->config.ext.proto_overhead_rndv_rtr, 40e-9);
+    ucp_context_set_default_overhead(
+            &context->config.ext.proto_overhead_rndv_rts, 275e-9);
+    ucp_context_set_default_overhead(&context->config.ext.proto_overhead_sw,
+                                     40e-9);
+    ucp_context_set_default_overhead(
+            &context->config.ext.proto_overhead_rkey_ptr, 0.0);
 
     if (context->config.ext.estimated_num_eps != UCS_ULUNITS_AUTO) {
         /* num_eps was set via the env variable. Override current value */

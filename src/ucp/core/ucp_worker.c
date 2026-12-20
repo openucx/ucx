@@ -1676,6 +1676,19 @@ ucp_worker_iface_add_distance(uct_iface_attr_t *attr,
     ucp_worker_iface_add_bandwidth(&attr->bandwidth, distance->bandwidth);
 }
 
+uint64_t ucp_worker_iface_get_perf_attr_flags(const ucp_worker_iface_t *wiface)
+{
+    uct_perf_attr_t perf_attr = {.field_mask = UCT_PERF_ATTR_FIELD_FLAGS};
+    ucs_status_t status;
+
+    status = uct_iface_estimate_perf(wiface->iface, &perf_attr);
+    if (status != UCS_OK) {
+        return 0;
+    }
+
+    return perf_attr.flags;
+}
+
 ucs_status_t ucp_worker_iface_estimate_perf(const ucp_worker_iface_t *wiface,
                                             uct_perf_attr_t *perf_attr)
 {
