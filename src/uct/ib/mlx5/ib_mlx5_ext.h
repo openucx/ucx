@@ -48,7 +48,10 @@ enum {
      * continues without the provider when attachment fails. This policy does
      * not suppress ordinary RC errors or endpoint hook errors.
      */
-    UCT_RC_MLX5_EXT_FLAG_REQUIRE_IFACE_ATTACH = UCS_BIT(0)
+    UCT_RC_MLX5_EXT_FLAG_REQUIRE_IFACE_ATTACH = UCS_BIT(0),
+
+    /** The provider operations table includes endpoint key callbacks. */
+    UCT_RC_MLX5_EXT_FLAG_EP_KEY               = UCS_BIT(1)
 };
 
 
@@ -56,10 +59,7 @@ enum {
  * @brief RC mlx5 operations implemented by an external plugin provider.
  */
 typedef struct uct_rc_mlx5_ext_ops {
-    /**
-     * Interface attachment policy flags; see
-     * @ref UCT_RC_MLX5_EXT_FLAG_REQUIRE_IFACE_ATTACH.
-     */
+    /** Provider policy and capability flags; see UCT_RC_MLX5_EXT_FLAG_*. */
     uint64_t        flags;
 
     /**
@@ -124,9 +124,26 @@ typedef struct uct_rc_mlx5_ext_ops {
      */
     void (*ep_qp_cleanup)(void *ep_ctx);
 
-    /* Optional provider endpoint key exchange, in host byte order.
-     * Zero means that no key was advertised. */
+    /**
+     * @brief Return the local provider endpoint key.
+     *
+     * Available only with @ref UCT_RC_MLX5_EXT_FLAG_EP_KEY. Both endpoint
+     * key callbacks must be present when this flag is set.
+     *
+     * @param [in] ep_ctx Provider context from ep_init.
+     * @return Local key in host byte order, or zero if unavailable.
+     */
     uint32_t (*ep_get_key)(void *ep_ctx);
+
+    /**
+     * @brief Set the peer's provider endpoint key after connection.
+     *
+     * Available only with @ref UCT_RC_MLX5_EXT_FLAG_EP_KEY.
+     *
+     * @param [in] ep_ctx Provider context from ep_init.
+     * @param [in] key    Peer key in host byte order, or zero if the peer
+     *                    did not advertise an endpoint key.
+     */
     void (*ep_set_remote_key)(void *ep_ctx, uint32_t key);
 } uct_rc_mlx5_ext_ops_t;
 

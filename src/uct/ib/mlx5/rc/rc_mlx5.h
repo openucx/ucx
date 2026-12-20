@@ -115,6 +115,7 @@ static UCS_F_ALWAYS_INLINE int
 uct_rc_mlx5_iface_has_provider_key(uct_rc_mlx5_iface_common_t *iface)
 {
     return (iface->ext_ctx != NULL) && (iface->ext_ops != NULL) &&
+           (iface->ext_ops->flags & UCT_RC_MLX5_EXT_FLAG_EP_KEY) &&
            (iface->ext_ops->ep_get_key != NULL) &&
            (iface->ext_ops->ep_set_remote_key != NULL);
 }

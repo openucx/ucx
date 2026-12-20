@@ -2301,6 +2301,44 @@ int uct_rc_mlx5_base_ep_is_connected(const uct_ep_h tl_ep,
                                   addr_qp);
 }
 
+static ucs_status_t
+uct_rc_mlx5_ep_unpack_key(const uct_ep_addr_t *addr, size_t length,
+                         uint32_t *key_p)
+{
+    const uct_rc_mlx5_ep_address_t *rc_addr = (const void*)addr;
+    const uct_rc_mlx5_ep_ext_address_t *ext_addr;
+    size_t offset;
+
+    *key_p = 0;
+    if (length < sizeof(*rc_addr)) {
+        goto err;
+    }
+    if (length == sizeof(*rc_addr)) {
+        return UCS_OK;
+    }
+
+    ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
+    offset   = sizeof(*ext_addr);
+    if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) {
+        offset += sizeof(uint16_t);
+    }
+    if (length < offset) {
+        goto err;
+    }
+    if (!(ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_PROVIDER_KEY)) {
+        return UCS_OK;
+    }
+    if (length - offset < sizeof(*key_p)) {
+        goto err;
+    }
+    memcpy(key_p, UCS_PTR_BYTE_OFFSET(addr, offset), sizeof(*key_p));
+    *key_p = ntohl(*key_p);
+    return UCS_OK;
+
+err:
+    return UCS_ERR_INVALID_ADDR;
+}
+
 ucs_status_t
 uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
                                 const uct_device_addr_t *device_addr,
@@ -2317,33 +2355,16 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     enum ibv_mtu path_mtu;
     const void *ptr;
     uint32_t flush_rkey_hi;
-    uint32_t remote_provider_key = 0;
-    size_t offset;
+    uint32_t remote_provider_key;
     ucs_status_t status;
 
     addr_length = UCS_PARAM_VALUE(UCT_EP_CONNECT_TO_EP_PARAM_FIELD, params,
                                   ep_addr_length, EP_ADDR_LENGTH,
                                   sizeof(uct_rc_mlx5_ep_address_t));
-    if (addr_length < sizeof(*rc_addr)) {
-        return UCS_ERR_INVALID_ADDR;
-    }
-    if (addr_length > sizeof(*rc_addr)) {
-        ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
-        offset   = sizeof(*ext_addr);
-        if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) {
-            offset += sizeof(uint16_t);
-        }
-        if (addr_length < offset) {
-            return UCS_ERR_INVALID_ADDR;
-        }
-        if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_PROVIDER_KEY) {
-            if (addr_length - offset < sizeof(remote_provider_key)) {
-                return UCS_ERR_INVALID_ADDR;
-            }
-            memcpy(&remote_provider_key, UCS_PTR_BYTE_OFFSET(ep_addr, offset),
-                   sizeof(remote_provider_key));
-            remote_provider_key = ntohl(remote_provider_key);
-        }
+    status = uct_rc_mlx5_ep_unpack_key(ep_addr, addr_length,
+                                      &remote_provider_key);
+    if (status != UCS_OK) {
+        return status;
     }
 
     status = uct_ib_iface_fill_ah_attr_from_addr(&iface->super.super, ib_addr,
