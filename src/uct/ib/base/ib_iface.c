@@ -2338,7 +2338,11 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
                                               OPERATION, UCT_EP_OP_LAST);
     const uct_ib_iface_send_overhead_t *send_overhead =
             &ib_iface->config.send_overhead;
+    const int query_get_bw = (perf_attr->field_mask &
+                              UCT_PERF_ATTR_FIELD_BANDWIDTH) &&
+                             uct_ep_op_is_get(op);
     uct_iface_attr_t iface_attr;
+    int xdr_bw;
     double max_bandwidth;
     ucs_status_t status;
 
@@ -2368,13 +2372,20 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_BANDWIDTH) {
         perf_attr->bandwidth = uct_ib_iface_estimate_bandwidth(ib_iface,
                                                                &iface_attr);
-        if (uct_ep_op_is_get(op) &&
-            (uct_ib_iface_port_is_xdr(ib_iface) ||
-             uct_ib_iface_is_multiplane_xdr_bw(ib_iface))) {
+    }
+
+    if (query_get_bw || (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_FLAGS)) {
+        xdr_bw = uct_ib_iface_port_is_xdr(ib_iface) ||
+                 uct_ib_iface_is_multiplane_xdr_bw(ib_iface);
+        if (query_get_bw && xdr_bw) {
             max_bandwidth = perf_attr->bandwidth.shared *
                             iface_attr.dev_num_paths * UCT_IB_XDR_READ_PATH_RATIO;
             perf_attr->bandwidth.shared = ucs_min(perf_attr->bandwidth.shared,
                                                   max_bandwidth);
+        }
+
+        if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_FLAGS) {
+            perf_attr->flags = xdr_bw ? UCT_PERF_ATTR_FLAGS_AM_RTR_OVERHEAD : 0;
         }
     }
 
@@ -2393,10 +2404,6 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_MAX_INFLIGHT_EPS) {
         perf_attr->max_inflight_eps = SIZE_MAX;
-    }
-
-    if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_FLAGS) {
-        perf_attr->flags = 0;
     }
 
     return UCS_OK;

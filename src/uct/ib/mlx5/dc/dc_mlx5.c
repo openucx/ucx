@@ -995,9 +995,6 @@ static ucs_status_t uct_dc_mlx5_iface_estimate_perf(uct_iface_h tl_iface,
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_FLAGS) {
-        perf_attr->flags |= uct_rc_mlx5_iface_common_perf_flags(
-                &iface->super,
-                UCT_IB_MLX5_MD_FLAG_DEVX_DCI | UCT_IB_MLX5_MD_FLAG_DEVX_DCT);
         if (uct_ib_iface_port_is_ndr(ib_iface)) {
             perf_attr->flags |= UCT_PERF_ATTR_FLAGS_TX_RX_SHARED;
         }
