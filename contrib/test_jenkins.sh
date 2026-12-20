@@ -83,6 +83,9 @@ log_error() {
 	test "x$RUNNING_IN_AZURE" = "xyes" && { azure_log_error "${msg}" ; set -x; } || echo "${msg}"
 }
 
+# Keep the script stderr for messages from commands with redirected output
+exec {stderr_fd}>&2
+
 #
 # Run a test application, fail the script if it does not exit within the timeout
 #
@@ -92,7 +95,7 @@ run_app_timeout() {
 	$APP_TIMEOUT_CMD "$@" || rc=$?
 	if [ $rc -eq 124 ] || [ $rc -eq 137 ]
 	then
-		log_error "Command did not exit within the timeout: $*" >&2
+		log_error "Command did not exit within the timeout: $*" >&${stderr_fd}
 		# Fails the script also from a pipeline or a command substitution
 		kill -TERM $$
 	fi
@@ -188,10 +191,11 @@ slice_affinity() {
 #
 wait_app() {
 	local app_pid=$1
+	local app_name=$2
 
 	if ! $APP_TIMEOUT_CMD tail -s 0.1 --pid=${app_pid} -f /dev/null
 	then
-		log_error "Process ${app_pid} did not exit within the timeout, killing it"
+		log_error "${app_name} (pid ${app_pid}) did not exit within the timeout, killing it"
 		# SIGABRT makes UCX print a backtrace
 		kill -ABRT ${app_pid} || true
 		timeout 10 tail -s 0.1 --pid=${app_pid} -f /dev/null || kill -9 ${app_pid} || true
@@ -210,7 +214,7 @@ run_loopback_app() {
 	taskset -c $affinity ${test_exe} ${test_args} &
 	pid=$!
 
-	wait_app ${pid} || true
+	wait_app ${pid} "${test_exe} loopback" || true
 }
 
 expect_failure() {
@@ -257,7 +261,7 @@ run_client_server_app() {
 	taskset -c $affinity_client ${test_exe} ${test_args} ${server_addr_arg} ${server_port_arg} &
 	client_pid=$!
 
-	wait_app ${client_pid}
+	wait_app ${client_pid} "${test_exe} client"
 
 	if [ $error_emulation -eq 1 ]
 	then
@@ -268,7 +272,7 @@ run_client_server_app() {
 	then
 		kill -9 ${server_pid} || true # ignore failure
 	fi
-	wait_app ${server_pid} || true
+	wait_app ${server_pid} "${test_exe} server" || true
 }
 
 run_hello() {
@@ -904,8 +908,8 @@ run_ucx_perftest_with_daemon() {
 
 		kill ${client_dmn_pid} || true # ignore failure
 		kill ${server_dmn_pid} || true # ignore failure
-		wait_app $client_dmn_pid || true
-		wait_app $server_dmn_pid || true
+		wait_app $client_dmn_pid "perftest client daemon" || true
+		wait_app $server_dmn_pid "perftest server daemon" || true
 
 		unset UCX_TLS
 		unset UCX_NET_DEVICES
