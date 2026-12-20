@@ -451,7 +451,6 @@ stages:
         demands: ucx_gpu -equals yes
         test_perf: 0
         container: ubuntu2404_doca31_gpunetio
-        prebuild: yes
         run_bullseye: yes
     - template: tests.yml
       parameters:
