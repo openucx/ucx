@@ -1,11 +1,13 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+* Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
 
 #include <common/test.h>
 extern "C" {
+#include <ucs/sys/lib.h>
 #include <ucs/sys/module.h>
 #include <ucs/sys/module_int.h>
 #include <ucs/sys/sys.h>
@@ -21,6 +23,26 @@ extern "C" {
 
 class test_sys : public ucs::test {
 protected:
+    static const void *libucs_base()
+    {
+        return reinterpret_cast<const void*>(ucs_sys_get_lib_base_addr());
+    }
+
+    /* A static libucs is part of the test executable, not a loaded library */
+    static void skip_if_libucs_static()
+    {
+        Dl_info test_info;
+
+        if (dladdr(reinterpret_cast<const void*>(&libucs_base), &test_info) ==
+            0) {
+            UCS_TEST_ABORT("dladdr() failed for the test executable");
+        }
+
+        if (test_info.dli_fbase == libucs_base()) {
+            UCS_TEST_SKIP_R("libucs is linked statically");
+        }
+    }
+
     static int get_mem_prot(void *address, size_t size) {
         return ucs_get_mem_prot((uintptr_t)address, (uintptr_t)address + size);
     }
@@ -89,6 +111,29 @@ protected:
 
         ucs_memunits_to_str(cache, memunits, sizeof(memunits));
         UCS_TEST_MESSAGE << name << " cache: " << memunits;
+    }
+
+    /* The kernel or a seccomp filter can reject the system calls at runtime */
+    static void skip_if_no_pidfd_getfd()
+    {
+#if HAVE_DECL_SYS_PIDFD_GETFD
+        int pidfd, fd, err;
+
+        pidfd = syscall(SYS_pidfd_open, getpid(), 0);
+        if ((pidfd < 0) && ((errno == ENOSYS) || (errno == EPERM))) {
+            UCS_TEST_SKIP_R(std::string("pidfd_open: ") + strerror(errno));
+        }
+        ASSERT_GE(pidfd, 0) << "pidfd_open: " << strerror(errno);
+
+        fd  = syscall(SYS_pidfd_getfd, pidfd, pidfd, 0);
+        err = errno;
+        close(pidfd);
+        if ((fd < 0) && ((err == ENOSYS) || (err == EPERM))) {
+            UCS_TEST_SKIP_R(std::string("pidfd_getfd: ") + strerror(err));
+        }
+        ASSERT_GE(fd, 0) << "pidfd_getfd: " << strerror(err);
+        close(fd);
+#endif
     }
 };
 
@@ -190,6 +235,36 @@ UCS_TEST_F(test_sys, fcntl) {
     close(fd);
 }
 
+UCS_TEST_F(test_sys, pidfd_getfd) {
+    const bool supported = HAVE_DECL_SYS_PIDFD_GETFD;
+    struct stat st = {}, dup_st = {};
+    int pipefd[2], fd;
+    ucs_status_t status;
+
+    skip_if_no_pidfd_getfd();
+
+    EXPECT_EQ(supported ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
+              ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
+
+    ASSERT_EQ(0, pipe(pipefd));
+    status = ucs_sys_pidfd_getfd(getpid(), pipefd[1], UCS_LOG_LEVEL_DEBUG, &fd);
+    EXPECT_EQ(supported ? UCS_OK : UCS_ERR_UNSUPPORTED, status);
+    if (status == UCS_OK) {
+        /* The new file descriptor refers to the write end of the same pipe */
+        EXPECT_NE(pipefd[1], fd);
+        EXPECT_EQ(FD_CLOEXEC, fcntl(fd, F_GETFD));
+        EXPECT_EQ(O_WRONLY, fcntl(fd, F_GETFL) & O_ACCMODE);
+        EXPECT_EQ(0, fstat(pipefd[1], &st));
+        EXPECT_EQ(0, fstat(fd, &dup_st));
+        EXPECT_EQ(st.st_dev, dup_st.st_dev);
+        EXPECT_EQ(st.st_ino, dup_st.st_ino);
+        close(fd);
+    }
+
+    close(pipefd[0]);
+    close(pipefd[1]);
+}
+
 UCS_TEST_F(test_sys, memory) {
     size_t phys_size = ucs_get_phys_mem_size();
     UCS_TEST_MESSAGE << "Physical memory size: " << ucs::size_value(phys_size);
@@ -224,6 +299,77 @@ UCS_TEST_F(test_sys, module_file_suffix) {
     EXPECT_STREQ("libtest_module", plain_base);
     EXPECT_STREQ("libother_module" UCX_MODULE_FILE_SUFFIX, other_base);
 #endif
+}
+
+UCS_TEST_F(test_sys, lib_dlsym) {
+    Dl_info sym_info;
+    void *sym;
+
+    skip_if_libucs_static();
+
+    sym = ucs_sys_lib_dlsym(libucs_base(), "ucs_sys_get_lib_path");
+    ASSERT_NE(nullptr, sym);
+    ASSERT_NE(0, dladdr(sym, &sym_info));
+    EXPECT_EQ(libucs_base(), sym_info.dli_fbase);
+    EXPECT_STREQ(ucs_sys_get_lib_path(), sym_info.dli_fname);
+}
+
+/* A symbol of a dependency is found by dlsym() on the library, but it is not
+ * defined by the library itself */
+UCS_TEST_F(test_sys, lib_dlsym_dependency) {
+    const char *symbol = "ucm_set_event_handler";
+    Dl_info sym_info;
+    void *sym;
+
+    skip_if_libucs_static();
+
+    ucs::handle<void*> lib(dlopen(ucs_sys_get_lib_path(),
+                                  RTLD_LAZY | RTLD_NOLOAD),
+                           [](void *handle) {
+                               if (handle != nullptr) {
+                                   dlclose(handle);
+                               }
+                           });
+    ASSERT_NE(nullptr, lib.get());
+
+    sym = dlsym(lib.get(), symbol);
+    ASSERT_NE(nullptr, sym);
+    ASSERT_NE(0, dladdr(sym, &sym_info));
+    ASSERT_NE(libucs_base(), sym_info.dli_fbase);
+
+    EXPECT_EQ(nullptr, ucs_sys_lib_dlsym(libucs_base(), symbol));
+}
+
+UCS_TEST_F(test_sys, lib_dlsym_missing) {
+    skip_if_libucs_static();
+
+    EXPECT_EQ(nullptr,
+              ucs_sys_lib_dlsym(libucs_base(), "ucs_sys_lib_dlsym_missing"));
+}
+
+UCS_TEST_F(test_sys, lib_dlsym_not_in_library) {
+    int on_stack = 0;
+
+    EXPECT_EQ(nullptr, ucs_sys_lib_dlsym(&on_stack, "ucs_sys_get_lib_path"));
+}
+
+UCS_TEST_F(test_sys, soname_dlsym) {
+    const char *symbol = "ucs_sys_get_lib_path";
+    const char *soname;
+
+    skip_if_libucs_static();
+
+    /* The dynamic loader opens libucs by its soname */
+    soname = ucs_basename(ucs_sys_get_lib_path());
+
+    void *sym = ucs_sys_lib_dlsym(libucs_base(), symbol);
+
+    ASSERT_NE(nullptr, sym);
+    EXPECT_EQ(sym, ucs_sys_soname_dlsym(soname, symbol)) << soname;
+    EXPECT_EQ(sym, ucs_sys_soname_dlsym(ucs_sys_get_lib_path(), symbol));
+    EXPECT_EQ(nullptr,
+              ucs_sys_soname_dlsym(soname, "ucs_sys_soname_dlsym_missing"));
+    EXPECT_EQ(nullptr, ucs_sys_soname_dlsym("libucs_not_loaded.so.0", symbol));
 }
 
 UCS_TEST_F(test_sys, dirname) {

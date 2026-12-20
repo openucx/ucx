@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -867,6 +867,79 @@ UCS_TEST_SKIP_COND_P(uct_cancel_test, get_bcopy,
 UCS_TEST_SKIP_COND_P(uct_cancel_test, get_zcopy,
                      !check_caps(UCT_IFACE_FLAG_GET_ZCOPY)) {
     do_test(&uct_cancel_test::get_zcopy);
+}
+
+/* Progress the canceled operations only when an event wakes up the sender, as
+ * a progress engine which arms the iface when the progress finds nothing */
+UCS_TEST_SKIP_COND_P(uct_cancel_test, put_zcopy_wakeup,
+                     !check_caps(UCT_IFACE_FLAG_PUT_ZCOPY) ||
+                     !check_event_caps(UCT_IFACE_FLAG_EVENT_SEND_COMP |
+                                       UCT_IFACE_FLAG_EVENT_FD)) {
+    const unsigned num_ops = 16;
+    entity *sender         = m_s0->m_e;
+    mapped_buffer &sendbuf = *m_s0->m_buf32;
+    mapped_buffer &recvbuf = *m_s1->m_buf32;
+    async_event_ctx event_ctx;
+    uct_completion_t comp;
+    ucs_status_t status;
+
+    UCS_TEST_GET_BUFFER_IOV(iov, iovcnt, sendbuf.ptr(), sendbuf.length(),
+                            sendbuf.memh(), 1);
+
+    /* The peer does not acknowledge the writes, so they stay outstanding
+     * until the flush cancels them */
+    m_s1->m_e->destroy_eps();
+
+    /* One extra count, since the completion has no callback */
+    comp.func   = NULL;
+    comp.count  = num_ops + 2;
+    comp.status = UCS_OK;
+    for (unsigned i = 0; i < num_ops; ++i) {
+        ASSERT_EQ(UCS_INPROGRESS,
+                  uct_ep_put_zcopy(sender->ep(0), iov, iovcnt, recvbuf.addr(),
+                                   recvbuf.rkey(), &comp));
+    }
+
+    status = uct_ep_flush(sender->ep(0), UCT_FLUSH_FLAG_CANCEL, &comp);
+    ASSERT_UCS_OK_OR_INPROGRESS(status);
+    if (status == UCS_OK) {
+        --comp.count;
+    }
+
+    /* Let the device complete the canceled operations, so their completions
+     * are already in the CQ when it is armed */
+    ucs::safe_sleep(0.1);
+
+    while (comp.count > 1) {
+        if (uct_iface_progress(sender->iface()) != 0) {
+            continue;
+        }
+
+        status = uct_iface_event_arm(sender->iface(), UCT_EVENT_SEND_COMP);
+        if (status == UCS_ERR_BUSY) {
+            continue;
+        }
+
+        EXPECT_UCS_OK(status);
+        if (status != UCS_OK) {
+            break;
+        }
+
+        if (!event_ctx.wait_for_event(*sender, DEFAULT_TIMEOUT_SEC)) {
+            ADD_FAILURE() << "no event for the canceled operations";
+            break;
+        }
+    }
+
+    EXPECT_EQ(1, comp.count);
+
+    /* The operations still reference the completion */
+    wait_for_value(&comp.count, 1, true);
+    m_s0->connect();
+
+    if (comp.status != UCS_ERR_CANCELED) {
+        UCS_TEST_SKIP_R("the operations completed before the flush");
+    }
 }
 
 UCT_INSTANTIATE_TEST_CASE(uct_cancel_test)

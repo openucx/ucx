@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -156,17 +156,18 @@ typedef struct uct_mm_component {
  * @param _var          Variable for MM component.
  * @param _name         String which is the component name.
  * @param _md_ops       Mapper operations, of type uct_mm_mapper_ops_t.
+ * @param _md_open      Memory domain open function.
  * @param _rkey_unpack  Remote key unpack function.
  * @param _rkey_release Remote key release function.
  * @param _cfg_prefix   Prefix for configuration environment vars.
  */
-#define UCT_MM_COMPONENT_DEFINE(_name, _md_ops, _rkey_unpack, _rkey_release, \
-                                _cfg_prefix) \
+#define UCT_MM_COMPONENT_DEFINE(_name, _md_ops, _md_open, _rkey_unpack, \
+                                _rkey_release, _cfg_prefix) \
     \
     static uct_mm_component_t UCT_COMPONENT_NAME(_name) = { \
         .super = { \
             .query_md_resources = uct_mm_query_md_resources, \
-            .md_open            = uct_mm_md_open, \
+            .md_open            = _md_open, \
             .cm_open            = (uct_component_cm_open_func_t)ucs_empty_function_return_unsupported, \
             .rkey_unpack        = _rkey_unpack, \
             .rkey_ptr           = uct_sm_rkey_ptr, \

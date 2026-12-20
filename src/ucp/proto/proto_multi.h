@@ -106,6 +106,7 @@ typedef struct {
 typedef struct {
     ucp_md_map_t                reg_md_map;   /* Memory domains to register on */
     size_t                      min_frag;     /* Largest minimal fragment size */
+    size_t                      min_get_frag; /* Largest GET 'min_zcopy' */
     size_t                      max_frag_sum; /* 'max_frag' sum of all lanes */
     ucp_lane_map_t              lane_map;     /* Map of used lanes */
     ucp_lane_index_t            num_lanes;    /* Number of lanes to use */
@@ -122,7 +123,7 @@ typedef struct {
     ucp_proto_common_init_params_t super;
 
     /* Maximal number of lanes to select */
-    ucp_lane_index_t               max_lanes;
+    ucp_max_rails_t                max_rails;
 
     /* Minimal chunk size. It defines the minimal size of the fragment to split into
      * several parts. The goal is to not split below this limit */

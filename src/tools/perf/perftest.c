@@ -181,7 +181,7 @@ ucs_status_t init_test_params(perftest_params_t *params)
     params->super.wait_mode           = UCX_PERF_WAIT_MODE_LAST;
     params->super.max_outstanding     = 0;
     params->super.warmup_iter         = 10000;
-    params->super.warmup_time         = 100e-3;
+    params->super.max_warmup_time     = 100e-3;
     params->super.alignment           = ucs_get_page_size();
     params->super.max_iter            = 1000000l;
     params->super.max_time            = 0.0;
@@ -205,6 +205,7 @@ ucs_status_t init_test_params(perftest_params_t *params)
     params->super.ucp.send_datatype   = UCP_PERF_DATATYPE_CONTIG;
     params->super.ucp.recv_datatype   = UCP_PERF_DATATYPE_CONTIG;
     params->super.ucp.am_hdr_size     = 0;
+    params->super.ucp.buffer_count    = 1;
     params->super.ucp.err_mode        = UCP_ERR_HANDLING_MODE_NONE;
     params->super.device_channel_mode = UCX_PERF_CHANNEL_MODE_SINGLE;
     params->super.channel_rand_seed   = ucs_generate_uuid((uintptr_t)params);

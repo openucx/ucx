@@ -1,6 +1,7 @@
 #!/bin/bash -eExl
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -29,7 +30,7 @@ require_real_ze=${require_real_ze:-}
 [ "${require_real_ze}" = "\$(require_real_ze)" ] && require_real_ze=
 
 case "${build_mode}" in
-long|short|sanity|compilers|soname_suffix|ze)
+long|short|sanity|compilers|soname_suffix|ze|musa)
 	;;
 *)
 	azure_log_error "Unsupported build mode: ${build_mode}"
@@ -167,6 +168,34 @@ build_release_pkg() {
 	cd -
 }
 
+#
+# Build tests and examples from the release tarball. The tarball is created by
+# a build without them, so that files distributed only conditionally are caught.
+#
+build_distcheck() {
+	local dist_config_args=(--enable-gtest --enable-examples --enable-test-apps)
+	local mpi_home
+
+	if az_module_load $CUDA_MODULE
+	then
+		dist_config_args+=(--with-cuda)
+	fi
+
+	for mpi_home in /usr/mpi/gcc/openmpi-*
+	do
+		if [ -x "${mpi_home}/bin/mpicc" ]
+		then
+			dist_config_args+=(--with-mpi=${mpi_home})
+			break
+		fi
+	done
+
+	echo "==== Build tests and examples from the release tarball ===="
+	${WORKSPACE}/contrib/configure-release
+	$MAKEP distcheck DISTCHECK_CONFIGURE_FLAGS="${dist_config_args[*]}"
+	az_module_unload $CUDA_MODULE
+}
+
 build_icc_check() {
 	cc=$1
 	cxx=$2
@@ -230,6 +259,7 @@ build_debug() {
 	echo "==== Build with --enable-debug option ===="
 	${WORKSPACE}/contrib/configure-devel --prefix=$ucx_inst --enable-debug --enable-examples
 	$MAKEP
+	check_ib_symbol_versions
 
 	# Show UCX info
 	./src/tools/info/ucx_info -s -f -c -v -y -d -b -p -w -e -uart
@@ -433,6 +463,47 @@ build_ze() {
 	make_clean distclean
 }
 
+build_musa() {
+	local preload="LD_PRELOAD=${ucx_build_dir}/libmusamock.so"
+	local info
+
+	echo "==== Build with MUSA ===="
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
+		--with-musa=/usr/local/musa
+	$MAKEP install
+
+	# The CI runner has no MUSA device.
+	info=$("${ucx_inst}/bin/ucx_info" -d)
+	if grep -Fq 'CreatePlatform failed!' <<< "${info}"; then
+		azure_log_error "Unexpected MUSA initialization error without a device"
+		exit 1
+	fi
+	if grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD found without a MUSA device"
+		exit 1
+	fi
+
+	# The mock library reports one MUSA device.
+	$MAKE -f "${WORKSPACE}/contrib/musamock/Makefile"
+	info=$(env "${preload}" "${ucx_inst}/bin/ucx_info" -d)
+	if ! grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD not found with the MUSA mock"
+		exit 1
+	fi
+	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
+		UCX_HANDLE_ERRORS=bt GTEST_FILTER='musa_cpy/test_md.*'
+	make_clean distclean
+
+	echo "==== Build without MUSA ===="
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst --without-musa
+	$MAKEP -C src/uct/musa
+	if [ -e src/uct/musa/libuct_musa.la ]; then
+		azure_log_error "libuct_musa.la is built with --without-musa"
+		exit 1
+	fi
+	make_clean distclean
+}
+
 #
 # Build with clang compiler
 #
@@ -610,6 +681,34 @@ check_no_gga() {
 	fi
 }
 
+#
+# Fail if an IB module needs a version node newer than rdma-core 50 (Ubuntu
+# 24.04 inbox); newer functions must use UCS_SYS_LIB_FUNC()
+#
+check_ib_symbol_versions() {
+	local lib node max failed=no
+
+	for lib in $(find ${ucx_build_dir}/src/uct/ib -path '*/.libs/libuct_*.so')
+	do
+		for node in $(readelf -V "$lib" | \
+		              grep -oE '(MLX5|IBVERBS|RDMACM|EFA)_[0-9.]+' | sort -u)
+		do
+			case $node in
+			MLX5_*)    max=MLX5_1.24 ;;
+			IBVERBS_*) max=IBVERBS_1.14 ;;
+			RDMACM_*)  max=RDMACM_1.3 ;;
+			EFA_*)     max=EFA_1.3 ;;
+			esac
+			if [ "$(printf '%s\n' $max $node | sort -V | tail -1)" != "$max" ]
+			then
+				azure_log_error "$lib requires $node, newer than $max"
+				failed=yes
+			fi
+		done
+	done
+	[ "$failed" = "no" ] || exit 1
+}
+
 source ${realdir}/soname-build.sh
 
 az_init_modules
@@ -628,6 +727,9 @@ case "${build_mode}" in
 sanity)
 	tests=('build_sanity')
 	;;
+musa)
+	tests=('build_musa')
+	;;
 short)
 	tests=("${base_tests[@]}")
 	;;
@@ -636,6 +738,7 @@ long)
 			'build_ugni' \
 			'check_config_h' \
 			'check_inst_headers' \
+			'build_distcheck' \
 			'build_gcc' \
 			'build_no_devx' \
             'build_no_gga' \

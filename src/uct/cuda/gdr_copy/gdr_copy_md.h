@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2017-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2017-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -25,12 +25,14 @@ int uct_gdr_copy_cuda_async_detect(gdr_t gdr_ctx);
  * @brief gdr_copy MD descriptor
  */
 typedef struct {
-    uct_md_t          super;             /**< Domain info */
-    gdr_t             gdrcpy_ctx;        /**< gdr copy context */
-    ucs_linear_func_t reg_cost;          /**< Memory registration cost */
-    ucs_rcache_t      *rcache;           /**< Registration cache */
-    uint32_t          pin_gdr_flags;     /**< First gdr_pin_buffer_v2 flags (0 if v2 absent) */
-    int               pin_pcie_fallback; /**< If nonzero, retry pin with default flags on failure */
+    uct_md_t          super;                /**< Domain info */
+    gdr_t             gdrcpy_ctx;           /**< gdr copy context */
+    ucs_linear_func_t reg_cost;             /**< Memory registration cost */
+    ucs_rcache_t      *rcache;              /**< Registration cache */
+    uint32_t          pin_gdr_flags;        /**< First gdr_pin_buffer_v2 flags (0 if v2 absent) */
+    int               pin_pcie_fallback;    /**< If nonzero, retry pin with default flags on failure */
+    int               cuda_async;           /**< Async copy requested */
+    int               cuda_async_supported; /**< Async copy enabled */
 } uct_gdr_copy_md_t;
 
 
@@ -45,6 +47,7 @@ typedef struct uct_gdr_copy_md_config {
                                                  without using the cache */
     ucs_rcache_config_t      rcache_config; /**< Registration cache configuration */
     ucs_ternary_auto_value_t use_pcie;      /**< UCS_CONFIG_TYPE_TERNARY_AUTO; see USE_PCIE */
+    int                      cuda_async;   /**< Enable async copies */
 } uct_gdr_copy_md_config_t;
 
 

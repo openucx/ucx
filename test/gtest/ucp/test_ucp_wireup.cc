@@ -23,6 +23,7 @@ extern "C" {
 #include <ucp/wireup/wireup_ep.h>
 #include <ucp/core/ucp_ep.inl>
 #include <ucs/sys/math.h>
+#include <uct/base/uct_iface.h>
 }
 
 class test_ucp_wireup : public ucp_test {
@@ -452,6 +453,24 @@ public:
     }
 
     ucp_lane_index_t m_lanes2remote[UCP_MAX_LANES];
+
+protected:
+    /* A send whose callback flushes the endpoint of the send */
+    struct flush_send_arg {
+        ucp_ep_h     ep;
+        ucs_status_t status;
+        void         *flush_req;
+    };
+
+    static void
+    flush_send_cb(void *request, ucs_status_t status, void *user_data)
+    {
+        flush_send_arg *arg       = static_cast<flush_send_arg*>(user_data);
+        ucp_request_param_t param = {};
+
+        arg->status    = status;
+        arg->flush_req = ucp_ep_flush_nbx(arg->ep, &param);
+    }
 };
 
 UCS_TEST_P(test_ucp_wireup_1sided, address) {
@@ -788,6 +807,40 @@ UCS_TEST_SKIP_COND_P(test_ucp_wireup_1sided, am_lane_iface_activation,
     disconnect(sender());
 }
 
+/* A send which waits for the wireup in a pending queue is replayed when the
+ * lanes are connected, with flushes of the endpoint blocked. A send which
+ * completes when it is posted calls its callback from the replay, so a flush
+ * issued there must start after the replay, and complete. */
+UCS_TEST_SKIP_COND_P(test_ucp_wireup_1sided, flush_from_replayed_send_cb,
+                     !(get_variant_value() & TEST_TAG)) {
+    flush_send_arg arg = {NULL, UCS_INPROGRESS, NULL};
+    ucp_request_param_t param;
+    void *req;
+
+    sender().connect(&receiver(), get_ep_params());
+
+    arg.ep             = sender().ep();
+    m_send_data[0]     = SEND_DATA;
+    param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
+                         UCP_OP_ATTR_FIELD_USER_DATA |
+                         UCP_OP_ATTR_FIELD_DATATYPE;
+    param.cb.send      = flush_send_cb;
+    param.user_data    = &arg;
+    param.datatype     = DT_U64;
+    req = ucp_tag_send_nbx(arg.ep, m_send_data.data(), 1, TAG, &param);
+    ASSERT_UCS_PTR_OK(req);
+
+    /* Before a skip as well: a message left unmatched makes the cleanup warn */
+    recv_b(receiver().worker(), receiver().ep(), 1, 1);
+    if (req == NULL) {
+        UCS_TEST_SKIP_R("the send did not wait for the wireup");
+    }
+
+    EXPECT_EQ(UCS_OK, request_wait(req));
+    EXPECT_EQ(UCS_OK, arg.status);
+    EXPECT_EQ(UCS_OK, request_wait(arg.flush_req));
+}
+
 UCP_INSTANTIATE_TEST_CASE(test_ucp_wireup_1sided)
 
 class test_ucp_wireup_2sided : public test_ucp_wireup {
@@ -1015,7 +1068,40 @@ public:
         flush_worker(closer);
         disconnect(other, true);
     }
+
+    static ssize_t wireup_am_bcopy_conn_reset(uct_ep_h ep, uint8_t id,
+                                              uct_pack_callback_t pack_cb,
+                                              void *arg, unsigned flags)
+    {
+        if (id != UCP_AM_ID_WIREUP) {
+            return m_orig_am_bcopy(ep, id, pack_cb, arg, flags);
+        }
+
+        /* Report the error from the send call, as tcp does on a broken
+         * socket */
+        ++m_wireup_send_errors;
+        uct_iface_handle_ep_err(ep->iface, ep, UCS_ERR_CONNECTION_RESET);
+        return UCS_ERR_ENDPOINT_TIMEOUT;
+    }
+
+    static void mock_wireup_msg_am_bcopy(ucp_ep_h ep, ucs::mock &mock)
+    {
+        ucp_wireup_ep_t *wireup_ep = ucp_wireup_ep(
+                ucp_ep_get_lane(ep, ucp_ep_get_wireup_msg_lane(ep)));
+        uct_iface_h iface;
+
+        ASSERT_TRUE(wireup_ep != NULL);
+        iface           = ucp_wireup_ep_get_msg_ep(wireup_ep)->iface;
+        m_orig_am_bcopy = iface->ops.ep_am_bcopy;
+        mock.setup(&iface->ops.ep_am_bcopy, wireup_am_bcopy_conn_reset);
+    }
+
+    static uct_ep_am_bcopy_func_t m_orig_am_bcopy;
+    static volatile unsigned m_wireup_send_errors;
 };
+
+uct_ep_am_bcopy_func_t test_ucp_wireup_errh_peer::m_orig_am_bcopy = NULL;
+volatile unsigned test_ucp_wireup_errh_peer::m_wireup_send_errors = 0;
 
 UCS_TEST_P(test_ucp_wireup_errh_peer, msg_after_ep_create) {
     receiver().connect(&sender(), get_ep_params());
@@ -1068,6 +1154,31 @@ UCS_TEST_P(test_ucp_wireup_errh_peer, force_close_simultaneous_connect_winner) {
 
 UCS_TEST_P(test_ucp_wireup_errh_peer, force_close_simultaneous_connect_peer) {
     force_close_simultaneous_connect(false);
+}
+
+UCS_TEST_P(test_ucp_wireup_errh_peer, pending_wireup_msg_send_error,
+           "WIREUP_VIA_AM_LANE=y") {
+    if (!has_transport("tcp")) {
+        UCS_TEST_SKIP_R("wireup message is pending only on connecting tcp");
+    }
+
+    /* The wireup request stays pending on the wireup EP of the AM lane until
+     * the tcp connection is established, then it is sent from the tcp pending
+     * queue */
+    sender().connect(&receiver(), get_ep_params());
+
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        ucs::mock mock;
+
+        m_wireup_send_errors = 0;
+        ASSERT_NO_FATAL_FAILURE(mock_wireup_msg_am_bcopy(sender().ep(), mock));
+        wait_for_value(&m_wireup_send_errors, 1u);
+    }
+
+    EXPECT_EQ(1u, m_wireup_send_errors);
+    EXPECT_TRUE(sender().ep()->flags & UCP_EP_FLAG_FAILED);
+    disconnect(sender(), true);
 }
 
 UCP_INSTANTIATE_TEST_CASE(test_ucp_wireup_errh_peer)
@@ -2766,6 +2877,96 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_bw_lanes, cma_rcx,
                               "posix,sysv,cma,rc_x")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_bw_lanes, cma_rcv,
                               "posix,sysv,cma,rc_v")
+
+class test_ucp_wireup_separate_am_lane : public ucp_test {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant(variants, UCP_FEATURE_AM | UCP_FEATURE_RMA);
+    }
+
+protected:
+    void init() override
+    {
+        /* Select an RMA BW lane for the RMA API, without rendezvous. */
+        modify_config("PROTO_ENABLE", "y");
+        modify_config("MAX_RNDV_RAILS", "0");
+        modify_config("MAX_RMA_RAILS", "1");
+        modify_config("IB_NUM_PATHS", "1", SETENV_IF_NOT_EXIST);
+        ucp_test::init();
+
+        /* Keep only the device of the AM lane, so that the RMA BW lane can
+         * only share it or use another path of it */
+        const std::string am_device = am_lane_device();
+        m_entities.clear();
+        modify_config("NET_DEVICES", am_device);
+        ucp_test::init();
+    }
+
+    std::string am_lane_device()
+    {
+        unpacked_address receiver_address(receiver().worker());
+        ucp_ep_config_key_t key;
+
+        receiver_address.unpack(sender().worker());
+        select_lanes(sender(), receiver_address.address, key);
+        EXPECT_NE(UCP_NULL_LANE, key.am_lane);
+        return sender().ucph()->tl_rscs[key.lanes[key.am_lane].rsc_index]
+                .tl_rsc.dev_name;
+    }
+
+    static void
+    check_am_lane_separation(const ucp_ep_config_key_t &key,
+                             bool expect_separate)
+    {
+        ASSERT_NE(UCP_NULL_LANE, key.am_lane);
+        ASSERT_NE(UCP_NULL_LANE, key.rma_bw_lanes[0]);
+        EXPECT_EQ(expect_separate, key.am_lane != key.rma_bw_lanes[0])
+                << "am_lane=" << static_cast<unsigned>(key.am_lane)
+                << " rma_bw_lane="
+                << static_cast<unsigned>(key.rma_bw_lanes[0]);
+    }
+
+    void check_am_lane_separation(bool expect_separate)
+    {
+        unpacked_address receiver_address(receiver().worker());
+        ucp_ep_config_key_t key;
+
+        receiver_address.unpack(sender().worker());
+        select_lanes(sender(), receiver_address.address, key);
+        check_am_lane_separation(key, expect_separate);
+    }
+
+    void check_connect()
+    {
+        sender().connect(&receiver(), get_ep_params());
+        receiver().connect(&sender(), get_ep_params());
+        flush_workers();
+        check_am_lane_separation(ucp_ep_config(sender().ep())->key, true);
+        check_am_lane_separation(ucp_ep_config(receiver().ep())->key, true);
+    }
+};
+
+UCS_TEST_P(test_ucp_wireup_separate_am_lane, auto_mode,
+           "AM_LANE_MODE=auto")
+{
+    check_am_lane_separation(false);
+}
+
+UCS_TEST_P(test_ucp_wireup_separate_am_lane, dedicated,
+           "AM_LANE_MODE=dedicated")
+{
+    check_am_lane_separation(true);
+}
+
+UCS_TEST_P(test_ucp_wireup_separate_am_lane, dedicated_connect,
+           "AM_LANE_MODE=dedicated")
+{
+    check_connect();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_separate_am_lane, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_separate_am_lane, rcv, "rc_v")
 
 class test_ucp_reconfig_connect_remote : public ucp_test {
 public:

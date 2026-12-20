@@ -466,6 +466,7 @@ static ucs_status_t
 ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
                                        uct_ep_h uct_ep, ucs_status_t status)
 {
+    UCS_STRING_BUFFER_ONSTACK(strb, 64);
     ucp_wireup_ep_t *wireup_ep;
 
     if (ucp_ep->flags & UCP_EP_FLAG_FAILED) {
@@ -482,6 +483,17 @@ ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
             ucp_ep_set_failed(ucp_ep, lane, status);
             return UCS_OK;
         }
+    }
+
+    /* Device code reaches the transport endpoint of a device lane through
+     * memory lists, so the host lane failure flows must not destroy it, and
+     * the device operations on the lane fail */
+    if (ucp_ep_config(ucp_ep)->key.lanes[lane].lane_types &
+        UCS_BIT(UCP_LANE_TYPE_DEVICE)) {
+        ucs_diag(UCP_EP_LANE_FMT ": device lane failed: %s",
+                 UCP_EP_LANE_ARG(ucp_ep, lane, &strb),
+                 ucs_status_string(status));
+        return UCS_OK;
     }
 
     /* The lane slot may already be the replacement. This error belongs
@@ -2594,10 +2606,11 @@ static void ucp_worker_dump_rkey_config_key(ucs_string_buffer_t *log_strb,
 {
     ucs_string_buffer_appendf(
             log_strb,
-            "md_map %" PRIx64
-            " cfg_index %d sys_dev %d mem_type %s unrch_md_map %" PRIx64 "\n",
+            "md_map %" PRIx64 " cfg_index %d sys_dev %d mem_type %s "
+            "unrch_md_map %" PRIx64 " flags 0x%x\n",
             key->md_map, key->ep_cfg_index, key->sys_dev,
-            ucs_memory_type_names[key->mem_type], key->unreachable_md_map);
+            ucs_memory_type_names[key->mem_type], key->unreachable_md_map,
+            key->flags);
 }
 
 ucs_status_t
@@ -2715,6 +2728,57 @@ err_free_rkey_config:
     ucs_free(rkey_config);
 err:
     return status;
+}
+
+ucs_status_t
+ucp_worker_rkey_resolve_ep_config(ucp_worker_h worker,
+                                  ucp_worker_cfg_index_t rkey_cfg_index,
+                                  ucp_worker_cfg_index_t ep_cfg_index,
+                                  ucp_worker_cfg_index_t *cfg_index_p)
+{
+    const ucp_rkey_config_t *rkey_config = ucp_worker_rkey_config(
+            worker, rkey_cfg_index);
+    ucp_rkey_config_key_t key            = rkey_config->key;
+    ucp_sys_dev_map_t sys_dev_map        = 0;
+    const ucp_ep_config_key_t *old_key, *new_key;
+    ucs_sys_dev_distance_t lanes_distance[UCP_MAX_LANES];
+    ucs_sys_dev_distance_t distance_by_dev[UCP_MAX_SYS_DEVICES];
+    ucs_sys_device_t sys_dev;
+    ucp_lane_index_t lane;
+    khiter_t khiter;
+
+    if (key.ep_cfg_index == ep_cfg_index) {
+        *cfg_index_p = rkey_cfg_index;
+        return UCS_OK;
+    }
+
+    old_key          = &ucp_worker_ep_config(worker, key.ep_cfg_index)->key;
+    key.ep_cfg_index = ep_cfg_index;
+    khiter = kh_get(ucp_worker_rkey_config, &worker->rkey_config_hash, key);
+    if (khiter != kh_end(&worker->rkey_config_hash)) {
+        *cfg_index_p = kh_val(&worker->rkey_config_hash, khiter);
+        return UCS_OK;
+    }
+
+    if (key.sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+        return ucp_worker_add_rkey_config(worker, &key, NULL, cfg_index_p);
+    }
+
+    /* Collect the distance of each remote device from the old lanes. A lane to
+     * UCS_SYS_DEVICE_ID_UNKNOWN has the default distance. */
+    for (lane = 0; lane < old_key->num_lanes; ++lane) {
+        sys_dev = old_key->lanes[lane].dst_sys_dev;
+        if (sys_dev < UCP_MAX_SYS_DEVICES) {
+            distance_by_dev[sys_dev] = rkey_config->lanes_distance[lane];
+            sys_dev_map             |= UCS_BIT(sys_dev);
+        }
+    }
+
+    new_key = &ucp_worker_ep_config(worker, ep_cfg_index)->key;
+    ucp_rkey_set_lanes_distance(new_key, sys_dev_map, distance_by_dev,
+                                lanes_distance);
+    return ucp_worker_add_rkey_config(worker, &key, lanes_distance,
+                                      cfg_index_p);
 }
 
 static void ucp_worker_keepalive_reset(ucp_worker_h worker)
@@ -3345,16 +3409,13 @@ ucp_worker_discard_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
     return 0;
 }
 
-/* Fast-forward UCT EP discarding operation */
 static void
 ucp_worker_discard_uct_ep_purge(uct_pending_req_t *self, void *arg)
 {
-    ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
-
     /* If there is a pending request during UCT EP discarding, it means
      * UCS_ERR_NO_RESOURCE was returned from the flush operation, the operation
-     * was added to a pending queue, complete the discarding operation */
-    ucp_worker_discard_uct_ep_complete(req);
+     * was added to a pending queue */
+    *(int*)arg = 1;
 }
 
 static void ucp_worker_discard_uct_ep_cleanup(ucp_worker_h worker)
@@ -3362,6 +3423,7 @@ static void ucp_worker_discard_uct_ep_cleanup(ucp_worker_h worker)
     ucp_request_t *req;
     ucp_ep_h ucp_ep;
     uct_ep_h uct_ep;
+    int is_purged;
 
     /* Destroying UCP EP in ucp_ep_disconnected() could start UCT EP discarding
      * operations. Do cleanup of discarding functionality after trying to
@@ -3375,10 +3437,18 @@ static void ucp_worker_discard_uct_ep_cleanup(ucp_worker_h worker)
          * ucp_worker_discard_uct_ep_complete() since
          * ucp_request_t::send.state.uct_comp.func of another operation could
          * access it */
-        ucp_ep = req->send.ep;
+        ucp_ep    = req->send.ep;
+        is_purged = 0;
         ucp_ep_refcount_add(ucp_ep, discard);
-        uct_ep_pending_purge(uct_ep, ucp_worker_discard_uct_ep_purge, NULL);
+        uct_ep_pending_purge(uct_ep, ucp_worker_discard_uct_ep_purge,
+                             &is_purged);
         uct_ep_destroy(uct_ep);
+        /* Complete the discarding operation after the UCT EP is destroyed, so
+         * the operations posted on it complete before the UCP EP requests are
+         * purged, as when the flush completes */
+        if (is_purged) {
+            ucp_worker_discard_uct_ep_complete(req);
+        }
         ucp_ep_refcount_remove(ucp_ep, discard);
 
         /* We must do this operation as a last step, because uct_ep_destroy()

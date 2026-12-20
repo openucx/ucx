@@ -4,10 +4,12 @@
 # See file LICENSE for terms.
 #
 
+# Modules load in this order: keep a module before those linking with it
 uct_modules=""
 m4_include([src/uct/cuda/configure.m4])
 m4_include([src/uct/ib/configure.m4])
 m4_include([src/uct/rocm/configure.m4])
+m4_include([src/uct/musa/configure.m4])
 m4_include([src/uct/sm/configure.m4])
 m4_include([src/uct/ugni/configure.m4])
 m4_include([src/uct/ze/configure.m4])
