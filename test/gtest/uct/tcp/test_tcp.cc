@@ -1,11 +1,12 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
 #include <common/test.h>
 #include <uct/uct_test.h>
 
+#include <poll.h>
 #include <set>
 
 extern "C" {
@@ -683,6 +684,92 @@ UCS_TEST_P(test_uct_tcp, peer_fin_while_send_pending, "TCP_SNDBUF=64k",
     wait_for_cond([&]() { return recv_count >= sent; },
                   [this]() { progress(); });
     EXPECT_EQ(sent, recv_count);
+}
+
+/* Handling the event of an endpoint fails another endpoint, whose event is
+ * reported by the same epoll batch */
+UCS_TEST_P(test_uct_tcp, ep_failed_by_event_of_same_batch)
+{
+    struct am_ctx {
+        entity       *ent;
+        size_t       recv_count;
+        unsigned     failed_index;
+        ucs_status_t send_status;
+    } ctx            = {m_ent, 0, 0, UCS_OK};
+    auto am_handler  = [](void *arg, void *data, size_t length,
+                          unsigned flags) {
+        am_ctx *ctx = static_cast<am_ctx*>(arg);
+
+        /* The header is the index of the endpoint which received the
+         * message, send on the other one */
+        if (ctx->recv_count++ == 0) {
+            ctx->failed_index = 1 - *static_cast<uint64_t*>(data);
+            ctx->send_status  = uct_ep_am_short(
+                    ctx->ent->ep(ctx->failed_index), 0, 0, NULL, 0);
+        }
+        return UCS_OK;
+    };
+    auto tcp_ep      = [](const entity &e, unsigned index) {
+        return ucs_derived_of(e.ep(index), uct_tcp_ep_t);
+    };
+    auto is_duplex   = [&](const entity &e, unsigned index) {
+        const uct_tcp_ep_t *ep = tcp_ep(e, index);
+
+        return (ep->conn_state == UCT_TCP_EP_CONN_STATE_CONNECTED) &&
+               ucs_test_all_flags(ep->flags, UCT_TCP_EP_CTX_CAPS);
+    };
+    auto is_readable = [&](unsigned index) {
+        struct pollfd pfd = {tcp_ep(*m_ent, index)->fd, POLLIN, 0};
+
+        return poll(&pfd, 1, 0) == 1;
+    };
+    std::vector<entity*> peers;
+
+    if (m_ent->tcp_vrf_drops_loopback()) {
+        UCS_TEST_SKIP_R("same-host traffic in VRF is dropped");
+    }
+
+    ASSERT_UCS_OK(uct_iface_set_am_handler(m_ent->iface(), 0, am_handler,
+                                           &ctx, 0));
+
+    /* Neither interface progresses before all endpoints exist, so each of
+     * them receives a connection request that matches its endpoint */
+    for (unsigned i = 0; i < 2; ++i) {
+        peers.push_back(uct_test::create_entity(0));
+        m_entities.push_back(peers.back());
+        m_ent->connect_to_iface(i, *peers.back());
+        peers.back()->connect_to_iface(0, *m_ent);
+    }
+
+    wait_for_cond([&]() {
+                      return is_duplex(*m_ent, 0) && is_duplex(*m_ent, 1) &&
+                             is_duplex(*peers[0], 0) &&
+                             is_duplex(*peers[1], 0);
+                  },
+                  [this]() { progress(); });
+    ASSERT_TRUE(is_duplex(*m_ent, 0) && is_duplex(*m_ent, 1));
+
+    /* Sending on either endpoint fails, whichever event is handled first */
+    for (unsigned i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, shutdown(tcp_ep(*m_ent, i)->fd, SHUT_WR))
+                << strerror(errno);
+    }
+
+    /* Both messages arrive before the entity progresses, so a single epoll
+     * batch reports both endpoints */
+    for (uint64_t i = 0; i < 2; ++i) {
+        ASSERT_UCS_OK(uct_ep_am_short(peers[i]->ep(0), 0, i, NULL, 0));
+    }
+    wait_for_cond([&]() { return is_readable(0) && is_readable(1); },
+                  []() { sched_yield(); });
+    ASSERT_TRUE(is_readable(0) && is_readable(1));
+
+    m_ent->progress();
+
+    EXPECT_EQ(1u, ctx.recv_count);
+    EXPECT_EQ(UCS_ERR_CONNECTION_RESET, ctx.send_status);
+    EXPECT_EQ(UCT_TCP_EP_CONN_STATE_CLOSED,
+              tcp_ep(*m_ent, ctx.failed_index)->conn_state);
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_uct_tcp, tcp)

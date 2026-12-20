@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Advanced Micro Devices, Inc. 2019-2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -26,6 +26,20 @@
 
 #define uct_rocm_memcpy_h2d(_d,_s,_l)  memcpy((_d),(_s),(_l))
 #define uct_rocm_memcpy_d2h(_d,_s,_l)  ucs_memcpy_nontemporal((_d),(_s),(_l))
+
+/* Trust the rkey is_vmm flag when present; otherwise (rndv memtype-ep staging
+ * passes UCT_INVALID_RKEY) consult the VMM registry for the user buffer. */
+static UCS_F_ALWAYS_INLINE int
+uct_rocm_copy_is_vmm(uct_rkey_t rkey, uint64_t remote_addr, size_t length)
+{
+    if (rkey != UCT_INVALID_RKEY) {
+        return ((const uct_rocm_copy_key_t*)rkey)->is_vmm;
+    }
+    if (!uct_rocm_base_vmm_registry_is_active()) {
+        return 1;
+    }
+    return uct_rocm_base_vmm_range_overlaps((void*)remote_addr, length);
+}
 
 static UCS_CLASS_INIT_FUNC(uct_rocm_copy_ep_t, const uct_ep_params_t *params)
 {
@@ -108,13 +122,19 @@ ucs_status_t uct_rocm_copy_ep_zcopy(uct_ep_h tl_ep, uint64_t remote_addr,
         return UCS_ERR_IO_ERROR;
     }
 
-    if (remote_addr_mem_type == HSA_EXT_POINTER_TYPE_HSA) {
+    if (uct_rocm_base_is_gpu_hsa_mem_type(remote_addr_mem_type)) {
         remote_addr_mod = (void*)remote_addr;
         if (dev_type == HSA_DEVICE_TYPE_GPU) {
             /* UCS_MEMORY_TYPE_ROCM */
             agent = tmp_agent;
         } else {
             remote_addr_is_host = 1;
+        }
+        if (uct_rocm_base_is_vmem_type(remote_addr_mem_type) &&
+            (uct_rocm_base_vmm_ensure_access((void*)remote_addr) != UCS_OK)) {
+            ucs_error("failed to grant vmm access to remote addr %p",
+                      (void*)remote_addr);
+            return UCS_ERR_IO_ERROR;
         }
     } else if ((remote_addr_mem_type == HSA_EXT_POINTER_TYPE_LOCKED) &&
                (size == dev_size)) {
@@ -133,7 +153,7 @@ ucs_status_t uct_rocm_copy_ep_zcopy(uct_ep_h tl_ep, uint64_t remote_addr,
         }
     }
 
-    /* Analyze iov->buffer */
+    /* Analyze iov->buffer. */
     status = uct_rocm_base_get_ptr_info(iov->buffer, size, &dev_address,
                                         &dev_size, &iov_buffer_mem_type,
                                         &tmp_agent, &dev_type);
@@ -143,13 +163,19 @@ ucs_status_t uct_rocm_copy_ep_zcopy(uct_ep_h tl_ep, uint64_t remote_addr,
         return UCS_ERR_IO_ERROR;
     }
 
-    if (iov_buffer_mem_type == HSA_EXT_POINTER_TYPE_HSA) {
+    if (uct_rocm_base_is_gpu_hsa_mem_type(iov_buffer_mem_type)) {
         iov_buffer_mod = iov->buffer;
         if (dev_type == HSA_DEVICE_TYPE_GPU) {
             /* UCS_MEMORY_TYPE_ROCM */
             agent = tmp_agent;
         } else {
             iov_buffer_is_host = 1;
+        }
+        if (uct_rocm_base_is_vmem_type(iov_buffer_mem_type) &&
+            (uct_rocm_base_vmm_ensure_access(iov->buffer) != UCS_OK)) {
+            ucs_error("failed to grant vmm access to iov buffer %p",
+                      iov->buffer);
+            return UCS_ERR_IO_ERROR;
         }
     } else if ((iov_buffer_mem_type == HSA_EXT_POINTER_TYPE_LOCKED) &&
                (size == dev_size)) {
@@ -238,7 +264,8 @@ ucs_status_t uct_rocm_copy_ep_get_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, si
     uct_rocm_copy_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_copy_iface_t);
     ucs_status_t status;
 
-    if (size < iface->config.d2h_thresh) {
+    if ((size < iface->config.d2h_thresh) &&
+        !uct_rocm_copy_is_vmm(rkey, remote_addr, size)) {
         uct_rocm_memcpy_d2h(iov->buffer, (void *)remote_addr, size);
         status = UCS_OK;
     } else {
@@ -261,7 +288,8 @@ ucs_status_t uct_rocm_copy_ep_put_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, si
     uct_rocm_copy_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_copy_iface_t);
     ucs_status_t status;
 
-    if (size < iface->config.h2d_thresh) {
+    if ((size < iface->config.h2d_thresh) &&
+        !uct_rocm_copy_is_vmm(rkey, remote_addr, size)) {
         uct_rocm_memcpy_h2d((void *)remote_addr, iov->buffer, size);
         status = UCS_OK;
     } else {
@@ -283,28 +311,21 @@ ucs_status_t uct_rocm_copy_ep_put_short(uct_ep_h tl_ep, const void *buffer,
 {
     uct_rocm_copy_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_copy_iface_t);
     ucs_status_t status          = UCS_OK;
-    uct_iov_t *iov;
+    uct_iov_t iov;
 
-    if (length <= iface->config.h2d_thresh) {
+    if ((length <= iface->config.h2d_thresh) &&
+        !uct_rocm_copy_is_vmm(rkey, remote_addr, length)) {
         uct_rocm_memcpy_h2d((void*)remote_addr, buffer, length);
     } else {
-        iov = ucs_malloc(sizeof(uct_iov_t), "uct_iov_t");
-        if (iov == NULL) {
-            ucs_error("failed to allocate memory for uct_iov_t");
-            return UCS_ERR_NO_MEMORY;
-        }
-
-        iov->buffer = (void*)buffer;
-        iov->length = length;
-        iov->count  = 1;
-        status      = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
-                                              remote_addr, iov, rkey, 1, NULL);
+        iov.buffer = (void*)buffer;
+        iov.length = length;
+        iov.count  = 1;
+        status     = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
+                                             remote_addr, &iov, rkey, 1, NULL);
         if (status != UCS_OK) {
             ucs_error("error in uct_rocm_copy_ep_zcopy %s",
                       ucs_status_string(status));
         }
-
-        ucs_free(iov);
     }
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, SHORT, length);
@@ -319,28 +340,21 @@ ucs_status_t uct_rocm_copy_ep_get_short(uct_ep_h tl_ep, void *buffer,
 {
     uct_rocm_copy_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_copy_iface_t);
     ucs_status_t status          = UCS_OK;
-    uct_iov_t *iov;
+    uct_iov_t iov;
 
-    if (length <= iface->config.d2h_thresh) {
+    if ((length <= iface->config.d2h_thresh) &&
+        !uct_rocm_copy_is_vmm(rkey, remote_addr, length)) {
         uct_rocm_memcpy_d2h(buffer, (void*)remote_addr, length);
     } else {
-        iov = ucs_malloc(sizeof(uct_iov_t), "uct_iov_t");
-        if (iov == NULL) {
-            ucs_error("failed to allocate memory for uct_iov_t");
-            return UCS_ERR_NO_MEMORY;
-        }
-
-        iov->buffer = buffer;
-        iov->length = length;
-        iov->count  = 1;
-        status      = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
-                                              remote_addr, iov, rkey, 0, NULL);
+        iov.buffer = buffer;
+        iov.length = length;
+        iov.count  = 1;
+        status     = UCS_PROFILE_CALL_ALWAYS(uct_rocm_copy_ep_zcopy, tl_ep,
+                                             remote_addr, &iov, rkey, 0, NULL);
         if (status != UCS_OK) {
             ucs_error("error in uct_rocm_copy_ep_zcopy %s",
                       ucs_status_string(status));
         }
-
-        ucs_free(iov);
     }
 
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), GET, SHORT, length);

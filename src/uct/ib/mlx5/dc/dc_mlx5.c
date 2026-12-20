@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -355,16 +355,17 @@ static void uct_dc_mlx5_iface_progress_enable(uct_iface_h tl_iface, unsigned fla
 static UCS_F_ALWAYS_INLINE unsigned
 uct_dc_mlx5_poll_tx(uct_dc_mlx5_iface_t *iface, int poll_flags)
 {
+    uct_ib_mlx5_cq_t *cq = &iface->super.cq[UCT_IB_DIR_TX];
+    unsigned cq_ci       = cq->cq_ci;
     uct_dci_index_t dci_index;
     struct mlx5_cqe64 *cqe;
     uint16_t hw_ci;
     uct_dc_dci_t *dci;
 
-    cqe = uct_ib_mlx5_poll_cq(&iface->super.super.super,
-                              &iface->super.cq[UCT_IB_DIR_TX], poll_flags,
+    cqe = uct_ib_mlx5_poll_cq(&iface->super.super.super, cq, poll_flags,
                               uct_ib_mlx5_check_completion);
     if (cqe == NULL) {
-        return 0;
+        return uct_ib_mlx5_cq_consumed(cq, cq_ci);
     }
     UCS_STATS_UPDATE_COUNTER(iface->super.super.super.stats,
                              UCT_IB_IFACE_STAT_TX_COMPLETION, 1);
@@ -388,7 +389,7 @@ uct_dc_mlx5_poll_tx(uct_dc_mlx5_iface_t *iface, int poll_flags)
     uct_dc_mlx5_iface_dci_put(iface, dci_index);
     uct_dc_mlx5_iface_progress_pending(iface, dci->pool_index);
     uct_dc_mlx5_iface_check_tx(iface);
-    uct_ib_mlx5_update_db_cq_ci(&iface->super.cq[UCT_IB_DIR_TX]);
+    uct_ib_mlx5_update_db_cq_ci(cq);
 
     return 1;
 }

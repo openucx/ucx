@@ -217,12 +217,14 @@ static void uct_ud_ep_purge_outstanding(uct_ud_ep_t *ep)
 
     ucs_trace_func("ep=%p", ep);
 
+    /* Do not release the TX window as acknowledged here: flush(CANCEL) moves
+     * acked_psn past the packets which the peer did not acknowledge */
     if (uct_ib_iface_device(&iface->super)->ordered_send_comp) {
         ucs_queue_for_each_safe(cdesc, iter, &iface->tx.outstanding.queue,
                                 queue) {
             if (cdesc->ep == ep) {
                 ucs_queue_del_iter(&iface->tx.outstanding.queue, iter);
-                uct_ud_iface_ctl_skb_complete(iface, cdesc, 0);
+                uct_ud_iface_ctl_skb_release(iface, cdesc);
             }
         }
     } else {
@@ -236,7 +238,7 @@ static void uct_ud_ep_purge_outstanding(uct_ud_ep_t *ep)
             if (cdesc->ep == ep) {
                 kh_del(uct_ud_iface_ctl_desc_hash, &iface->tx.outstanding.map,
                        khiter);
-                uct_ud_iface_ctl_skb_complete(iface, cdesc, 0);
+                uct_ud_iface_ctl_skb_release(iface, cdesc);
             }
         }
     }

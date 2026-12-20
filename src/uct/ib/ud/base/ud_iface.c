@@ -475,6 +475,7 @@ UCS_CLASS_INIT_FUNC(uct_ud_iface_t, uct_ud_iface_ops_t *ops,
     self->rx.quota              = 0;
     self->config.rx_qp_len      = config->super.rx.queue_len;
     self->config.tx_qp_len      = config->super.tx.queue_len;
+    self->config.iface_overhead = config->iface_overhead;
     self->config.min_poke_time  = ucs_time_from_sec(config->min_poke_time);
     self->config.check_grh_dgid = config->dgid_check &&
                                   uct_ib_iface_is_roce(&self->super);
@@ -674,6 +675,11 @@ ucs_config_field_t uct_ud_iface_config_table[] = {
     {"UD_", "", NULL,
      ucs_offsetof(uct_ud_iface_config_t, ud_common),
      UCS_CONFIG_TYPE_TABLE(uct_ud_iface_common_config_table)},
+
+    {"IFACE_OVERHEAD", "0",
+     "Estimated software overhead per operation, reported as the interface\n"
+     "overhead and used for receive overhead estimates.",
+     ucs_offsetof(uct_ud_iface_config_t, iface_overhead), UCS_CONFIG_TYPE_TIME},
 
     {"LINGER_TIMEOUT", "5.0m",
      "Keep the connection open internally for this amount of time after closing it",
@@ -1101,8 +1107,8 @@ void uct_ud_iface_vfs_refresh(uct_iface_h iface)
     }
 }
 
-void uct_ud_iface_ctl_skb_complete(uct_ud_iface_t *iface,
-                                   uct_ud_ctl_desc_t *cdesc, int is_async)
+void uct_ud_iface_ctl_skb_release(uct_ud_iface_t *iface,
+                                  uct_ud_ctl_desc_t *cdesc)
 {
     uct_ud_send_skb_t *resent_skb, *skb;
 
@@ -1122,9 +1128,17 @@ void uct_ud_iface_ctl_skb_complete(uct_ud_iface_t *iface,
         ucs_assert(skb->flags & UCT_UD_SEND_SKB_FLAG_CTL_ACK);
     }
 
-    uct_ud_ep_window_release_completed(cdesc->ep, is_async);
     uct_ud_skb_release(skb, 0);
+}
 
+static void uct_ud_iface_ctl_skb_complete(uct_ud_iface_t *iface,
+                                          uct_ud_ctl_desc_t *cdesc,
+                                          int is_async)
+{
+    uct_ud_ep_t *ep = cdesc->ep;
+
+    uct_ud_iface_ctl_skb_release(iface, cdesc);
+    uct_ud_ep_window_release_completed(ep, is_async);
 }
 
 void uct_ud_iface_send_completion_ordered(uct_ud_iface_t *iface, uint16_t sn,

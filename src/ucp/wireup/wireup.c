@@ -1411,8 +1411,12 @@ ucp_wireup_lanes_addr_request_reply(ucp_ep_h ep, ucp_wireup_tf_reply_t *reply,
         status = ucp_ep_failover_reconfig(ep, peer_unaware,
                                           UCS_ERR_CONNECTION_RESET);
         if (status != UCS_OK) {
+            /* Deferred: this handler may run in async context. Do not
+             * answer on the unrecovered endpoint. */
             ucs_diag("ep %p: local failover for LANES_ADDR_REQ failed: %s", ep,
                      ucs_status_string(status));
+            ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+            return;
         }
     }
 
@@ -1726,7 +1730,7 @@ ucp_wireup_store_rx_tokens(ucp_ep_h ep,
 /* A token in the reply means the remote side already failed that lane.
  * Record it and move the transport endpoint to error. The completion holds
  * the lane and purges it. A lane that stays up takes the software path. */
-static void
+static ucs_status_t
 ucp_wireup_invalidate_unaware_failed_lanes(
         ucp_ep_h ep, const ucp_wireup_msg_lanes_info_t *lanes_info,
         uint32_t request_id, const ucp_wireup_lane_token_t *tx_tokens,
@@ -1737,7 +1741,7 @@ ucp_wireup_invalidate_unaware_failed_lanes(
     ucs_status_t status;
 
     if (request_id == 0) {
-        return;
+        return UCS_OK;
     }
 
     lanes = ucp_wireup_lanes_with_tokens(lanes_info->requested_lane_map,
@@ -1758,14 +1762,20 @@ ucp_wireup_invalidate_unaware_failed_lanes(
     /* A lane that did not move to error still has its transport endpoint. */
     leftover = (lanes & ~invalidated) | (pending & ~armed);
     if (leftover == 0) {
-        return;
+        return UCS_OK;
     }
 
     status = ucp_ep_failover_reconfig(ep, leftover, UCS_ERR_CONNECTION_RESET);
     if (status != UCS_OK) {
+        /* Deferred: this handler may run in async context. Do not answer
+         * on the unrecovered endpoint. */
         ucs_diag("ep %p: failover after reply tokens failed: %s", ep,
                  ucs_status_string(status));
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+        return status;
     }
+
+    return UCS_OK;
 }
 
 static UCS_F_NOINLINE void
@@ -1982,12 +1992,15 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
                                   UCS_PTR_BYTE_OFFSET(data, length)));
     } else if (msg->type == UCP_WIREUP_MSG_LANES_ADDR_REPLY) {
         ucs_assert(lanes_info != NULL);
-        ucp_wireup_invalidate_unaware_failed_lanes(ep, lanes_info,
-                                                   request_id, tx_tokens,
-                                                   rx_tokens);
-        ucp_wireup_process_lanes_addr_reply(worker, ep, msg, lanes_info,
-                                            request_id, tx_tokens,
-                                            &remote_address);
+        status = ucp_wireup_invalidate_unaware_failed_lanes(ep, lanes_info,
+                                                            request_id,
+                                                            tx_tokens,
+                                                            rx_tokens);
+        if (status == UCS_OK) {
+            ucp_wireup_process_lanes_addr_reply(worker, ep, msg, lanes_info,
+                                                request_id, tx_tokens,
+                                                &remote_address);
+        }
     } else if (msg->type == UCP_WIREUP_MSG_LANES_ADDR_ACK) {
         ucs_assert(lanes_info != NULL);
         ucp_wireup_store_rx_tokens(ep, lanes_info, request_id, 1, rx_tokens);
