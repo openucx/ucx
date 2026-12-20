@@ -13,9 +13,43 @@
 
 #include <ucp/proto/proto_debug.h>
 #include <ucp/rma/rma_rndv.h>
+#include <ucs/algorithm/qsort_r.h>
+#include <ucs/sys/topo/base/topo.h>
+#include <string.h>
 
 
 #define UCP_PROTO_RNDV_GET_DESC "read from remote"
+
+static int
+ucp_proto_rndv_get_path_cmp(const void *a, const void *b, void *arg)
+{
+    const ucp_proto_init_params_t *params = arg;
+    const ucp_lane_index_t lane1          = *(const ucp_lane_index_t*)a;
+    const ucp_lane_index_t lane2          = *(const ucp_lane_index_t*)b;
+    const uct_tl_resource_desc_t *rsc1    =
+            ucp_proto_common_get_tl_rsc(params, lane1);
+    const uct_tl_resource_desc_t *rsc2    =
+            ucp_proto_common_get_tl_rsc(params, lane2);
+    int cmp;
+
+    if (rsc1->sys_device != rsc2->sys_device) {
+        /* Place devices without PCI information after known devices. */
+        if ((rsc1->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN) ||
+            (rsc2->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN)) {
+            return rsc1->sys_device - rsc2->sys_device;
+        }
+
+        return ucs_topo_sys_device_cmp(rsc1->sys_device, rsc2->sys_device);
+    }
+
+    cmp = strcmp(rsc1->dev_name, rsc2->dev_name);
+    if (cmp != 0) {
+        return cmp;
+    }
+
+    return params->ep_config_key->lanes[lane1].path_index -
+           params->ep_config_key->lanes[lane2].path_index;
+}
 
 static void
 ucp_proto_rndv_get_select_first_net_lane(const ucp_proto_init_params_t *params,
@@ -23,10 +57,10 @@ ucp_proto_rndv_get_select_first_net_lane(const ucp_proto_init_params_t *params,
 {
     const ucp_context_t *context       = params->worker->context;
     ucp_proto_multi_lane_priv_t *lanes = mpriv->lanes;
-    ucp_lane_index_t num_net_lanes     = 0;
+    ucp_lane_map_t net_slots           = 0;
     ucp_lane_index_t num_fast_lanes    = 0;
     float max_bandwidth                = 0;
-    ucp_lane_index_t net_lanes[UCP_MAX_LANES], i, first, selected;
+    ucp_lane_index_t fast_lanes[UCP_MAX_LANES], i, first, selected;
 
     if (context->config.ext.proto_use_single_net_device ||
         (context->config.node_local_id >= UCS_ULUNITS_AUTO)) {
@@ -35,25 +69,31 @@ ucp_proto_rndv_get_select_first_net_lane(const ucp_proto_init_params_t *params,
 
     for (i = 0; i < mpriv->num_lanes; ++i) {
         if (ucp_proto_common_is_net_dev(params, lanes[i].super.lane)) {
-            net_lanes[num_net_lanes++] = i;
-            max_bandwidth              = ucs_max(max_bandwidth,
-                                                 lanes[i].bandwidth);
+            net_slots    |= UCS_BIT(i);
+            max_bandwidth = ucs_max(max_bandwidth, lanes[i].bandwidth);
         }
     }
 
-    if (num_net_lanes < 2) {
+    if (ucs_popcount(net_slots) < 2) {
         return;
     }
 
-    first = net_lanes[0];
-    for (i = 0; i < num_net_lanes; ++i) {
-        if (ucs_fp_compare(lanes[net_lanes[i]].bandwidth, max_bandwidth) == 0) {
-            net_lanes[num_fast_lanes++] = net_lanes[i];
+    ucs_for_each_bit(i, net_slots) {
+        if (ucs_fp_compare(lanes[i].bandwidth, max_bandwidth) == 0) {
+            fast_lanes[num_fast_lanes++] = lanes[i].super.lane;
         }
     }
 
     ucs_assert(num_fast_lanes > 0);
-    selected = net_lanes[context->config.node_local_id % num_fast_lanes];
+
+    /* NUMA affinity can give ranks different lane orders for the same NICs. */
+    ucs_qsort_r(fast_lanes, num_fast_lanes, sizeof(fast_lanes[0]),
+                ucp_proto_rndv_get_path_cmp, (void*)params);
+
+    /* The original protocol slots follow set bits in the lane map. */
+    first    = ucs_ffs64(net_slots);
+    i        = context->config.node_local_id % num_fast_lanes;
+    selected = ucs_bitmap2idx(mpriv->lane_map, fast_lanes[i]);
     if (first == selected) {
         return;
     }

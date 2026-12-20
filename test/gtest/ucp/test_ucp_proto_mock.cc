@@ -3159,7 +3159,7 @@ protected:
     }
 
     void check_rndv_get_lane_swap(unsigned first_net_slot,
-                                 const char *first_net_device = nullptr)
+                                  ucs_sys_device_t first_net_device)
     {
         const auto key        = make_select_key(
                 UCP_OP_ID_RNDV_RECV, UCS_MEMORY_TYPE_HOST, UCP_DATATYPE_CONTIG,
@@ -3175,16 +3175,14 @@ protected:
                                         candidate->priv_offset));
         const auto &mpriv      = priv->mpriv;
         const auto ep          = sender().ep();
-        unsigned selected_slot = (first_net_device == nullptr) ? 2 : 3;
+        unsigned selected_slot = mpriv.num_lanes;
         std::vector<ucp_lane_index_t> expected_lanes;
         ucp_lane_index_t lane;
 
         ASSERT_EQ(3, mpriv.num_lanes);
         ASSERT_EQ(3, ucs_popcount(mpriv.lane_map));
         ucs_for_each_bit(lane, mpriv.lane_map) {
-            if ((first_net_device != nullptr) &&
-                (strcmp(ucp_ep_get_tl_rsc(ep, lane)->dev_name,
-                        first_net_device) == 0)) {
+            if (ucp_ep_get_tl_rsc(ep, lane)->sys_device == first_net_device) {
                 selected_slot = expected_lanes.size();
             }
             expected_lanes.push_back(lane);
@@ -3748,7 +3746,7 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, host_memory_keeps_all_lanes)
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, rndv_get_rank_swaps_net_lanes,
            "NODE_LOCAL_ID=5")
 {
-    check_rndv_get_lane_swap(0);
+    check_rndv_get_lane_swap(0, nic(2));
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic,
@@ -3953,6 +3951,27 @@ UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic, standby_positive_registration_limit,
     expect_direct_candidates(mapped_gpu(), {nics[1]});
 }
 
+class test_ucp_proto_mock_rcx_gpu_nic_reversed
+    : public test_ucp_proto_mock_rcx_gpu_nic {
+protected:
+    void post_ucp_init() override
+    {
+        test_ucp_proto_mock_rcx_gpu_nic::post_ucp_init();
+        /* Present the same NICs in reverse PCI order. */
+        set_nic_sys_dev(0, nic(2));
+        set_nic_sys_dev(2, nic(0));
+    }
+};
+
+UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_reversed,
+           rndv_get_rank_orders_by_bdf, "NODE_LOCAL_ID=0")
+{
+    check_rndv_get_lane_swap(0, nic(0));
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_reversed, rcx,
+                              "rc_x")
+
 class test_ucp_proto_mock_rcx_gpu_nic_mixed
     : public test_ucp_proto_mock_rcx_gpu_nic {
 protected:
@@ -3967,13 +3986,13 @@ protected:
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
            rndv_get_rank_uses_first_net_slot, "NODE_LOCAL_ID=1")
 {
-    check_rndv_get_lane_swap(1, "mock_2:1");
+    check_rndv_get_lane_swap(1, nic(2));
 }
 
 UCS_TEST_P(test_ucp_proto_mock_rcx_gpu_nic_mixed,
            rndv_get_rank_skips_slower_net_lane, "NODE_LOCAL_ID=0")
 {
-    check_rndv_get_lane_swap(1, "mock_2:1");
+    check_rndv_get_lane_swap(1, nic(2));
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_gpu_nic_mixed, rcx,
