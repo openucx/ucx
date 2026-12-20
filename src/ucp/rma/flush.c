@@ -356,10 +356,12 @@ static int ucp_flush_check_completion(ucp_request_t *req)
 
 static int ucp_ep_flush_wait_for_rma(ucp_request_t *req)
 {
-    ucp_ep_h ep = req->send.ep;
+    ucp_ep_h ep               = req->send.ep;
+    ucs_hlist_head_t *pending = &ep->ext->pending_rma_reqs;
 
-    if (!req->send.flush.wait_rma_reqs || !ep->ext->flush_wait_rma ||
-        ucs_hlist_is_empty(&ep->ext->pending_rma_reqs)) {
+    if (!req->send.flush.wait_rma_reqs || ucs_hlist_is_empty(pending) ||
+        !(ucs_hlist_head_elem(pending, ucp_request_t, send.list)->flags &
+          UCP_REQUEST_FLAG_BLOCK_FLUSH)) {
         return 0;
     }
 
@@ -651,6 +653,9 @@ void ucp_ep_flush_remote_completed(ucp_request_t *req)
     }
 }
 
+#define UCP_EP_PENDING_RMA_FLAGS \
+    (UCP_REQUEST_FLAG_PENDING_RMA | UCP_REQUEST_FLAG_BLOCK_FLUSH)
+
 static int ucp_ep_pending_rma_reqs_is_flush(ucp_request_t *req)
 {
     return req->send.uct.func == ucp_ep_flush_progress_pending;
@@ -666,6 +671,36 @@ void ucp_ep_pending_rma_reqs_add(ucp_request_t *req)
                        &req->send.list);
 }
 
+/* A pending send or a lane failure makes UCT flush alone insufficient.
+ * Mark the current prefix so flush needs only to check the head. New sends
+ * stay unmarked, and each request is marked at most once while on the list. */
+void ucp_ep_pending_rma_reqs_block_flush(ucp_ep_h ep, ucp_request_t *req)
+{
+    ucs_hlist_head_t *pending = &ep->ext->pending_rma_reqs;
+    ucp_request_t *head;
+
+    if (req == NULL) {
+        /* Lane failure and graceful close cover the entire list. */
+        if (ucs_hlist_is_empty(pending)) {
+            return;
+        }
+        req = ucs_list_tail(&pending->ptr->list, ucp_request_t,
+                            send.list.list);
+    } else if (!(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
+        ucp_ep_pending_rma_reqs_add(req);
+    }
+
+    head = ucs_hlist_head_elem(pending, ucp_request_t, send.list);
+    while (!(req->flags & UCP_REQUEST_FLAG_BLOCK_FLUSH)) {
+        req->flags |= UCP_REQUEST_FLAG_BLOCK_FLUSH;
+        if (req == head) {
+            break;
+        }
+        req = ucs_list_prev(&req->send.list.list, ucp_request_t,
+                            send.list.list);
+    }
+}
+
 void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req)
 {
     ucp_ep_h ep                    = req->send.ep;
@@ -677,7 +712,7 @@ void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req)
     ucp_trace_req(req, "ep %p remove from pending RMA requests", ep);
     is_head     = ucs_hlist_head_elem(pending_reqs, ucp_request_t,
                                       send.list) == req;
-    req->flags &= ~UCP_REQUEST_FLAG_PENDING_RMA;
+    req->flags &= ~UCP_EP_PENDING_RMA_FLAGS;
     ucs_hlist_del(pending_reqs, &req->send.list);
 
     /* Resume from the progress queue, since this request may complete while
@@ -701,7 +736,7 @@ static unsigned ucp_ep_pending_rma_reqs_resume(void *arg)
     ucs_hlist_for_each_extract_if(req, &ep->ext->pending_rma_reqs, send.list,
                                   ucp_ep_pending_rma_reqs_is_flush(req)) {
         ucp_trace_req(req, "flush ep %p resume after RMA requests", ep);
-        req->flags &= ~UCP_REQUEST_FLAG_PENDING_RMA;
+        req->flags &= ~UCP_EP_PENDING_RMA_FLAGS;
         ucp_ep_flush_progress(req);
         ucp_flush_check_completion(req);
     }
@@ -723,7 +758,7 @@ void ucp_ep_pending_rma_reqs_purge(ucp_ep_h ep, ucs_status_t status)
     ucs_hlist_for_each_extract_if(req, &ep->ext->pending_rma_reqs, send.list,
                                   ucp_ep_pending_rma_reqs_is_flush(req)) {
         ucp_trace_req(req, "flush ep %p purge after RMA requests", ep);
-        req->flags &= ~UCP_REQUEST_FLAG_PENDING_RMA;
+        req->flags &= ~UCP_EP_PENDING_RMA_FLAGS;
         ucp_ep_flush_request_ff(req, status);
     }
 }

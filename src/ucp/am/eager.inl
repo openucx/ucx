@@ -1,5 +1,5 @@
 /**
- * Copyright (C) 2022, NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2022-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -14,7 +14,6 @@
 #include <ucp/dt/datatype_iter.inl>
 #include <ucp/proto/proto_am.inl>
 #include <ucp/proto/proto_common.inl>
-#include <ucs/datastruct/mpool.inl>
 
 
 static UCS_F_ALWAYS_INLINE size_t ucp_am_send_req_total_size(ucp_request_t *req)
@@ -49,9 +48,7 @@ static void ucp_am_eager_zcopy_completion(uct_completion_t *self)
     ucp_request_t *req = ucs_container_of(self, ucp_request_t,
                                           send.state.uct_comp);
 
-    ucs_assert(req->send.msg_proto.am.header.reg_desc != NULL);
-    ucs_mpool_put_inline(req->send.msg_proto.am.header.reg_desc);
-    req->send.msg_proto.am.header.reg_desc = NULL;
+    ucp_am_zcopy_release_header(req);
     ucp_proto_request_zcopy_completion(self);
 }
 

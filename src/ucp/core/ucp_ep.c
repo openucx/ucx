@@ -292,7 +292,6 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
     ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
-    ep->ext->flush_wait_rma = 1;
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
 #if ENABLE_DEBUG_DATA
@@ -555,6 +554,9 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucp_ep_refcount_assert(ep, flush, ==, 0);
     ucp_ep_refcount_assert(ep, discard, ==, 0);
     ucp_ep_refcount_assert(ep, probe, ==, 0);
+
+    /* A non-failed endpoint can also have a restart queued for progress. */
+    ucp_proto_request_restart_purge(ep, UCS_ERR_CANCELED);
     ucs_assert(ucs_hlist_is_empty(&ep->ext->proto_reqs));
     ucs_assert(ucs_hlist_is_empty(&ep->ext->pending_rma_reqs));
 
@@ -1828,9 +1830,9 @@ ucp_ep_reconfig_internal(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
     ucp_worker_cfg_index_t new_cfg_index;
     ucs_status_t status;
 
-    /* A PUT or GET on a failed lane may need replay before it completes. */
+    /* A posted operation may need replay after its lane is removed. */
     if (failed_lanes != 0) {
-        ep->ext->flush_wait_rma = 1;
+        ucp_ep_pending_rma_reqs_block_flush(ep, NULL);
     }
 
     for (lane = 0; lane < cfg_key.num_lanes; lane++) {
@@ -3974,6 +3976,8 @@ ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
     if (ucp_request_param_flags(param) & UCP_EP_CLOSE_FLAG_FORCE) {
         ucp_ep_close_force(ep);
     } else {
+        /* Drain even a flush that is waiting for its resume callback. */
+        ucp_ep_pending_rma_reqs_block_flush(ep, NULL);
         request = ucp_ep_flush_internal(ep, 0, param, NULL,
                                         ucp_ep_close_flushed_callback, "close",
                                         UCT_FLUSH_FLAG_LOCAL);

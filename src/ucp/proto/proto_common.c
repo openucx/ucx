@@ -892,6 +892,12 @@ void ucp_proto_request_restart(ucp_request_t *req)
 static void ucp_proto_request_restart_cancel(ucp_request_t *req,
                                              ucs_status_t status)
 {
+    /* AM zcopy keeps the packed header for restart. */
+    if (ucp_proto_config_is_am(req->send.proto_config) &&
+        (req->send.msg_proto.am.header.reg_desc != NULL)) {
+        ucp_am_zcopy_release_header(req);
+    }
+
     /* Preserve the first transport error unless the user closed the EP.
      * Force close must cancel all outstanding requests. */
     if (!(req->send.ep->flags & UCP_EP_FLAG_CLOSED)) {
@@ -922,9 +928,10 @@ void ucp_proto_request_restart_from_completion(ucp_request_t *req)
 {
     ucp_ep_h ep = req->send.ep;
 
-    if (!ucp_request_pending_rma_add(req)) {
-        ucp_proto_request_restart(req);
-        return;
+    /* Keep even a deferred AM visible to a graceful close. Requests with
+     * an ID are already tracked for remote completion. */
+    if (req->id == UCS_PTR_MAP_KEY_INVALID) {
+        ucp_ep_pending_rma_reqs_block_flush(ep, req);
     }
 
     /* A queued restart has no UCT work for worker flush to observe. */

@@ -578,9 +578,6 @@ typedef struct ucp_ep_ext {
     void                          *user_data;    /* User data associated with ep */
     ucs_list_link_t               ep_list;       /* List entry in worker's all eps list */
     ucp_rsc_index_t               cm_idx;        /* CM index */
-    /* Zero while UCT can flush posted operations directly. A pending
-     * request or lane failure makes flush wait until the list drains. */
-    uint8_t                       flush_wait_rma;
     /* TODO: tf_request_id and lane_generation could be reused. */
     /* LANES_ADDR request id this endpoint sends. Kept across recovery so the
      * next failure does not restart at 1. */
@@ -603,9 +600,8 @@ typedef struct ucp_ep_ext {
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
-    /* Ordered PUT/GET requests on lane pending queues or awaiting restart,
-     * posted failover RMA (including SGL PUT), and flushes waiting for
-     * earlier requests. Removing the last preceding request resumes a
+    /* Pending PUT/GET, posted failover RMA, deferred restarts and flushes
+     * in submission order. Removing the last preceding request resumes a
      * waiting flush. Endpoint purge completes it on failure. */
     ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
@@ -1007,6 +1003,8 @@ void ucp_ep_flush_mem_completion(uct_completion_t *self);
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
 
 void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
+
+void ucp_ep_pending_rma_reqs_block_flush(ucp_ep_h ep, ucp_request_t *req);
 
 void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
 

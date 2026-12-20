@@ -404,14 +404,10 @@ ucp_proto_multi_rma_init_func(ucp_request_t *req)
     const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
     ucp_ep_h ep                         = req->send.ep;
 
-    /* A failed lane can leave the flush set before its completions arrive.
-     * Track posting order, but let UCT flush a healthy stream directly. */
+    /* A failed lane can leave the flush set before its completions arrive. */
     if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
         !(req->flags & UCP_REQUEST_FLAG_PENDING_RMA) &&
         (req->id == UCS_PTR_MAP_KEY_INVALID)) {
-        if (ucs_hlist_is_empty(&ep->ext->pending_rma_reqs)) {
-            ep->ext->flush_wait_rma = 0;
-        }
         ucp_ep_pending_rma_reqs_add(req);
     }
 

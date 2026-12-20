@@ -2351,7 +2351,11 @@ public:
 
     void init() override
     {
-        modify_config("PROTOS", std::string(protocol()) +
+        std::string protos = protocol();
+        if ((op() == SGL_OP_PUT) && (get_variant_value(3) == NATIVE)) {
+            protos += ",put/sgl/offload_sw";
+        }
+        modify_config("PROTOS", protos +
                                 ",put/offload/zcopy,get/zcopy,reconfig,repost");
         modify_config("RC_TX_QUEUE_LEN", "64", SETENV_IF_NOT_EXIST);
         modify_config("RMA_ZCOPY_MAX_SEG_SIZE", "4096");
@@ -2375,21 +2379,26 @@ protected:
         return names[op()][get_variant_value(3)];
     }
 
-    /* Hold one reference until all batches drain. This leaves the restart
-     * queued until the next progress call. */
-    void queue_restart(ucp_request_t *req,
+    /* Hold all requests before progressing any of them. */
+    void queue_restart(const std::vector<ucp_request_t*> &reqs,
                        const std::function<bool()> &ready = {})
     {
-        auto &comp = req->send.state.uct_comp;
-        ++comp.count;
-        wait_for_value(&comp.count, 1);
+        for (auto *req : reqs) {
+            ++req->send.state.uct_comp.count;
+        }
+        for (auto *req : reqs) {
+            wait_for_value(&req->send.state.uct_comp.count, 1);
+        }
         if (ready) {
             wait_for_cond(ready, [this]() { short_progress_loop(); });
         }
         short_progress_loop(); /* Run flush callbacks before replay. */
-        EXPECT_EQ(1, comp.count);
         UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(sender().worker());
-        ucp_invoke_uct_completion(&comp, UCS_OK);
+        for (auto *req : reqs) {
+            auto &comp = req->send.state.uct_comp;
+            EXPECT_EQ(1, comp.count);
+            ucp_invoke_uct_completion(&comp, UCS_OK);
+        }
         UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(sender().worker());
     }
 
@@ -2418,7 +2427,7 @@ protected:
         if (drained) {
             EXPECT_GT(req->send.state.uct_comp.count, 1);
         } else {
-            queue_restart(req);
+            queue_restart({req});
             EXPECT_FALSE(ucp_request_is_completed(request));
         }
         ASSERT_UCS_OK(request_wait(sender().flush_worker_nb()));
@@ -2524,17 +2533,18 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
     const bool pending = (scenario == PENDING) || (scenario == FRAGMENTED);
 
     /* Stop within the first element or after posting several elements. */
-    std::vector<size_t> sizes{4096, 0, 12288, 8192, 20480};
+    std::vector<size_t> sizes{4096, 0, 8192, 4096, 8192};
     if (scenario == PENDING) {
         sizes.assign(512, 4096);
     } else if (scenario == FRAGMENTED) {
         sizes = {2 * UCS_MBYTE, 4096};
     }
 
-    sgl_ctx ctx, other;
+    sgl_ctx ctx;
+    std::vector<sgl_ctx> others((scenario == POSTED) ? 2 : 0);
     init_sgl_ctx(ctx, sizes, guard);
-    if (scenario == POSTED) {
-        init_sgl_ctx(other, 4, 4096);
+    for (auto &other : others) {
+        init_sgl_ctx(other, 2, 4096);
     }
 
     auto *ep              = sender().ep();
@@ -2565,13 +2575,16 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
         const bool use_memhs = !pending;
         auto request         = post_sgl(ctx, use_memhs, true);
         ASSERT_TRUE(UCS_PTR_IS_PTR(request));
-        ucs_status_ptr_t second = nullptr;
-        if ((phase == INJECT) && (scenario == POSTED)) {
-            second = post_sgl(other, true, true);
-            ASSERT_TRUE(UCS_PTR_IS_PTR(second));
+        auto *req = static_cast<ucp_request_t*>(request) - 1;
+        std::vector<ucp_request_t*> reqs{req};
+        if (phase == INJECT) {
+            for (auto &other : others) {
+                auto extra = post_sgl(other, true, true);
+                ASSERT_TRUE(UCS_PTR_IS_PTR(extra));
+                reqs.push_back(static_cast<ucp_request_t*>(extra) - 1);
+            }
         }
 
-        auto *req        = static_cast<ucp_request_t*>(request) - 1;
         const auto &iter = req->send.state.dt_iter;
         auto *proto      = req->send.proto_config;
         ASSERT_STREQ(protocol(), proto->proto->name);
@@ -2589,7 +2602,7 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
             EXPECT_TRUE((iter.offset > 0) || (iter.type.sgl.frag_offset > 0));
         } else if (phase == INJECT) {
             if ((scenario == FORCE_CLOSE) && !token) {
-                queue_restart(req);
+                queue_restart({req});
             } else if ((scenario == FORCE_CLOSE) || !token) {
                 /* Close before the token arrives or flush after removal. */
                 auto failed = [ep]() { return ucp_ep_get_failed_lanes(ep); };
@@ -2610,12 +2623,19 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
         /* A flush started before lane removal must also wait for replay. */
         auto flush = sender().flush_ep_nb();
         if ((phase == INJECT) && (scenario == POSTED) && token) {
-            /* Fail the restored lane again with replay queued. The other
-             * rail can still carry both requests and the original flush. */
-            queue_restart(req, recovered);
-            EXPECT_EQ(UCS_ERR_CANCELED, req->send.state.uct_comp.status);
+            /* Fail the restored lane with all three replays in flight. */
+            queue_restart(reqs, recovered);
             ASSERT_TRUE(recovered());
-            ASSERT_FALSE(ucp_request_is_completed(request));
+            for (auto *r : reqs) {
+                ASSERT_FALSE(ucp_request_is_completed(r + 1));
+                EXPECT_EQ(UCS_ERR_CANCELED, r->send.state.uct_comp.status);
+            }
+            sender().progress();
+            for (auto *r : reqs) {
+                ASSERT_FALSE(ucp_request_is_completed(r + 1));
+                EXPECT_UCS_OK(r->send.state.uct_comp.status);
+                EXPECT_GT(r->send.state.uct_comp.count, 0u);
+            }
             EXPECT_TRUE(UCS_PTR_IS_PTR(flush) && !is_request_completed(flush));
             generation   = ep->ext->lane_generation;
             auto *uct_ep = ucp_ep_get_lane(ep, lane);
@@ -2623,17 +2643,20 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
             ASSERT_UCS_OK(uct_ep_invalidate(uct_ep, nullptr));
         }
         ASSERT_UCS_OK(request_wait(flush));
-        if (second != nullptr) {
-            EXPECT_UCS_OK(other.cb_status);
-            check_buffers(other);
-            ASSERT_UCS_OK(request_wait(second));
+        if (phase == INJECT) {
+            for (const auto &other : others) {
+                EXPECT_UCS_OK(other.cb_status);
+                check_buffers(other);
+            }
         }
         for (size_t i = 0; i < sizes.size(); ++i) {
             const auto &buf = expected[i];
             EXPECT_TRUE(mem_buffer::compare(buf.data(), ctx.dst[i].ptr(),
                                             buf.size(), dst_mem_type())) << i;
         }
-        ASSERT_UCS_OK(request_wait(request));
+        for (auto *r : reqs) {
+            ASSERT_UCS_OK(request_wait(r + 1));
+        }
         ASSERT_UCS_OK(ctx.cb_status);
         EXPECT_EQ(0u, sender().get_err_num());
         if (phase == INJECT) {
