@@ -1481,7 +1481,7 @@ run_gtest_bullseye() {
 	if command -v cov01 &> /dev/null; then
 		echo "=== Enable Bullseye instrumentation ==="
 		export COVFILE="$BUILD_ARTIFACTSTAGINGDIRECTORY/coverage_${SYSTEM_STAGENAME}_${SYSTEM_JOBID}.cov"
-		export COVBUILDZONE="${BUILD_NUMBER:-$$}_${worker:-0}"
+		export COVBUILDZONE="${BUILD_NUMBER}_${SYSTEM_JOBID}"
 		# The auto-save thread keeps reopening COVFILE, which fails the gtest fd leak check
 		export COVAUTOSAVE=0
 		cov01 --on
