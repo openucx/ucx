@@ -2,6 +2,7 @@
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  * Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
+ * Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -93,6 +94,22 @@ public:
 
     /* return the string name of a memory type */
     static std::string mem_type_name(ucs_memory_type_t mem_type);
+
+    /* Kind of RDU memory, the values match the RDU runtime */
+    enum class rdu_mem_kind {
+        HBM = 0,
+        DDR = 1
+    };
+
+    /* returns whether SambaNova RDU memory is supported */
+    static bool is_rdu_supported();
+
+    /* allocate RDU memory of a given kind, release it with release() */
+    static void *allocate_rdu(size_t size, rdu_mem_kind kind);
+
+    /* release RDU memory by calling the runtime directly, so the UCM hooks of
+     * the allocation functions do not run */
+    static void release_rdu_unhooked(void *ptr);
 
     /* returns whether any other type of memory besides the CPU is supported */
     static bool is_gpu_supported();
