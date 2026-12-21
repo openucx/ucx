@@ -21,7 +21,7 @@ typedef struct {
 
     uint64_t                     *sq_db;
     uint32_t                     qpn_ds;
-    uint8_t                      pad[12];
+    uint64_t                     sq_rsvd_limit;
 } uct_rc_gdaki_dev_qp_t;
 
 

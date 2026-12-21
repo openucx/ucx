@@ -44,6 +44,15 @@ static constexpr doca_gpu_dev_verbs_sync_scope uct_rc_gdaki_sync_scope =
                 DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA :
                 DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU;
 
+#ifndef UCT_RC_GDAKI_RESERVE_TICKET_FIRST
+#define UCT_RC_GDAKI_RESERVE_TICKET_FIRST 0
+#endif
+
+#if UCT_RC_GDAKI_RESERVE_TICKET_FIRST
+static_assert(uct_rc_gdaki_thread_scope == cuda::thread_scope_block,
+              "GDAKI ticket-first reservation requires CTA resource sharing");
+#endif
+
 #ifndef UCT_RC_GDA_USE_LDG
 #define UCT_RC_GDA_USE_LDG 0
 #endif
@@ -111,59 +120,76 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_parse_cqe(uct_rc_gdaki_dev_ep_t *ep,
     return rsvd_idx - ((rsvd_idx - *wqe_cnt) & 0xffff);
 }
 
-UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_max_alloc_wqe_base(
-        uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
+UCS_F_DEVICE uint64_t
+uct_rc_mlx5_gda_refresh_rsvd_limit(uct_rc_gdaki_dev_ep_t *ep, unsigned cid)
 {
+    uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     uint16_t wqe_cnt;
     uint64_t pi;
+    uint64_t limit;
+    uint64_t old_limit;
 
     pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
-    return pi + ep->sq_wqe_num + 1 - count;
+    limit     = pi + ep->sq_wqe_num + 1;
+    old_limit = doca_gpu_dev_verbs_atomic_max<
+            uint64_t, UCT_RC_GDAKI_RESOURCE_SHARING_MODE>(&qp->sq_rsvd_limit,
+                                                          limit);
+    return (old_limit > limit) ? old_limit : limit;
 }
 
 UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
         uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
 {
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    /* Do not attempt to reserve if the available space is less than the
-     * requested count, to avoid starvation of threads trying to rollback the
-     * reservation with atomicCAS. */
-    uint64_t max_wqe_base = uct_rc_mlx5_gda_max_alloc_wqe_base(ep, cid, count);
-    if (qp->sq_rsvd_index > max_wqe_base) {
-        return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+    cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> rsvd_ref(
+            qp->sq_rsvd_index);
+    cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> limit_ref(
+            qp->sq_rsvd_limit);
+#if !UCT_RC_GDAKI_RESERVE_TICKET_FIRST
+    uint64_t reserved            = rsvd_ref.load(cuda::memory_order_relaxed);
+    const uint64_t initial_limit = uct_rc_mlx5_load_const(&ep->sq_wqe_num);
+
+    /* Initial SQ credits are guaranteed without a CQ poll. */
+    if ((count <= initial_limit) && (reserved <= initial_limit - count)) {
+        const uint64_t base = reserved;
+        if (rsvd_ref.compare_exchange_strong(reserved, base + count,
+                                             cuda::memory_order_relaxed)) {
+            return base;
+        }
     }
 
-    uint64_t wqe_base = atomicAdd(reinterpret_cast<unsigned long long*>(
-                                          &qp->sq_rsvd_index),
-                                  static_cast<unsigned long long>(count));
+    uint64_t limit = limit_ref.load(cuda::memory_order_relaxed);
 
-    /*
-     *  Attempt to reserve 'count' WQEs by atomically incrementing the reserved
-     *  index. If the reservation exceeds the available space in the work queue,
-     *  enter a rollback loop.
-     *
-     *  Rollback Logic:
-     *  - Calculate the next potential index (wqe_next) after attempting the
-     *    reservation.
-     *  - Use atomic CAS to check if the current reserved index matches wqe_next.
-     *    If it does, revert the reservation by resetting the reserved index to
-     *    wqe_base.
-     *  - A successful CAS indicates no other thread has modified the reserved
-     *    index, allowing the rollback to complete, and the function returns
-     *    UCT_RC_GDA_RESV_WQE_NO_RESOURCE to signal insufficient resources.
-     *  - If CAS fails, it means another thread has modified the reserved index.
-     *    The loop continues to reevaluate resource availability to determine if
-     *    the reservation can now be satisfied, possibly due to other operations
-     *    freeing up resources.
-     */
-    while (wqe_base > max_wqe_base) {
-        uint64_t wqe_next = wqe_base + count;
-        if (atomicCAS(reinterpret_cast<unsigned long long*>(&qp->sq_rsvd_index),
-                      wqe_next, wqe_base) == wqe_next) {
+    /* Bound new reservations so the producer at the tail can roll back. */
+    if (reserved + count > limit) {
+        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid);
+        if (rsvd_ref.load(cuda::memory_order_relaxed) + count > limit) {
             return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
         }
+    }
 
-        max_wqe_base = uct_rc_mlx5_gda_max_alloc_wqe_base(ep, cid, count);
+#endif
+
+    const uint64_t wqe_base = rsvd_ref.fetch_add(count,
+                                                 cuda::memory_order_relaxed);
+    const uint64_t wqe_end  = wqe_base + count;
+#if UCT_RC_GDAKI_RESERVE_TICKET_FIRST
+    uint64_t limit = limit_ref.load(cuda::memory_order_relaxed);
+#endif
+    while (wqe_end > limit) {
+        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid);
+        if (wqe_end <= limit) {
+            break;
+        }
+
+        uint64_t wqe_next = wqe_end;
+        if (rsvd_ref.compare_exchange_strong(wqe_next, wqe_base,
+                                             cuda::memory_order_relaxed)) {
+            return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+        }
+#if UCT_RC_GDAKI_RESERVE_TICKET_FIRST
+        limit = limit_ref.load(cuda::memory_order_relaxed);
+#endif
     }
 
     return wqe_base;
