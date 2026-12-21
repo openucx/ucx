@@ -43,6 +43,7 @@ typedef struct {
     uct_rc_iface_common_config_t      super;
     uct_rc_mlx5_iface_common_config_t mlx5;
     uct_rc_gdaki_ep_alloc_mode_t      ep_alloc_mode;
+    unsigned long                     tx_cq_moderation;
     unsigned                          num_channels;
     unsigned                          max_notif_per_channel;
     unsigned                          num_eps;
@@ -670,6 +671,26 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
                               &uct_rc_gdaki_iface_tl_ops,
                               &uct_rc_gdaki_internal_ops, tl_md, worker, params,
                               &config->super, &config->mlx5, &init_attr);
+
+    {
+        size_t sq_depth = uct_ib_mlx5_devx_sq_length(
+                self->super.super.config.tx_qp_len);
+        unsigned long cq_moderation = config->tx_cq_moderation;
+
+        if (cq_moderation == UCS_ULUNITS_AUTO) {
+            cq_moderation = ucs_max(sq_depth >> 1, 1);
+        }
+
+        if (!ucs_is_pow2(cq_moderation) || (cq_moderation > sq_depth) ||
+            (cq_moderation > UINT16_MAX + 1u)) {
+            ucs_error("TX_CQ_MODERATION (%lu) must be a power of two no "
+                      "greater than the SQ depth (%zu) or %u",
+                      cq_moderation, sq_depth, UINT16_MAX + 1u);
+            return UCS_ERR_INVALID_PARAM;
+        }
+
+        self->sq_fc_mask = cq_moderation - 1;
+    }
 
     /* Each half of the RQ and RX CQ must hold a full notification budget. */
     self->rx_qp_len = 2 * max_notif;
