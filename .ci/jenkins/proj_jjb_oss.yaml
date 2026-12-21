@@ -81,7 +81,7 @@
       - string:
           name: "sha1"
           default: "master"
-          description: "Git ref/commit to build, set by dispatcher"
+          description: "Full commit SHA or branch name to build, set by dispatcher"
       - string:
           name: "githubData"
           default: ""
