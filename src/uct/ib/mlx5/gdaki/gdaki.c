@@ -58,6 +58,7 @@ typedef struct {
     uct_rc_iface_common_config_t      super;
     uct_rc_mlx5_iface_common_config_t mlx5;
     uct_rc_gdaki_ep_alloc_mode_t      ep_alloc_mode;
+    unsigned long                     tx_cq_moderation;
     unsigned                          num_channels;
     unsigned                          num_eps;
 } uct_rc_gdaki_iface_config_t;
@@ -70,6 +71,12 @@ ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
     {UCT_IB_CONFIG_PREFIX, "", NULL,
      ucs_offsetof(uct_rc_gdaki_iface_config_t, mlx5),
      UCS_CONFIG_TYPE_TABLE(uct_rc_mlx5_common_config_table)},
+
+    {"TX_CQ_MODERATION", "auto",
+     "Interval in send WQEs between periodic completion requests. Must be a\n"
+     "power of two no greater than the SQ depth. Auto uses half the SQ depth.",
+     ucs_offsetof(uct_rc_gdaki_iface_config_t, tx_cq_moderation),
+     UCS_CONFIG_TYPE_ULUNITS},
 
     {"NUM_CHANNELS", "1",
      "Number of channels. \nRounded up to the next power-of-2 value.\n"
@@ -1035,7 +1042,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         dev_ep->atomic_lkey  = htonl(iface->atomic_mr->lkey);
         dev_ep->sq_wqe_num   = uct_ib_mlx5_devx_sq_length(
                 iface->super.super.config.tx_qp_len);
-        dev_ep->sq_fc_mask   = (dev_ep->sq_wqe_num >> 1) - 1;
+        dev_ep->sq_fc_mask   = iface->sq_fc_mask;
         dev_ep->channel_mask = iface->num_channels - 1;
         dev_ep->sq_wqe_daddr = (uint8_t*)(ep->channel_block->gpu_ptr +
                                           UCT_GDAKI_DEV_EP_SIZE +
@@ -1164,6 +1171,8 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     int cuda_id;
     int ret;
     CUdevice cuda_dev;
+    size_t sq_depth;
+    unsigned long cq_moderation;
 
     if (config->num_channels > UINT8_MAX + 1) {
          ucs_error("num_channels exceeds maximum value of 256");
@@ -1194,6 +1203,22 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
                               &uct_rc_gdaki_iface_tl_ops,
                               &uct_rc_gdaki_internal_ops, tl_md, worker, params,
                               &config->super, &config->mlx5, &init_attr);
+
+    sq_depth = uct_ib_mlx5_devx_sq_length(self->super.super.config.tx_qp_len);
+    cq_moderation = config->tx_cq_moderation;
+    if (cq_moderation == UCS_ULUNITS_AUTO) {
+        cq_moderation = ucs_max(sq_depth >> 1, 1);
+    }
+
+    if (!ucs_is_pow2(cq_moderation) || (cq_moderation > sq_depth) ||
+        (cq_moderation > UINT16_MAX + 1u)) {
+        ucs_error("TX_CQ_MODERATION (%lu) must be a power of two no greater "
+                  "than the SQ depth (%zu) or %u",
+                  cq_moderation, sq_depth, UINT16_MAX + 1u);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    self->sq_fc_mask = cq_moderation - 1;
 
     if (memcmp(gpu_name, UCT_DEVICE_CUDA_NAME, UCT_DEVICE_CUDA_NAME_LEN)) {
         ucs_error("wrong device name: %s\n", gpu_name);

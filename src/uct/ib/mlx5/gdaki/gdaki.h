@@ -41,6 +41,7 @@ typedef struct uct_rc_gdaki_iface {
     uint64_t                   *atomic_buff;
     unsigned                   num_channels;
     unsigned                   ep_alloc_mode;
+    uint16_t                   sq_fc_mask;
     pthread_mutex_t            ep_init_lock;
     ucs_mpool_t                channel_pool;
     struct {
