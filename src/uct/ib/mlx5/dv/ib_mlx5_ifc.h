@@ -1391,6 +1391,12 @@ enum {
     UCT_IB_MLX5_QPC_SQ_NO_DBR_INT = 0x2
 };
 
+enum {
+    UCT_IB_MLX5_QPC_RQ_TYPE_REGULAR = 0x0,
+    UCT_IB_MLX5_QPC_RQ_TYPE_SRQ     = 0x1,
+    UCT_IB_MLX5_QPC_RQ_TYPE_NONE    = 0x3
+};
+
 struct uct_ib_mlx5_qpc_bits {
     uint8_t         state[0x4];
     uint8_t         lag_tx_port_affinity[0x4];

@@ -200,12 +200,13 @@ ucs_status_t uct_ib_mlx5_devx_create_qp_common(uct_ib_iface_t *iface,
         unsigned rq_stride = ucs_roundup_pow2(
                 ucs_max(1u, attr->super.cap.max_recv_sge));
 
-        UCT_IB_MLX5DV_SET(qpc, qpc, rq_type, 0 /* RQ */);
+        UCT_IB_MLX5DV_SET(qpc, qpc, rq_type, UCT_IB_MLX5_QPC_RQ_TYPE_REGULAR);
         UCT_IB_MLX5DV_SET(qpc, qpc, log_rq_size, ucs_ilog2(attr->max_rx));
         UCT_IB_MLX5DV_SET(qpc, qpc, log_rq_stride, ucs_ilog2(rq_stride));
     } else {
         UCT_IB_MLX5DV_SET(qpc, qpc, rq_type,
-                          attr->super.srq_num ? 1 /* SRQ */ : 3 /* no RQ */);
+                          attr->super.srq_num ? UCT_IB_MLX5_QPC_RQ_TYPE_SRQ :
+                                                UCT_IB_MLX5_QPC_RQ_TYPE_NONE);
     }
     UCT_IB_MLX5DV_SET(qpc, qpc, cs_req,
             uct_ib_mlx5_qpc_cs_req(attr->super.max_inl_cqe[UCT_IB_DIR_TX]));
