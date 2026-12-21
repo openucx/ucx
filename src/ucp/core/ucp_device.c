@@ -227,6 +227,7 @@ static ucs_status_t ucp_device_local_mem_list_element_pack(
         const ucs_memory_type_t mem_type, uct_device_mem_elem_t *mem_element,
         ucp_device_mem_elem_release_handles_t *release_handles)
 {
+    ucp_context_h context = worker->context;
     ucp_tl_resource_desc_t *resource;
     ucp_md_index_t md_index;
     ucp_mem_h memh;
@@ -239,11 +240,26 @@ static ucs_status_t ucp_device_local_mem_list_element_pack(
         return UCS_OK;
     }
 
-    resource = &worker->context->tl_rscs[wiface->rsc_index];
+    resource = &context->tl_rscs[wiface->rsc_index];
     md_index = resource->md_index;
-    ucp_md   = &worker->context->tl_mds[md_index];
+    ucp_md   = &context->tl_mds[md_index];
     memh = UCS_PARAM_VALUE(UCP_DEVICE_MEM_LIST_ELEM_FIELD, element, memh, MEMH,
                            NULL);
+
+    /* Memory mapped before the worker opened the lane may lack its MD */
+    if (!(memh->md_map & UCS_BIT(md_index)) &&
+        !(memh->flags & UCP_MEMH_FLAG_IMPORTED) &&
+        !ucp_memh_is_zero_length(memh) &&
+        (context->reg_md_map[memh->mem_type] & UCS_BIT(md_index))) {
+        UCP_THREAD_CS_ENTER(&context->mt_lock);
+        status = ucp_memh_register(context, memh, UCS_BIT(md_index), 0,
+                                   "device_mem_list");
+        UCP_THREAD_CS_EXIT(&context->mt_lock);
+        if (status != UCS_OK) {
+            return status;
+        }
+    }
+
     uct_memh = memh->uct[md_index];
     if (uct_memh == UCT_MEM_HANDLE_NULL) {
         ucs_error("invalid memh for md_index=%u", md_index);

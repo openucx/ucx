@@ -875,6 +875,7 @@ ucp_md_map_t ucp_context_select_reg_mds(ucp_context_h context,
 
 ucp_md_map_t ucp_context_get_net_md_map(ucp_context_h context);
 
+
 /* MDs of the device lane interfaces which can serve memory of mem_sys_dev */
 ucp_md_map_t ucp_context_get_device_md_map(ucp_context_h context,
                                            ucs_sys_device_t mem_sys_dev);
