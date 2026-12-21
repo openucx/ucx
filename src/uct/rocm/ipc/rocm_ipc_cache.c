@@ -945,6 +945,41 @@ uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
     return UCS_OK;
 }
 
+ucs_status_t
+uct_rocm_ipc_cache_map_private(uct_rocm_ipc_key_t *key, void **mapped_addr,
+                               uct_rocm_ipc_cache_region_t **region_p)
+{
+    uct_rocm_ipc_cache_region_t *region;
+    void *mapped;
+
+    ucs_assert(key->is_vmm);
+
+    mapped = uct_rocm_ipc_vmm_map(key);
+    if (mapped == NULL) {
+        return UCS_ERR_INVALID_ADDR;
+    }
+
+    region = ucs_calloc(1, sizeof(*region), "uct_rocm_ipc_private_region");
+    if (region == NULL) {
+        ucs_error("failed to allocate rocm ipc private region");
+        uct_rocm_ipc_detach_mapping(key, mapped);
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    /* Created deactivated with one pin, so the last unpin detaches it. */
+    region->key         = *key;
+    region->mapped_addr = mapped;
+    region->refcount    = 1;
+    region->pin_count   = 1;
+    region->deactivate  = 1;
+
+    ucs_trace("rocm ipc private map addr:%p mapped:%p",
+              (void*)key->address, mapped);
+    *mapped_addr = mapped;
+    *region_p    = region;
+    return UCS_OK;
+}
+
 void uct_rocm_ipc_cache_unpin(uct_rocm_ipc_cache_region_t *region)
 {
     ucs_rw_spinlock_write_lock(&uct_rocm_ipc_remote_cache.lock);
