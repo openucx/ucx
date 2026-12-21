@@ -258,7 +258,8 @@ typedef struct uct_ib_device {
     UCS_STATS_NODE_DECLARE(stats)
     struct ibv_port_attr        port_attr[UCT_IB_DEV_MAX_PORTS]; /* Cached port attributes */
     ucs_sys_pci_id_t            pci_id;          /* PCI identifiers */
-    ucs_sys_pci_id_t            pf_pci_id;       /* PCI identifiers of the PF */
+    ucs_sys_pci_id_t            pf_pci_id;       /* PCI identifiers of the PF of
+                                                    a VF, if visible */
     ucs_sys_device_t            sys_dev;         /* System device id */
     double                      pci_bw;          /* Supported PCI bandwidth */
     unsigned                    flags;

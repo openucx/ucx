@@ -349,16 +349,28 @@ UCS_TEST_F(test_topo, pci_id) {
         UCS_TEST_SKIP_R("PCI devices sysfs directory is unavailable");
     }
 
-    /* Find a device with a valid vendor and device ID */
+    /* Find a device with a valid vendor and device ID.
+     * Prefer a VF, so that the PCI identifiers of its PF are checked too. */
     while ((entry = readdir(dir)) != NULL) {
         const std::string sysfs_path = std::string(pci_devices_path) + "/" +
                                        entry->d_name;
+        long vendor, device;
 
-        if ((ucs_read_file_number(&expected_vendor, 1, "%s/vendor",
-                                  sysfs_path.c_str()) == UCS_OK) &&
-            (ucs_read_file_number(&expected_device, 1, "%s/device",
-                                  sysfs_path.c_str()) == UCS_OK)) {
-            bdf = entry->d_name;
+        if ((ucs_read_file_number(&vendor, 1, "%s/vendor",
+                                  sysfs_path.c_str()) != UCS_OK) ||
+            (ucs_read_file_number(&device, 1, "%s/device",
+                                  sysfs_path.c_str()) != UCS_OK)) {
+            continue;
+        }
+
+        const bool is_vf = access((sysfs_path + "/physfn").c_str(), F_OK) == 0;
+        if (bdf.empty() || is_vf) {
+            bdf             = entry->d_name;
+            expected_vendor = vendor;
+            expected_device = device;
+        }
+
+        if (is_vf) {
             break;
         }
     }
