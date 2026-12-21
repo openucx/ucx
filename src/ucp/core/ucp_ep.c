@@ -573,7 +573,6 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucs_vfs_obj_remove(ep);
     ucs_callbackq_remove_oneshot(&worker->uct->progress_q, ep,
                                  ucp_ep_remove_filter, ep);
-    UCS_STATS_NODE_FREE(ep->stats);
     if (ep->ext->peer_mem != NULL) {
         kh_foreach_value(ep->ext->peer_mem, data, {
             ucp_ep_peer_mem_destroy(worker->context, &data);

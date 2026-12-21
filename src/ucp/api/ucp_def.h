@@ -1,5 +1,5 @@
 /*
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 * Copyright (C) IBM 2015. ALL RIGHTS RESERVED.
 * Copyright (C) Los Alamos National Security, LLC. 2018. ALL RIGHTS RESERVED.
@@ -130,7 +130,10 @@ typedef enum {
      * Guarantees that send requests are always completed (successfully or
      * error) even in case of remote failure, disables protocols and APIs which
      * may cause a hang or undefined behavior in case of peer failure, may
-     * affect performance and memory footprint
+     * affect performance and memory footprint.
+     *
+     * @note The guarantees of this mode do not apply to Device API
+     *       operations.
      */
     UCP_ERR_HANDLING_MODE_PEER,
 

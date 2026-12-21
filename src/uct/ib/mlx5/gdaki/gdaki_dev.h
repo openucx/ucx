@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -11,7 +11,7 @@
 typedef struct {
     uint8_t                      cq_buff[64];
 
-    uint32_t                     cq_dbrec[2];
+    uint8_t                      reserved[8];
     uint32_t                     qp_dbrec[2];
 
     uint64_t                     sq_rsvd_index;

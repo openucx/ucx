@@ -302,6 +302,9 @@ resources:
     - container: ucxx_rapidsai_ci_wheel_cuda12_gpu
       image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-wheel:26.12-cuda12-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
+    - container: musa_amd64
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/x86_64/ubuntu22.04/builder:musa-sdk-5.2.0
+      options: $(DOCKER_OPT_ARGS)
 
 stages:
   - stage: Codestyle
