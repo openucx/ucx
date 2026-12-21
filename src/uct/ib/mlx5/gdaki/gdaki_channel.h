@@ -19,11 +19,14 @@
 typedef struct {
     uct_ib_mlx5_cq_t   cq;
     uct_ib_mlx5_txwq_t qp;
+    unsigned           cq_arm_sn;
 } uct_rc_gdaki_channel_t;
 
 
-typedef struct {
+typedef struct uct_rc_gdaki_channel_block {
     uintptr_t              gpu_ptr;
+    /* Endpoint which uses the channels, protected by the async lock */
+    struct uct_rc_gdaki_ep *ep;
     uct_rc_gdaki_channel_t channels[0];
 } uct_rc_gdaki_channel_block_t;
 

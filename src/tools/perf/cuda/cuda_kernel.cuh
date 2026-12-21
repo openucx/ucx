@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -191,28 +191,40 @@ public:
         CUDA_CALL_WARN(cudaFreeHost, m_cpu_ctx);
     }
 
+    /* Wait until the kernel ends, and report the iterations it completed */
     void wait_for_kernel()
     {
         size_t msg_length                 = ucx_perf_get_message_size(&m_perf.params);
         ucx_perf_counter_t last_completed = 0;
-        ucx_perf_counter_t completed      = m_cpu_ctx->completed_iters;
         unsigned thread_count             = m_perf.params.device_thread_count;
-        unsigned block_count              = m_perf.params.device_block_count;
         ucs_device_level_t level          = m_perf.params.device_level;
         unsigned msgs_per_iter;
         UCX_PERF_SWITCH_LEVEL(level, UCX_PERF_THREAD_INDEX_SET, thread_count,
                               msgs_per_iter);
 
         while (true) {
-            ucx_perf_counter_t delta = completed - last_completed;
+            /* Check the kernel before reading the counter, so the last
+             * iterations of an ended kernel are reported */
+            const bool kernel_running          = (cudaStreamQuery(0) ==
+                                                  cudaErrorNotReady);
+            const ucx_perf_counter_t completed = m_cpu_ctx->completed_iters;
+            const ucx_perf_counter_t delta     = completed - last_completed;
             if (delta > 0) {
                 // TODO: calculate latency percentile on kernel
                 ucx_perf_update(&m_perf, delta, delta * msgs_per_iter, msg_length);
-            } else if (completed >= (m_perf.max_iter * block_count)) {
+                last_completed = completed;
+            }
+
+            /* Progress the host while the kernel runs, for example to handle
+             * a failure of a device lane */
+            if (m_perf.params.api == UCX_PERF_API_UCP) {
+                ucp_worker_progress(m_perf.ucp.worker);
+            }
+
+            if (!kernel_running) {
                 break;
             }
-            last_completed = completed;
-            completed      = m_cpu_ctx->completed_iters;
+
             // TODO: use cuStreamWaitValue64 if available
             usleep(100);
         }

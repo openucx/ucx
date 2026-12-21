@@ -7,6 +7,7 @@
 #ifndef UCT_GDAKI_IFACE_H
 #define UCT_GDAKI_IFACE_H
 
+#include <ucs/datastruct/khash.h>
 #include <ucs/datastruct/mpool.h>
 #include <uct/base/uct_iface.h>
 #include <uct/ib/mlx5/rc/rc_mlx5_common.h>
@@ -28,6 +29,15 @@ typedef struct {
 } uct_rc_gdaki_devx_uar_t;
 
 
+struct uct_rc_gdaki_channel_block;
+
+
+typedef struct uct_rc_gdaki_cq_entry uct_rc_gdaki_cq_entry_t;
+
+
+KHASH_TYPE(uct_rc_gdaki_cqs, khint32_t, uct_rc_gdaki_cq_entry_t);
+
+
 typedef struct {
     uct_rc_mlx5_iface_common_t super;
     struct ibv_mr              *atomic_mr;
@@ -42,9 +52,26 @@ typedef struct {
         CUcontext ctx;
         size_t    alloc_granularity;
     } cuda;
+    /* Delivers an event when a channel CQ receives an error completion */
+    struct mlx5dv_devx_event_channel *err_event_channel;
+    /* Channel CQs subscribed to the error event channel, by CQ number,
+     * protected by the async lock */
+    khash_t(uct_rc_gdaki_cqs)        cqs;
 } uct_rc_gdaki_iface_t;
 
 
 ucs_status_t uct_rc_gdaki_iface_cuda_ctx_init(uct_rc_gdaki_iface_t *iface);
+
+
+ucs_status_t uct_rc_gdaki_iface_subscribe_cq(
+        uct_rc_gdaki_iface_t *iface,
+        struct uct_rc_gdaki_channel_block *channel_block, uct_ib_mlx5_cq_t *cq);
+
+
+void uct_rc_gdaki_iface_remove_cq(uct_rc_gdaki_iface_t *iface,
+                                  const uct_ib_mlx5_cq_t *cq);
+
+
+void uct_rc_gdaki_iface_handle_err_events(uct_rc_gdaki_iface_t *iface);
 
 #endif /* UCT_GDAKI_IFACE_H */
