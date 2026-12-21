@@ -212,17 +212,14 @@ uct_rc_mlx5_gda_reserv_wqe(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
 }
 
 UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
-        uct_rc_gdaki_dev_ep_t *ep, void *wqe_ptr, uint16_t wqe_idx,
-        uint32_t opcode, unsigned ctrl_flags, uint64_t raddr, uint32_t rkey,
-        uint64_t laddr, uint32_t lkey, uint32_t bytes, bool is_atomic,
-        uint64_t add, unsigned cid)
+        void *wqe_ptr, uint16_t wqe_idx, uint32_t qpn_ds, uint32_t opcode,
+        unsigned ctrl_flags, uint64_t raddr, uint32_t rkey, uint64_t laddr,
+        uint32_t lkey, uint32_t bytes, bool is_atomic, uint64_t add)
 {
-    uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     uint64_t *dseg_ptr  = (uint64_t*)wqe_ptr + 4 + 2 * is_atomic;
     uint64_t *cseg_ptr  = (uint64_t*)wqe_ptr;
     uint64_t *rseg_ptr  = (uint64_t*)wqe_ptr + 2;
     uint64_t *atseg_ptr = (uint64_t*)wqe_ptr + 4;
-    int ds              = 3 + is_atomic;
     struct doca_gpu_dev_verbs_wqe_ctrl_seg cseg;
     struct mlx5_wqe_raddr_seg rseg;
     struct mlx5_wqe_data_seg dseg;
@@ -230,7 +227,8 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
 
     cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
             ((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) | opcode);
-    cseg.qpn_ds           = doca_gpu_dev_verbs_bswap32((qp->sq_num << 8) | ds);
+    /* The pre-encoded QPN leaves the highest byte free for the segment count. */
+    cseg.qpn_ds           = qpn_ds | ((3u + is_atomic) << 24);
     cseg.fm_ce_se         = ctrl_flags;
 
     rseg.raddr = doca_gpu_dev_verbs_bswap64(raddr);
@@ -257,11 +255,11 @@ UCS_F_DEVICE bool uct_rc_mlx5_gda_sq_boundary(const uct_rc_gdaki_dev_ep_t *ep,
     return (wqe_base ^ wqe_next) & uct_rc_mlx5_load_const(&ep->sq_wqe_num);
 }
 
-UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
-                                     uint64_t wqe_base, unsigned count,
-                                     uint64_t flags)
+UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep,
+                                     uct_rc_gdaki_dev_qp_t *qp, uint32_t qpn_ds,
+                                     uint64_t *db_ptr, uint64_t wqe_base,
+                                     unsigned count, uint64_t flags)
 {
-    auto qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> ref(
             qp->sq_ready_index);
     constexpr bool cta_sharing = uct_rc_gdaki_thread_scope ==
@@ -284,10 +282,7 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
         }
 
         if (!skip_db) {
-            uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
-            auto *db_ptr    = (uint64_t*)uct_rc_mlx5_load_const(
-                    (uintptr_t*)&qp->sq_db);
-            auto dbrec_ptr  = &qp->qp_dbrec[MLX5_SND_DBR];
+            auto dbrec_ptr = &qp->qp_dbrec[MLX5_SND_DBR];
 
             doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
             doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
@@ -311,11 +306,11 @@ uct_rc_mlx5_gda_fc(const uct_rc_gdaki_dev_ep_t *ep, uint16_t wqe_idx)
 
 template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
-        uct_rc_gdaki_dev_ep_t *ep, const uct_device_mem_elem_t *tl_mem_elem,
+        uct_rc_gdaki_dev_ep_t *ep, uct_rc_gdaki_dev_qp_t *qp,
         const void *address, uint32_t lkey, uint64_t remote_address,
-        uint32_t rkey, size_t length, unsigned cid, uint64_t flags,
-        uct_device_completion_t *tl_comp, uint32_t opcode, bool is_atomic,
-        uint64_t add)
+        uint32_t rkey, size_t length, unsigned cid, uint32_t qpn_ds,
+        uint64_t *db_ptr, uint64_t flags, uct_device_completion_t *tl_comp,
+        uint32_t opcode, bool is_atomic, uint64_t add)
 {
     uct_rc_gda_completion_t *comp = &tl_comp->rc_gda;
     unsigned cflag                = 0;
@@ -341,17 +336,18 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
             }
         }
 
-        uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
-                ep, uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx), wqe_idx,
-                opcode, cflag, remote_address, rkey,
-                reinterpret_cast<uint64_t>(address), lkey, length, is_atomic,
-                add, cid);
+        auto *wqe = uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx);
+        uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(wqe, wqe_idx, qpn_ds, opcode,
+                                                  cflag, remote_address, rkey,
+                                                  reinterpret_cast<uint64_t>(
+                                                          address),
+                                                  lkey, length, is_atomic, add);
     }
 
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1, flags);
+        uct_rc_mlx5_gda_db(ep, qp, qpn_ds, db_ptr, wqe_base, 1, flags);
     }
 
     uct_dev_sync<level>();
@@ -372,12 +368,17 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
             reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
                     src_uct_elem);
     auto cid = channel_id & ep->channel_mask;
+    auto *qp              = uct_rc_mlx5_gda_get_qp(ep, cid);
+    const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+    auto *db_ptr          = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+            reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
+    return uct_rc_mlx5_gda_ep_single<level>(ep, qp, address,
                                             local_mem_elem->lkey,
                                             remote_address, mem_elem->rkey,
-                                            length, cid, flags, comp,
-                                            MLX5_OPCODE_RDMA_WRITE, false, 0);
+                                            length, cid, qpn_ds, db_ptr, flags,
+                                            comp, MLX5_OPCODE_RDMA_WRITE, false,
+                                            0);
 }
 
 template<ucs_device_level_t level>
@@ -390,11 +391,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_atomic_add(
     auto mem_elem = reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
             tl_mem_elem);
     auto cid      = channel_id & ep->channel_mask;
+    auto *qp      = uct_rc_mlx5_gda_get_qp(ep, cid);
+    const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+    auto *db_ptr          = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+            reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, ep->atomic_va,
+    return uct_rc_mlx5_gda_ep_single<level>(ep, qp, ep->atomic_va,
                                             ep->atomic_lkey, remote_address,
                                             mem_elem->rkey, sizeof(uint64_t),
-                                            cid, flags, comp,
+                                            cid, qpn_ds, db_ptr, flags, comp,
                                             MLX5_OPCODE_ATOMIC_FA, true, value);
 }
 
