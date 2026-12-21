@@ -34,6 +34,7 @@
 #include <ucp/rma/rma.h>
 
 #include <ucs/datastruct/queue.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/type/init_once.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/debug/log.h>
@@ -330,6 +331,11 @@ void ucp_ep_peer_mem_destroy(ucp_context_h context,
     ucp_md_map_t md_map;
     ucs_status_t UCS_V_UNUSED status;
 
+    if (ppln_data->flags & UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP) {
+        ucs_memtype_map_unregister(ppln_data->local_ptr, ppln_data->size);
+        ppln_data->flags &= ~UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
+    }
+
     md_map = (ppln_data->md_index == UCP_NULL_RESOURCE) ?
              0 : UCS_BIT(ppln_data->md_index);
     status = ucp_mem_rereg_mds(context, 0, NULL, 0, 0, NULL,
@@ -372,11 +378,12 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_ep_peer_mem_destroy(context, data);
     }
 
-    data->size = size;
-    status     = ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0,
-                                             UCS_BIT(rkey_ptr_md_index), 0,
-                                             UCS_SYS_DEVICE_ID_UNKNOWN, 0,
-                                             &data->rkey);
+    data->size  = size;
+    data->flags = 0;
+    status      = ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0,
+                                              UCS_BIT(rkey_ptr_md_index), 0,
+                                              UCS_SYS_DEVICE_ID_UNKNOWN, 0,
+                                              &data->rkey);
     if (status != UCS_OK) {
         goto err;
     }
@@ -385,6 +392,14 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
     if (status != UCS_OK) {
         ucp_rkey_destroy(data->rkey);
         goto err;
+    }
+
+    if ((data->size > 0) && ucs_memtype_map_is_enabled()) {
+        ucs_memtype_map_register(data->local_ptr, data->size,
+                                 UCS_MEMORY_TYPE_HOST,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN,
+                                 UCS_MEM_FLAG_REGISTRABLE);
+        data->flags |= UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
     }
 
     /* Register remote memory segment with memtype ep MD. Without
