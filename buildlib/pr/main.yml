@@ -290,7 +290,7 @@ resources:
       image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-azp-4
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
     - container: ucxx_rapidsai_ci_conda_cuda12_gpu
-      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-cuda12-azp-1
+      image: rdmz-harbor.rdmz.labs.mlnx/ucx/rapidsai-ci-conda:26.12-cuda12-azp-2
       options: $(DOCKER_OPT_ARGS) $(DOCKER_OPT_VOLUMES) $(UCXX_PIP_CACHE_VOL) --gpus all --ipc=host
     # Wheel images are CUDA-pinned: one base per CUDA version (see rapidsai-ci-wheel.Dockerfile).
     - container: ucxx_rapidsai_ci_wheel_cuda13
