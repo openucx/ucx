@@ -10,9 +10,17 @@
 #include <uct/api/device/uct_device_types.h>
 #include <uct/api/uct_def.h>
 #include <uct/api/uct.h>
+#include <ucs/sys/device_code.h>
 
 
-#define UCP_DEVICE_MEM_LIST_VERSION_V1 2
+#define UCP_DEVICE_MEM_LIST_VERSION_V1        2
+#define UCP_DEVICE_REMOTE_MEM_LIST_VERSION_V2 3
+
+
+typedef struct {
+    uint64_t                    addr;
+    uct_device_remote_tl_elem_t tl;
+} ucp_device_remote_mem_elem_t;
 
 
 /**
@@ -43,10 +51,18 @@ typedef struct ucp_device_remote_mem_list {
     uint32_t                     length;
 
     /**
-     * UCT memory element objects are allocated contiguously.
+     * Fixed-size memory elements in lane-major order.
      */
-    uct_device_remote_mem_elem_t mem_elements[0];
+    ucp_device_remote_mem_elem_t mem_elements[0];
 } ucp_device_remote_mem_list_t;
+
+
+UCS_F_HOST_DEVICE ucp_device_remote_mem_elem_t *
+ucp_device_get_remote_mem_elem(ucp_device_remote_mem_list_t *mem_list,
+                               size_t index, size_t lane)
+{
+    return &mem_list->mem_elements[lane * mem_list->length + index];
+}
 
 
 /**
