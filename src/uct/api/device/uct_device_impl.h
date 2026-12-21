@@ -199,7 +199,7 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
  * to make room for new notifications. A notification remains outstanding
  * until all intended readers have finished reading it.
  *
- * On the receiving rc_gda interface, UCX_RC_GDA_RX_QUEUE_LEN sets the
+ * On the receiving rc_gda interface, UCX_RC_GDA_MAX_NOTIF_PER_CHANNEL sets the
  * maximum number of outstanding notifications per channel. Values from
  * 2 through 16384 are rounded up to a power of two. The default of 0
  * disables notification reads.

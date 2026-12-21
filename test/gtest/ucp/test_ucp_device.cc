@@ -562,7 +562,7 @@ UCS_TEST_P(test_ucp_device_kernel, local_counter)
 
 UCS_TEST_SKIP_COND_P(test_ucp_device_kernel, put_with_notif,
                      get_device_level() != UCS_DEVICE_LEVEL_THREAD,
-                     "RC_GDA_RX_QUEUE_LEN?=32") {
+                     "RC_GDA_MAX_NOTIF_PER_CHANNEL?=32") {
     constexpr unsigned half_depth = 32;
     constexpr unsigned count      = 3 * half_depth;
     mem_list tx(*this, count * sizeof(uint64_t), 1);

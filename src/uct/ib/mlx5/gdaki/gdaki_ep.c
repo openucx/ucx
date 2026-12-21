@@ -178,7 +178,7 @@ static void uct_rc_gdaki_cleanup_channels_pooled(uct_rc_gdaki_iface_t *iface,
     }
 
     uct_rc_gdaki_channel_block_reset_qps(iface, ep->channel_block);
-    if (iface->super.super.config.rx_qp_len != 0) {
+    if (iface->rx_qp_len != 0) {
         uct_rc_gdaki_channel_block_drain_rx_cqs(iface, ep->channel_block);
     }
     ucs_mpool_put(ep->channel_block);
@@ -199,7 +199,7 @@ uct_rc_gdaki_ep_init_channels_direct(uct_rc_gdaki_iface_t *iface,
 
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
                            iface->super.super.config.tx_qp_len,
-                           iface->super.super.config.rx_qp_len, NULL);
+                           iface->rx_qp_len, NULL);
     uct_ib_mlx5_wq_calc_sizes(&qp_attr);
     uct_rc_gdaki_calc_dev_ep_layout(iface->num_channels, qp_attr.len,
                                     uct_rc_gdaki_rx_cq_size(iface),
@@ -676,8 +676,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
 
         sq_wqe_num       = uct_ib_mlx5_devx_sq_length(
                 iface->super.super.config.tx_qp_len);
-        rq_wqe_num       = uct_ib_mlx5_devx_rq_length(
-                iface->super.super.config.rx_qp_len);
+        rq_wqe_num       = uct_ib_mlx5_devx_rq_length(iface->rx_qp_len);
         dev_ep_host_size = UCT_GDAKI_DEV_EP_SIZE +
                            iface->num_channels * UCT_GDAKI_DEV_QP_SIZE;
         dev_ep           = ucs_calloc(1, dev_ep_host_size, "dev_ep");

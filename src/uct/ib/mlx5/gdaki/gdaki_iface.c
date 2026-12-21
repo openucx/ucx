@@ -44,6 +44,7 @@ typedef struct {
     uct_rc_mlx5_iface_common_config_t mlx5;
     uct_rc_gdaki_ep_alloc_mode_t      ep_alloc_mode;
     unsigned                          num_channels;
+    unsigned                          max_notif_per_channel;
     unsigned                          num_eps;
 } uct_rc_gdaki_iface_config_t;
 
@@ -60,7 +61,7 @@ static const char *uct_rc_gdaki_ep_alloc_mode_names[] = {
 };
 
 ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
-    {UCT_IB_CONFIG_PREFIX, "IB_RX_QUEUE_LEN=0;FC_ENABLE=n", NULL,
+    {UCT_IB_CONFIG_PREFIX, "", NULL,
      ucs_offsetof(uct_rc_gdaki_iface_config_t, super),
      UCS_CONFIG_TYPE_TABLE(uct_rc_iface_common_config_table)},
 
@@ -72,6 +73,13 @@ ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
      "Number of channels. \nRounded up to the next power-of-2 value.\n"
      "Maximum value is 256.",
      ucs_offsetof(uct_rc_gdaki_iface_config_t, num_channels),
+     UCS_CONFIG_TYPE_UINT},
+
+    {"MAX_NOTIF_PER_CHANNEL", "0",
+     "Maximum number of outstanding notifications per peer and channel.\n"
+     "Values from 2 through 16384 are rounded up to a power of two.\n"
+     "Zero disables notification reads.",
+     ucs_offsetof(uct_rc_gdaki_iface_config_t, max_notif_per_channel),
      UCS_CONFIG_TYPE_UINT},
 
     {"EP_ALLOC_MODE", "pool",
@@ -239,7 +247,7 @@ uct_rc_gdaki_iface_init_channel_pool(uct_rc_gdaki_iface_t *iface,
 
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
                            iface->super.super.config.tx_qp_len,
-                           iface->super.super.config.rx_qp_len, NULL);
+                           iface->rx_qp_len, NULL);
     uct_ib_mlx5_wq_calc_sizes(&qp_attr);
 
     priv = ucs_mpool_priv(&iface->channel_pool);
@@ -606,7 +614,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
 {
     uct_rc_gdaki_iface_config_t *config =
             ucs_derived_of(tl_config, uct_rc_gdaki_iface_config_t);
-    unsigned rx_queue_len              = config->super.super.rx.queue_len;
+    unsigned max_notif                 = config->max_notif_per_channel;
     uct_ib_mlx5_md_t *md = ucs_derived_of(tl_md, uct_ib_mlx5_md_t);
     uct_ib_iface_init_attr_t init_attr = {};
     uct_md_mem_reg_params_t reg_params = {};
@@ -625,10 +633,10 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
 
     /* Four 16-byte RQ entries align the SQ. The 4-bit log_rq_size limits
      * the two halves of the RQ to 32768 entries in total. */
-    if ((rx_queue_len != 0) && ((rx_queue_len < 2) || (rx_queue_len > 16384))) {
-        ucs_error(
-                "rc_gda RX_QUEUE_LEN must be 0 or between 2 and 16384 (got %u)",
-                rx_queue_len);
+    if ((max_notif != 0) && ((max_notif < 2) || (max_notif > 16384))) {
+        ucs_error("rc_gda MAX_NOTIF_PER_CHANNEL must be 0 or between 2 and "
+                  "16384 (got %u)",
+                  max_notif);
         return UCS_ERR_INVALID_PARAM;
     }
 
@@ -658,7 +666,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
                               &config->super, &config->mlx5, &init_attr);
 
     /* Each half of the RQ and RX CQ must hold a full notification budget. */
-    self->super.super.config.rx_qp_len = 2 * rx_queue_len;
+    self->rx_qp_len = 2 * max_notif;
 
     if (memcmp(gpu_name, UCT_DEVICE_CUDA_NAME, UCT_DEVICE_CUDA_NAME_LEN)) {
         ucs_error("wrong device name: %s\n", gpu_name);

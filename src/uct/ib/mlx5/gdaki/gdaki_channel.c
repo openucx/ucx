@@ -21,7 +21,7 @@
 
 size_t uct_rc_gdaki_rx_cq_size(const uct_rc_gdaki_iface_t *iface)
 {
-    return uct_ib_mlx5_devx_rq_length(iface->super.super.config.rx_qp_len) *
+    return uct_ib_mlx5_devx_rq_length(iface->rx_qp_len) *
            sizeof(struct mlx5_cqe64);
 }
 
@@ -127,7 +127,7 @@ ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
         goto out_ctx;
     }
 
-    if (iface->super.super.config.rx_qp_len != 0) {
+    if (iface->rx_qp_len != 0) {
         /* Initialize doorbell records before creating CQs and QPs. */
         status = UCT_CUDADRV_FUNC_LOG_ERR(
                 cuMemsetD2D8((CUdeviceptr)mem->gpu_mem, dev_ep_size, 0,
@@ -222,7 +222,7 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
             channel = &channel_block->channels[channel_index];
             uct_ib_mlx5_devx_destroy_qp_common(&channel->qp.super);
             uct_ib_mlx5_qp_mmio_cleanup(&channel->qp.super, channel->qp.reg);
-            if (iface->super.super.config.rx_qp_len != 0) {
+            if (iface->rx_qp_len != 0) {
                 uct_ib_mlx5_devx_destroy_cq_common(&channel->rx_cq);
             }
             uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
@@ -311,8 +311,8 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
     init_attr.cq_len[UCT_IB_DIR_TX] = 1;
     uct_ib_mlx5_cq_calc_sizes(&iface->super.super.super, UCT_IB_DIR_TX,
                               &init_attr, 0, &cq_attr);
-    if (iface->super.super.config.rx_qp_len != 0) {
-        init_attr.cq_len[UCT_IB_DIR_RX] = iface->super.super.config.rx_qp_len;
+    if (iface->rx_qp_len != 0) {
+        init_attr.cq_len[UCT_IB_DIR_RX] = iface->rx_qp_len;
         uct_ib_mlx5_cq_calc_sizes(&iface->super.super.super, UCT_IB_DIR_RX,
                                   &init_attr, 0, &rx_cq_attr);
         /* The device receiver parses ordinary 64-byte, uncompressed CQEs. */
@@ -321,7 +321,7 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
     }
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
                            iface->super.super.config.tx_qp_len,
-                           iface->super.super.config.rx_qp_len, NULL);
+                           iface->rx_qp_len, NULL);
 
     cq_attr.flags        |= UCT_IB_MLX5_CQ_IGNORE_OVERRUN;
     qp_attr.mmio_mode     = UCT_IB_MLX5_MMIO_MODE_DB;
