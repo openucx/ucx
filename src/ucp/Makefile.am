@@ -20,6 +20,7 @@ nobase_dist_libucp_la_HEADERS = \
 	api/ucp_version.h \
 	api/ucp.h \
 	api/device/ucp_device_impl.h \
+	api/device/ucp_device_put_ctx.h \
 	api/device/ucp_device_types.h \
 	api/device/ucp_host.h
 
