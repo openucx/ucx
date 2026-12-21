@@ -1,6 +1,6 @@
 /**
 * Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) ARM Ltd. 2016.  ALL RIGHTS RESERVED.
 * Copyright (C) Advanced Micro Devices, Inc. 2025. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
@@ -149,24 +149,38 @@ static UCS_CLASS_INIT_FUNC(uct_mm_ep_t, const uct_ep_params_t *params)
     uct_mm_iface_t            *iface = ucs_derived_of(params->iface, uct_mm_iface_t);
     uct_mm_md_t               *md    = ucs_derived_of(iface->super.super.md, uct_mm_md_t);
     const uct_mm_iface_addr_t *addr  = (const void *)params->iface_addr;
+    size_t iface_addr_len;
     ucs_status_t status;
     void *fifo_ptr;
 
     UCT_EP_PARAMS_CHECK_DEV_IFACE_ADDRS(params);
+
+    iface_addr_len = UCT_EP_PARAM_VALUE(params, iface_addr_length,
+                                        IFACE_ADDR_LENGTH,
+                                        sizeof(*addr) + md->iface_addr_len);
+    if (iface_addr_len < sizeof(*addr)) {
+        ucs_error("mm ep iface address length %zu is too short",
+                  iface_addr_len);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
     UCS_CLASS_CALL_SUPER_INIT(uct_base_ep_t, &iface->super.super);
 
     kh_init_inplace(uct_mm_remote_seg, &self->remote_segs);
     ucs_arbiter_group_init(&self->arb_group);
 
-    /* save remote md address */
+    /* save remote md address, which is shorter than the local one if it is
+     * from an older version */
     if (md->iface_addr_len > 0) {
-        self->remote_iface_addr = ucs_malloc(md->iface_addr_len, "mm_md_addr");
+        self->remote_iface_addr = ucs_calloc(1, md->iface_addr_len,
+                                             "mm_md_addr");
         if (self->remote_iface_addr == NULL) {
             status = UCS_ERR_NO_MEMORY;
             goto err;
         }
 
-        memcpy(self->remote_iface_addr, addr + 1, md->iface_addr_len);
+        memcpy(self->remote_iface_addr, addr + 1,
+               ucs_min(iface_addr_len - sizeof(*addr), md->iface_addr_len));
     } else {
         self->remote_iface_addr = NULL;
     }

@@ -186,6 +186,25 @@ UCS_TEST_P(test_uct_iface_mm_pid_ns, other_pid_ns_unreachable)
                              iface_addr.substr(0, iface_addr.size() -
                                                   sizeof(other_ns))));
 
+    /* An exact-sized buffer lets memory checkers catch reading beyond it */
+    std::vector<char> legacy_addr(iface_addr.begin(),
+                                  iface_addr.end() - sizeof(other_ns));
+    uct_ep_params_t ep_params;
+    uct_ep_h ep;
+
+    ep_params.field_mask        = UCT_EP_PARAM_FIELD_IFACE |
+                                  UCT_EP_PARAM_FIELD_DEV_ADDR |
+                                  UCT_EP_PARAM_FIELD_IFACE_ADDR |
+                                  UCT_EP_PARAM_FIELD_DEV_ADDR_LENGTH |
+                                  UCT_EP_PARAM_FIELD_IFACE_ADDR_LENGTH;
+    ep_params.iface             = get_entity().iface();
+    ep_params.dev_addr          = (const uct_device_addr_t*)dev_addr.data();
+    ep_params.dev_addr_length   = dev_addr.size();
+    ep_params.iface_addr        = (const uct_iface_addr_t*)legacy_addr.data();
+    ep_params.iface_addr_length = legacy_addr.size();
+    ASSERT_UCS_OK(uct_ep_create(&ep_params, &ep));
+    uct_ep_destroy(ep);
+
     /* Without a length, the address may be from an older version, so the PID
      * namespace is not read */
     EXPECT_TRUE(is_reachable(dev_addr, other_addr, 0));
