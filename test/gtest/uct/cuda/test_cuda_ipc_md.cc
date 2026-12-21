@@ -106,12 +106,14 @@ protected:
         EXPECT_EQ(CUDA_SUCCESS, cuStreamDestroy(*cu_stream));
     }
 
-    static void skip_if_mempool_destroy_crashes()
+    void skip_if_mempool_destroy_crashes()
     {
         int driver_version;
 
         EXPECT_EQ(CUDA_SUCCESS, cuDriverGetVersion(&driver_version));
-        if (driver_version == 13000) {
+        if ((driver_version == 13000) &&
+            !uct_cuda_ipc_md_fabric_supported(
+                    ucs_derived_of(md(), uct_cuda_ipc_md_t))) {
             UCS_TEST_SKIP_R("in CUDA 13.0, calling cuMemPoolDestroy results in "
                             "a segmentation fault if "
                             "cuMemPoolExportToShareableHandle returned an "
