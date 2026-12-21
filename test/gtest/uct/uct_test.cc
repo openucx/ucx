@@ -151,6 +151,10 @@ std::vector<uct_test_base::md_resource> uct_test_base::enum_md_resources() {
             status = uct_component_query(uct_components[cmpt_index], &component_attr);
             ASSERT_UCS_OK(status);
 
+            if (component_attr.md_resource_count == 0) {
+                continue;
+            }
+
             /* Save attributes before asking for MD resource list */
             md_resource md_rsc;
             md_rsc.cmpt      = uct_components[cmpt_index];
@@ -160,7 +164,7 @@ std::vector<uct_test_base::md_resource> uct_test_base::enum_md_resources() {
             uct_component_attr_t component_attr_resouces = {0};
             md_resources.resize(md_rsc.cmpt_attr.md_resource_count);
             component_attr_resouces.field_mask   = UCT_COMPONENT_ATTR_FIELD_MD_RESOURCES;
-            component_attr_resouces.md_resources = &md_resources[0];
+            component_attr_resouces.md_resources = md_resources.data();
             status = uct_component_query(uct_components[cmpt_index],
                                          &component_attr_resouces);
             ASSERT_UCS_OK(status);
