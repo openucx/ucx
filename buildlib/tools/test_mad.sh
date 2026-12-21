@@ -50,7 +50,8 @@ docker_run_srv() {
         -v /hpc/local:/hpc/local \
         --ulimit memlock=-1:-1 --device=/dev/infiniband/ \
         $IMAGE \
-        bash -c "${PWD}/install/bin/ucx_perftest -K ${HCA} > \
+        bash -c "UCX_TLS=ib UCX_NET_DEVICES=${HCA} \
+            ${PWD}/install/bin/ucx_perftest -K ${HCA} > \
             ${PWD}/ucx_perf_srv_${test_name}_${BUILD_BUILDID}.log 2>&1"
 }
 
@@ -81,7 +82,8 @@ set_vars() {
 run_mad_test() {
     local ib_address="$1"
     sudo chmod 777 /dev/infiniband/umad*
-    "$PWD"/install/bin/ucx_perftest -t tag_bw -e peer -K "$HCA" "$ib_address"
+    UCX_TLS=ib UCX_NET_DEVICES="$HCA" \
+        "$PWD"/install/bin/ucx_perftest -t tag_bw -e peer -K "$HCA" "$ib_address"
 }
 
 detect_active_ib_hca() {

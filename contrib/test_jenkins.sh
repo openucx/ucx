@@ -567,8 +567,8 @@ run_ucx_perftest_fault_tolerance() {
 
 	if [[ ! -x "${drop_tool}" ]];
 	then
-		echo "Warning: Could not find drop tool at ${drop_tool}"
-		return 0 
+		echo "Error: Could not find required drop tool at ${drop_tool}"
+		return 1
 	fi
 
 	export UCX_IB_SL=${sl}
