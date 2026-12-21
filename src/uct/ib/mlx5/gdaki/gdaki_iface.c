@@ -607,6 +607,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     UCS_STRING_BUFFER_ONSTACK(strb, 64);
     char *gpu_name, *ib_name;
     char pci_addr[UCS_SYS_BDF_NAME_MAX];
+    uct_ib_mlx5_dp_ordering_t ar_max_dp_ordering;
     ucs_status_t status;
     int cuda_id;
     int ret;
@@ -620,8 +621,15 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     self->num_channels  = ucs_roundup_pow2(config->num_channels);
     self->ep_alloc_mode = config->ep_alloc_mode;
 
+    /* Allow AR only along with DDP */
+    ar_max_dp_ordering = (md->dp_ordering_cap_devx.rc ==
+                          UCT_IB_MLX5_DP_ORDERING_OOO_ALL) ?
+                          UCT_IB_MLX5_DP_ORDERING_OOO_ALL :
+                          UCT_IB_MLX5_DP_ORDERING_IBTA;
+
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
+                                              ar_max_dp_ordering,
                                               md->ddp_support_dv.rc,
                                               &config->mlx5, "rc_gda");
     if (status != UCS_OK) {
