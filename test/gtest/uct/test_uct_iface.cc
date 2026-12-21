@@ -158,6 +158,27 @@ protected:
         }
         return reachable;
     }
+
+    void ep_create(const std::string &dev_addr,
+                   const std::vector<char> &iface_addr,
+                   uint64_t iface_addr_length_field)
+    {
+        uct_ep_params_t params;
+        uct_ep_h ep;
+
+        params.field_mask        = UCT_EP_PARAM_FIELD_IFACE |
+                                   UCT_EP_PARAM_FIELD_DEV_ADDR |
+                                   UCT_EP_PARAM_FIELD_IFACE_ADDR |
+                                   UCT_EP_PARAM_FIELD_DEV_ADDR_LENGTH |
+                                   iface_addr_length_field;
+        params.iface             = get_entity().iface();
+        params.dev_addr          = (const uct_device_addr_t*)dev_addr.data();
+        params.dev_addr_length   = dev_addr.size();
+        params.iface_addr        = (const uct_iface_addr_t*)iface_addr.data();
+        params.iface_addr_length = iface_addr.size();
+        ASSERT_UCS_OK(uct_ep_create(&params, &ep));
+        uct_ep_destroy(ep);
+    }
 };
 
 /* An mm endpoint checks the peer process by its PID, so a peer in another PID
@@ -189,21 +210,8 @@ UCS_TEST_P(test_uct_iface_mm_pid_ns, other_pid_ns_unreachable)
     /* An exact-sized buffer lets memory checkers catch reading beyond it */
     std::vector<char> legacy_addr(iface_addr.begin(),
                                   iface_addr.end() - sizeof(other_ns));
-    uct_ep_params_t ep_params;
-    uct_ep_h ep;
-
-    ep_params.field_mask        = UCT_EP_PARAM_FIELD_IFACE |
-                                  UCT_EP_PARAM_FIELD_DEV_ADDR |
-                                  UCT_EP_PARAM_FIELD_IFACE_ADDR |
-                                  UCT_EP_PARAM_FIELD_DEV_ADDR_LENGTH |
-                                  UCT_EP_PARAM_FIELD_IFACE_ADDR_LENGTH;
-    ep_params.iface             = get_entity().iface();
-    ep_params.dev_addr          = (const uct_device_addr_t*)dev_addr.data();
-    ep_params.dev_addr_length   = dev_addr.size();
-    ep_params.iface_addr        = (const uct_iface_addr_t*)legacy_addr.data();
-    ep_params.iface_addr_length = legacy_addr.size();
-    ASSERT_UCS_OK(uct_ep_create(&ep_params, &ep));
-    uct_ep_destroy(ep);
+    ep_create(dev_addr, legacy_addr, UCT_EP_PARAM_FIELD_IFACE_ADDR_LENGTH);
+    ep_create(dev_addr, legacy_addr, 0);
 
     /* Without a length, the address may be from an older version, so the PID
      * namespace is not read */

@@ -157,7 +157,8 @@ static UCS_CLASS_INIT_FUNC(uct_mm_ep_t, const uct_ep_params_t *params)
 
     iface_addr_len = UCT_EP_PARAM_VALUE(params, iface_addr_length,
                                         IFACE_ADDR_LENGTH,
-                                        sizeof(*addr) + md->iface_addr_len);
+                                        sizeof(*addr) +
+                                        uct_mm_md_min_iface_addr_len(md));
     if (iface_addr_len < sizeof(*addr)) {
         ucs_error("mm ep iface address length %zu is too short",
                   iface_addr_len);

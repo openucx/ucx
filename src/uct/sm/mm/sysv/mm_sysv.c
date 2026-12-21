@@ -235,7 +235,8 @@ static uct_mm_md_mapper_ops_t uct_sysv_md_ops = {
     .iface_addr_pack   = uct_sysv_iface_addr_pack,
     .mem_attach        = uct_sysv_mem_attach,
     .mem_detach        = uct_sysv_mem_detach,
-    .is_reachable      = uct_sysv_is_reachable
+    .is_reachable      = uct_sysv_is_reachable,
+    .pid_ns_addr_len   = sizeof(ucs_sys_ns_t)
 };
 
 UCT_MM_TL_DEFINE(sysv, &uct_sysv_md_ops, uct_mm_md_open,

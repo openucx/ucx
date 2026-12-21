@@ -144,11 +144,10 @@ uct_mm_iface_is_reachable_v2(const uct_iface_h tl_iface,
         return 0;
     }
 
-    /* Without a length, the remote mapper address may be shorter than the
-     * local one, so it is not read beyond its fields of all versions */
     iface_addr_len = UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params,
                                      iface_addr_length, IFACE_ADDR_LENGTH,
-                                     sizeof(*iface_addr));
+                                     sizeof(*iface_addr) +
+                                     uct_mm_md_min_iface_addr_len(md));
     if (iface_addr_len < sizeof(*iface_addr)) {
         uct_iface_fill_info_str_buf(params, "iface address is too short");
         return 0;

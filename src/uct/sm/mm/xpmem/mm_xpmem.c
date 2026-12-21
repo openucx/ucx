@@ -593,7 +593,8 @@ static uct_mm_md_mapper_ops_t uct_xpmem_md_ops = {
     .iface_addr_pack   = uct_xpmem_iface_addr_pack,
     .mem_attach        = uct_xpmem_mem_attach,
     .mem_detach        = uct_xpmem_mem_detach,
-    .is_reachable      = uct_xpmem_is_reachable
+    .is_reachable      = uct_xpmem_is_reachable,
+    .pid_ns_addr_len   = sizeof(ucs_sys_ns_t)
 };
 
 static void uct_xpmem_global_init()

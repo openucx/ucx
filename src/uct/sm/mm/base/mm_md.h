@@ -124,6 +124,9 @@ typedef struct uct_mm_mapper_ops {
     uct_mm_mapper_mem_attach_func_t        mem_attach;
     uct_mm_mapper_mem_detach_func_t        mem_detach;
     uct_mm_mapper_is_reachable_func_t      is_reachable;
+    /* Length of the PID namespace at the end of the iface address, which
+     * older versions do not pack */
+    size_t                                 pid_ns_addr_len;
 } uct_mm_md_mapper_ops_t;
 
 
@@ -213,6 +216,14 @@ void uct_mm_md_pid_ns_addr_pack(void *buffer);
 
 int uct_mm_md_pid_ns_is_reachable(const void *iface_addr, size_t iface_addr_len,
                                   size_t pid_ns_offset);
+
+/* Mapper iface address length of a peer of any version, used when the caller
+ * does not provide the remote address length */
+static inline size_t uct_mm_md_min_iface_addr_len(uct_mm_md_t *md)
+{
+    return md->iface_addr_len -
+           uct_mm_md_mapper_ops(md)->pid_ns_addr_len;
+}
 
 static inline void
 uct_mm_md_make_rkey(void *local_address, uintptr_t remote_address,
