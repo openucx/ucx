@@ -20,6 +20,30 @@
 #define UCT_RC_GDA_WQE_ERR              UCS_BIT(63)
 #define UCT_RC_GDA_WQE_MASK             UCS_MASK(63)
 
+/* CTA mode requires every producer of a QP to belong to the same block. */
+#ifndef UCT_RC_GDAKI_RESOURCE_SHARING_MODE
+#define UCT_RC_GDAKI_RESOURCE_SHARING_MODE \
+    DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU
+#endif
+
+static_assert((UCT_RC_GDAKI_RESOURCE_SHARING_MODE ==
+               DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA) ||
+                      (UCT_RC_GDAKI_RESOURCE_SHARING_MODE ==
+                       DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU),
+              "GDAKI QPs require CTA or GPU resource sharing");
+
+static constexpr cuda::thread_scope uct_rc_gdaki_thread_scope =
+        (UCT_RC_GDAKI_RESOURCE_SHARING_MODE ==
+         DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA) ?
+                cuda::thread_scope_block :
+                cuda::thread_scope_device;
+
+static constexpr doca_gpu_dev_verbs_sync_scope uct_rc_gdaki_sync_scope =
+        (UCT_RC_GDAKI_RESOURCE_SHARING_MODE ==
+         DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA) ?
+                DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA :
+                DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU;
+
 #ifndef UCT_RC_GDA_USE_LDG
 #define UCT_RC_GDA_USE_LDG 0
 #endif
@@ -200,37 +224,57 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
     doca_gpu_dev_verbs_store_wqe_seg(dseg_ptr, (uint64_t*)&(dseg));
 }
 
+UCS_F_DEVICE bool uct_rc_mlx5_gda_sq_boundary(const uct_rc_gdaki_dev_ep_t *ep,
+                                              uint64_t wqe_base,
+                                              uint64_t wqe_next)
+{
+    return (wqe_base ^ wqe_next) & uct_rc_mlx5_load_const(&ep->sq_wqe_num);
+}
+
 UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                                      uint64_t wqe_base, unsigned count,
                                      uint64_t flags)
 {
     auto qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> ref(
+    cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> ref(
             qp->sq_ready_index);
+    constexpr bool cta_sharing = uct_rc_gdaki_thread_scope ==
+                                 cuda::thread_scope_block;
     const uint64_t wqe_next = wqe_base + count;
-    const bool skip_db      = !(flags & UCT_DEVICE_FLAG_NODELAY) &&
-                              !((wqe_base ^ wqe_next) & 128);
+    const bool skip_db         = !(flags & UCT_DEVICE_FLAG_NODELAY) &&
+                                 !uct_rc_mlx5_gda_sq_boundary(ep, wqe_base, wqe_next);
 
-    if (skip_db) {
-        doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
+    if (!cta_sharing && skip_db) {
+        doca_gpu_dev_verbs_fence_release<uct_rc_gdaki_sync_scope>();
         const uint64_t wqe_base_orig = wqe_base;
         while (!ref.compare_exchange_strong(wqe_base, wqe_next,
-                                            cuda::std::memory_order_relaxed)) {
+                                            cuda::memory_order_relaxed)) {
             wqe_base = wqe_base_orig;
         }
     } else {
-        uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
-        auto *db_ptr = (uint64_t*)uct_rc_mlx5_load_const((uintptr_t*)&qp->sq_db);
-        auto dbrec_ptr = &ep->qps[cid].qp_dbrec[MLX5_SND_DBR];
-
-        while (READ_ONCE(qp->sq_ready_index) != wqe_base) {
+        /* Only the producer holding this ticket can advance the ready index. */
+        while (ref.load(cta_sharing ? cuda::memory_order_acquire :
+                                      cuda::memory_order_relaxed) != wqe_base) {
         }
-        doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
-        doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
-        doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
-        ref.store(wqe_next, cuda::std::memory_order_relaxed);
+
+        if (!skip_db) {
+            uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+            auto *db_ptr    = (uint64_t*)uct_rc_mlx5_load_const(
+                    (uintptr_t*)&qp->sq_db);
+            auto dbrec_ptr  = &qp->qp_dbrec[MLX5_SND_DBR];
+
+            doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+            doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
+            doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+        }
+
+        ref.store(wqe_next, cta_sharing ? cuda::memory_order_release :
+                                          cuda::memory_order_relaxed);
     }
-    doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA>();
+
+    if (!cta_sharing || !skip_db) {
+        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA>();
+    }
 }
 
 UCS_F_DEVICE bool
@@ -261,7 +305,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
 
     if (lane_id == 0) {
         uint16_t wqe_idx = (uint16_t)wqe_base;
-        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
+        /* Return the final credit before the next deferred batch fills the SQ. */
+        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx) ||
+            uct_rc_mlx5_gda_sq_boundary(ep, wqe_base, wqe_base + 1)) {
             cflag = DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
             if (comp != nullptr) {
                 comp->wqe_idx = wqe_base;
