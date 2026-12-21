@@ -175,10 +175,10 @@ uct_cuda_ipc_close_memhandle_legacy(uct_cuda_ipc_cache_region_t *region)
 }
 
 static void
-uct_cuda_ipc_close_memhandle_release(uct_cuda_ipc_cache_region_t *region)
+uct_cuda_ipc_close_memhandle_release(const uct_cuda_ipc_cache_region_t *region)
 {
 #if HAVE_CUDA_FABRIC
-    uct_cuda_ipc_cache_view_t *view;
+    const uct_cuda_ipc_cache_view_t *view;
     uint16_t i;
 
     if (region->key.ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) {
