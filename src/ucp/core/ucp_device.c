@@ -246,21 +246,24 @@ static ucs_status_t ucp_device_local_mem_list_element_pack(
     memh = UCS_PARAM_VALUE(UCP_DEVICE_MEM_LIST_ELEM_FIELD, element, memh, MEMH,
                            NULL);
 
-    /* Memory mapped before the worker opened the lane may lack its MD */
+    /* Memory mapped before the worker opened the lane may lack its MD. Another
+     * worker sharing the memh may add the MD concurrently, so hold the lock
+     * until its handle is read. */
+    UCP_THREAD_CS_ENTER(&context->mt_lock);
     if (!(memh->md_map & UCS_BIT(md_index)) &&
         ucp_memh_is_user_memh(memh) &&
         !(memh->flags & UCP_MEMH_FLAG_IMPORTED) &&
         (context->reg_md_map[memh->mem_type] & UCS_BIT(md_index))) {
-        UCP_THREAD_CS_ENTER(&context->mt_lock);
         status = ucp_memh_register_user(context, memh, UCS_BIT(md_index), 0,
                                         "device_mem_list");
-        UCP_THREAD_CS_EXIT(&context->mt_lock);
         if (status != UCS_OK) {
+            UCP_THREAD_CS_EXIT(&context->mt_lock);
             return status;
         }
     }
 
     uct_memh = memh->uct[md_index];
+    UCP_THREAD_CS_EXIT(&context->mt_lock);
     if (uct_memh == UCT_MEM_HANDLE_NULL) {
         ucs_error("invalid memh for md_index=%u", md_index);
         return UCS_ERR_INVALID_PARAM;
