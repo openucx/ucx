@@ -269,9 +269,9 @@ uct_mm_progress_fifo_tail(uct_mm_iface_t *iface)
         return;
     }
 
-    /* memory barrier - make sure that the memory is flushed before update the
-     * FIFO tail */
-    ucs_memory_cpu_store_fence();
+    /* memory barrier - make sure all reads from the FIFO slot complete
+     * before updating the FIFO tail */
+    ucs_memory_cpu_fence();
 
     iface->recv_fifo_ctl->tail = iface->read_index;
 }
