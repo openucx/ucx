@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -36,6 +37,9 @@ typedef struct ucm_event_installer {
     /* Prefix of the mapped device file path (as in /proc/self/maps) used to
      * report existing allocations, or NULL if the module has none */
     const char            *path_pattern;
+    /* Called after dlopen() loads a library, so a module can finish an
+     * installation which needs a library loaded later, or NULL */
+    void                  (*dlopen_cb)(void);
     ucs_list_link_t       list;
 } ucm_event_installer_t;
 
