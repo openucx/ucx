@@ -2,7 +2,7 @@
 #
 # Testing script for UCX namespace related functionality
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2023. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2023-2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -25,7 +25,9 @@ test_namespace_pid() {
 	echo "==== Running perftest different PID namespace test for $tl ===="
 
 	base_cmd="$base_perftest -t $test_type -m $mem_type -p $server_port"
-	config="UCX_PROTO_INFO=y UCX_TLS=$tl,sysv"
+	# Shared memory transports cannot reach a peer in another PID namespace,
+	# so active messages use the network namespace, which is shared
+	config="UCX_PROTO_INFO=y UCX_TLS=$tl,tcp"
 
 	# TODO: remove this once we have a way to test with multiple GPUs
 	config="$config CUDA_VISIBLE_DEVICES=0"
