@@ -337,7 +337,7 @@ UCS_TEST_P(test_ucp_device, create_success)
 }
 
 UCS_TEST_P(test_ucp_device, create_local_map_before_worker,
-           "MAX_HCA_PER_GPU=1")
+           "MAX_HCA_PER_GPU=0")
 {
     if (!has_transport("rc_gda")) {
         UCS_TEST_SKIP_R("no device transport selecting its own HCAs");
