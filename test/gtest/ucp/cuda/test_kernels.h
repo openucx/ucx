@@ -42,8 +42,10 @@ typedef struct {
             ucp_device_remote_mem_list_h recv_list;
             const uint64_t               *src;
             const volatile uint64_t      *dst;
+            uint32_t                     base;
             unsigned                     first;
             unsigned                     end;
+            unsigned                     read_end;
         } notif;
         struct {
             unsigned mem_list_index;

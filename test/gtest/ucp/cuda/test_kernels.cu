@@ -19,8 +19,7 @@
 UCS_F_DEVICE ucs_status_t
 ucp_test_put_with_notif(const test_ucp_device_kernel_params_t &params)
 {
-    constexpr uint32_t notif_base = 0xa1b2c300u;
-    const auto &batch             = params.notif;
+    const auto &batch = params.notif;
     uint32_t notif;
     ucs_status_t status;
 
@@ -36,14 +35,14 @@ ucp_test_put_with_notif(const test_ucp_device_kernel_params_t &params)
         size_t offset = index * sizeof(uint64_t);
         status = ucp_device_put_with_notif(params.local_mem_list, 0, offset,
                                            params.remote_mem_list, 0, offset,
-                                           sizeof(uint64_t), notif_base + index,
+                                           sizeof(uint64_t), batch.base + index,
                                            0, UCP_DEVICE_FLAG_NODELAY, nullptr);
         if (UCS_STATUS_IS_ERR(status)) {
             return status;
         }
     }
 
-    for (unsigned index = batch.first; index < batch.end; ++index) {
+    for (unsigned index = batch.first; index < batch.read_end; ++index) {
         const unsigned long long start = clock64();
         do {
             status = ucp_device_read_notif(batch.recv_list, 0, 0, index,
@@ -57,7 +56,7 @@ ucp_test_put_with_notif(const test_ucp_device_kernel_params_t &params)
         }
 
         const uint64_t payload = batch.dst[index];
-        if ((notif != notif_base + index) || (payload != batch.src[index])) {
+        if ((notif != batch.base + index) || (payload != batch.src[index])) {
             ucs_device_error("index %u: notif %#x, payload %#llx", index, notif,
                              (unsigned long long)payload);
             return UCS_ERR_IO_ERROR;
