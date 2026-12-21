@@ -32,10 +32,6 @@ variables:
     DEMANDS_DOCKER: 'ucx_docker'
     DEMANDS_ARM: 'ucx-arm64'
     TITLE_MASK: 'AZP/RELEASE: '
-  ${{ if eq(variables['Build.Reason'], 'IndividualCI') }}:
-    JUCX_TARGET: 'publish-release'
-  ${{ else }}:
-    JUCX_TARGET: 'publish-snapshot'
 
 resources:
   containers:
@@ -170,11 +166,11 @@ stages:
           arch: amd64
           container: centos8_cuda11_x86_64
           demands: ${{variables.DEMANDS_DOCKER}}
-          target: ${{variables.JUCX_TARGET}}
+          target: publish-release
 
       - template: jucx/jucx-build.yml
         parameters:
           arch: aarch64
           container: centos8_cuda11_aarch64
           demands: ${{variables.DEMANDS_ARM}}
-          target: ${{variables.JUCX_TARGET}}
+          target: publish-release
