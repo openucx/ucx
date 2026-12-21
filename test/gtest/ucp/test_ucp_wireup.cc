@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <tuple>
 
 extern "C" {
 #include <ucp/wireup/address.h>
@@ -2772,18 +2773,21 @@ protected:
         mock.setup(&iface->internal_ops->iface_is_reachable_v2, mock_func);
     }
 
+    typedef std::tuple<std::string, std::string, ucp_lane_type_mask_t>
+            lane_md_pair_t;
+
     /*
      * Select the lanes of an entity, on all devices of a transport, to the
      * address of the remote entity, and return the memory domain names of the
-     * local and remote device of each lane.
+     * local and remote device of each lane, with the types of the lane.
      */
-    std::set<std::pair<std::string, std::string>>
+    std::set<lane_md_pair_t>
     lane_md_pairs(entity &e, entity &remote, const std::string &tl_name,
                   ucs::mock &mock)
     {
         unpacked_address remote_address(remote.worker());
         ucp_context_h context = e.ucph();
-        std::set<std::pair<std::string, std::string>> md_pairs;
+        std::set<lane_md_pair_t> md_pairs;
         std::set<std::string> local_md_names;
         unsigned addr_indices[UCP_MAX_LANES];
         const ucp_address_entry_t *ae;
@@ -2831,7 +2835,7 @@ protected:
                         md_name(ucp_worker_iface(e.worker(),
                                                  key.lanes[lane].rsc_index)
                                         ->iface),
-                        md_name(ae->dev_addr));
+                        md_name(ae->dev_addr), key.lanes[lane].lane_types);
             }
         }
 
@@ -2849,6 +2853,7 @@ protected:
         ucp_worker_h worker       = sender().worker();
         ucp_context_h context     = worker->context;
         ucp_rsc_index_t dev_index = UCP_NULL_RESOURCE;
+        ucp_rsc_index_t num_devs  = 0;
         std::vector<ucp_address_entry_t> low, high;
         std::deque<std::string> dev_addrs;
         unsigned addr_indices[UCP_MAX_LANES];
@@ -2879,14 +2884,23 @@ protected:
             UCS_TEST_SKIP_R("no network device");
         }
 
-        m_high_dev_addrs.clear();
         receiver_address.unpack(worker);
+        ucp_unpacked_address_for_each(ae, &receiver_address.address) {
+            num_devs = std::max<ucp_rsc_index_t>(num_devs, ae->dev_index + 1);
+        }
+
+        /* The copies must fit in the 64-bit remote device bitmaps */
+        if ((2 * num_devs) > 64) {
+            UCS_TEST_SKIP_R("too many remote devices");
+        }
+
+        m_high_dev_addrs.clear();
         ucp_unpacked_address_for_each(ae, &receiver_address.address) {
             low.push_back(*ae);
             high.push_back(*ae);
             dev_addrs.emplace_back((const char*)ae->dev_addr, ae->dev_addr_len);
             high.back().dev_addr  = (uct_device_addr_t*)&dev_addrs.back()[0];
-            high.back().dev_index += receiver_address.address.address_count;
+            high.back().dev_index += num_devs;
             m_high_dev_addrs.insert(high.back().dev_addr);
         }
 
@@ -2945,8 +2959,7 @@ UCS_TEST_P(test_ucp_wireup_affinity, older_peer_device_order)
 UCS_TEST_P(test_ucp_wireup_affinity, symmetric_device_pairs)
 {
     ucp_context_h context = sender().ucph();
-    std::set<std::pair<std::string, std::string>> sender_pairs,
-            receiver_pairs, mirrored_pairs;
+    std::set<lane_md_pair_t> sender_pairs, receiver_pairs, mirrored_pairs;
     const ucp_tl_resource_desc_t *rsc = NULL;
     ucp_rsc_index_t index;
     ucs::mock mock;
@@ -2967,7 +2980,8 @@ UCS_TEST_P(test_ucp_wireup_affinity, symmetric_device_pairs)
     receiver_pairs = lane_md_pairs(receiver(), sender(), rsc->tl_rsc.tl_name,
                                    mock);
     for (const auto &md_pair : receiver_pairs) {
-        mirrored_pairs.emplace(md_pair.second, md_pair.first);
+        mirrored_pairs.emplace(std::get<1>(md_pair), std::get<0>(md_pair),
+                               std::get<2>(md_pair));
     }
 
     ASSERT_FALSE(sender_pairs.empty());
