@@ -142,27 +142,29 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
  * @a notif. The local memory element @a src_uct_elem and remote memory
  * element @a mem_elem must describe the transferred memory regions.
  *
- * User can pass @a comp to track sender-side completion. The remote peer reads
- * the receive completion using @ref uct_device_ep_read_notif.
+ * The remote peer reads @a notif with uct_device_ep_read_notif() on the same
+ * channel.
  *
+ * The sender must ensure that the number of outstanding notifications
+ * per peer and channel does not exceed the receiver's configured limit.
+ *
+ * @tparam      level           Level of cooperation of the transfer.
  * @param [in]  device_ep       Device endpoint to be used for the operation.
  * @param [in]  src_uct_elem    Local memory element for the source region.
- * @param [in]  mem_elem        Remote memory element for the destination region.
+ * @param [in]  mem_elem        Remote memory element for the destination.
  * @param [in]  address         Local virtual address to send data from.
  * @param [in]  remote_address  Remote virtual address to write data to.
  * @param [in]  length          Length in bytes of the data to send.
- * @param [in]  notif           Host-order 32-bit value in the remote completion.
+ * @param [in]  notif           32-bit notification value in host byte order.
  * @param [in]  channel_id      Channel ID to use for the transfer.
  * @param [in]  flags           Flags to modify the function behavior.
- * @param [in]  comp            Completion object to track the progress of operation.
+ * @param [out] comp            Optional sender-side completion object.
  *
- * @return UCS_INPROGRESS     - Operation successfully posted, use @ref
- *                              uct_device_ep_progress and @ref
- *                              uct_device_ep_check_completion to
- *                              check for completion.
- * @return UCS_ERR_NO_RESOURCE - No send queue space; retry the operation.
- * @return UCS_ERR_UNSUPPORTED - Operation is unsupported by the transport.
- * @return Error code as defined by @ref ucs_status_t
+ * @return UCS_INPROGRESS      - Operation posted. If @a comp is not NULL, use
+ *                               uct_device_ep_progress() and
+ *                               uct_device_ep_check_completion() to track it.
+ * @return UCS_ERR_NO_RESOURCE - No send queue space. Retry the operation.
+ * @return UCS_ERR_UNSUPPORTED - The transport does not support notifications.
  */
 template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
@@ -185,33 +187,35 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
 
 /**
  * @ingroup UCT_DEVICE
- * @brief Read a notification at the given index on an endpoint's channel.
+ * @brief Reads a notification at the given index on an endpoint's channel.
  *
  * Notification indices start at zero on each channel of a new endpoint.
  *
  * On UCS_OK, the call performs a system-scope acquire and writes the
- * notification to @a notif. Each reader advances its own notification index
- * after a successful read. On each channel, callers must successfully read
- * the last entry in each group of half the queue's capacity, in order.
- * Limit each cycle to half the queue's capacity. All readers must finish
- * before the next cycle starts.
+ * notification to @a notif. Each reader increments its own notification
+ * index by one after a successful read.
  *
- * On the receiving rc_gda interface, set UCX_RC_GDA_RX_QUEUE_LEN to a value
- * from 4 through 32768 to enable notification reads (default 0, disabled).
- * UCX rounds the configured depth up to a power of two. For example, with
- * UCX_RC_GDA_RX_QUEUE_LEN=64, each channel has a capacity of 64 entries and
- * each cycle is limited to 32 notifications. Successfully reading indices
- * 31, 63, 95, and so on returns receive credits at each half-queue boundary.
+ * The receiver must successfully read each notification at least once
+ * to make room for new notifications. A notification remains outstanding
+ * until all intended readers have finished reading it.
  *
- * @param [in]     device_ep         Device endpoint to be used for the operation.
- * @param [in]     channel_id        ID of the channel to read from.
- * @param [in]     notif_index       Zero-based notification index on this channel.
- * @param [out]    notif             Host-order 32-bit value from the completion.
+ * On the receiving rc_gda interface, UCX_RC_GDA_RX_QUEUE_LEN sets the
+ * maximum number of outstanding notifications per channel. Values from
+ * 2 through 16384 are rounded up to a power of two. The default of 0
+ * disables notification reads.
  *
- * @return UCS_OK              - Completion read.
- * @return UCS_INPROGRESS      - No completion is ready at the supplied index.
- * @return UCS_ERR_UNSUPPORTED - Operation is unsupported by the transport.
- * @return Error code as defined by @ref ucs_status_t
+ * @param [in]  device_ep   Device endpoint for the sending peer.
+ * @param [in]  channel_id  Channel ID used by the sender.
+ * @param [in]  notif_index Absolute notification index on this channel.
+ * @param [out] notif       32-bit value in host byte order, written only on
+ *                          success.
+ *
+ * @return UCS_OK              - Notification read successfully.
+ * @return UCS_INPROGRESS      - Notification pending. Retry with the same
+ *                               @a notif_index.
+ * @return UCS_ERR_UNSUPPORTED - Notification reads are disabled or unsupported.
+ * @return UCS_ERR_IO_ERROR    - The transport reported an error or an
+ *                               unexpected completion.
  */
 UCS_F_DEVICE ucs_status_t uct_device_ep_read_notif(uct_device_ep_h device_ep,
                                                    unsigned channel_id,

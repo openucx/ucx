@@ -623,10 +623,11 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
         return UCS_ERR_INVALID_PARAM;
     }
 
-    /* Four 16-byte RQ entries align the SQ. The 4-bit log_rq_size allows up to 2^15 entries. */
-    if ((rx_queue_len != 0) && ((rx_queue_len < 4) || (rx_queue_len > 32768))) {
+    /* Four 16-byte RQ entries align the SQ. The 4-bit log_rq_size limits
+     * the two halves of the RQ to 32768 entries in total. */
+    if ((rx_queue_len != 0) && ((rx_queue_len < 2) || (rx_queue_len > 16384))) {
         ucs_error(
-                "rc_gda RX_QUEUE_LEN must be 0 or between 4 and 32768 (got %u)",
+                "rc_gda RX_QUEUE_LEN must be 0 or between 2 and 16384 (got %u)",
                 rx_queue_len);
         return UCS_ERR_INVALID_PARAM;
     }
@@ -655,6 +656,9 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
                               &uct_rc_gdaki_iface_tl_ops,
                               &uct_rc_gdaki_internal_ops, tl_md, worker, params,
                               &config->super, &config->mlx5, &init_attr);
+
+    /* Each half of the RQ and RX CQ must hold a full notification budget. */
+    self->super.super.config.rx_qp_len = 2 * rx_queue_len;
 
     if (memcmp(gpu_name, UCT_DEVICE_CUDA_NAME, UCT_DEVICE_CUDA_NAME_LEN)) {
         ucs_error("wrong device name: %s\n", gpu_name);
