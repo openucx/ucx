@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+* Copyright (C) SambaNova Systems, 2026. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
 
@@ -140,6 +141,22 @@ bool ucp_test::has_any_transport(const std::vector<std::string>& tl_names) const
 bool ucp_test::has_any_transport(const std::string *tls, size_t tl_size) const {
     const std::vector<std::string> tl_names(tls, tls + tl_size);
     return has_any_transport(tl_names);
+}
+
+/* Check if UCP can copy memory of the given type, either by the CPU or with a
+ * memory type endpoint */
+bool ucp_test::is_mem_type_copy_supported(ucs_memory_type_t mem_type)
+{
+    return UCP_MEM_IS_ACCESSIBLE_FROM_CPU(mem_type) ||
+           (sender().worker()->mem_type_ep[mem_type] != NULL);
+}
+
+/* Check if RMA operations on memory of the given type are supported: memory
+ * which cannot be copied is accessed only by transports which register it */
+bool ucp_test::is_mem_type_rma_supported(ucs_memory_type_t mem_type)
+{
+    return is_mem_type_copy_supported(mem_type) ||
+           check_reg_mem_types(sender(), mem_type);
 }
 
 bool ucp_test::is_self() const {
@@ -1263,6 +1280,19 @@ bool ucp_test_base::entity::has_lane_with_caps(uint64_t caps,
     return false;
 }
 
+/* Check if the memory domain of a lane can register memory of the given type,
+ * either directly or as a dma-buf exported by another memory domain */
+static bool
+ucp_test_lane_can_reg_mem_type(ucp_ep_h ep, ucp_lane_index_t lane,
+                               ucs_memory_type_t mem_type)
+{
+    const uct_md_attr_v2_t *md_attr = ucp_ep_md_attr(ep, lane);
+
+    return (md_attr->reg_mem_types & UCS_BIT(mem_type)) ||
+           ((md_attr->flags & UCT_MD_FLAG_REG_DMABUF) &&
+            (ep->worker->context->dmabuf_mds[mem_type] != UCP_NULL_RESOURCE));
+}
+
 bool ucp_test_base::entity::is_rndv_zcopy_supported(
         uint64_t iface_cap, ucs_memory_type_t mem_type) const
 {
@@ -1395,7 +1425,7 @@ void ucp_test::disable_keepalive()
 
 bool ucp_test::check_reg_mem_types(const entity& e, ucs_memory_type_t mem_type) {
     for (ucp_lane_index_t lane = 0; lane < ucp_ep_num_lanes(e.ep()); lane++) {
-        if (ucp_ep_md_attr(e.ep(), lane)->reg_mem_types & UCS_BIT(mem_type)) {
+        if (ucp_test_lane_can_reg_mem_type(e.ep(), lane, mem_type)) {
             return true;
         }
     }
