@@ -1662,6 +1662,8 @@ build_for_tests() {
 # Run all tests
 #
 run_tests() {
+	python3 "${WORKSPACE}/buildlib/tools/test_blossom_coverage.py"
+
 	export UCX_PROTO_REQUEST_RESET=y
 
 	[ -n "$PREBUILT_TARBALL" ] || build_for_tests
