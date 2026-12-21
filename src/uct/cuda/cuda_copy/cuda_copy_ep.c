@@ -29,9 +29,6 @@ typedef struct {
     uct_cuda_copy_ctx_rsc_t *ctx_rsc;
 } uct_cuda_copy_ep_ctx_t;
 
-#define UCT_CUDA_COPY_PUT 0
-#define UCT_CUDA_COPY_GET 1
-
 static UCS_CLASS_INIT_FUNC(uct_cuda_copy_ep_t, const uct_ep_params_t *params)
 {
     uct_cuda_copy_iface_t *iface = ucs_derived_of(params->iface,
@@ -439,10 +436,9 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_zcopy,
 #if CUDA_VERSION >= 13000
 static UCS_F_ALWAYS_INLINE ucs_status_t
 uct_cuda_copy_post_cuda_sgl_async_copy(
-        uct_ep_h tl_ep, void *const *buffers, const size_t *lengths,
-        const uint64_t *remote_addrs, const size_t *counts,
-        const size_t *strides, size_t count, uct_completion_t *comp,
-        int direction, size_t *total_length_p)
+        uct_ep_h tl_ep, CUdeviceptr *dsts, CUdeviceptr *srcs,
+        const size_t *lengths, const size_t *counts, const size_t *strides,
+        size_t count, uct_completion_t *comp, size_t *total_length_p)
 {
     uct_cuda_copy_iface_t *iface = ucs_derived_of(tl_ep->iface,
                                                   uct_cuda_copy_iface_t);
@@ -450,9 +446,6 @@ uct_cuda_copy_post_cuda_sgl_async_copy(
     uct_cuda_copy_ep_ctx_t ctx;
     uct_cuda_queue_desc_t *q_desc;
     CUmemcpyAttributes attr;
-    CUdeviceptr *buffer_addrs;
-    CUdeviceptr *remote_ptrs;
-    CUdeviceptr *dsts, *srcs;
     CUdeviceptr *batch_dsts, *batch_srcs;
     CUstream *stream;
     size_t *batch_lengths;
@@ -479,18 +472,6 @@ uct_cuda_copy_post_cuda_sgl_async_copy(
         ucs_trace_data("Zero length sgl_zcopy: skip it");
         *total_length_p = 0;
         return UCS_OK;
-    }
-
-    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*buffers));
-    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*remote_addrs));
-    buffer_addrs = (CUdeviceptr *)buffers;
-    remote_ptrs  = (CUdeviceptr *)remote_addrs;
-    if (direction == UCT_CUDA_COPY_PUT) {
-        dsts = remote_ptrs;
-        srcs = buffer_addrs;
-    } else {
-        dsts = buffer_addrs;
-        srcs = remote_ptrs;
     }
 
     status = uct_cuda_copy_ep_get_ctx(iface, (void *)srcs[first],
@@ -524,6 +505,8 @@ uct_cuda_copy_post_cuda_sgl_async_copy(
                                                 sizeof(*batch_lengths)),
                                 "cuda_copy_sgl_batch");
         if (ucs_unlikely(batch_data == NULL)) {
+            ucs_error("failed to allocate cuda_copy sgl batch for %zu elements",
+                      num_nonempty);
             status = UCS_ERR_NO_MEMORY;
             goto err_mpool_put;
         }
@@ -534,13 +517,8 @@ uct_cuda_copy_post_cuda_sgl_async_copy(
         batch_count   = 0;
         for (i = 0; i < count; ++i) {
             if (lengths[i] != 0) {
-                if (direction == UCT_CUDA_COPY_PUT) {
-                    batch_dsts[batch_count] = remote_addrs[i];
-                    batch_srcs[batch_count] = (CUdeviceptr)buffers[i];
-                } else {
-                    batch_dsts[batch_count] = (CUdeviceptr)buffers[i];
-                    batch_srcs[batch_count] = remote_addrs[i];
-                }
+                batch_dsts[batch_count]    = dsts[i];
+                batch_srcs[batch_count]    = srcs[i];
                 batch_lengths[batch_count] = lengths[i];
                 ++batch_count;
             }
@@ -591,9 +569,12 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_put_sgl_zcopy,
     size_t total_length = 0;
     ucs_status_t status;
 
+    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*buffers));
+    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*remote_addrs));
+    /* Remote addresses are the copy destinations */
     status = uct_cuda_copy_post_cuda_sgl_async_copy(
-            tl_ep, buffers, lengths, remote_addrs, counts, strides, count, comp,
-            UCT_CUDA_COPY_PUT, &total_length);
+            tl_ep, (CUdeviceptr*)remote_addrs, (CUdeviceptr*)buffers, lengths,
+            counts, strides, count, comp, &total_length);
     UCT_TL_EP_STAT_OP_IF_SUCCESS(status,
                                  ucs_derived_of(tl_ep, uct_base_ep_t), PUT,
                                  ZCOPY, total_length);
@@ -613,9 +594,12 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_copy_ep_get_sgl_zcopy,
     ucs_status_t status;
     size_t i;
 
+    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*buffers));
+    UCS_STATIC_ASSERT(sizeof(CUdeviceptr) == sizeof(*remote_addrs));
+    /* Local buffers are the copy destinations */
     status = uct_cuda_copy_post_cuda_sgl_async_copy(
-            tl_ep, buffers, lengths, remote_addrs, counts, strides, count, comp,
-            UCT_CUDA_COPY_GET, &total_length);
+            tl_ep, (CUdeviceptr*)buffers, (CUdeviceptr*)remote_addrs, lengths,
+            counts, strides, count, comp, &total_length);
     if (!UCS_STATUS_IS_ERR(status)) {
         for (i = 0; i < count; ++i) {
             VALGRIND_MAKE_MEM_DEFINED(buffers[i], lengths[i]);

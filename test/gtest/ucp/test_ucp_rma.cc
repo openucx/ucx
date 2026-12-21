@@ -2828,9 +2828,47 @@ UCS_TEST_P(test_ucp_rma_sgl_contig, with_callback) {
 #if CUDART_VERSION >= 13000
 class test_ucp_rma_sgl_cuda_copy : public test_ucp_rma_sgl {
 public:
+    /* Parent variants use the same memory type on both sides. cuda_copy RMA
+     * is a host/device transfer, so keep each operation and pair it with the
+     * opposite memory type. */
+    static void get_test_variants(std::vector<ucp_test_variant>& variants)
+    {
+        std::vector<ucp_test_variant> same_mem_variants;
+
+        test_ucp_rma_sgl::get_test_variants(same_mem_variants);
+        for (const ucp_test_variant &variant : same_mem_variants) {
+            ucs_memory_type_t src_type = static_cast<ucs_memory_type_t>(
+                    variant.values[1].value);
+            ucs_memory_type_t dst_type = (src_type == UCS_MEMORY_TYPE_CUDA) ?
+                                         UCS_MEMORY_TYPE_HOST :
+                                         UCS_MEMORY_TYPE_CUDA;
+
+            if (!mem_buffer::is_mem_type_supported(dst_type)) {
+                continue;
+            }
+
+            variants.push_back(variant);
+            add_variant_value(variants.back().values, dst_type,
+                              ucs_memory_type_names[dst_type]);
+        }
+
+        if (variants.empty()) {
+            variants.swap(same_mem_variants);
+        }
+    }
+
     test_ucp_rma_sgl_cuda_copy()
     {
         modify_config("PROTOS", "put/sgl/offload,get/sgl/offload");
+    }
+
+    ucs_memory_type_t dst_mem_type() const override
+    {
+        if (GetParam().variant.values.size() > 3) {
+            return static_cast<ucs_memory_type_t>(get_variant_value(3));
+        }
+
+        return test_ucp_rma_sgl::dst_mem_type();
     }
 
 protected:
