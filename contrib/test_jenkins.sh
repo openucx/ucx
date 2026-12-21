@@ -23,10 +23,10 @@
 # Optional environment variables (could be set by job configuration):
 #  - nworkers : number of parallel executors
 #  - worker   : number of current parallel executor
-#  - UCX_PERFTEST_REPEAT               : device perftest runs per side for
-#                                        the base-vs-head compare (default 3)
-#  - UCX_PERFTEST_REGRESSION_THRESHOLD : advisory regression threshold, in
-#                                        percent (default 15)
+#  - PERFTEST_REPEAT               : device perftest runs per side for
+#                                    the base-vs-head compare (default 3)
+#  - PERFTEST_REGRESSION_THRESHOLD : advisory regression threshold, in
+#                                    percent (default 15)
 #
 
 source $(dirname $0)/../buildlib/az-helpers.sh
@@ -956,7 +956,7 @@ run_device_perftest_at() {
 	# TODO: Run with cuda_ipc_tls (cuda_copy,rc,cuda_ipc)
 	export UCX_TLS="cuda_copy,rc,rc_gda"
 	# Bound both peers so a hung build cannot stall the job
-	run_client_server_app "timeout 5m ${inst}/bin/ucx_perftest" \
+	run_client_server_app "timeout -s ABRT -k 30s 5m ${inst}/bin/ucx_perftest" \
 		"${ucp_test_args}" "${ucp_client_args}" 0 0 "${out_file}"
 	unset UCX_TLS
 	unset CUDA_VISIBLE_DEVICES
@@ -1011,10 +1011,10 @@ run_ucx_perftest_cuda_device() {
 	fi
 
 	echo "==== Running ucx_perftest with cuda kernel ===="
-	local repeat="${UCX_PERFTEST_REPEAT:-3}"
+	local repeat="${PERFTEST_REPEAT:-3}"
 	# OSU perf (dedicated nodes) uses 5%; device perf runs on shared, noisier
 	# GPU CI nodes, so the default tolerance is higher.
-	local threshold="${UCX_PERFTEST_REGRESSION_THRESHOLD:-15}"
+	local threshold="${PERFTEST_REGRESSION_THRESHOLD:-15}"
 	local res_dir="${WORKSPACE}/device_perf"
 	rm -rf "${res_dir}"
 	mkdir -p "${res_dir}"
