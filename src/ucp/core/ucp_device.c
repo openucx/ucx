@@ -248,12 +248,12 @@ static ucs_status_t ucp_device_local_mem_list_element_pack(
 
     /* Memory mapped before the worker opened the lane may lack its MD */
     if (!(memh->md_map & UCS_BIT(md_index)) &&
+        ucp_memh_is_user_memh(memh) &&
         !(memh->flags & UCP_MEMH_FLAG_IMPORTED) &&
-        !ucp_memh_is_zero_length(memh) &&
         (context->reg_md_map[memh->mem_type] & UCS_BIT(md_index))) {
         UCP_THREAD_CS_ENTER(&context->mt_lock);
-        status = ucp_memh_register(context, memh, UCS_BIT(md_index), 0,
-                                   "device_mem_list");
+        status = ucp_memh_register_user(context, memh, UCS_BIT(md_index), 0,
+                                        "device_mem_list");
         UCP_THREAD_CS_EXIT(&context->mt_lock);
         if (status != UCS_OK) {
             return status;
