@@ -126,10 +126,10 @@ out_publish:
     status    = UCT_CUDADRV_FUNC_LOG_ERR(
             cuMemsetD32Async(cq_dbrec, dbrec, 1, stream));
     if (status == UCS_OK) {
-        /* The reset RQ starts at WQE zero. Clear its old credits before reuse. */
+        /* The reset RQ starts at WQE zero. Repost the existing WQEs. */
         status = UCT_CUDADRV_FUNC_LOG_ERR(
                 cuMemsetD32Async((CUdeviceptr)&dev_qp->qp_dbrec[MLX5_RCV_DBR],
-                                 0, 1, stream));
+                                 htonl(depth), 1, stream));
     }
 
     return status;
@@ -661,8 +661,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
     uct_rc_gdaki_channel_t *channel;
     ucs_status_t status;
     CUdeviceptr sq_db;
-    struct mlx5_wqe_data_seg *rq_wqes = NULL;
-    unsigned i, j;
+    unsigned i;
     size_t dev_ep_host_size, rq_bytes, rx_cq_bytes;
     uintptr_t wq_base;
     unsigned sq_wqe_num, rq_wqe_num;
@@ -690,22 +689,8 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
             goto out_ctx;
         }
 
-        rq_bytes    = rq_wqe_num * sizeof(*rq_wqes);
+        rq_bytes    = rq_wqe_num * sizeof(struct mlx5_wqe_data_seg);
         rx_cq_bytes = uct_rc_gdaki_rx_cq_size(iface);
-        if (rq_wqe_num != 0) {
-            const uint32_t invalid_lkey = htonl(MLX5_INVALID_LKEY);
-
-            rq_wqes = ucs_calloc(rq_wqe_num, sizeof(*rq_wqes), "gdaki rq");
-            if (rq_wqes == NULL) {
-                status = UCS_ERR_NO_MEMORY;
-                goto out_free;
-            }
-            /* A zero-SGE receive is represented by the invalid-lkey terminator.
-             * RDMA WRITE_WITH_IMM uses the RQ only for notification, not payload. */
-            for (j = 0; j < rq_wqe_num; ++j) {
-                rq_wqes[j].lkey = invalid_lkey;
-            }
-        }
 
         dev_ep->atomic_va    = iface->atomic_buff;
         dev_ep->atomic_lkey  = htonl(iface->atomic_mr->lkey);
@@ -723,18 +708,10 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
             channel = &ep->channel_block->channels[i];
             ucs_assert(channel->qp.reg == &iface->uar_wrap->uar->super);
             if (rq_wqe_num != 0) {
-                status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemcpyHtoD(
-                        (CUdeviceptr)(wq_base + i * dev_ep->wq_stride), rq_wqes,
-                        rq_bytes));
-                if (status != UCS_OK) {
-                    goto out_free;
-                }
                 dev_ep->qps[i].rx_cq_daddr    = channel->rx_cq.cq_buf;
                 dev_ep->qps[i].cq_reuse_start = channel->rx_cq.cq_ci;
                 dev_ep->qps[i].rx_cq_dbrec[UCT_IB_MLX5_CQ_SET_CI] = htonl(
                         channel->rx_cq.cq_ci);
-                /* This synchronous copy publishes the initially prepared RQ
-                 * entries after QP setup, and works with an already-RTS QP. */
                 dev_ep->qps[i].qp_dbrec[MLX5_RCV_DBR] = htonl(rq_wqe_num);
             }
 
@@ -748,12 +725,11 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         status = UCT_CUDADRV_FUNC_LOG_ERR(
                 cuMemcpyHtoD((CUdeviceptr)ep->channel_block->gpu_ptr, dev_ep,
                              dev_ep_host_size));
+        ucs_free(dev_ep);
         if (status != UCS_OK) {
-            goto out_free;
+            goto out_ctx;
         }
 
-        ucs_free(rq_wqes);
-        ucs_free(dev_ep);
         (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
 
         ep->dev_ep_init = 1;
@@ -763,9 +739,6 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
     pthread_mutex_unlock(&iface->ep_init_lock);
     return UCS_OK;
 
-out_free:
-    ucs_free(rq_wqes);
-    ucs_free(dev_ep);
 out_ctx:
     (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
 out_unlock:

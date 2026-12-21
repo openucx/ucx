@@ -232,6 +232,63 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
     }
 }
 
+static ucs_status_t
+uct_rc_gdaki_init_rqs(uct_rc_gdaki_iface_t *iface, void *gpu_mem,
+                      size_t dev_ep_size, unsigned num_elems,
+                      size_t ep_wq_offset, const uct_ib_mlx5_qp_attr_t *qp_attr)
+{
+    const unsigned depth        = qp_attr->max_rx;
+    const uint32_t invalid_lkey = htonl(MLX5_INVALID_LKEY);
+    struct mlx5_wqe_data_seg *wqes;
+    uct_rc_gdaki_dev_ep_t *dev_ep;
+    CUdeviceptr wq_base;
+    unsigned i, ep_index;
+    ucs_status_t status;
+
+    /* WRITE_WITH_IMM only consumes a receive for the notification. The
+     * zero-SGE WQEs stay valid across QP resets. */
+    wqes = ucs_calloc(depth, sizeof(*wqes), "gdaki rq");
+    if (wqes == NULL) {
+        return UCS_ERR_NO_MEMORY;
+    }
+    for (i = 0; i < depth; ++i) {
+        wqes[i].lkey = invalid_lkey;
+    }
+
+    status = UCT_CUDADRV_FUNC_LOG_ERR(cuCtxPushCurrent(iface->cuda.ctx));
+    if (status != UCS_OK) {
+        goto out_free;
+    }
+
+    for (ep_index = 0; ep_index < num_elems; ++ep_index) {
+        dev_ep  = UCS_PTR_BYTE_OFFSET(gpu_mem, ep_index * dev_ep_size);
+        wq_base = (CUdeviceptr)dev_ep + ep_wq_offset;
+        for (i = 0; i < iface->num_channels; ++i) {
+            status = UCT_CUDADRV_FUNC_LOG_ERR(
+                    cuMemcpyHtoD(wq_base + i * qp_attr->len, wqes,
+                                 depth * sizeof(*wqes)));
+            if (status != UCS_OK) {
+                goto out_ctx;
+            }
+        }
+
+        /* Publish all receive doorbells while the QPs are still in INIT. */
+        status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemsetD2D32(
+                (CUdeviceptr)&dev_ep->qps[0].qp_dbrec[MLX5_RCV_DBR],
+                sizeof(dev_ep->qps[0]), htonl(depth), 1, iface->num_channels));
+        if (status != UCS_OK) {
+            goto out_ctx;
+        }
+    }
+    status = UCT_CUDADRV_FUNC_LOG_ERR(cuStreamSynchronize(NULL));
+
+out_ctx:
+    (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
+out_free:
+    ucs_free(wqes);
+    return status;
+}
+
 ucs_status_t
 uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                                 uct_rc_gdaki_channel_block_mem_t *mem,
@@ -346,6 +403,17 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
             if (status != UCS_OK) {
                 goto err_destroy_rx_cq;
             }
+        }
+    }
+
+    if (qp_attr.max_rx != 0) {
+        status = uct_rc_gdaki_init_rqs(iface, mem->gpu_mem, dev_ep_size,
+                                       num_elems, ep_wq_offset, &qp_attr);
+        if (status != UCS_OK) {
+            uct_rc_gdaki_chunk_channels_destroy(iface, mp, elems, num_elems,
+                                                num_elems,
+                                                iface->num_channels - 1);
+            return status;
         }
     }
 
