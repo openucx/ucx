@@ -1964,6 +1964,8 @@ protected:
         std::vector<ucp_rkey_h>              rkeys;
         std::vector<size_t>                  counts;
         std::vector<size_t>                  strides;
+        std::vector<size_t>                  remote_counts;
+        std::vector<size_t>                  remote_strides;
         std::vector<std::vector<uint8_t>>    remote_data;
         uint64_t                             null_local_arrays  = 0;
         uint64_t                             null_remote_arrays = 0;
@@ -2111,6 +2113,12 @@ protected:
                                             UCP_DT_REMOTE_SGL_FIELD_LENGTHS);
         sgl.rkeys               = sgl_array(ctx.rkeys, ctx.null_remote_arrays,
                                             UCP_DT_REMOTE_SGL_FIELD_RKEYS);
+        if (field_mask & UCP_DT_REMOTE_SGL_FIELD_COUNTS) {
+            sgl.counts = ctx.remote_counts.data();
+        }
+        if (field_mask & UCP_DT_REMOTE_SGL_FIELD_STRIDES) {
+            sgl.strides = ctx.remote_strides.data();
+        }
         return sgl;
     }
 
@@ -2282,6 +2290,43 @@ protected:
                 static_cast<const ucp_proto_multi_priv_t*>(
                         req->send.proto_config->priv);
         EXPECT_GE(req->send.state.uct_comp.count, mpriv->num_lanes);
+
+        request_wait(sptr);
+        flush_ep(sender());
+        check_sgl_data(ctx);
+    }
+
+    /* Post one SGL whose local blocks are contiguous, and expect it to be
+       posted at once, rather than a block per entry. The blocks must not be
+       shorter than the minimal GET fragment, otherwise GET splits the elements
+       to contiguous requests. */
+    void test_sgl_contig_blocks(const std::vector<size_t> &lengths,
+                                const std::vector<size_t> &counts) {
+        const char *proto_name = (op() == SGL_OP_PUT) ? "put/sgl/offload" :
+                                                        "get/sgl/offload";
+
+        test_sgl(1, UCS_KBYTE);
+
+        sgl_ctx ctx;
+        init_sgl_ctx(ctx, lengths, counts, lengths);
+
+        ucp_dt_local_sgl_t local   = make_local_sgl(
+                ctx, LOCAL_MASK_STRIDED | UCP_DT_LOCAL_SGL_FIELD_MEMHS);
+        ucp_dt_remote_sgl_t remote = make_remote_sgl(ctx, REMOTE_MASK_DEFAULT);
+        ucp_request_param_t param  = make_sgl_param(&remote, lengths.size());
+        ucs_status_ptr_t sptr      = sgl_op_nbx(&local, lengths.size(),
+                                                UCP_REMOTE_ADDR_INVALID,
+                                                UCP_RKEY_INVALID, &param);
+        const ucp_request_t *req   = UCS_PTR_IS_PTR(sptr) ?
+                                     (const ucp_request_t*)sptr - 1 : nullptr;
+        if ((req == nullptr) ||
+            strcmp(req->send.proto_config->proto->name, proto_name)) {
+            ASSERT_UCS_OK(request_wait(sptr));
+            flush_ep(sender());
+            UCS_TEST_SKIP_R("SGL offload protocol was not selected");
+        }
+
+        EXPECT_EQ(lengths.size(), req->send.state.dt_iter.offset);
 
         request_wait(sptr);
         flush_ep(sender());
@@ -2565,6 +2610,21 @@ UCS_TEST_P(test_ucp_rma_sgl_data, strided) {
     test_sgl_strided({256}, {8}, {512}, true, true);
 }
 
+/* Contiguous local blocks, alone and mixed with strided and single blocks */
+UCS_TEST_P(test_ucp_rma_sgl_data, strided_contig_blocks) {
+    test_sgl_strided({64}, {4096}, {64});
+    test_sgl_strided({64, 128, 256}, {4096, 4, 16}, {64, 256, 256});
+    test_sgl_strided({128, 64, 512}, {4, 2048, 1}, {256, 64, 0});
+}
+
+/* More blocks than the send queues of all lanes can hold */
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data,
+                     strided_contig_blocks_posted_at_once,
+                     RUNNING_ON_VALGRIND) {
+    test_sgl_contig_blocks({256}, {64 * UCS_KBYTE});
+    test_sgl_contig_blocks({256, 512}, {32 * UCS_KBYTE, 16 * UCS_KBYTE});
+}
+
 UCS_TEST_P(test_ucp_rma_sgl_data, strided_empty) {
     test_sgl_strided({0, 64, 128, 256}, {1, 0, 4, 1}, {0, 128, 256, 0});
     test_sgl_strided({64, 128, 0}, {0, 4, 1}, {64, 512, 0});
@@ -2591,6 +2651,7 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl_data, strided_batches,
         test_sgl_strided({512}, {1000}, {1024});
         test_sgl_strided({64, 512, 100}, {300, 129, 3}, {128, 1024, 300});
         test_sgl_strided({4 * UCS_KBYTE}, {300}, {8 * UCS_KBYTE});
+        test_sgl_strided({64}, {4096}, {64});
         if (HasFailure() || (num_errors() > 0)) {
             break;
         }
@@ -2853,6 +2914,24 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_remote_length_mismatch,
     ctx.remote_lengths[0] = 64;
     expect_sgl_invalid_param_ctx(ctx, LOCAL_MASK_STRIDED, REMOTE_MASK_DEFAULT,
                                  1);
+}
+
+UCS_TEST_P(test_ucp_rma_sgl, remote_counts_strides_unsupported) {
+    static const uint64_t fields[] = {UCP_DT_REMOTE_SGL_FIELD_COUNTS,
+                                      UCP_DT_REMOTE_SGL_FIELD_STRIDES,
+                                      UCP_DT_REMOTE_SGL_FIELD_COUNTS |
+                                      UCP_DT_REMOTE_SGL_FIELD_STRIDES};
+    sgl_ctx ctx;
+
+    init_sgl_ctx(ctx, {64}, {4}, {128});
+    ctx.remote_lengths = {128};
+    ctx.remote_counts  = {2};
+    ctx.remote_strides = {256};
+    for (uint64_t field : fields) {
+        expect_sgl_status_ctx(ctx, LOCAL_MASK_STRIDED,
+                              REMOTE_MASK_DEFAULT | field, 1,
+                              UCS_ERR_UNSUPPORTED);
+    }
 }
 
 UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_memh_out_of_range,

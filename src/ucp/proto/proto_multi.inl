@@ -480,26 +480,49 @@ ucp_proto_rma_sgl_offload_send_frags(
                      uct_rkeys, frag_count);
 }
 
+/* A piece ends at a block boundary of either side. The remote side of an
+ * element is a single block, so contiguous local blocks are one piece. */
+static UCS_F_ALWAYS_INLINE void
+ucp_proto_rma_sgl_elem_pieces(const ucp_request_t *req, size_t index,
+                              ucp_proto_rma_sgl_pieces_t *pieces)
+{
+    const ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
+    const ucp_dt_sgl_blocks_t *blocks  = &req->send.rma.sgl.blocks;
+
+    if (ucp_datatype_iter_sgl_elem_is_strided(dt_iter, blocks, index)) {
+        pieces->length       = dt_iter->type.sgl.lengths[index];
+        pieces->count        = blocks->counts[index];
+        pieces->local_stride = blocks->strides[index];
+    } else {
+        pieces->length       = ucp_datatype_iter_sgl_elem_length(dt_iter,
+                                                                 blocks,
+                                                                 index);
+        pieces->count        = 1;
+        pieces->local_stride = pieces->length;
+    }
+
+    pieces->remote_stride = pieces->length;
+}
+
 static UCS_F_ALWAYS_INLINE ucs_status_t
-ucp_proto_rma_sgl_offload_send_blocks(
+ucp_proto_rma_sgl_offload_send_pieces(
         ucp_request_t *req, const ucp_proto_multi_lane_priv_t *lpriv,
-        size_t start_index, size_t start_block, size_t block_count,
+        size_t start_index, size_t start_piece, size_t piece_count,
         uct_mem_h *uct_memhs, uct_rkey_t *uct_rkeys,
         ucp_proto_rma_sgl_post_func_t post_func)
 {
     ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
-    const size_t *counts         = req->send.rma.sgl.blocks.counts;
-    const size_t *strides        = req->send.rma.sgl.blocks.strides;
-    size_t buffers_size          = block_count * sizeof(void*);
-    size_t lengths_size          = block_count * sizeof(size_t);
-    size_t remote_addrs_size     = block_count * sizeof(uint64_t);
+    size_t buffers_size          = piece_count * sizeof(void*);
+    size_t lengths_size          = piece_count * sizeof(size_t);
+    size_t remote_addrs_size     = piece_count * sizeof(uint64_t);
     void **buffers               = ucs_alloc_on_stack(buffers_size,
-                                                      "sgl_block_buffers");
+                                                      "sgl_piece_buffers");
     size_t *lengths              = ucs_alloc_on_stack(lengths_size,
-                                                      "sgl_block_lengths");
+                                                      "sgl_piece_lengths");
     uint64_t *remote_addrs       = ucs_alloc_on_stack(remote_addrs_size,
-                                                      "sgl_block_raddrs");
-    size_t i, end, index, block, length;
+                                                      "sgl_piece_raddrs");
+    ucp_proto_rma_sgl_pieces_t pieces;
+    size_t i, end, index, piece;
     uct_mem_h uct_memh;
     uct_rkey_t uct_rkey;
     ucs_status_t status;
@@ -509,26 +532,26 @@ ucp_proto_rma_sgl_offload_send_blocks(
         goto out;
     }
 
-    /* The remote side of an element is contiguous */
-    for (i = 0, index = start_index, block = start_block; i < block_count;
-         index++, block = 0) {
-        length = dt_iter->type.sgl.lengths[index];
+    for (i = 0, index = start_index, piece = start_piece; i < piece_count;
+         index++, piece = 0) {
+        ucp_proto_rma_sgl_elem_pieces(req, index, &pieces);
         ucp_proto_rma_sgl_elem_uct_keys(req, lpriv, index, &uct_memh,
                                         &uct_rkey);
-        for (end = i + ucs_min(counts[index] - block, block_count - i);
-             i < end; i++, block++) {
+        for (end = i + ucs_min(pieces.count - piece, piece_count - i);
+             i < end; i++, piece++) {
             buffers[i]      = UCS_PTR_BYTE_OFFSET(
-                    dt_iter->type.sgl.buffers[index], block * strides[index]);
-            lengths[i]      = length;
+                    dt_iter->type.sgl.buffers[index],
+                    piece * pieces.local_stride);
+            lengths[i]      = pieces.length;
             remote_addrs[i] = req->send.rma.sgl.remote_addrs[index] +
-                              (block * length);
+                              (piece * pieces.remote_stride);
             uct_memhs[i]    = uct_memh;
             uct_rkeys[i]    = uct_rkey;
         }
     }
 
     status = post_func(req, lpriv, buffers, lengths, uct_memhs, remote_addrs,
-                       uct_rkeys, block_count);
+                       uct_rkeys, piece_count);
 
 out:
     /* coverity[incorrect_free] */
@@ -540,8 +563,8 @@ out:
     return status;
 }
 
-/* Post the user arrays as a batch, or fall back to copying fragments. A strided
- * element is a run of blocks, each counted and posted as a separate element. */
+/* Post the user arrays as a batch, or fall back to copying fragments. An
+ * element is posted as pieces, see ucp_proto_rma_sgl_elem_pieces(). */
 static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_rma_sgl_offload_send_func(
         ucp_request_t *req, const ucp_proto_multi_lane_priv_t *lpriv,
@@ -558,13 +581,14 @@ ucp_proto_rma_sgl_offload_send_func(
     const size_t *counts         = req->send.rma.sgl.blocks.counts;
     size_t start_index           = dt_iter->offset;
     size_t frag_offset           = dt_iter->type.sgl.frag_offset;
+    ucp_proto_rma_sgl_pieces_t pieces;
     size_t uct_rkeys_size;
     size_t uct_memhs_size;
     uct_rkey_t *uct_rkeys;
     uct_mem_h *uct_memhs;
     ucs_status_t status;
-    size_t elem_count, idx, length, total_length, start_block, block;
-    size_t num_blocks, batch_blocks;
+    size_t elem_count, idx, total_length, start_piece, piece;
+    size_t num_pieces, batch_pieces;
 
     ucs_assert(max_payload > 0);
     ucs_assert(start_index < dt_iter->length);
@@ -573,44 +597,41 @@ ucp_proto_rma_sgl_offload_send_func(
     next_iter->offset               = start_index;
     next_iter->type.sgl.frag_offset = frag_offset;
 
-    /* The first block must be posted as a whole, otherwise it is fragmented */
-    length = lengths[start_index];
-    if (ucs_unlikely((length == 0) || (length > max_payload) ||
-                     ((counts == NULL) ?
-                      (frag_offset != 0) :
-                      ((counts[start_index] == 0) ||
-                       ((frag_offset % length) != 0))))) {
+    /* The first piece must be posted as a whole, otherwise it is fragmented */
+    ucp_proto_rma_sgl_elem_pieces(req, start_index, &pieces);
+    if (ucs_unlikely((pieces.length == 0) || (pieces.length > max_payload) ||
+                     ((frag_offset % pieces.length) != 0))) {
         return ucp_proto_rma_sgl_offload_send_frags(req, lpriv, max_frag_count,
                                                     min_frag, next_iter,
                                                     post_func);
     }
 
     /* Stop at the lane payload, so that each lane sends its share of the
-     * message. 'elem_count' is the number of posted blocks. */
-    start_block = (counts == NULL) ? 0 : (frag_offset / length);
-    for (idx = start_index, block = start_block, elem_count = 0,
+     * message. 'elem_count' is the number of posted pieces. */
+    start_piece = frag_offset / pieces.length;
+    for (idx = start_index, piece = start_piece, elem_count = 0,
          total_length = 0;
          (idx < dt_iter->length) && (elem_count < lpriv->max_sgl_zcopy_count);
-         idx++, block = 0) {
-        length     = lengths[idx];
-        num_blocks = (counts == NULL) ? 1 : (counts[idx] - block);
-        if ((length == 0) || (num_blocks == 0)) {
+         idx++, piece = 0) {
+        ucp_proto_rma_sgl_elem_pieces(req, idx, &pieces);
+        if (pieces.length == 0) {
             break;
         }
 
-        ucs_assertv(length >= min_frag, "length=%zu min_frag=%zu", length,
-                    min_frag);
+        ucs_assertv(pieces.length >= min_frag, "length=%zu min_frag=%zu",
+                    pieces.length, min_frag);
 
-        batch_blocks = ucs_min(num_blocks,
+        num_pieces   = pieces.count - piece;
+        batch_pieces = ucs_min(num_pieces,
                                lpriv->max_sgl_zcopy_count - elem_count);
-        if ((total_length + (batch_blocks * length)) > max_payload) {
-            batch_blocks = (max_payload - total_length) / length;
+        if ((total_length + (batch_pieces * pieces.length)) > max_payload) {
+            batch_pieces = (max_payload - total_length) / pieces.length;
         }
 
-        elem_count   += batch_blocks;
-        total_length += batch_blocks * length;
-        if (batch_blocks < num_blocks) {
-            block += batch_blocks;
+        elem_count   += batch_pieces;
+        total_length += batch_pieces * pieces.length;
+        if (batch_pieces < num_pieces) {
+            piece += batch_pieces;
             break;
         }
     }
@@ -640,11 +661,11 @@ ucp_proto_rma_sgl_offload_send_func(
     }
 
     next_iter->offset               = idx;
-    next_iter->type.sgl.frag_offset = (block == 0) ? 0 : (block * length);
+    next_iter->type.sgl.frag_offset = piece * pieces.length;
 
     if (counts != NULL) {
-        status = ucp_proto_rma_sgl_offload_send_blocks(req, lpriv, start_index,
-                                                       start_block, elem_count,
+        status = ucp_proto_rma_sgl_offload_send_pieces(req, lpriv, start_index,
+                                                       start_piece, elem_count,
                                                        uct_memhs, uct_rkeys,
                                                        post_func);
         goto out;

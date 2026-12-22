@@ -135,6 +135,16 @@ typedef struct {
                 UCP_RMA_SGL_CHECK_PARAMS(_buffer, _count, _remote_addr, \
                                          _rkey, _param); \
                 (_dt_info).remote     = (_param)->remote; \
+                /* The protocols assume the remote side of an element is \
+                 * contiguous */ \
+                if (ucs_unlikely((_dt_info).remote->field_mask & \
+                                 (UCP_DT_REMOTE_SGL_FIELD_COUNTS | \
+                                  UCP_DT_REMOTE_SGL_FIELD_STRIDES))) { \
+                    ucs_debug("sgl remote counts and strides are not " \
+                              "supported"); \
+                    ret = UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED); \
+                    goto out_unlock; \
+                } \
                 (_rkey)               = (_dt_info).remote->rkeys[0]; \
                 (_dt_info).sgl_blocks = ucp_dt_sgl_local_blocks(_sgl); \
                 (_dt_info).sgl_length = ucp_dt_sgl_length( \
