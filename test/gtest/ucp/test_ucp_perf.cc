@@ -478,6 +478,36 @@ UCS_TEST_P(test_ucp_perf_op_attr, bw)
     }
 }
 
+/* The requests of the UCP tests take these flags, which replace the default
+ * ones of the test type when they are set, also with no flag */
+UCS_TEST_P(test_ucp_perf_op_attr, flags)
+{
+    static const ucx_perf_test_type_t test_types[] = {
+        UCX_PERF_TEST_TYPE_STREAM_UNI, UCX_PERF_TEST_TYPE_PINGPONG
+    };
+    static const uint32_t op_attr_flags[] = {
+        0,
+        UCP_OP_ATTR_FLAG_FAST_CMPL,
+        UCP_OP_ATTR_FLAG_MULTI_SEND | UCP_OP_ATTR_FLAG_NO_IMM_CMPL
+    };
+    ucx_perf_params_t params{};
+
+    params.test_type = UCX_PERF_TEST_TYPE_STREAM_UNI;
+    EXPECT_EQ((uint32_t)UCP_OP_ATTR_FLAG_MULTI_SEND,
+              ucx_perf_ucp_op_attr_flags(&params));
+    params.test_type = UCX_PERF_TEST_TYPE_PINGPONG;
+    EXPECT_EQ(0u, ucx_perf_ucp_op_attr_flags(&params));
+
+    params.ucp.op_attr_set = 1;
+    for (auto test_type : test_types) {
+        for (auto flags : op_attr_flags) {
+            params.test_type         = test_type;
+            params.ucp.op_attr_flags = flags;
+            EXPECT_EQ(flags, ucx_perf_ucp_op_attr_flags(&params));
+        }
+    }
+}
+
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_perf_op_attr, shm, "shm")
 
 

@@ -282,8 +282,6 @@ public:
         params.cb.send      = cb;
         params.user_data    = this;
 
-        params.op_attr_mask |= op_attr_flags();
-
         if ((CMD == UCX_PERF_CMD_FADD) || (CMD == UCX_PERF_CMD_SWAP) ||
             (CMD == UCX_PERF_CMD_CSWAP)) {
             params.op_attr_mask |= UCP_OP_ATTR_FIELD_REPLY_BUFFER;
@@ -293,16 +291,6 @@ public:
         fill_common_params(params, m_perf.ucp.send_memh);
     }
 
-    uint32_t op_attr_flags() const
-    {
-        if (m_perf.params.ucp.op_attr_set) {
-            return m_perf.params.ucp.op_attr_flags;
-        }
-
-        return (TYPE == UCX_PERF_TEST_TYPE_STREAM_UNI) ?
-               UCP_OP_ATTR_FLAG_MULTI_SEND : 0;
-    }
-
     void fill_common_params(ucp_request_param_t &params, ucp_mem_h memh)
     {
         if (m_perf.params.flags & UCX_PERF_TEST_FLAG_PREREG) {
@@ -310,7 +298,7 @@ public:
             params.memh          = memh;
         }
 
-        params.op_attr_mask |= op_attr_flags();
+        params.op_attr_mask |= ucx_perf_ucp_op_attr_flags(&m_perf.params);
     }
 
     void UCS_F_ALWAYS_INLINE blocking_progress() {

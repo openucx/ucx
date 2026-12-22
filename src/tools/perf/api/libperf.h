@@ -380,6 +380,13 @@ ucs_status_t ucx_perf_run(const ucx_perf_params_t *params,
                           ucx_perf_result_t *result);
 
 
+/**
+ * Get the UCP_OP_ATTR_FLAG_* of the requests of a UCP test: the requested ones
+ * if set, otherwise the default ones of the test type.
+ */
+uint32_t ucx_perf_ucp_op_attr_flags(const ucx_perf_params_t *params);
+
+
 END_C_DECLS
 
 #endif /* UCX_PERF_H_ */
