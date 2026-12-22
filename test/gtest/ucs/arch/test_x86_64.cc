@@ -185,6 +185,17 @@ UCS_TEST_SKIP_COND_F(test_arch, memcpy, RUNNING_ON_VALGRIND || !ucs::perf_retry_
     }
 }
 
+UCS_TEST_F(test_arch, cpu_flags) {
+    ucs_cpu_flag_t flags = ucs_arch_get_cpu_flag();
+
+    EXPECT_EQ(!!__builtin_cpu_supports("avx2"), !!(flags & UCS_CPU_FLAG_AVX2));
+/* GCC 5 and older do not accept the "avx512bw" feature name */
+#if defined(__clang__) || (__GNUC__ >= 6)
+    EXPECT_EQ(!!__builtin_cpu_supports("avx512bw"),
+              !!(flags & UCS_CPU_FLAG_AVX512BW));
+#endif
+}
+
 #if ENABLE_BUILTIN_MEMCPY
 UCS_TEST_F(test_arch, nt_buffer_transfer_explicit_threshold) {
     const size_t configured_max = 8 * UCS_MBYTE;

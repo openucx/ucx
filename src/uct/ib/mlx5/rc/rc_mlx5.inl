@@ -516,6 +516,7 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
                                    uint16_t op_flags, uct_completion_t *comp)
 {
     uct_ib_mlx5_txwq_t *txwq       = &ep->tx.wq;
+    const uint16_t first_pi        = txwq->sw_pi;
     size_t total                   = 0;
     struct mlx5_wqe_ctrl_seg *ctrl = NULL;
     uint32_t num_packets           = 0;
@@ -535,7 +536,7 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
 
     ucs_assert(count > 0);
 
-    pi = txwq->sw_pi;
+    pi = first_pi;
 
     ucs_assert(!(txwq->flags & UCT_IB_MLX5_TXWQ_FLAG_FAILED));
     ucs_assert(ucs_div_round_up(data_wqe_size, MLX5_SEND_WQE_BB) == 1);
@@ -591,8 +592,13 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
     uct_ib_mlx5_txwq_ring_doorbell(txwq, ctrl, txwq->sw_pi, 1);
     uct_rc_mlx5_txwq_add_psn(txwq, IBV_QPT_RC, num_packets);
 
+    /* Keep the send op on the first WQE of the chain, so a failure reported for
+     * any WQE of the chain completes the operation with the error status, like
+     * for an operation of a single WQE, but otherwise it is completed by the
+     * CQE of the last WQE, since only it is signaled, while the others are
+     * unsignaled. */
     uct_rc_txqp_add_send_comp_sgl_always(
-            &iface->super, &ep->super.txqp, handler, comp, txwq->sig_pi,
+            &iface->super, &ep->super.txqp, handler, comp, first_pi,
             UCT_RC_IFACE_SEND_OP_FLAG_ZCOPY | op_flags, buffers, lengths,
             count, total);
     return total;
@@ -1644,6 +1650,7 @@ static UCS_F_ALWAYS_INLINE unsigned
 uct_rc_mlx5_iface_common_poll_rx(uct_rc_mlx5_iface_common_t *iface,
                                  int poll_flags)
 {
+    unsigned cq_ci = iface->cq[UCT_IB_DIR_RX].cq_ci;
     struct mlx5_cqe64 *cqe;
     unsigned byte_len;
     uint16_t max_batch;
@@ -1671,7 +1678,7 @@ uct_rc_mlx5_iface_common_poll_rx(uct_rc_mlx5_iface_common_t *iface,
          *   lack of RX buffers.
          * Need to post new WQEs when some RX buffers are freed by the user.
          */
-        count = 0;
+        count = uct_ib_mlx5_cq_consumed(&iface->cq[UCT_IB_DIR_RX], cq_ci);
         goto out;
     }
 
@@ -2083,15 +2090,17 @@ uct_rc_mlx5_ep_update_tx_qp_res(uct_rc_mlx5_base_ep_t *ep, uint16_t sw_ci)
 static UCS_F_ALWAYS_INLINE unsigned
 uct_rc_mlx5_iface_poll_tx(uct_rc_mlx5_iface_common_t *iface, int poll_flags)
 {
+    uct_ib_mlx5_cq_t *cq = &iface->cq[UCT_IB_DIR_TX];
+    unsigned cq_ci       = cq->cq_ci;
     struct mlx5_cqe64 *cqe;
     uct_rc_mlx5_base_ep_t *ep;
     unsigned qp_num;
     uint16_t hw_ci;
 
-    cqe = uct_ib_mlx5_poll_cq(&iface->super.super, &iface->cq[UCT_IB_DIR_TX],
-                              poll_flags, uct_ib_mlx5_check_completion);
+    cqe = uct_ib_mlx5_poll_cq(&iface->super.super, cq, poll_flags,
+                              uct_ib_mlx5_check_completion);
     if (cqe == NULL) {
-        return 0;
+        return uct_ib_mlx5_cq_consumed(cq, cq_ci);
     }
 
     UCS_STATS_UPDATE_COUNTER(iface->super.super.stats,
@@ -2109,11 +2118,11 @@ uct_rc_mlx5_iface_poll_tx(uct_rc_mlx5_iface_common_t *iface, int poll_flags)
                    ep, qp_num, hw_ci);
 
     uct_rc_mlx5_txqp_process_tx_cqe(&ep->super.txqp, cqe, hw_ci);
-    ucs_arbiter_group_schedule(&iface->super.tx.arbiter, &ep->super.arb_group);
+    uct_rc_ep_schedule_pending(&ep->super);
     uct_rc_mlx5_ep_update_tx_qp_res(ep, hw_ci);
     uct_rc_mlx5_iface_update_tx_cq_res(&iface->super, ep, hw_ci);
     uct_rc_iface_arbiter_dispatch(&iface->super);
-    uct_ib_mlx5_update_db_cq_ci(&iface->cq[UCT_IB_DIR_TX]);
+    uct_ib_mlx5_update_db_cq_ci(cq);
 
     return 1;
 }

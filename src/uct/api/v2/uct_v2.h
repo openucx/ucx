@@ -50,8 +50,72 @@ typedef enum uct_ep_operation {
     UCT_EP_OP_RNDV_ZCOPY,   /**< Tag matching rendezvous */
     UCT_EP_OP_ATOMIC_POST,  /**< Atomic post */
     UCT_EP_OP_ATOMIC_FETCH, /**< Atomic fetch */
+    UCT_EP_OP_PUT_SGL_ZCOPY, /**< Scatter-gather zero-copy put */
+    UCT_EP_OP_GET_SGL_ZCOPY, /**< Scatter-gather zero-copy get */
     UCT_EP_OP_LAST
 } uct_ep_operation_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Endpoint-specific event types.
+ */
+enum uct_ep_event_types {
+    /** Endpoint path speed changed. The updated bandwidth estimate is available
+     *  through @ref uct_ep_query. */
+    UCT_EP_EVENT_PATH_SPEED_CHANGE = UCS_BIT(0)
+};
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Endpoint-aware event callback.
+ *
+ * Transports should use this callback for events that identify a specific
+ * endpoint, such as @ref UCT_EP_EVENT_PATH_SPEED_CHANGE.
+ *
+ * @note This callback is invoked from worker progress context.
+ *
+ * @param [in]  arg      User argument registered with
+ *                       @ref uct_iface_set_ep_event_handler.
+ * @param [in]  ep       Endpoint associated with the event.
+ * @param [in]  events   Event flags from @ref uct_ep_event_types.
+ */
+typedef void (*uct_ep_event_cb_t)(void *arg, uct_ep_h ep, unsigned events);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Field mask for @ref uct_iface_set_ep_event_params_t.
+ */
+enum uct_iface_set_ep_event_params_field {
+    /** Enables @ref uct_iface_set_ep_event_params_t::cb */
+    UCT_IFACE_SET_EP_EVENT_PARAM_FIELD_CB  = UCS_BIT(0),
+
+    /** Enables @ref uct_iface_set_ep_event_params_t::arg */
+    UCT_IFACE_SET_EP_EVENT_PARAM_FIELD_ARG = UCS_BIT(1)
+};
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Parameters for registering an endpoint-aware event callback.
+ */
+typedef struct {
+    /** Mask of valid fields, using bits from
+     *  @ref uct_iface_set_ep_event_params_field. */
+    uint64_t          field_mask;
+
+    /** Callback invoked for endpoint-specific events. This field must be
+     *  specified. A NULL callback removes the currently registered handler. */
+    uct_ep_event_cb_t cb;
+
+    /** User argument passed to
+     *  @ref uct_iface_set_ep_event_params_t::cb. Defaults to NULL when
+     *  @ref UCT_IFACE_SET_EP_EVENT_PARAM_FIELD_ARG is not set. The argument
+     *  must remain valid until any callback using it returns. */
+    void              *arg;
+} uct_iface_set_ep_event_params_t;
 
 
 /**
@@ -276,7 +340,9 @@ enum uct_ep_attr_field {
     /** Enables @ref uct_ep_attr::remote_address */
     UCT_EP_ATTR_FIELD_REMOTE_SOCKADDR = UCS_BIT(1),
     /** Enables @ref uct_ep_attr::tx_token */
-    UCT_EP_ATTR_FIELD_TX_TOKEN        = UCS_BIT(2)
+    UCT_EP_ATTR_FIELD_TX_TOKEN        = UCS_BIT(2),
+    /** Enables @ref uct_ep_attr::bandwidth */
+    UCT_EP_ATTR_FIELD_BANDWIDTH       = UCS_BIT(3)
 };
 
 
@@ -425,6 +491,17 @@ struct uct_ep_attr {
      * bytes and sets this pointer; callee fills the buffer with the token.
      */
     void                    *tx_token;
+
+    /**
+     * Endpoint bandwidth estimate, in bytes per second.
+     * Valid when @ref UCT_EP_ATTR_FIELD_BANDWIDTH is set in @ref field_mask.
+     *
+     * Querying this field returns the latest available bandwidth estimate sample.
+     * Defaults to @ref uct_perf_attr_t::path_bandwidth value provided
+     * by @ref uct_iface_estimate_perf when
+     * unsupported.
+     */
+    uct_ppn_bandwidth_t      bandwidth;
 };
 
 
@@ -764,8 +841,23 @@ typedef struct uct_rkey_compare_params {
  * @brief Rkey unpack parameters field mask.
  */
 typedef enum {
-    UCT_RKEY_UNPACK_FIELD_SYS_DEVICE = UCS_BIT(0)  /**< sys_device field */
+    UCT_RKEY_UNPACK_FIELD_SYS_DEVICE = UCS_BIT(0), /**< sys_device field */
+    UCT_RKEY_UNPACK_FIELD_FLAGS      = UCS_BIT(1) /**< flags field */
 } uct_rkey_unpack_field_mask_t;
+
+
+/**
+ * @ingroup UCT_MD
+ * @brief Rkey unpack flags.
+ */
+typedef enum {
+    /**
+     * When the remote key is released (see @ref uct_rkey_release), free the
+     * local mapping of the remote memory which was created for this remote key
+     * and is not used by any other remote key or operation.
+     */
+    UCT_RKEY_UNPACK_FLAG_FREE_UNUSED_MAPPING = UCS_BIT(0)
+} uct_rkey_unpack_flags_t;
 
 
 /**
@@ -785,6 +877,12 @@ typedef struct uct_rkey_unpack_params {
      * (default behavior).
      */
     ucs_sys_device_t     sys_device;
+
+    /**
+     * Flags to unpack the rkey with, using bits from
+     * @ref uct_rkey_unpack_flags_t.
+     */
+    uint64_t             flags;
 } uct_rkey_unpack_params_t;
 
 
@@ -989,7 +1087,13 @@ typedef enum uct_md_attr_field {
     UCT_MD_ATTR_FIELD_GVA_MEM_TYPES             = UCS_BIT(17),
 
     /** Memory flags required for registration by this MD. */
-    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18)
+    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18),
+
+    /** Indicate memory types supported for stream-ordered short copies. */
+    UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES  = UCS_BIT(19),
+
+    /** Mask of all memory domain attributes defined by this header. */
+    UCT_MD_ATTR_FIELD_ALL                       = UCS_MASK(20)
 } uct_md_attr_field_t;
 
 
@@ -1110,6 +1214,12 @@ typedef struct {
      * Memory flags required for registration by this MD.
      */
     uint8_t           required_mem_flags;
+
+    /**
+     * Bitmap of buffer memory types supported for stream-ordered short copies
+     * without requiring @ref UCS_MEM_FLAG_GDR_CAPABLE.
+     */
+    uint64_t          stream_ordered_mem_types;
 } uct_md_attr_v2_t;
 
 
@@ -1275,6 +1385,10 @@ typedef struct {
  * @ingroup UCT_MD
  * @brief Query for memory domain attributes.
  *
+ * @note Use @ref UCT_MD_ATTR_FIELD_ALL to query all fields defined by this
+ *       header. A @c UINT64_MAX mask queries the legacy fields through
+ *       @ref UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS.
+ *
  * @param [in]  md       Memory domain to query.
  * @param [out] md_attr  Filled with memory domain attributes.
  * @return               Error code.
@@ -1341,12 +1455,33 @@ ucs_status_t uct_md_mem_attach(uct_md_h md, const void *mkey_buffer,
  *
  * This routine fetches information about the endpoint.
  *
- * @param [in]  ep         Endpoint to query.
- * @param [out] ep_attr    Filled with endpoint attributes.
+ * The input @ref uct_ep_attr::field_mask is not modified. See the requested
+ * attribute fields for their query behavior and error conditions.
  *
- * @return Error code.
+ * @param [in]    ep        Endpoint to query.
+ * @param [inout] ep_attr   Requested fields and returned endpoint attributes.
+ *
+ * @return Error code returned by the transport.
  */
 ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Register a callback for endpoint-specific events.
+ *
+ * This routine sets the endpoint-specific event handler on @a iface.
+ *
+ * @param [in] iface    Interface on which to register the callback.
+ * @param [in] params   Callback registration parameters.
+ *
+ * @return UCS_OK on success.
+ * @retval UCS_ERR_INVALID_PARAM A required parameter field is missing.
+ * @retval UCS_ERR_UNSUPPORTED   The interface does not support endpoint events.
+ */
+ucs_status_t
+uct_iface_set_ep_event_handler(uct_iface_h iface,
+                               const uct_iface_set_ep_event_params_t *params);
 
 
 /**
@@ -1578,7 +1713,11 @@ uct_rkey_compare(uct_component_h component, uct_rkey_t rkey1, uct_rkey_t rkey2,
  *       If the remote key buffer cannot be unpacked with the given component,
  *       UCS_ERR_INVALID_PARAM will be returned.
  *
- * @return UCS_OK on success or error code in case of failure.
+ * @return UCS_OK on success, UCS_ERR_UNREACHABLE if the remote device is not
+ *         accessible from the local one (so local memory is not expected to be
+ *         accessible from the remote device either), UCS_ERR_UNSUPPORTED if
+ *         only the remote memory described by this key is not accessible, or
+ *         another error code in case of failure.
  */
 ucs_status_t uct_rkey_unpack_v2(uct_component_h component,
                                 const void *rkey_buffer,
@@ -1636,6 +1775,9 @@ typedef enum uct_ep_op_info_field {
 
     /** Enables @ref uct_ep_op_info_t::atomic. */
     UCT_EP_OP_INFO_FIELD_ATOMIC    = UCS_BIT(4),
+
+    /** Enables @ref uct_ep_op_info_t::sgl. */
+    UCT_EP_OP_INFO_FIELD_SGL       = UCS_BIT(5),
 } uct_ep_op_info_field_t;
 
 
@@ -1762,6 +1904,7 @@ typedef enum {
  * - PUT_ZCOPY and GET_ZCOPY: @ref UCT_EP_OP_INFO_FIELD_RMA with @a rma.field_mask =
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_REMOTE_ADDR |
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_RKEY | @ref UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_ZCOPY.
+ * - PUT_SGL_ZCOPY and GET_SGL_ZCOPY: @ref UCT_EP_OP_INFO_FIELD_SGL.
  * - GET_SHORT: @ref UCT_EP_OP_INFO_FIELD_RMA with @a rma.field_mask =
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_REMOTE_ADDR |
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_RKEY | @ref UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_DATA.
@@ -1797,7 +1940,12 @@ typedef struct uct_ep_op_info {
      */
     uct_ep_operation_t operation;
 
-    /* Original completion. */
+    /**
+     * Original completion, when @ref UCT_EP_OP_INFO_FIELD_COMP is set.
+     * The callback takes ownership of the original completion and must
+     * complete it once for the reported operation. Purge does not add
+     * references to the caller's completion count.
+     */
     uct_completion_t   *comp;
 
     union {
@@ -1863,6 +2011,18 @@ typedef struct uct_ep_op_info {
                 } unpack;
             } payload;
         } rma;
+
+        /** Parameters of one original SGL operation. Partially delivered
+         * operations are reported with all their original elements. Arrays are
+         * valid only inside the purge callback. Zero-length IOV entries have
+         * no buffer or memory handle. Memory handles and keys are reconstructed
+         * as for @ref UCT_EP_OP_INFO_FIELD_RMA. */
+        struct {
+            const uct_iov_t  *iov;          /**< One IOV per SGL element. */
+            const uint64_t   *remote_addrs; /**< Remote addresses. */
+            const uct_rkey_t *rkeys;        /**< Remote keys. */
+            size_t           count;         /**< Number of SGL elements. */
+        } sgl;
 
         /* Atomic operation parameters. */
         struct {
@@ -1946,14 +2106,14 @@ typedef struct {
  *
  * @ref uct_ep_outstanding_purge_params_t::cb is invoked once for each
  * undelivered outstanding operation, in the original endpoint posting order.
+ * A partially delivered SGL is reported once with all its elements, as
+ * @ref UCT_EP_OP_PUT_SGL_ZCOPY or @ref UCT_EP_OP_GET_SGL_ZCOPY. The original
+ * completion is transferred without changing its count. A fully delivered
+ * operation is completed by the transport without invoking @a cb.
  *
- * @note This routine invalidates @a ep and reports undelivered operations.
- *       A later completion does not call the error handler. It can also be
- *       used after the error handler returns @ref UCS_INPROGRESS. The
- *       interface must support @c UCT_IFACE_FLAG_V2_QUERY_TOKEN.
- *
- * @note The pending queue of @a ep must be empty. Remove posted requests
- *       with @ref uct_ep_pending_purge.
+ * @note This routine should be called only after the error handler for @a ep
+ *       returns @ref UCS_INPROGRESS. It can be used only if the interface
+ *       supports @c UCT_IFACE_FLAG_V2_QUERY_TOKEN.
  *
  * @note If @ref UCT_EP_OUTSTANDING_FIELD_RX_TOKEN is omitted, @a cb may also
  *       be invoked for operations the peer already received. Reposting those

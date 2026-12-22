@@ -1,5 +1,5 @@
 #
-# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2011. ALL RIGHTS RESERVED.
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 # Copyright (C) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 # Copyright (C) The University of Tennessee and The University
 #               of Tennessee Research Foundation. 2016. ALL RIGHTS RESERVED.
@@ -29,6 +29,7 @@ if !DOCS_ONLY
 perftest_dir = $(pkgdatadir)/perftest
 dist_perftest__DATA = \
 	contrib/ucx_perftest_config/msg_pow2 \
+	contrib/ucx_perftest_config/msg_pow2_iov \
 	contrib/ucx_perftest_config/msg_pow2_large \
 	contrib/ucx_perftest_config/README \
 	contrib/ucx_perftest_config/test_types_uct \
@@ -36,8 +37,10 @@ dist_perftest__DATA = \
 	contrib/ucx_perftest_config/test_types_ucp_rma \
 	contrib/ucx_perftest_config/test_types_ucp_rma_iov \
 	contrib/ucx_perftest_config/test_types_ucp_amo \
+	contrib/ucx_perftest_config/test_types_ucp_buffers \
 	contrib/ucx_perftest_config/test_types_ucp_daemon \
 	contrib/ucx_perftest_config/test_types_ucp_device_cuda \
+	contrib/ucx_perftest_config/test_types_ucp_sgl \
 	contrib/ucx_perftest_config/transports
 
 SUBDIRS = \
@@ -70,7 +73,10 @@ EXTRA_DIST += contrib/configure-devel
 EXTRA_DIST += contrib/configure-release
 EXTRA_DIST += contrib/configure-release-mt
 EXTRA_DIST += contrib/configure-prof
+EXTRA_DIST += contrib/configure-opt
 EXTRA_DIST += contrib/buildrpm.sh
+EXTRA_DIST += contrib/lsan.supp
+EXTRA_DIST += contrib/valgrind.supp
 EXTRA_DIST += contrib/ucx_perftest_config/msg_pow2
 EXTRA_DIST += contrib/ucx_perftest_config/README
 EXTRA_DIST += contrib/ucx_perftest_config/test_types_uct
@@ -83,6 +89,10 @@ EXTRA_DIST += debian/copyright
 EXTRA_DIST += debian/control
 EXTRA_DIST += debian/ucx.install
 EXTRA_DIST += debian/ucx-cuda.install
+EXTRA_DIST += debian/ucx-gaudi.install
+EXTRA_DIST += debian/ucx-gdrcopy.install
+EXTRA_DIST += debian/ucx-xpmem.install
+EXTRA_DIST += debian/ucx.prerm
 EXTRA_DIST += debian/rules
 EXTRA_DIST += debian/source/format
 EXTRA_DIST += ucx.pc.in

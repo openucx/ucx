@@ -54,49 +54,81 @@ test_base::~test_base() {
                        "state=%d", m_state);
 }
 
-bool test_base::is_open_file_whitelisted(const std::string &path) const
+static bool is_path_matched(const std::string &path,
+                            const std::vector<std::string> &patterns)
 {
-    /* fd targets for external libraries (rdma-core, CUDA driver, etc.) */
-    static const std::string targets_whitelist[] = {
-        "/dev/infiniband/uverbs*",
-        "*anon_inode:\\[infinibandevent\\]",
-        "/dev/nvidia*",
-        "/proc/*/pagemap",
-    };
-
-    for (const auto &str : targets_whitelist) {
-        if (fnmatch(str.c_str(), path.c_str(), 0) == 0) {
+    for (const auto &pattern : patterns) {
+        if (fnmatch(pattern.c_str(), path.c_str(), 0) == 0) {
             return true;
         }
     }
     return false;
 }
 
+bool test_base::is_open_file_whitelisted(const std::string &path) const
+{
+    /* fd targets for external libraries (rdma-core, CUDA driver, etc.) */
+    static const std::vector<std::string> targets_whitelist = {
+        "/dev/infiniband/uverbs*",
+        "*anon_inode:\\[infinibandevent\\]",
+        "/dev/nvidia*",
+        "/proc/*/pagemap",
+    };
+
+    return is_path_matched(path, targets_whitelist);
+}
+
+bool test_base::is_cuda_ctx_file(const std::string &path) const
+{
+    /* Besides /dev/nvidia*, the CUDA driver opens eventfds and pipes when it
+     * creates a context, and keeps them open until the context is destroyed */
+    static const std::vector<std::string> targets = {
+        "anon_inode:\\[eventfd\\]",
+        "pipe:*",
+    };
+
+    return is_path_matched(path, targets);
+}
+
 /* Compare open file descriptors against the previous test's post-cleanup
  * state via set-difference. New fds whose targets match the whitelist
- * (e.g. from external libraries) are logged but not counted as leaks.
- * Non-whitelisted new fds increment a total-increase counter and
- * trigger a failure once TOTAL_FD_INCREASE_THRESHOLD is reached. */
+ * (e.g. from external libraries) are logged but not counted as leaks, as
+ * well as new eventfds and pipes when the test also opened new /dev/nvidia*
+ * fds, as the CUDA driver does when it creates a context. Other new fds
+ * increment a total-increase counter and trigger a failure once
+ * TOTAL_FD_INCREASE_THRESHOLD is reached. */
 void test_base::check_fd_leaks()
 {
     std::set<int> open_fds = get_open_fds();
 
     if (!m_prev_open_fds.empty()) {
+        std::vector<std::pair<int, std::string>> new_fds;
         std::stringstream ss;
         size_t num_leaked      = 0;
         size_t num_whitelisted = 0;
+        bool new_cuda_ctx      = false;
         const std::string padding(13, ' ');
 
         for (const int fd : open_fds) {
             if (m_prev_open_fds.find(fd) == m_prev_open_fds.end()) {
-                const std::string target = readlink_proc_fd(fd);
-                ss << "\n" << padding << "  fd " << fd << " -> " << target;
-                if (is_open_file_whitelisted(target)) {
-                    ss << " (whitelisted)";
-                    ++num_whitelisted;
-                } else {
-                    ++num_leaked;
+                new_fds.emplace_back(fd, readlink_proc_fd(fd));
+                if (is_path_matched(new_fds.back().second, {"/dev/nvidia*"})) {
+                    new_cuda_ctx = true;
                 }
+            }
+        }
+
+        for (const auto &new_fd : new_fds) {
+            ss << "\n" << padding << "  fd " << new_fd.first << " -> "
+               << new_fd.second;
+            if (is_open_file_whitelisted(new_fd.second)) {
+                ss << " (whitelisted)";
+                ++num_whitelisted;
+            } else if (new_cuda_ctx && is_cuda_ctx_file(new_fd.second)) {
+                ss << " (new CUDA context)";
+                ++num_whitelisted;
+            } else {
+                ++num_leaked;
             }
         }
 

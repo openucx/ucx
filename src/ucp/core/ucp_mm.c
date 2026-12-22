@@ -29,6 +29,9 @@
 typedef struct {
     ucs_memory_type_t mem_type;    /* Memory type */
     uint8_t           mem_flags;   /* Memory flags (ucp_mem_flags_t) */
+    ucs_sys_device_t  sys_dev;     /* Device index */
+    void              *alloc_base; /* Start of the underlying allocation */
+    size_t            alloc_len;   /* Length of the underlying allocation */
     ucp_md_map_t      reg_md_map;  /* Map of memory domains to be registered */
     unsigned          uct_flags;   /* UCT memory registration flags */
     const char        *alloc_name; /* Memory allocation name */
@@ -442,6 +445,57 @@ static void ucp_memh_put_rcache(ucp_context_h context, ucp_mem_h memh)
     UCP_THREAD_CS_EXIT(&context->mt_lock);
 }
 
+static int ucp_memh_memtype_map_is_used(ucp_mem_h memh)
+{
+    /* Imported memhs are not registered, and without detect MDs any memory is
+     * detected as host, which other contexts in the process would trust */
+    return ucs_memtype_map_is_enabled() &&
+           (memh->context->num_mem_type_detect_mds > 0) &&
+           !(memh->flags & UCP_MEMH_FLAG_IMPORTED);
+}
+
+/* Add the memory of a user memory handle to the memtype map, if the map is used
+ * instead of the event-driven memtype cache */
+static void
+ucp_memh_memtype_map_register(ucp_mem_h memh)
+{
+    ucp_memory_info_t mem_info;
+
+    ucs_assertv(!(memh->flags & UCP_MEMH_FLAG_IMPORTED),
+                "memh %p address %p length %zu flags 0x%x mem_type %s", memh,
+                ucp_memh_address(memh), ucp_memh_length(memh), memh->flags,
+                ucs_memory_type_names[memh->mem_type]);
+
+    if (!ucp_memh_memtype_map_is_used(memh)) {
+        return;
+    }
+
+    if (memh->alloc_method != UCT_ALLOC_METHOD_LAST) {
+        /* The allocator reports the type of the memory it created */
+        mem_info = ucp_memory_info_from_memh(memh);
+    } else {
+        /* Cache the actual memory type, not the user hint */
+        ucp_memory_detect(memh->context, ucp_memh_address(memh),
+                          ucp_memh_length(memh), &mem_info);
+    }
+
+    ucs_memtype_map_register(ucp_memh_address(memh), ucp_memh_length(memh),
+                             mem_info.type, mem_info.sys_dev,
+                             mem_info.flags);
+    memh->flags |= UCP_MEMH_FLAG_MEMTYPE_MAP;
+}
+
+static void ucp_memh_memtype_map_unregister(ucp_mem_h memh)
+{
+    /* Do not evaluate the configuration again, it could have changed since the
+     * memory was registered */
+    if (memh->flags & UCP_MEMH_FLAG_MEMTYPE_MAP) {
+        ucs_memtype_map_unregister(ucp_memh_address(memh),
+                                   ucp_memh_length(memh));
+        memh->flags &= ~UCP_MEMH_FLAG_MEMTYPE_MAP;
+    }
+}
+
 static void ucp_memh_cleanup(ucp_context_h context, ucp_mem_h memh)
 {
     uct_allocated_memory_t mem;
@@ -450,6 +504,8 @@ static void ucp_memh_cleanup(ucp_context_h context, ucp_mem_h memh)
     ucs_trace("memh %p: cleanup", memh);
 
     ucs_assert(ucp_memh_is_user_memh(memh));
+
+    ucp_memh_memtype_map_unregister(memh);
 
     mem.address = ucp_memh_address(memh);
     mem.length  = ucp_memh_length(memh);
@@ -525,7 +581,7 @@ static ucs_status_t ucp_memh_register_gva(ucp_context_h context, ucp_mem_h memh,
                               address, length, UCT_MADV_WILLNEED);
         }
 
-        memh->md_map |= UCS_BIT(md_index);
+        ucp_memh_set_md_map(context, memh, memh->md_map | UCS_BIT(md_index));
     }
 
     if (context->config.ext.gva_enable == UCS_CONFIG_AUTO) {
@@ -569,12 +625,11 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
     size_t length                       = ucp_memh_length(memh);
     ucp_md_map_t md_map_registered      = 0;
     ucp_md_map_t dmabuf_md_map          = 0;
+    uct_md_mem_reg_params_t reg_params  = {0};
     ucp_md_map_t reg_md_map;
-    uct_md_mem_reg_params_t reg_params;
     uct_md_mem_reg_params_t md_reg_params;
     uct_md_mem_attr_t mem_attr;
     ucp_md_index_t md_index;
-    uint8_t required_mem_flags;
     ucs_status_t status;
     void *reg_address;
     size_t reg_length;
@@ -588,16 +643,14 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
         }
     }
 
-    reg_md_map = ~memh->md_map & md_map;
-    ucs_for_each_bit(md_index, reg_md_map) {
-        required_mem_flags = context->tl_mds[md_index].attr.required_mem_flags;
-
-        if (!ucs_test_all_flags(memh->mem_flags, required_mem_flags)) {
+    reg_md_map = ucp_memh_missing_md_map(context, memh, md_map);
+    if (ucs_log_is_enabled(UCS_LOG_LEVEL_TRACE)) {
+        ucs_for_each_bit(md_index, (~memh->md_map & md_map) & ~reg_md_map) {
             ucs_trace("md[%d]=%s skipped: mem_flags=0x%x do not include "
                       "required_mem_flags=0x%x",
                       md_index, context->tl_mds[md_index].rsc.md_name,
-                      memh->mem_flags, required_mem_flags);
-            reg_md_map &= ~UCS_BIT(md_index);
+                      memh->mem_flags,
+                      context->tl_mds[md_index].attr.required_mem_flags);
         }
     }
 
@@ -707,8 +760,8 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
         md_map_registered |= UCS_BIT(md_index);
     }
 
-    memh->md_map |= md_map_registered;
-    status        = UCS_OK;
+    ucp_memh_set_md_map(context, memh, memh->md_map | md_map_registered);
+    status = UCS_OK;
 
     ucs_trace("memh %p: registered %s address %p length %zu md_map %" PRIx64,
               memh, alloc_name, address, length, memh->md_map);
@@ -736,8 +789,9 @@ void ucp_memh_disable_gva(ucp_mem_h memh, ucp_md_map_t md_map)
     ucp_context_h context = memh->context;
     ucs_status_t UCS_V_UNUSED status;
 
-    memh->md_map &= ~context->gva_md_map[memh->mem_type];
-    memh->flags  &= ~UCP_MEMH_FLAG_HAS_AUTO_GVA;
+    ucp_memh_set_md_map(context, memh,
+                        memh->md_map & ~context->gva_md_map[memh->mem_type]);
+    memh->flags &= ~UCP_MEMH_FLAG_HAS_AUTO_GVA;
     status = ucp_memh_register_internal(context, memh, md_map, 0, "disable gva",
                                         UCS_LOG_LEVEL_DIAG, 1, 0);
     /* When allow_partial_reg == 1 registration should not fail */
@@ -749,7 +803,6 @@ static void ucp_memh_init(ucp_mem_h memh, ucp_context_h context,
                           uct_alloc_method_t method, ucs_memory_type_t mem_type,
                           ucs_sys_device_t sys_dev, uint8_t mem_flags)
 {
-    memh->md_map         = 0;
     memh->inv_md_map     = 0;
     memh->uct_flags      = UCP_MM_UCT_ACCESS_FLAGS(uct_flags);
     memh->context        = context;
@@ -759,6 +812,7 @@ static void ucp_memh_init(ucp_mem_h memh, ucp_context_h context,
     memh->mem_type       = mem_type;
     memh->sys_dev        = sys_dev;
     memh->mem_flags      = mem_flags;
+    ucp_memh_set_md_map(context, memh, 0);
 }
 
 static ucs_status_t
@@ -787,13 +841,16 @@ ucp_memh_create(ucp_context_h context, void *address, size_t length,
 static ucs_status_t
 ucp_memh_rcache_get(ucs_rcache_t *rcache, void *address, size_t length,
                     size_t alignment, ucs_memory_type_t mem_type,
-                    uint8_t mem_flags, ucp_md_map_t reg_md_map,
+                    const ucs_memory_info_t *mem_info, ucp_md_map_t reg_md_map,
                     unsigned uct_flags, const char *alloc_name,
                     ucp_mem_h *memh_p)
 {
     ucp_mem_rcache_reg_ctx_t reg_ctx = {
         .mem_type   = mem_type,
-        .mem_flags  = mem_flags,
+        .mem_flags  = mem_info->mem_flags,
+        .sys_dev    = mem_info->sys_dev,
+        .alloc_base = mem_info->base_address,
+        .alloc_len  = mem_info->alloc_length,
         .reg_md_map = reg_md_map,
         .uct_flags  = uct_flags,
         .alloc_name = alloc_name
@@ -848,7 +905,8 @@ ucp_memh_create_from_mem(ucp_context_h context,
     memh->alloc_md_index = ucp_mem_get_md_index(context, mem->md, mem->method);
     if (memh->alloc_md_index != UCP_NULL_RESOURCE) {
         memh->uct[memh->alloc_md_index] = mem->memh;
-        memh->md_map                   |= UCS_BIT(memh->alloc_md_index);
+        ucp_memh_set_md_map(context, memh,
+                            memh->md_map | UCS_BIT(memh->alloc_md_index));
         ucs_trace("allocated address %p length %zu on md[%d]=%s %p",
                   mem->address, mem->length, memh->alloc_md_index,
                   context->tl_mds[memh->alloc_md_index].rsc.md_name,
@@ -868,9 +926,9 @@ ucp_memh_init_from_parent(ucp_mem_h memh, ucp_md_map_t parent_md_map)
                 "memh %p: md_map 0x%lx parent_md_map 0x%lx", memh,
                 memh->md_map, parent_md_map);
 
-    memh->reg_id  = memh->parent->reg_id;
-    memh->md_map |= parent_md_map;
-    memh->flags   = memh->parent->flags;
+    memh->reg_id = memh->parent->reg_id;
+    memh->flags  = memh->parent->flags;
+    ucp_memh_set_md_map(memh->context, memh, memh->md_map | parent_md_map);
 
     ucs_for_each_bit(md_index, parent_md_map) {
         memh->uct[md_index] = memh->parent->uct[md_index];
@@ -888,7 +946,7 @@ ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
     ucp_md_index_t md_index;
 
     if ((memh->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) ||
-        (memh->mem_type != UCS_MEMORY_TYPE_CUDA)) {
+        !UCP_MEM_IS_GPU(memh->mem_type)) {
         return reg_md_map;
     }
 
@@ -963,6 +1021,7 @@ ucp_memh_init_uct_reg(ucp_context_h context, ucp_mem_h memh, unsigned uct_flags,
     }
 
     ucs_assert(ucp_memh_is_user_memh(memh));
+    ucp_memh_memtype_map_register(memh);
     return UCS_OK;
 
 err_put_rcache:
@@ -988,9 +1047,10 @@ static size_t ucp_memh_reg_align(ucp_context_h context, ucp_md_map_t reg_md_map)
 
 static ucs_status_t
 ucp_memh_find_slow(ucp_context_h context, void *address, size_t length,
-                   size_t align, ucs_memory_type_t mem_type, uint8_t mem_flags,
-                   ucp_md_map_t reg_md_map, unsigned uct_flags,
-                   const char *alloc_name, ucp_mem_h *memh_p)
+                   size_t align, ucs_memory_type_t mem_type,
+                   const ucs_memory_info_t *mem_info, ucp_md_map_t reg_md_map,
+                   unsigned uct_flags, const char *alloc_name,
+                   ucp_mem_h *memh_p)
 {
     unsigned access_flags = UCP_MM_UCT_ACCESS_FLAGS(uct_flags);
     ucs_status_t status;
@@ -1003,7 +1063,7 @@ ucp_memh_find_slow(ucp_context_h context, void *address, size_t length,
 
     for (;;) {
         status = ucp_memh_rcache_get(context->rcache, address, length, align,
-                                     mem_type, mem_flags, reg_md_map, uct_flags,
+                                     mem_type, mem_info, reg_md_map, uct_flags,
                                      alloc_name, &memh);
         if (status != UCS_OK) {
             return status;
@@ -1059,8 +1119,8 @@ ucs_status_t ucp_memh_get_slow(ucp_context_h context, void *address,
 
     UCP_THREAD_CS_ENTER(&context->mt_lock);
     status = ucp_memh_find_slow(context, reg_address, reg_length, reg_align,
-                                mem_type, mem_info.mem_flags, reg_md_map,
-                                uct_flags, alloc_name, &memh);
+                                mem_type, &mem_info, reg_md_map, uct_flags,
+                                alloc_name, &memh);
     if (status != UCS_OK) {
         goto out;
     }
@@ -1306,11 +1366,14 @@ static void ucp_mtype_pack_dereg(ucp_context_h context,
 ucs_status_t ucp_mem_type_reg_buffers(ucp_worker_h worker, void *remote_addr,
                                       size_t length, ucs_memory_type_t mem_type,
                                       ucp_md_index_t md_index,
+                                      unsigned uct_reg_flags,
                                       ucp_mtype_pack_context_t *pack_context)
 {
     ucp_context_h context            = worker->context;
     const uct_md_attr_v2_t *md_attr  = &context->tl_mds[md_index].attr;
     uct_md_mkey_pack_params_t params = { .field_mask = 0 };
+    void *reg_address                = remote_addr;
+    size_t reg_length                = length;
     uct_md_mem_reg_params_t reg_params;
     uct_component_h cmpt;
     ucp_tl_md_t *tl_md;
@@ -1328,14 +1391,15 @@ ucs_status_t ucp_mem_type_reg_buffers(ucp_worker_h worker, void *remote_addr,
     cmpt   = context->tl_cmpts[tl_md->cmpt_index].cmpt;
     if (!(context->cache_md_map[mem_type] & UCS_BIT(md_index))) {
         reg_params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS;
-        reg_params.flags      = UCT_MD_MEM_ACCESS_ALL;
+        reg_params.flags      = UCT_MD_MEM_ACCESS_ALL | uct_reg_flags;
         if (!(UCS_BIT(mem_type) & UCS_MEMORY_TYPES_CPU_ACCESSIBLE)) {
             reg_params.field_mask |= UCT_MD_MEM_REG_FIELD_MEM_TYPE;
             reg_params.mem_type    = mem_type;
         }
 
-        status = uct_md_mem_reg_v2(context->tl_mds[md_index].md, remote_addr,
-                                   length, &reg_params,
+        ucs_align_ptr_range(&reg_address, &reg_length, md_attr->reg_alignment);
+        status = uct_md_mem_reg_v2(context->tl_mds[md_index].md, reg_address,
+                                   reg_length, &reg_params,
                                    &pack_context->uct_memh);
         if (status != UCS_OK) {
             return status;
@@ -1344,8 +1408,9 @@ ucs_status_t ucp_mem_type_reg_buffers(ucp_worker_h worker, void *remote_addr,
         pack_context->ucp_memh = NULL;
     } else {
         status = ucp_memh_get(context, remote_addr, length, mem_type,
-                              UCS_BIT(md_index), UCT_MD_MEM_ACCESS_ALL,
-                              "mem_type", &pack_context->ucp_memh);
+                              UCS_BIT(md_index),
+                              UCT_MD_MEM_ACCESS_ALL | uct_reg_flags, "mem_type",
+                              &pack_context->ucp_memh);
         if (status != UCS_OK) {
             return status;
         }
@@ -1724,8 +1789,7 @@ ucp_mem_rcache_mem_reg_cb(void *ctx, ucs_rcache_t *rcache, void *arg,
     ucp_mem_h memh                    = ucs_derived_of(rregion, ucp_mem_t);
 
     ucp_memh_init(memh, context, 0, reg_ctx->uct_flags, UCT_ALLOC_METHOD_LAST,
-                  reg_ctx->mem_type, UCS_SYS_DEVICE_ID_UNKNOWN,
-                  reg_ctx->mem_flags);
+                  reg_ctx->mem_type, reg_ctx->sys_dev, reg_ctx->mem_flags);
     memh->reg_id = context->next_memh_reg_id++;
 
     if (rcache_mem_reg_flags & UCS_RCACHE_MEM_REG_HIDE_ERRORS) {
@@ -1793,11 +1857,44 @@ static void ucp_mem_rcache_dump_region_cb(void *ctx, ucs_rcache_t *rcache,
     ucs_string_buffer_rtrim(&strb, NULL);
 }
 
+static int ucp_mem_rcache_can_merge_cb(void *arg, ucs_rcache_region_t *rregion)
+{
+    ucp_mem_rcache_reg_ctx_t *reg_ctx = arg;
+    ucp_mem_h memh                    = ucs_derived_of(rregion, ucp_mem_t);
+    ucs_pgt_addr_t start              = rregion->super.start;
+    ucs_pgt_addr_t end                = rregion->super.end;
+    ucs_pgt_addr_t alloc_start, alloc_end;
+
+    if ((memh->mem_flags != reg_ctx->mem_flags) ||
+        (memh->mem_type != reg_ctx->mem_type)) {
+        return 0;
+    }
+
+    if (memh->mem_type == UCS_MEMORY_TYPE_HOST) {
+        return 1;
+    }
+
+    if ((memh->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) ||
+        (reg_ctx->sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) ||
+        (memh->sys_dev != reg_ctx->sys_dev)) {
+        return 0;
+    }
+
+    if (reg_ctx->alloc_base == NULL) {
+        return 0;
+    }
+
+    alloc_start = (uintptr_t)reg_ctx->alloc_base;
+    alloc_end   = (uintptr_t)reg_ctx->alloc_base + reg_ctx->alloc_len;
+    return (start >= alloc_start) && (end <= alloc_end);
+}
+
 static ucs_rcache_ops_t ucp_mem_rcache_ops = {
     .mem_reg     = ucp_mem_rcache_mem_reg_cb,
     .mem_dereg   = ucp_mem_rcache_mem_dereg_cb,
     .merge       = ucp_mem_rcache_merge_cb,
-    .dump_region = ucp_mem_rcache_dump_region_cb
+    .dump_region = ucp_mem_rcache_dump_region_cb,
+    .can_merge   = ucp_mem_rcache_can_merge_cb
 };
 
 static ucs_status_t
@@ -1962,7 +2059,8 @@ ucp_memh_import_attach(ucp_context_h context, ucp_mem_h memh,
             }
 
             memh->uct[md_index] = uct_memh;
-            memh->md_map       |= UCS_BIT(md_index);
+            ucp_memh_set_md_map(context, memh,
+                                memh->md_map | UCS_BIT(md_index));
 
             ucs_trace("imported address %p length %zu on md[%d]=%s: uct_memh %p",
                       ucp_memh_address(memh), ucp_memh_length(memh), md_index,
@@ -1984,6 +2082,13 @@ ucp_memh_import_slow(ucp_context_h context, ucs_rcache_t *existing_rcache,
                      ucp_mem_h user_memh,
                      ucp_unpacked_exported_memh_t *unpacked)
 {
+    ucs_memory_info_t mem_info = {
+        .type         = UCS_MEMORY_TYPE_HOST,
+        .sys_dev      = UCS_SYS_DEVICE_ID_UNKNOWN,
+        .base_address = NULL,
+        .alloc_length = -1,
+        .mem_flags    = 0
+    };
     ucs_rcache_t *rcache;
     ucs_rcache_params_t rcache_params;
     ucs_status_t status;
@@ -2023,7 +2128,8 @@ ucp_memh_import_slow(ucp_context_h context, ucs_rcache_t *existing_rcache,
 
         status = ucp_memh_rcache_get(rcache, unpacked->address,
                                      unpacked->length, UCS_RCACHE_MIN_ALIGNMENT,
-                                     unpacked->mem_type, 0, 0, 0, "", &memh);
+                                     unpacked->mem_type, &mem_info, 0, 0, "",
+                                     &memh);
         if (status != UCS_OK) {
             goto err_rcache_destroy;
         }

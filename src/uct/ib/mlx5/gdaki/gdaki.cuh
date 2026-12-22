@@ -200,6 +200,24 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
     doca_gpu_dev_verbs_store_wqe_seg(dseg_ptr, (uint64_t*)&(dseg));
 }
 
+UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_nop(
+        uct_rc_gdaki_dev_ep_t *ep, void *wqe_ptr, uint16_t wqe_idx,
+        unsigned ctrl_flags, unsigned cid)
+{
+    const uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
+    doca_gpunetio_ib_mlx5_wqe_ctrl_seg cseg;
+
+    cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
+            ((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) |
+            DOCA_GPUNETIO_IB_MLX5_OPCODE_NOP);
+    cseg.qpn_ds   = doca_gpu_dev_verbs_bswap32((qp->sq_num << 8) | 1);
+    cseg.fm_ce_se = ctrl_flags;
+
+    doca_gpu_dev_verbs_store_wqe_seg(
+            static_cast<uint64_t*>(wqe_ptr),
+            reinterpret_cast<uint64_t*>(&cseg));
+}
+
 UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                                      uint64_t wqe_base, unsigned count,
                                      uint64_t flags)
@@ -264,7 +282,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
         if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
             cflag = DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
             if (comp != nullptr) {
-                comp->wqe_idx = wqe_base;
+                comp->wqe_idx    = wqe_base;
                 comp->channel_id = cid;
             }
         }
@@ -348,34 +366,86 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_ep_progress(uct_device_ep_h tl_ep)
 {
 }
 
+UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
+                                                    unsigned cid,
+                                                    int64_t margin)
+{
+    uint16_t wqe_cnt, wqe_idx;
+    uint8_t opcode;
+    void *wqe_ptr;
+    int64_t pi;
+
+    pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, &opcode);
+
+    if (pi < margin) {
+        return UCS_INPROGRESS;
+    }
+
+    if (opcode != MLX5_CQE_REQ_ERR) {
+        return UCS_OK;
+    }
+
+    wqe_idx = wqe_cnt & (ep->sq_wqe_num - 1);
+    wqe_ptr = uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx);
+    uct_rc_mlx5_gda_qedump("WQE", wqe_ptr, 64);
+    uct_rc_mlx5_gda_qedump("CQE", ep->qps[cid].cq_buff, 64);
+    return UCS_ERR_IO_ERROR;
+}
+
 template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_check_completion(
         uct_device_ep_h tl_ep, uct_device_completion_t *tl_comp)
 {
-    uct_rc_gdaki_dev_ep_t *ep = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
-    uct_rc_gda_completion_t *comp = &tl_comp->rc_gda;
-    unsigned cid                  = comp->channel_id;
-    uint16_t wqe_cnt;
-    uint8_t opcode;
-    uint64_t pi;
+    auto ep   = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
+    auto comp = &tl_comp->rc_gda;
 
-    pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, &opcode);
+    return uct_rc_mlx5_gda_check_cqe(ep, comp->channel_id, comp->wqe_idx);
+}
 
-    /* since first message wqe_idx is 0 and initial pi is -1
-       we need to cast to signed */
-    if ((int64_t)pi < (int64_t)comp->wqe_idx) {
-        return UCS_INPROGRESS;
+template<ucs_device_level_t level>
+UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
+                                                   unsigned channel_id,
+                                                   uint64_t flags)
+{
+    auto ep  = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
+    auto cid = channel_id & ep->channel_mask;
+    ucs_status_t status = UCS_INPROGRESS;
+    uint64_t wqe_base;
+    unsigned lane_id;
+    unsigned num_lanes;
+
+    uct_dev_exec_init<level>(lane_id, num_lanes);
+
+    if (lane_id == 0) {
+        do {
+            wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, 1);
+        } while (wqe_base == UCT_RC_GDA_RESV_WQE_NO_RESOURCE);
+
+        uct_rc_mlx5_gda_wqe_prepare_nop(
+                ep,
+                uct_rc_mlx5_gda_get_wqe_ptr(
+                        ep, cid, static_cast<uint16_t>(wqe_base)),
+                static_cast<uint16_t>(wqe_base),
+                DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE |
+                        DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_FENCE,
+                cid);
     }
 
-    if (opcode == MLX5_CQE_REQ_ERR) {
-        uint16_t wqe_idx = wqe_cnt & (ep->sq_wqe_num - 1);
-        auto wqe_ptr     = uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx);
-        uct_rc_mlx5_gda_qedump("WQE", wqe_ptr, 64);
-        uct_rc_mlx5_gda_qedump("CQE", ep->qps[cid].cq_buff, 64);
-        return UCS_ERR_IO_ERROR;
+    uct_dev_sync<level>();
+
+    if (lane_id == 0) {
+        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1,
+                           flags | UCT_DEVICE_FLAG_NODELAY);
+
+        do {
+            status = uct_rc_mlx5_gda_check_cqe(ep, cid, wqe_base);
+        } while (status == UCS_INPROGRESS);
     }
 
-    return UCS_OK;
+    uct_dev_sync<level>();
+
+    return static_cast<ucs_status_t>(
+            uct_dev_bcast<level>(static_cast<int>(status), lane_id));
 }
 
 #endif /* UCT_GDAKI_CUH_H */

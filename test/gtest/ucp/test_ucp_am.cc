@@ -2,8 +2,10 @@
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
  * Copyright (C) Los Alamos National Security, LLC. 2018. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
  *
  */
+#include <algorithm>
 #include <list>
 #include <numeric>
 #include <set>
@@ -422,14 +424,14 @@ protected:
         return UCS_MEMORY_TYPE_HOST;
     }
 
-    virtual bool tx_memtype_async() const
+    virtual mem_buffer::alloc_mode tx_alloc_mode() const
     {
-        return false;
+        return mem_buffer::alloc_mode::DEFAULT;
     }
 
-    virtual bool rx_memtype_async() const
+    virtual mem_buffer::alloc_mode rx_alloc_mode() const
     {
-        return false;
+        return mem_buffer::alloc_mode::DEFAULT;
     }
 
     void reset_counters()
@@ -561,8 +563,7 @@ protected:
                            unsigned flags = 0, unsigned data_cb_flags = 0,
                            uint32_t op_attr_mask = 0)
     {
-        auto sbuf = mem_buffer::allocate(size, tx_memtype(),
-                                         tx_memtype_async());
+        auto sbuf = mem_buffer::allocate(size, tx_memtype(), tx_alloc_mode());
         mem_buffer::pattern_fill(sbuf, size, SEED, tx_memtype());
         m_hdr.resize(header_size);
         ucs::fill_random(m_hdr);
@@ -589,7 +590,7 @@ protected:
             sender().mem_unmap(memh);
         }
 
-        mem_buffer::release(sbuf, tx_memtype(), tx_memtype_async());
+        mem_buffer::release(sbuf, tx_memtype(), tx_alloc_mode());
         EXPECT_EQ(m_recv_counter, m_send_counter);
     }
 
@@ -630,8 +631,7 @@ protected:
     {
         ucs_status_t status;
 
-        m_rx_buf = mem_buffer::allocate(length, rx_memtype(),
-                                        rx_memtype_async());
+        m_rx_buf = mem_buffer::allocate(length, rx_memtype(), rx_alloc_mode());
         mem_buffer::pattern_fill(m_rx_buf, length, 0ul, rx_memtype());
 
         m_rx_dt_desc.make(m_rx_dt, m_rx_buf, length);
@@ -707,7 +707,7 @@ protected:
         if (m_rx_memh != NULL) {
             receiver().mem_unmap(m_rx_memh);
         }
-        mem_buffer::release(m_rx_buf, rx_memtype(), rx_memtype_async());
+        mem_buffer::release(m_rx_buf, rx_memtype(), rx_alloc_mode());
     }
 
     static ucs_status_t am_data_cb(void *arg, const void *header,
@@ -907,8 +907,7 @@ UCS_TEST_P(test_ucp_am_nbx, am_header_error)
 {
     scoped_log_handler wrap_err(wrap_errors_logger);
 
-    ucp_request_param_t param;
-    param.op_attr_mask    = 0ul;
+    ucp_request_param_t param = {};
     ucs_status_ptr_t sptr = ucp_am_send_nbx(sender().ep(), TEST_AM_NBX_ID, NULL,
                                             max_am_hdr() + 1, NULL, 0, &param);
     EXPECT_EQ(UCS_PTR_STATUS(sptr), UCS_ERR_INVALID_PARAM);
@@ -936,9 +935,8 @@ UCS_TEST_P(test_ucp_am_nbx, rx_persistent_data)
     set_am_data_handler(receiver(), TEST_AM_NBX_ID, am_data_hold_cb, &rx_data,
                         UCP_AM_FLAG_PERSISTENT_DATA);
 
-    ucp_request_param_t param;
+    ucp_request_param_t param = {};
 
-    param.op_attr_mask    = 0ul;
     ucs_status_ptr_t sptr = ucp_am_send_nbx(sender().ep(), TEST_AM_NBX_ID, NULL,
                                             0ul, &data, sizeof(data), &param);
     wait_for_flag(&rx_data);
@@ -1002,8 +1000,7 @@ UCS_TEST_P(test_ucp_am_nbx, rx_am_mpools,
     ssize_t length = ucs::rand() % (has_ib ? 32 : 256);
     std::vector<char> sbuf(length, 'd');
 
-    ucp_request_param_t param;
-    param.op_attr_mask = 0ul;
+    ucp_request_param_t param = {};
 
     ucs_status_ptr_t sptr = ucp_am_send_nbx(sender().ep(), TEST_AM_NBX_ID, NULL,
                                             0ul, sbuf.data(), sbuf.size(),
@@ -2078,9 +2075,7 @@ UCS_TEST_P(test_ucp_am_nbx_rndv, deferred_reject_rndv)
 
     void *data_desc = NULL;
     std::vector<char> sbuf(10000, 0);
-    ucp_request_param_t param;
-
-    param.op_attr_mask = 0ul;
+    ucp_request_param_t param = {};
 
     struct am_cb_args args = { this,  &data_desc };
     set_am_data_handler(receiver(), TEST_AM_NBX_ID, am_data_deferred_rndv_cb,
@@ -2124,10 +2119,31 @@ public:
 
     void init() override
     {
+        /* Skip ROCm VMM tests over IB. */
+        if (uses_rocm_vmm() && has_ib_transport()) {
+            UCS_TEST_SKIP_R("IB does not support ROCm VMM memory registration");
+        }
         test_ucp_am_nbx::init();
     }
 
 private:
+    bool uses_rocm_vmm() const
+    {
+        return ((tx_alloc_mode() == mem_buffer::alloc_mode::VMM) &&
+                (tx_memtype() == UCS_MEMORY_TYPE_ROCM)) ||
+               ((rx_alloc_mode() == mem_buffer::alloc_mode::VMM) &&
+                (rx_memtype() == UCS_MEMORY_TYPE_ROCM));
+    }
+
+    bool has_ib_transport() const
+    {
+        return has_transport("ib")      || has_transport("rc_v")  ||
+               has_transport("rc_x")    || has_transport("rc_mlx5") ||
+               has_transport("ud_v")    || has_transport("ud_x")  ||
+               has_transport("ud_mlx5") || has_transport("dc_x")  ||
+               has_transport("dc_mlx5");
+    }
+
     static void base_test_generator(variant_vec_t &variants)
     {
         // Do not instantiate test case if no GPU memtypes supported.
@@ -2148,6 +2164,11 @@ private:
             add_variant_values(variants, generator, MEMORY_TYPE_CUDA_ASYNC,
                                "cuda-async");
         }
+
+        if (mem_buffer::is_vmm_supported(UCS_MEMORY_TYPE_ROCM)) {
+            add_variant_values(variants, generator, MEMORY_TYPE_ROCM_VMM,
+                               "rocm-vmm");
+        }
     }
 
     unsigned get_send_flag() const override
@@ -2165,14 +2186,14 @@ private:
         return variant_index_to_mem_type(3);
     }
 
-    bool tx_memtype_async() const override
+    mem_buffer::alloc_mode tx_alloc_mode() const override
     {
-        return get_variant_value(2) == MEMORY_TYPE_CUDA_ASYNC;
+        return variant_value_to_alloc_mode(get_variant_value(2));
     }
 
-    bool rx_memtype_async() const override
+    mem_buffer::alloc_mode rx_alloc_mode() const override
     {
-        return get_variant_value(3) == MEMORY_TYPE_CUDA_ASYNC;
+        return variant_value_to_alloc_mode(get_variant_value(3));
     }
 
     ucs_memory_type_t variant_index_to_mem_type(unsigned index) const
@@ -2187,13 +2208,28 @@ private:
             return static_cast<ucs_memory_type_t>(variant_value);
         case MEMORY_TYPE_CUDA_ASYNC:
             return UCS_MEMORY_TYPE_CUDA;
+        case MEMORY_TYPE_ROCM_VMM:
+            return UCS_MEMORY_TYPE_ROCM;
         default:
             UCS_TEST_ABORT("invalid memory type: " << variant_value);
             return UCS_MEMORY_TYPE_HOST;
         }
     }
 
+    mem_buffer::alloc_mode variant_value_to_alloc_mode(int variant_value) const
+    {
+        switch (variant_value) {
+        case MEMORY_TYPE_CUDA_ASYNC:
+            return mem_buffer::alloc_mode::ASYNC;
+        case MEMORY_TYPE_ROCM_VMM:
+            return mem_buffer::alloc_mode::VMM;
+        default:
+            return mem_buffer::alloc_mode::DEFAULT;
+        }
+    }
+
     static const int MEMORY_TYPE_CUDA_ASYNC = UCS_MEMORY_TYPE_LAST + 1;
+    static const int MEMORY_TYPE_ROCM_VMM   = UCS_MEMORY_TYPE_LAST + 2;
 };
 
 UCS_TEST_P(test_ucp_am_nbx_rndv_memtype, rndv)
@@ -2323,6 +2359,33 @@ protected:
         m_mem_type = mem_type;
     }
 
+    static uint64_t get_stats(const entity &e, uint64_t cntr)
+    {
+        return UCS_STATS_GET_COUNTER(e.worker()->stats, cntr);
+    }
+
+    static const char *stats_name(const entity &e, uint64_t cntr)
+    {
+        return e.worker()->stats->cls->counter_names[cntr];
+    }
+
+    void check_stats(const entity &e, uint64_t cntr, uint64_t exp_value)
+    {
+        EXPECT_EQ(exp_value, get_stats(e, cntr))
+                << "counter is " << stats_name(e, cntr);
+    }
+
+    void check_stats_ge(const entity &e, uint64_t cntr, uint64_t min_value)
+    {
+        EXPECT_GE(get_stats(e, cntr), min_value)
+                << "counter is " << stats_name(e, cntr);
+    }
+
+    ucp_err_handling_mode_t get_err_mode() const
+    {
+        return static_cast<ucp_err_handling_mode_t>(get_variant_value(1));
+    }
+
 private:
     ucs_memory_type_t tx_memtype() const override
     {
@@ -2332,20 +2395,6 @@ private:
     ucs_memory_type_t rx_memtype() const override
     {
         return m_mem_type;
-    }
-
-    void check_stats(entity &e, uint64_t cntr, uint64_t exp_value)
-    {
-        auto stats_node = e.worker()->stats;
-        auto value      = UCS_STATS_GET_COUNTER(stats_node, cntr);
-
-        EXPECT_EQ(exp_value, value) << "counter is "
-                                    << stats_node->cls->counter_names[cntr];
-    }
-
-    ucp_err_handling_mode_t get_err_mode() const
-    {
-        return static_cast<ucp_err_handling_mode_t>(get_variant_value(1));
     }
 
     ucs_memory_type_t m_mem_type;
@@ -2396,6 +2445,299 @@ UCS_TEST_P(test_ucp_am_nbx_rndv_ppln, cuda_managed_buff,
 }
 
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_am_nbx_rndv_ppln);
+
+
+class test_ucp_am_nbx_rndv_mtype_fc : public test_ucp_am_nbx_rndv_ppln {
+protected:
+    struct fc_counters {
+        uint64_t sender_throttled;
+        uint64_t receiver_throttled;
+    };
+
+    void verify_clean_fc_state()
+    {
+        for (auto *ep : {&sender(), &receiver()}) {
+            check_pending_queues_empty(*ep);
+        }
+    }
+
+    void run_fc_test(size_t num_frags, fc_counters &fc)
+    {
+        if (!sender().is_rndv_put_ppln_supported()) {
+            UCS_TEST_SKIP_R("RNDV is not supported");
+        }
+
+        send_message(num_frags);
+
+        check_stats_ge(sender(), UCP_WORKER_STAT_RNDV_PUT_MTYPE_ZCOPY, 1);
+        check_stats_ge(receiver(), UCP_WORKER_STAT_RNDV_RTR_MTYPE, 1);
+
+        const uint64_t cntr   = UCP_WORKER_STAT_RNDV_MTYPE_FC_THROTTLED;
+
+        fc.sender_throttled   = get_stats(sender(), cntr);
+        fc.receiver_throttled = get_stats(receiver(), cntr);
+    }
+
+    /* Both workers send to each other at the same time, so each of them holds
+     * RTR fragments for the peer's messages while needing fragments for its
+     * own PUTs. Without fragments kept for PUT/GET, the pools of both workers
+     * could fill up with RTR fragments and wait for each other forever. */
+    void run_bidirectional_fc_test(size_t num_frags, size_t num_msgs)
+    {
+        const ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_CUDA_MANAGED;
+        const size_t size = get_rndv_frag_size(UCS_MEMORY_TYPE_CUDA) *
+                            num_frags;
+        bidirectional_side sides[2]      = {{&sender(), mem_type, {}, 0},
+                                            {&receiver(), mem_type, {}, 0}};
+        std::vector<void*> sbufs, sreqs;
+        ucp_request_param_t param;
+
+        if (!sender().is_rndv_put_ppln_supported()) {
+            UCS_TEST_SKIP_R("RNDV is not supported");
+        }
+
+        for (auto &side : sides) {
+            set_am_data_handler(*side.e, TEST_AM_NBX_ID,
+                                am_bidirectional_data_cb, &side);
+        }
+
+        param.op_attr_mask = 0;
+        for (size_t i = 0; i < num_msgs; ++i) {
+            for (auto &side : sides) {
+                void *sbuf = mem_buffer::allocate(size, mem_type);
+                mem_buffer::pattern_fill(sbuf, size, SEED, mem_type);
+                sbufs.push_back(sbuf);
+                sreqs.push_back(ucp_am_send_nbx(side.e->ep(), TEST_AM_NBX_ID,
+                                                NULL, 0, sbuf, size, &param));
+            }
+        }
+
+        /* A deadlock shows up as a timeout rather than a hanging test */
+        const ucs_time_t deadline = ucs::get_deadline(60.0);
+        while (ucs_get_time() < deadline) {
+            progress();
+            if ((sides[0].recv_count == num_msgs) &&
+                (sides[1].recv_count == num_msgs) &&
+                std::all_of(sreqs.begin(), sreqs.end(), [](void *req) {
+                    return ucp_request_check_status(req) != UCS_INPROGRESS;
+                })) {
+                break;
+            }
+        }
+
+        EXPECT_EQ(num_msgs, sides[0].recv_count) << "sender did not receive";
+        EXPECT_EQ(num_msgs, sides[1].recv_count) << "receiver did not receive";
+        for (void *req : sreqs) {
+            EXPECT_NE(UCS_INPROGRESS, ucp_request_check_status(req));
+            if (UCS_PTR_IS_PTR(req)) {
+                ucp_request_release(req);
+            }
+        }
+
+        for (auto &side : sides) {
+            for (void *rbuf : side.rx_bufs) {
+                mem_buffer::pattern_check(rbuf, size, SEED, mem_type);
+                mem_buffer::release(rbuf, mem_type);
+            }
+        }
+
+        for (void *sbuf : sbufs) {
+            mem_buffer::release(sbuf, mem_type);
+        }
+    }
+
+private:
+    struct bidirectional_side {
+        entity             *e;
+        ucs_memory_type_t  mem_type;
+        std::vector<void*> rx_bufs;
+        volatile size_t    recv_count;
+    };
+
+    static void am_bidirectional_recv_cb(void *request, ucs_status_t status,
+                                         size_t length, void *user_data)
+    {
+        EXPECT_UCS_OK(status);
+        ++static_cast<bidirectional_side*>(user_data)->recv_count;
+    }
+
+    static ucs_status_t am_bidirectional_data_cb(
+                                        void *arg, const void *header,
+                                        size_t header_length, void *data,
+                                        size_t length,
+                                        const ucp_am_recv_param_t *rx_param)
+    {
+        bidirectional_side *side = static_cast<bidirectional_side*>(arg);
+        ucp_request_param_t param;
+        ucs_status_ptr_t sp;
+        void *rbuf;
+
+        EXPECT_TRUE(rx_param->recv_attr & UCP_AM_RECV_ATTR_FLAG_RNDV);
+
+        rbuf = mem_buffer::allocate(length, side->mem_type);
+        side->rx_bufs.push_back(rbuf);
+
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
+                             UCP_OP_ATTR_FIELD_USER_DATA;
+        param.cb.recv_am   = am_bidirectional_recv_cb;
+        param.user_data    = side;
+
+        sp = ucp_am_recv_data_nbx(side->e->worker(), data, rbuf, length,
+                                  &param);
+        if (UCS_PTR_IS_PTR(sp)) {
+            ucp_request_release(sp);
+            return UCS_INPROGRESS;
+        }
+
+        EXPECT_EQ(NULL, sp);
+        ++side->recv_count;
+        return UCS_OK;
+    }
+
+    static void check_pending_queues_empty(const entity &e)
+    {
+        ucp_worker_h worker = e.worker();
+
+        for (unsigned i = 0; i < UCP_WORKER_RNDV_FC_OP_LAST; i++) {
+            EXPECT_TRUE(ucs_queue_is_empty(&worker->rndv_mtype_fc.pending_q[i]))
+                    << "pending_q[" << i << "] should be empty";
+        }
+    }
+
+    void send_message(size_t num_frags)
+    {
+        set_mem_type(UCS_MEMORY_TYPE_CUDA_MANAGED);
+        test_am_send_recv(get_rndv_frag_size(UCS_MEMORY_TYPE_CUDA) * num_frags);
+    }
+};
+
+UCS_TEST_P(test_ucp_am_nbx_rndv_mtype_fc, fc_enabled_cap_reached,
+           "RNDV_FRAG_SIZE=cuda:256K", "RNDV_FRAG_ALLOC_COUNT=cuda:4",
+           "RNDV_FRAG_WORKER_MAX_MEM=1M", "RNDV_FRAG_MEM_TYPE=cuda")
+{
+    fc_counters fc;
+
+    /* 16 fragments against a 4-fragment quota */
+    run_fc_test(16, fc);
+
+    EXPECT_GT(fc.sender_throttled + fc.receiver_throttled, 0u)
+            << "throttling should have occurred with MAX_MEM=1M";
+
+    verify_clean_fc_state();
+}
+
+/* Every replayed request is restarted, so the reset of an initialized
+ * rndv/rtr/mtype request releases its fragment and wakes up a waiter */
+UCS_TEST_P(test_ucp_am_nbx_rndv_mtype_fc, fc_enabled_request_reset,
+           "PROTO_REQUEST_RESET=y", "RNDV_FRAG_SIZE=cuda:256K",
+           "RNDV_FRAG_ALLOC_COUNT=cuda:4", "RNDV_FRAG_WORKER_MAX_MEM=1M",
+           "RNDV_FRAG_MEM_TYPE=cuda")
+{
+    fc_counters fc;
+
+    run_fc_test(16, fc);
+
+    EXPECT_GT(fc.sender_throttled + fc.receiver_throttled, 0u)
+            << "throttling should have occurred with MAX_MEM=1M";
+
+    verify_clean_fc_state();
+}
+
+UCS_TEST_P(test_ucp_am_nbx_rndv_mtype_fc, fc_enabled_bidirectional,
+           "RNDV_FRAG_SIZE=cuda:256K", "RNDV_FRAG_ALLOC_COUNT=cuda:4",
+           "RNDV_FRAG_WORKER_MAX_MEM=1M", "RNDV_FRAG_MEM_TYPE=cuda")
+{
+    /* 4 messages of 16 fragments in each direction against a 4-fragment
+     * quota per worker */
+    run_bidirectional_fc_test(16, 4);
+
+    check_stats_ge(sender(), UCP_WORKER_STAT_RNDV_MTYPE_FC_THROTTLED, 1);
+    check_stats_ge(receiver(), UCP_WORKER_STAT_RNDV_MTYPE_FC_THROTTLED, 1);
+    verify_clean_fc_state();
+}
+
+UCS_TEST_P(test_ucp_am_nbx_rndv_mtype_fc, fc_disabled,
+           "RNDV_FRAG_MEM_TYPE=cuda")
+{
+    fc_counters fc;
+
+    run_fc_test(8, fc);
+
+    EXPECT_EQ(0u, fc.sender_throttled)
+            << "FC disabled - no throttling expected";
+    EXPECT_EQ(0u, fc.receiver_throttled)
+            << "FC disabled - no throttling expected";
+}
+
+
+UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_am_nbx_rndv_mtype_fc);
+
+
+/* The sender buffer is in host memory, so the RTS carries a remote key and
+ * the receiver can read the data. The receiver buffer is in managed memory,
+ * which the network lanes cannot register, so the receiver stages the data
+ * through a fragment using rndv/get/mtype, which is enabled by the get_ppln
+ * scheme only and does not support error handling. */
+class test_ucp_am_nbx_rndv_get_mtype_fc :
+        public test_ucp_am_nbx_rndv_mtype_fc {
+public:
+    void init() override
+    {
+        if (get_err_mode() != UCP_ERR_HANDLING_MODE_NONE) {
+            UCS_TEST_SKIP_R("rndv/get/mtype does not support error handling");
+        }
+
+        test_ucp_am_nbx_rndv_mtype_fc::init();
+    }
+
+protected:
+    ucs_memory_type_t tx_memtype() const override
+    {
+        return UCS_MEMORY_TYPE_HOST;
+    }
+
+    ucs_memory_type_t rx_memtype() const override
+    {
+        return UCS_MEMORY_TYPE_CUDA_MANAGED;
+    }
+
+    /* Only the receiver uses fragments: the sender buffer is read directly */
+    void throttle_test(size_t num_frags)
+    {
+        const uint64_t cntr = UCP_WORKER_STAT_RNDV_MTYPE_FC_THROTTLED;
+
+        /* The receiver reads the sender buffer, which is in host memory */
+        if (!receiver().is_rndv_zcopy_supported(UCT_IFACE_FLAG_GET_ZCOPY,
+                                                UCS_MEMORY_TYPE_HOST)) {
+            UCS_TEST_SKIP_R("rndv/get/mtype is not supported");
+        }
+
+        test_am_send_recv(get_rndv_frag_size(UCS_MEMORY_TYPE_CUDA) *
+                          num_frags);
+
+        if (get_stats(receiver(), UCP_WORKER_STAT_RNDV_RTR_MTYPE) > 0) {
+            UCS_TEST_SKIP_R("rndv/get/mtype was not selected");
+        }
+
+        EXPECT_EQ(0u, get_stats(sender(),
+                                UCP_WORKER_STAT_RNDV_PUT_MTYPE_ZCOPY));
+        EXPECT_EQ(0u, get_stats(sender(), cntr));
+        EXPECT_GT(get_stats(receiver(), cntr), 0u)
+                << "the receiver should have been throttled";
+        verify_clean_fc_state();
+    }
+};
+
+UCS_TEST_P(test_ucp_am_nbx_rndv_get_mtype_fc, fc_enabled_cap_reached,
+           "RNDV_SCHEME=get_ppln", "RNDV_FRAG_SIZE=cuda:256K",
+           "RNDV_FRAG_ALLOC_COUNT=cuda:4", "RNDV_FRAG_WORKER_MAX_MEM=1M",
+           "RNDV_FRAG_MEM_TYPE=cuda")
+{
+    /* 16 fragments against a 4-fragment quota */
+    throttle_test(16);
+}
+
+UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_am_nbx_rndv_get_mtype_fc);
 
 #endif
 

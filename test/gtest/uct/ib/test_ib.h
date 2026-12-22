@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019-2026. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
 
@@ -29,6 +29,10 @@ public:
     virtual void send_recv_short();
 
 protected:
+    void cleanup_entities();
+    void get_device_address(entity *e, std::vector<uint8_t> &dev_addr);
+    int check_is_reachable(entity *from, entity *to, std::string &info);
+
     entity *m_e1, *m_e2;
     static size_t m_ib_am_handler_counter;
 };

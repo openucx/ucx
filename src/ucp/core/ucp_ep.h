@@ -110,7 +110,7 @@ enum {
                                                         while merging pending queues */
     UCP_EP_FLAG_CONNECT_PRE_REQ_QUEUED = UCS_BIT(9), /* Pre-Connection request was queued */
     UCP_EP_FLAG_CLOSED                 = UCS_BIT(10),/* EP was closed */
-    /* 11 bit is vacant for a flag */
+    UCP_EP_FLAG_PATH_DEGRADED          = UCS_BIT(11),/* Lane path is degraded */
     UCP_EP_FLAG_ERR_HANDLER_INVOKED    = UCS_BIT(12),/* error handler was called */
     UCP_EP_FLAG_INTERNAL               = UCS_BIT(13),/* the internal EP which holds
                                                         temporary wireup configuration or
@@ -346,6 +346,12 @@ typedef struct ucp_rndv_zcopy {
 } ucp_ep_rndv_zcopy_config_t;
 
 
+enum {
+    /* The mapped remote memory range was added to the explicit memtype map */
+    UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP = UCS_BIT(0)
+};
+
+
 /*
  * Element in ep peer memory hash. The element represents remote peer shared
  * memory segment. Having it hashed helps to avoid expensive rkey unpacking
@@ -361,6 +367,8 @@ typedef struct {
     size_t           size;
     /* MD index corresponding to memtype ep */
     ucp_md_index_t   md_index;
+    /* Peer memory flags */
+    uint8_t          flags;
     /* Memory handle holding registration of the remote buffer on memtype
      * ep MD */
     uct_mem_h        uct_memh;
@@ -518,9 +526,10 @@ enum {
 
 /* Per-lane token-failover state. The UCT ep is kept until an RX token purges
  * its outstanding operations, or until the endpoint is fully failed and the
- * lane is canceled. request_id is the local REQUEST that published tx_token.
- * peer_id is the remote REQUEST answered with that same token. An invalidated
- * lane may already hold those ids and an RX token. */
+ * lane is canceled. A later reply releases that ep and does not purge again.
+ * request_id is the local REQUEST that published tx_token. peer_id is the
+ * remote REQUEST answered with that same token. An invalidated lane may
+ * already hold those ids and an RX token. */
 typedef struct ucp_ep_lane_tf {
     uct_ep_h               uct_ep;
     void                   *tx_token;
@@ -531,6 +540,7 @@ typedef struct ucp_ep_lane_tf {
     uint8_t                tx_len;
     uint8_t                rx_len;
     uint8_t                state;
+    uint8_t                purged;
 } ucp_ep_lane_tf_t;
 
 
@@ -547,16 +557,24 @@ typedef struct ucp_ep_recovery_arg {
     /* number of retries left before giving up */
     unsigned                retries_left;
     uint8_t                 state;
-    /* Generation of the LANES_ADDR exchange, pre-incremented by every request
-     * and echoed by the peer. Copied into held lanes as request_id before the
-     * request is sent. */
-    uint32_t                request_id;
+    /* The next idle round republishes lanes already sent. A new failure
+     * clears this and publishes only lanes that have not been sent. */
+    uint8_t                 resend;
+    /* Highest peer LANES_ADDR request id accepted while this object is
+     * alive. 0 means none. Moved into the ext slot when the object is freed. */
+    uint16_t                seen_peer_id;
+    /* Lanes a request already published. A later failure leaves them out
+     * until recovery retries. */
+    ucp_lane_map_t          sent_lanes;
     ucp_ep_recovery_probe_t probe[UCP_MAX_LANES];
     ucp_ep_lane_tf_t        tf[UCP_MAX_LANES];
     /* Pending requests from held lanes, replayed after all of their
      * outstanding operations are resolved,
      * outstanding re-posts also go here */
     ucs_queue_head_t        tf_pending_q;
+    /* LANES_ADDR reply waiting for error completions. Owned by wireup.
+     * NULL when no reply is waiting. */
+    void                    *tf_reply;
 } ucp_ep_recovery_arg_t;
 
 
@@ -568,6 +586,10 @@ typedef struct ucp_ep_ext {
     void                          *user_data;    /* User data associated with ep */
     ucs_list_link_t               ep_list;       /* List entry in worker's all eps list */
     ucp_rsc_index_t               cm_idx;        /* CM index */
+    /* TODO: tf_request_id and lane_generation could be reused. */
+    /* LANES_ADDR request id this endpoint sends. Kept across recovery so the
+     * next failure does not restart at 1. */
+    uint16_t                      tf_request_id;
     uint32_t                      lane_generation; /* Incremented whenever a lane
                                                        is updated */
     ucs_ptr_map_key_t             local_ep_id;   /* Local EP ID */
@@ -578,12 +600,21 @@ typedef struct ucp_ep_ext {
         ucp_ep_recovery_arg_t     *recovery_arg; /* Lanes recovery state object.
                                                     United with close request since:
                                                     1) recovery is not supported for connected to sockaddr EPs
-                                                    2) it does not make sense to recover lanes during close protocol */
+                                                    2) it does not make sense to recover lanes during close protocol
+                                                    The low bit set means there is no pointer: the remaining bits
+                                                    are the last accepted 16-bit peer request id. */
     };
     khash_t(ucp_ep_peer_mem_hash) *peer_mem;     /* Hash of remote memory segments
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
+    /* Put and get requests which were added to a lane pending queue, and the
+     * flush requests submitted after them which wait for their completion, in
+     * the order they were added. Such a request may still send fragments on
+     * lanes which a later flush has already flushed, also after a restart
+     * selects a multi-lane protocol. The last put or get request before a
+     * waiting flush resumes it, and an endpoint purge completes it */
+    ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
     ucs_time_t                    ka_last_round; /* Time of last KA round done */
 #endif
@@ -668,6 +699,12 @@ typedef struct ucp_ep {
 
     UCS_STATS_NODE_DECLARE(stats)
 } ucp_ep_t;
+
+
+ucp_ep_recovery_arg_t *ucp_ep_recovery_arg(ucp_ep_h ep);
+
+
+ucp_request_t *ucp_ep_close_req(ucp_ep_h ep);
 
 
 enum {
@@ -813,6 +850,10 @@ ucs_status_ptr_t ucp_ep_flush_internal(ucp_ep_h ep, unsigned req_flags,
  * @a lane_mask are initially flushed. If the endpoint topology changes while
  * the flush is active, current live lanes are added conservatively.
  *
+ * Unlike @ref ucp_ep_flush_internal, it does not wait for the pending RMA
+ * requests of the endpoint, only for the operations which were already posted
+ * on the lanes, also when a lane failure restarts the flush.
+ *
  * Device visibility state is shared by all lanes of the endpoint. A partial
  * flush can clear this state while an excluded lane still has writes in
  * flight, causing a later flush to skip the visibility work for those writes.
@@ -841,7 +882,14 @@ void ucp_destroyed_ep_pending_purge(uct_pending_req_t *self, void *arg);
 
 void ucp_ep_disconnected(ucp_ep_h ep, int force);
 
+void ucp_ep_close_force(ucp_ep_h ep);
+
 void ucp_ep_destroy_internal(ucp_ep_h ep);
+
+int ucp_ep_failover_in_wireup(ucp_ep_h ucp_ep, ucp_lane_index_t lane);
+
+ucs_status_t ucp_ep_set_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
+                               ucs_status_t status);
 
 void ucp_ep_set_lanes_failed(ucp_ep_h ucp_ep, ucp_lane_map_t lanes,
                              ucs_status_t status);
@@ -907,6 +955,24 @@ size_t ucp_ep_config_get_zcopy_auto_thresh(size_t iovcnt,
 
 ucs_status_t ucp_worker_mem_type_eps_create(ucp_worker_h worker);
 
+/**
+ * Find the first stream-ordered short-copy candidate for @a mem_type and
+ * @a operation. The caller must validate the buffer flags before using it.
+ */
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p);
+
+/**
+ * Select a stream-ordered short-copy lane for the given buffer and operation.
+ */
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p);
+
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker);
 
 void ucp_worker_mem_type_eps_print_info(ucp_worker_h worker,
@@ -946,6 +1012,15 @@ void ucp_ep_flush_completion(uct_completion_t *self);
 void ucp_ep_flush_mem_completion(uct_completion_t *self);
 
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
+
+void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
+
+void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
+
+int ucp_ep_pending_rma_reqs_resume_filter(const ucs_callbackq_elem_t *elem,
+                                          void *arg);
+
+void ucp_ep_pending_rma_reqs_purge(ucp_ep_h ep, ucs_status_t status);
 
 void
 ucp_ep_purge_lanes(ucp_ep_h ep, uct_pending_purge_callback_t purge_cb,
@@ -1112,12 +1187,29 @@ ucp_ep_tf_hold(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep);
 
 
 /**
+ * Purge a held lane whose RX token is already stored, after this callback
+ * returns. The transport records the outstanding range only then.
+ */
+void ucp_ep_tf_schedule_token_purge(ucp_ep_h ep, ucp_lane_index_t lane);
+
+
+/** Nonzero when @a request_id is newer than @a seen. 0 is unseen. */
+int ucp_ep_tf_peer_req_is_newer(uint16_t seen, uint16_t request_id);
+
+
+/** Nonzero when @a lanes is not empty and @a request_id is accepted. */
+int ucp_ep_tf_accept_peer_req(ucp_ep_h ep, ucp_lane_map_t lanes,
+                              uint32_t request_id);
+
+
+/**
  * Mark lanes a remote token reported as failed.
  *
  * The transport endpoint stays on the lane in
- * @ref UCP_EP_TF_LANE_INVALIDATED until @ref ucp_ep_tf_retire_unaware_lanes
- * purges it. Non-zero @a request_id and @a peer_id are recorded. Already held
- * lanes only record @a peer_id.
+ * @ref UCP_EP_TF_LANE_INVALIDATED until @ref ucp_ep_tf_invalidate_uct_eps
+ * moves it to error and the error completion holds it. Non-zero
+ * @a request_id and @a peer_id are recorded. Already held lanes only
+ * record @a peer_id.
  *
  * @return Lanes left invalidated. Any other lane is not on the token path.
  */
@@ -1126,35 +1218,25 @@ ucp_ep_tf_invalidate_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
                            uint32_t request_id, uint32_t peer_id);
 
 
-/**
- * Purge invalidated lanes and take their UCT endpoints off the lanes.
- *
- * Each retired endpoint is returned in @a retired and is not stored on the
- * lane. The lane is marked failed and points at the failed stub. The caller
- * destroys the returned endpoints with @ref ucp_ep_tf_destroy_retired_lanes
- * after any token derive that still needs the queue pair.
- */
-void ucp_ep_tf_retire_unaware_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
-                                    uct_ep_h retired[]);
+/** Invalidated lanes in @a lanes that still have a live transport endpoint. */
+ucp_lane_map_t ucp_ep_tf_lanes_to_invalidate(ucp_ep_h ep, ucp_lane_map_t lanes);
 
 
 /**
- * Take invalidated lanes off the endpoint and keep their transport endpoints
- * until an RX token purges them.
+ * Move invalidated lanes to error.
  *
- * The reply can carry a rebuilt address while the old endpoint stays held.
- * Lanes whose token snapshot failed are returned for the software discard
- * path. Reconfiguration failure fails the whole endpoint and is not returned.
+ * The transport endpoint stays on the lane. The error completion holds it
+ * and records the outstanding range, so the caller must not purge here.
+ *
+ * @return Lanes moved to error. A lane left out still has its transport
+ *         endpoint.
  */
 ucp_lane_map_t
-ucp_ep_tf_hold_invalidated_lanes(ucp_ep_h ep, ucp_lane_map_t lanes);
+ucp_ep_tf_invalidate_uct_eps(ucp_ep_h ep, ucp_lane_map_t lanes);
 
 
-/**
- * Destroy endpoints returned by @ref ucp_ep_tf_retire_unaware_lanes and drop
- * their token state.
- */
-void ucp_ep_tf_destroy_retired_lanes(ucp_ep_h ep, uct_ep_h retired[]);
+/** Nonzero when @a lane is held and still owns @a uct_ep. */
+int ucp_ep_tf_is_held(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep);
 
 
 /**
@@ -1167,12 +1249,16 @@ uint8_t ucp_ep_tf_tx_len(ucp_ep_h ep, ucp_lane_index_t lane,
 
 
 /**
- * Derive an RX token from a peer TX token while the local UCT ep still exists.
- * The returned buffer is allocated and owned by the caller.
+ * Derive an RX token from a peer TX token. The returned buffer is allocated
+ * and owned by the caller. @a require_open rejects a lane that is not held
+ * or invalidated. A reply passes 0 so the transport resolves a released
+ * lane from the TX token. A destroyed transport endpoint returns
+ * @ref UCS_ERR_NO_ELEM.
  */
 ucs_status_t ucp_ep_tf_derive_rx(ucp_ep_h ep, ucp_lane_index_t lane,
                                  const void *tx_token, uint8_t tx_len,
-                                 void **rx_token_p, uint8_t *rx_len_p);
+                                 int require_open, void **rx_token_p,
+                                 uint8_t *rx_len_p);
 
 
 /**
@@ -1189,11 +1275,14 @@ void ucp_ep_tf_save_rx(ucp_ep_h ep, ucp_lane_index_t lane, uint32_t request_id,
  * Purge held lanes in @a lanes whose stored RX token matches @a request_id.
  *
  * A reply matches the lane's own request_id. An ACK matches peer_id.
- * @a from_ack selects which one. After a successful purge the UCT endpoint
- * is destroyed and the lane hold is released.
+ * @a from_ack selects which one. A successful purge destroys the UCT
+ * endpoint and releases the hold only for lanes in @a release_lanes. Any
+ * other lane stays held, so a later reply can still read that transport
+ * endpoint while building the ACK token.
  */
 void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
-                                       uint32_t request_id, int from_ack);
+                                       uint32_t request_id, int from_ack,
+                                       ucp_lane_map_t release_lanes);
 
 
 /**

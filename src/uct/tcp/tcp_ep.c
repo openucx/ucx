@@ -677,11 +677,19 @@ static ucs_status_t uct_tcp_ep_create_socket_and_connect(uct_tcp_ep_t *ep)
     uct_tcp_iface_t *iface = ucs_derived_of(ep->super.super.iface,
                                             uct_tcp_iface_t);
     struct sockaddr *saddr = (struct sockaddr*)ep->peer_addr;
+    const char *vrf_name   = uct_tcp_iface_vrf_name(iface);
     ucs_status_t status;
 
     status = ucs_socket_create(saddr->sa_family, SOCK_STREAM, 0, &ep->fd);
     if (status != UCS_OK) {
         goto err;
+    }
+
+    if (vrf_name != NULL) {
+        status = ucs_socket_bind_to_device(ep->fd, vrf_name);
+        if (status != UCS_OK) {
+            goto err;
+        }
     }
 
     status = uct_tcp_ep_bind_src_iface(ep);
@@ -1143,9 +1151,7 @@ static inline ssize_t uct_tcp_ep_sendv(uct_tcp_ep_t *ep)
             return 0;
         }
 
-        status = uct_tcp_ep_handle_send_err(ep, status);
-        uct_tcp_ep_zcopy_completed(ep, ctx->comp, status);
-        return status;
+        return uct_tcp_ep_handle_send_err(ep, status);
     }
 
     uct_tcp_ep_tx_completed(ep, sent_length);
@@ -1675,7 +1681,8 @@ static unsigned uct_tcp_ep_progress_magic_number_rx(void *arg)
     return 1;
 
 err:
-    uct_tcp_ep_destroy_internal(&ep->super.super);
+    ucs_assert(!(ep->flags & UCT_TCP_EP_FLAG_CTX_TYPE_TX));
+    uct_tcp_ep_set_failed(ep, UCS_ERR_CONNECTION_RESET);
     return 0;
 }
 

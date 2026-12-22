@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -369,16 +369,25 @@ static void *ucm_memalign(size_t alignment, size_t size, const void *caller)
 
 static void* ucm_calloc(size_t nmemb, size_t size)
 {
-    void *ptr = ucm_malloc_impl(nmemb * size, "calloc");
+    size_t total_size;
+    void *ptr;
+
+    if (ucs_unlikely((size != 0) && (nmemb > (SIZE_MAX / size)))) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    total_size = nmemb * size;
+    ptr        = ucm_malloc_impl(total_size, "calloc");
     if (ptr != NULL) {
-        memset(ptr, 0, nmemb * size);
+        memset(ptr, 0, total_size);
     }
     return ptr;
 }
 
 static void* ucm_valloc(size_t size)
 {
-    return ucm_malloc_impl(size, "valloc");
+    return ucm_memalign_impl(ucm_get_page_size(), size, "valloc");
 }
 
 static int ucm_posix_memalign(void **memptr, size_t alignment, size_t size)

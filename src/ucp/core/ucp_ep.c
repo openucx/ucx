@@ -16,6 +16,7 @@
 #include "ucp_ep.inl"
 #include "ucp_request.inl"
 
+#include <ucp/dt/dt.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <ucp/wireup/wireup.h>
 #include <ucp/wireup/wireup_cm.h>
@@ -26,12 +27,14 @@
 #include <ucp/proto/proto_common.inl>
 #include <ucp/proto/proto_debug.h>
 #include <ucp/rndv/rndv.h>
+#include <ucp/rndv/proto_rndv.h>
 #include <ucp/stream/stream.h>
 #include <ucp/core/ucp_listener.h>
 #include <ucp/rma/rma.inl>
 #include <ucp/rma/rma.h>
 
 #include <ucs/datastruct/queue.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/type/init_once.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/debug/log.h>
@@ -109,6 +112,8 @@ static void ucp_ep_tf_arg_init(ucp_ep_recovery_arg_t *arg);
 static ucp_ep_lane_tf_t *ucp_ep_tf_get(ucp_ep_h ep, ucp_lane_index_t lane);
 static void ucp_ep_tf_set_request_id(ucp_ep_h ep, ucp_lane_map_t lanes,
                                      uint32_t request_id);
+static int ucp_ep_tf_purge_remove_filter(const ucs_callbackq_elem_t *elem,
+                                         void *arg);
 static uct_iface_h ucp_failed_tl_iface;
 static ucs_init_once_t ucp_failed_tl_iface_once = UCS_INIT_ONCE_INITIALIZER;
 
@@ -267,6 +272,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
 #endif
     ep->ext->user_data                    = NULL;
     ep->ext->cm_idx                       = UCP_NULL_RESOURCE;
+    ep->ext->tf_request_id                = 0;
     ep->ext->local_ep_id                  = UCS_PTR_MAP_KEY_INVALID;
     ep->ext->remote_ep_id                 = UCS_PTR_MAP_KEY_INVALID;
     ep->ext->err_cb                       = NULL;
@@ -286,6 +292,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
     memset(&ep->ext->ep_match, 0, sizeof(ep->ext->ep_match));
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
+    ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
 #if ENABLE_DEBUG_DATA
@@ -323,6 +330,11 @@ void ucp_ep_peer_mem_destroy(ucp_context_h context,
 {
     ucp_md_map_t md_map;
     ucs_status_t UCS_V_UNUSED status;
+
+    if (ppln_data->flags & UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP) {
+        ucs_memtype_map_unregister(ppln_data->local_ptr, ppln_data->size);
+        ppln_data->flags &= ~UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
+    }
 
     md_map = (ppln_data->md_index == UCP_NULL_RESOURCE) ?
              0 : UCS_BIT(ppln_data->md_index);
@@ -367,9 +379,10 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_ep_peer_mem_destroy(context, data);
     }
 
-    data->size = size;
+    data->size  = size;
+    data->flags = 0;
     ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0, UCS_BIT(rkey_ptr_md_index), 0,
-                                UCS_SYS_DEVICE_ID_UNKNOWN, &data->rkey);
+                                UCS_SYS_DEVICE_ID_UNKNOWN, 0, &data->rkey);
     rkey_index = ucs_bitmap2idx(data->rkey->md_map, rkey_ptr_md_index);
     status     = uct_rkey_ptr(data->rkey->tl_rkey[rkey_index].cmpt,
                               &data->rkey->tl_rkey[rkey_index].rkey, address,
@@ -378,6 +391,14 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_rkey_destroy(data->rkey);
         data->size = 0; /* Make sure hash element is updated next time */
         return NULL;
+    }
+
+    if ((data->size > 0) && ucs_memtype_map_is_enabled()) {
+        ucs_memtype_map_register(data->local_ptr, data->size,
+                                 UCS_MEMORY_TYPE_HOST,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN,
+                                 UCS_MEM_FLAG_REGISTRABLE);
+        data->flags |= UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
     }
 
     /* Register remote memory segment with memtype ep MD. Without
@@ -528,7 +549,10 @@ static int ucp_ep_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
         ucp_listener_accept_cb_remove_filter(elem, arg) ||
         ucp_ep_local_disconnect_progress_remove_filter(elem, arg) ||
         ucp_ep_set_failed_remove_filter(elem, arg) ||
-        ucp_ep_wireup_eps_progress_filter(elem, arg)) {
+        ucp_ep_wireup_eps_progress_filter(elem, arg) ||
+        ucp_proto_rndv_mtype_fc_reschedule_filter(elem, arg) ||
+        ucp_ep_tf_purge_remove_filter(elem, arg) ||
+        ucp_ep_pending_rma_reqs_resume_filter(elem, arg)) {
         return 1;
     }
 
@@ -546,23 +570,24 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucp_ep_refcount_assert(ep, discard, ==, 0);
     ucp_ep_refcount_assert(ep, probe, ==, 0);
     ucs_assert(ucs_hlist_is_empty(&ep->ext->proto_reqs));
+    ucs_assert(ucs_hlist_is_empty(&ep->ext->pending_rma_reqs));
 
     if (!(ep->flags & UCP_EP_FLAG_INTERNAL)) {
         ucs_assert(worker->num_all_eps > 0);
         --worker->num_all_eps;
     }
 
+    ucp_worker_ep_path_bw_cleanup(ep);
     ucp_worker_keepalive_remove_ep(ep);
     ucp_ep_release_id(ep);
     ucs_list_del(&ep->ext->ep_list);
-    if (!ucp_ep_has_cm_lane(ep) && (ep->ext->recovery_arg != NULL)) {
+    if (!ucp_ep_has_cm_lane(ep) && (ucp_ep_recovery_arg(ep) != NULL)) {
         ucp_ep_recovery_arg_free(ep);
     }
 
     ucs_vfs_obj_remove(ep);
     ucs_callbackq_remove_oneshot(&worker->uct->progress_q, ep,
                                  ucp_ep_remove_filter, ep);
-    UCS_STATS_NODE_FREE(ep->stats);
     if (ep->ext->peer_mem != NULL) {
         kh_foreach_value(ep->ext->peer_mem, data, {
             ucp_ep_peer_mem_destroy(worker->context, &data);
@@ -813,6 +838,67 @@ err_cleanup_eps:
     return status;
 }
 
+static UCS_F_ALWAYS_INLINE ucp_ep_h ucp_worker_find_stream_ordered_short_lane(
+        ucp_worker_h worker, ucs_memory_type_t mem_type,
+        uct_ep_operation_t operation, unsigned missing_flags,
+        ucp_lane_index_t *lane_p)
+{
+    ucp_ep_h ep = worker->mem_type_ep[UCS_MEMORY_TYPE_CUDA];
+    const ucp_ep_config_key_t *key;
+    const uct_md_attr_v2_t *md_attr;
+    ucp_lane_index_t lane;
+    uint64_t iface_flag;
+    unsigned i;
+
+    *lane_p = UCP_NULL_LANE;
+    if ((ep == NULL) || ((unsigned)mem_type >= UCS_MEMORY_TYPE_LAST) ||
+        ((operation != UCT_EP_OP_GET_SHORT) &&
+         (operation != UCT_EP_OP_PUT_SHORT))) {
+        return NULL;
+    }
+
+    iface_flag = (operation == UCT_EP_OP_GET_SHORT) ? UCT_IFACE_FLAG_GET_SHORT :
+                                                      UCT_IFACE_FLAG_PUT_SHORT;
+    key        = &ucp_ep_config(ep)->key;
+    for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
+        lane    = key->rma_lanes[i];
+        md_attr = ucp_ep_md_attr(ep, lane);
+        if ((md_attr->stream_ordered_mem_types & UCS_BIT(mem_type)) &&
+            (ucp_ep_get_iface_attr(ep, lane)->cap.flags & iface_flag) &&
+            !(md_attr->required_mem_flags & missing_flags)) {
+            *lane_p = lane;
+            return ep;
+        }
+    }
+
+    return NULL;
+}
+
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p)
+{
+    return ucp_worker_find_stream_ordered_short_lane(worker, mem_type,
+                                                     operation, 0, lane_p);
+}
+
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p)
+{
+    if (!(mem_info->flags & UCS_MEM_FLAG_STREAM_ORDERED)) {
+        *lane_p = UCP_NULL_LANE;
+        return NULL;
+    }
+
+    return ucp_worker_find_stream_ordered_short_lane(
+            worker, mem_info->type, operation,
+            ucp_stream_ordered_missing_mem_flags(mem_info->flags), lane_p);
+}
+
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker)
 {
     ucs_memory_type_t mem_type;
@@ -923,6 +1009,7 @@ ucp_ep_create_to_worker_addr(ucp_worker_h worker,
     return UCS_OK;
 
 err_delete:
+    ucp_ep_cleanup_lanes(ep);
     ucp_ep_delete(ep);
 err:
     return status;
@@ -1601,6 +1688,9 @@ static void ucp_ep_discard_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
         }
 
         ucs_debug("ep %p: discard uct_ep[%d]=%p", ep, lane, uct_ep);
+        /* The callback may be called before ucp_worker_discard_uct_ep()
+         * returns, so count it in advance */
+        ++discard_arg->discard_counter;
         status = ucp_worker_discard_uct_ep(ep, uct_ep,
                                            ucp_ep_get_rsc_index(ep, lane),
                                            ep_flush_flags,
@@ -1608,15 +1698,26 @@ static void ucp_ep_discard_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
                                            UCS_STATUS_PTR(discard_status),
                                            ucp_ep_discard_lanes_callback,
                                            discard_arg);
-        if (status == UCS_INPROGRESS) {
-            ++discard_arg->discard_counter;
+        if (status != UCS_INPROGRESS) {
+            --discard_arg->discard_counter;
         }
     }
 
     ucp_ep_discard_lanes_callback(NULL, UCS_OK, discard_arg);
 }
 
-static ucs_status_t
+int ucp_ep_failover_in_wireup(ucp_ep_h ucp_ep, ucp_lane_index_t lane)
+{
+    /* Sockaddr keeps its CM path. REMOTE_CONNECTED is the p2p handshake;
+     * CONNECT_TO_IFACE is one-sided and can recover without it. */
+    return ucp_ep_err_mode_eq(ucp_ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
+           !(ucp_ep->flags & UCP_EP_FLAG_REMOTE_CONNECTED) &&
+           (ucp_ep_config(ucp_ep)->p2p_lanes != 0) &&
+           (ucp_ep_get_cm_lane(ucp_ep) == UCP_NULL_LANE) &&
+           (ucp_wireup_ep(ucp_ep_get_lane(ucp_ep, lane)) != NULL);
+}
+
+ucs_status_t
 ucp_ep_set_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane, ucs_status_t status)
 {
     UCS_STRING_BUFFER_ONSTACK(lane_info_strb, 64);
@@ -1654,10 +1755,10 @@ ucp_ep_set_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane, ucs_status_t status)
 
     if (ucp_ep->flags & UCP_EP_FLAG_USED) {
         if (ucp_ep->flags & UCP_EP_FLAG_CLOSED) {
-            if (ep_ext->close_req != NULL) {
+            if (ucp_ep_close_req(ucp_ep) != NULL) {
                 /* Promote close operation to CANCEL in case of transport error,
                  * since the disconnect event may never arrive. */
-                close_req                        = ep_ext->close_req;
+                close_req                        = ucp_ep_close_req(ucp_ep);
                 close_req->send.flush.uct_flags |= UCT_FLUSH_FLAG_CANCEL;
                 ucp_ep_local_disconnect_progress(close_req);
             }
@@ -1794,8 +1895,8 @@ ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
     ucs_status_t status;
     ucs_string_buffer_t strb;
 
-    ucs_debug("ep %p: recovery clearing FAILED states for lanes 0x%" PRIx64,
-              ep, lanes);
+    ucs_debug("ep %p: recovery clearing FAILED states for lanes 0x%" PRIx64, ep,
+              lanes);
 
     if (lanes == 0) {
         return UCS_OK;
@@ -2054,19 +2155,87 @@ static void ucp_ep_recovery_reset_probe(ucp_ep_recovery_probe_t *probe)
     probe->comp.status = UCS_OK;
 }
 
+/* Low bit set: the ext slot holds a peer request id, not a pointer. */
+#define UCP_EP_SLOT_PEER_ID_BIT ((uintptr_t)1)
+
+
+static int ucp_ep_ext_recovery_is_peer_id(ucp_ep_recovery_arg_t *recovery_arg)
+{
+    return !!(((uintptr_t)recovery_arg) & UCP_EP_SLOT_PEER_ID_BIT);
+}
+
+ucp_ep_recovery_arg_t *ucp_ep_recovery_arg(ucp_ep_h ep)
+{
+    if (ucp_ep_has_cm_lane(ep) ||
+        ucp_ep_ext_recovery_is_peer_id(ep->ext->recovery_arg)) {
+        return NULL;
+    }
+
+    return ep->ext->recovery_arg;
+}
+
+ucp_request_t *ucp_ep_close_req(ucp_ep_h ep)
+{
+    return ucp_ep_has_cm_lane(ep) ? ep->ext->close_req : NULL;
+}
+
+static uint16_t ucp_ep_tf_seen_peer_id(ucp_ep_h ep)
+{
+    ucs_assert(!ucp_ep_has_cm_lane(ep));
+
+    if (ep->ext->recovery_arg == NULL) {
+        return 0;
+    }
+
+    if (ucp_ep_ext_recovery_is_peer_id(ep->ext->recovery_arg)) {
+        return (uint16_t)(((uintptr_t)ep->ext->recovery_arg) >> 1);
+    }
+
+    return ep->ext->recovery_arg->seen_peer_id;
+}
+
+static void ucp_ep_tf_seen_peer_id_set(ucp_ep_h ep, uint16_t peer_id)
+{
+    ucp_ep_recovery_arg_t *arg;
+
+    ucs_assert(!ucp_ep_has_cm_lane(ep));
+
+    arg = ucp_ep_recovery_arg(ep);
+    if (arg != NULL) {
+        arg->seen_peer_id = peer_id;
+        return;
+    }
+
+    if (peer_id == 0) {
+        ep->ext->recovery_arg = NULL;
+        return;
+    }
+
+    /* A bare id can share a pointer's alignment, so the low bit marks it. */
+    ep->ext->recovery_arg = (ucp_ep_recovery_arg_t*)(((uintptr_t)peer_id << 1) |
+                                                     UCP_EP_SLOT_PEER_ID_BIT);
+}
+
 static void ucp_ep_recovery_arg_free(ucp_ep_h ep)
 {
-    ucs_assert(ep->ext->recovery_arg != NULL);
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+    uint16_t seen_peer_id;
+
+    ucs_assert(arg != NULL);
+
+    seen_peer_id = arg->seen_peer_id;
     ucp_ep_refcount_assert(ep, probe, ==, 0);
+    ucp_wireup_tf_reply_discard(ep);
     ucp_ep_tf_cleanup(ep);
-    ucs_free(ep->ext->recovery_arg);
+    ucs_free(arg);
     ep->ext->recovery_arg = NULL;
+    ucp_ep_tf_seen_peer_id_set(ep, seen_peer_id);
 }
 
 static void ucp_ep_recovery_probe_complete(ucp_ep_h ep, ucs_status_t status)
 {
-    if ((status == UCS_OK) && (ep->ext->recovery_arg != NULL)) {
-        ep->ext->recovery_arg->state = UCP_EP_RECOVERY_STATE_PROBE_OK;
+    if ((status == UCS_OK) && (ucp_ep_recovery_arg(ep) != NULL)) {
+        ucp_ep_recovery_arg(ep)->state = UCP_EP_RECOVERY_STATE_PROBE_OK;
     }
 }
 
@@ -2086,7 +2255,7 @@ static void ucp_ep_recovery_probe_comp(uct_completion_t *self)
 static ucs_status_t
 ucp_ep_recovery_arm_probe(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h aux_ep)
 {
-    ucp_ep_recovery_probe_t *probe = &ep->ext->recovery_arg->probe[lane];
+    ucp_ep_recovery_probe_t *probe = &ucp_ep_recovery_arg(ep)->probe[lane];
     ucs_status_t status;
 
     ucs_assert(aux_ep != NULL);
@@ -2110,6 +2279,48 @@ ucp_ep_recovery_arm_probe(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h aux_ep)
     return status;
 }
 
+/* The probe succeeded, so this connected lane may leave FAILED. */
+static void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane)
+{
+    ucp_wireup_ep_t *wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+
+    /* Consumed here, including when this lane cannot become ready yet.
+     * A stale success would skip arming the next probe. */
+    if (arg != NULL) {
+        ucp_ep_recovery_reset_probe(&arg->probe[lane]);
+    }
+
+    /* A probe can finish after connect failed. That lane stays failed. */
+    if ((wireup_ep == NULL) ||
+        (wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY)) {
+        return;
+    }
+
+    if (!(wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED)) {
+        /* Not connected, so this success must not end the round. */
+        if ((arg != NULL) &&
+            (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
+            arg->state = UCP_EP_RECOVERY_STATE_PROBING;
+        }
+
+        return;
+    }
+
+    ucp_wireup_ep_destroy_aux_ep(wireup_ep);
+
+    ucp_wireup_update_flags(ep, UCS_BIT(lane),
+                            UCP_WIREUP_EP_FLAG_READY |
+                            UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED);
+    ucs_debug("ep %p: recovered p2p-lane[%d] via rsc[%d]", ep, lane,
+              ucp_ep_get_rsc_index(ep, lane));
+    /* Rebuild schedules this only when the probe already finished. An
+     * asynchronous probe has to switch the proxy on after it completes. */
+    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                              ucp_wireup_eps_progress, ep);
+    ucp_worker_signal_internal(ep->worker);
+}
+
 static ucs_status_t
 ucp_ep_recovery_rebuild_p2p_lane(
         ucp_ep_h ep, ucp_lane_index_t lane,
@@ -2119,6 +2330,7 @@ ucp_ep_recovery_rebuild_p2p_lane(
     const ucp_address_entry_ep_addr_t *ep_entry;
     ucp_wireup_ep_t *wireup_ep;
     ucp_ep_recovery_probe_t *probe;
+    ucp_ep_recovery_arg_t *arg;
     uct_ep_h aux_ep;
     ucp_rsc_index_t aux_rsc_index;
     ucp_lane_index_t remote_lane;
@@ -2128,7 +2340,7 @@ ucp_ep_recovery_rebuild_p2p_lane(
         return UCS_OK;
     }
 
-    if (ep->ext->recovery_arg == NULL) {
+    if (ucp_ep_recovery_arg(ep) == NULL) {
         ucs_debug("ep %p: skip rebuild of p2p lane %d, recovery not active", ep,
                   lane);
         return UCS_ERR_CANCELED;
@@ -2158,34 +2370,28 @@ ucp_ep_recovery_rebuild_p2p_lane(
 
     wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
     ucs_assert(wireup_ep != NULL);
-    probe = &ep->ext->recovery_arg->probe[lane];
+    probe = &ucp_ep_recovery_arg(ep)->probe[lane];
 
+    /* Connect with the address in hand. FAILED stays set until the probe
+     * succeeds, including when that success is already known here. */
     status = ucp_ep_recovery_probe_status(probe);
-    if (status == UCS_INPROGRESS) {
-        return UCS_INPROGRESS;
-    }
+    if (status != UCS_INPROGRESS) {
+        if ((status == UCS_ERR_NO_RESOURCE) && (wireup_ep->aux_ep != NULL)) {
+            ucp_ep_recovery_arm_probe(ep, lane, wireup_ep->aux_ep);
+        } else if (status != UCS_OK) {
+            ucp_wireup_ep_destroy_aux_ep(wireup_ep);
+            status = ucp_ep_recovery_create_aux(
+                    ep, lane, remote_address,
+                    UCS_BIT(address_entry->dev_index), &aux_ep,
+                    &aux_rsc_index);
+            if (status != UCS_OK) {
+                ucs_debug("ep %p: cannot create aux for p2p lane %d: %s", ep,
+                          lane, ucs_status_string(status));
+                return UCS_INPROGRESS;
+            }
 
-    if ((status == UCS_ERR_NO_RESOURCE) && (wireup_ep->aux_ep != NULL)) {
-        status = ucp_ep_recovery_arm_probe(ep, lane, wireup_ep->aux_ep);
-        if (status != UCS_OK) {
-            return UCS_INPROGRESS;
-        }
-    } else if (status != UCS_OK) {
-        ucp_wireup_ep_destroy_aux_ep(wireup_ep);
-        status = ucp_ep_recovery_create_aux(ep, lane, remote_address,
-                                            UCS_BIT(address_entry->dev_index),
-                                            &aux_ep, &aux_rsc_index);
-        if (status != UCS_OK) {
-            ucs_debug("ep %p: cannot create aux for p2p lane %d: %s", ep, lane,
-                      ucs_status_string(status));
-            return UCS_INPROGRESS;
-        }
-
-        ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
-
-        status = ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
-        if (status != UCS_OK) {
-            return UCS_INPROGRESS;
+            ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
+            ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
         }
     }
 
@@ -2194,18 +2400,26 @@ ucp_ep_recovery_rebuild_p2p_lane(
     if (status != UCS_OK) {
         ucs_diag("ep %p: connect_to_ep_v2 failed for recovery p2p lane %d: %s",
                  ep, lane, ucs_status_string(status));
-        ucp_ep_recovery_reset_probe(probe);
+        /* The transport owns an in-flight completion. A finished probe is
+         * dropped, and progress counts the round from PROBING. */
+        if (ucp_ep_recovery_probe_status(probe) != UCS_INPROGRESS) {
+            arg = ucp_ep_recovery_arg(ep);
+            ucp_ep_recovery_reset_probe(probe);
+            if ((arg->state == UCP_EP_RECOVERY_STATE_IDLE) ||
+                (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
+                arg->state = UCP_EP_RECOVERY_STATE_PROBING;
+            }
+        }
+
         return status;
     }
 
-    ucp_wireup_ep_destroy_aux_ep(wireup_ep);
-    ucp_ep_recovery_reset_probe(probe);
-    ucp_wireup_update_flags(ep, UCS_BIT(lane),
-                            UCP_WIREUP_EP_FLAG_READY |
-                            UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED);
-    ucs_debug("ep %p: recovered p2p-lane[%d] via rsc[%d]", ep, lane,
-              ucp_ep_get_rsc_index(ep, lane));
-    return UCS_OK;
+    if (ucp_ep_recovery_probe_status(probe) == UCS_OK) {
+        ucp_ep_recovery_lane_ready(ep, lane);
+        return UCS_OK;
+    }
+
+    return UCS_INPROGRESS;
 }
 
 /* For each lane in `lanes_to_rebuild`, bring its UCT resources back online.
@@ -2271,34 +2485,35 @@ ucp_ep_recovery_prepare_lanes(ucp_ep_h ep, ucp_lane_map_t lanes)
     return lane_map;
 }
 
-/* Send a LANES_ADDR_REQUEST for the currently failed lanes. */
-static int ucp_ep_recovery_send_request(ucp_ep_h ep)
+/* Send a LANES_ADDR_REQUEST for @a lanes. Those lanes are recorded so a
+ * later failure does not publish them again before recovery retries. */
+static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
 {
-    ucp_lane_map_t failed_lanes = ucp_ep_get_failed_lanes(ep);
     ucp_lane_map_t recovery_lanes;
 
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
-    recovery_lanes = ucp_ep_recovery_prepare_lanes(ep, failed_lanes);
+    recovery_lanes = ucp_ep_recovery_prepare_lanes(ep, lanes);
     if (recovery_lanes == 0) {
         ucs_diag("ep %p: no lanes to recover", ep);
         return 0;
     }
 
-    ucs_debug("ep %p: sending recovery request, failed=0x%" PRIx64
-              " recovery=0x%" PRIx64, ep, failed_lanes, recovery_lanes);
+    ucp_ep_recovery_arg(ep)->sent_lanes |= recovery_lanes;
+    ucs_debug("ep %p: sending recovery request, lanes=0x%" PRIx64
+              " recovery=0x%" PRIx64,
+              ep, (uint64_t)lanes, recovery_lanes);
 
-    /* A request answers no other message, so requested_lane_map is empty. */
-    if (++ep->ext->recovery_arg->request_id == 0) {
-        /* 0 is the no-trailer sentinel on the wire */
-        ep->ext->recovery_arg->request_id = 1;
+    /* A request answers no other message, so requested_lane_map is empty.
+     * 0 is the no-trailer sentinel on the wire. */
+    if (++ep->ext->tf_request_id == 0) {
+        ep->ext->tf_request_id = 1;
     }
 
-    ucp_ep_tf_set_request_id(ep, recovery_lanes,
-                             ep->ext->recovery_arg->request_id);
+    ucp_ep_tf_set_request_id(ep, recovery_lanes, ep->ext->tf_request_id);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REQUEST, 0,
-                                   recovery_lanes,
-                                   ep->ext->recovery_arg->request_id, NULL);
+                                   recovery_lanes, ep->ext->tf_request_id,
+                                   NULL);
     return 1;
 }
 
@@ -2336,40 +2551,47 @@ ucp_ep_recovery_get_ready_lanes(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
 
 ucs_status_t ucp_ep_recovery_arm(ucp_ep_h ep)
 {
-    ucp_ep_recovery_arg_t *arg = ep->ext->recovery_arg;
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
     ucp_worker_h worker        = ep->worker;
     ucp_context_h context      = worker->context;
+    uint16_t seen_peer_id;
 
     ucs_assert(!(ep->flags & UCP_EP_FLAG_FAILED));
 
-    if (ucp_ep_config(ep)->key.dst_version < 22) {
-        ucs_diag("ep: %p: recovery support requires UCX 1.22 or later, "
-                 "remote peer version %d is not supported",
-                 ep, ucp_ep_config(ep)->key.dst_version);
+    if (ucp_ep_config(ep)->key.dst_version < UCP_MIN_DST_VERSION_EP_RECOVERY) {
+        ucs_diag("ep: %p: recovery support requires UCX 1.%d or later, "
+                 "remote peer version %u is not supported",
+                 ep, UCP_MIN_DST_VERSION_EP_RECOVERY,
+                 ucp_ep_config(ep)->key.dst_version);
         return UCS_OK;
     }
 
     if (arg == NULL) {
-        /* First time failure. */
+        /* Read the stashed peer id before this pointer replaces it. */
+        seen_peer_id = ucp_ep_tf_seen_peer_id(ep);
+
         arg = ucs_calloc(1, sizeof(*arg), "ucp_ep_recovery_arg");
         if (arg == NULL) {
             ucs_error("ep %p: failed to allocate recovery argument", ep);
             return UCS_ERR_NO_MEMORY;
         }
 
+        arg->seen_peer_id     = seen_peer_id;
         ep->ext->recovery_arg = arg;
         ucp_ep_tf_arg_init(arg);
     }
 
-    /* Reset counter by new event. */
+    /* A new failure publishes only the lanes that just failed. Lanes already
+     * sent stay out of this round until recovery retries. */
     arg->retries_left = context->config.ext.recovery_retries;
     arg->state        = UCP_EP_RECOVERY_STATE_IDLE;
+    arg->resend       = 0;
     return UCS_OK;
 }
 
 void ucp_ep_recovery_on_reply_received(ucp_ep_h ep)
 {
-    ucp_ep_recovery_arg_t *arg = ep->ext->recovery_arg;
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
 
     if (arg == NULL) {
         return;
@@ -2399,13 +2621,22 @@ static ucp_lane_map_t ucp_ep_tf_held_lanes(ucp_ep_h ep)
     return held;
 }
 
+/* Caller fails the endpoint. One status and message for every such path. */
+static ucs_status_t ucp_ep_report_no_alternative_path(ucp_ep_h ep)
+{
+    ucs_error("ep %p: no alternative path for recovery", ep);
+    return UCS_ERR_ENDPOINT_TIMEOUT;
+}
+
 int ucp_ep_recovery_progress(ucp_ep_h ep)
 {
     ucp_worker_h worker = ep->worker;
     int ret             = 0;
-    ucp_lane_map_t failed, recovered;
+    int resend;
+    ucp_lane_map_t failed, ready, held, recovered, lanes;
     ucp_lane_index_t lane;
     ucp_wireup_ep_t *wireup_ep;
+    ucp_ep_recovery_arg_t *arg;
     ucs_status_t status;
 
     UCS_ASYNC_BLOCK(&worker->async);
@@ -2422,25 +2653,63 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
+    failed = ucp_ep_get_failed_lanes(ep);
+    if ((failed != 0) && (ucp_ep_get_live_lanes(ep) == 0)) {
+        /* Includes UCX_RECOVERY_RETRIES=inf. Keepalive can observe this
+         * before the deferred failure runs. set_lanes_failed() cannot run
+         * under the async lock held by this progress call. */
+        status = ucp_ep_report_no_alternative_path(ep);
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+        ret = 1;
+        goto done;
+    }
+
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
-    failed = ucp_ep_get_failed_lanes(ep);
     if (failed == 0) {
-        /* Recovery completed between rounds, the ep operates normally. */
-        ucs_assert(ep->ext->recovery_arg == NULL);
+        /* A peer request moves the transport endpoint to error and waits
+         * for that completion before this lane is failed. Recovery stays
+         * idle until the completion holds it. */
+        arg = ucp_ep_recovery_arg(ep);
+        ucs_assert((arg == NULL) || (arg->tf_reply != NULL));
         goto done;
     }
 
-    if (ep->ext->recovery_arg == NULL) {
+    /* TODO: recovery in the middle of p2p wireup is not recoverable,
+     *       need to store address for that and implement re-try logic.
+     *       LOCAL_CONNECTED is set after connect_local; REMOTE_CONNECTED
+     *       is the completed p2p handshake. */
+    if ((ucp_ep_config(ep)->p2p_lanes != 0) &&
+        !(ep->flags & UCP_EP_FLAG_REMOTE_CONNECTED)) {
+        ucs_diag("ep %p: recovery in the middle of p2p wireup is not "
+                 "recoverable, setting lanes failed", ep);
+        ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_ENDPOINT_TIMEOUT);
+        ret = 1;
         goto done;
     }
 
-    ucs_assert(ep->ext->recovery_arg->retries_left > 0);
+    arg = ucp_ep_recovery_arg(ep);
+    if (arg == NULL) {
+        goto done;
+    }
+
+    ucs_assert(arg->retries_left > 0);
+
+    /* The probe finished after connect. This lane can leave FAILED. */
+    for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+        if (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_OK) {
+            ucp_ep_recovery_lane_ready(ep, lane);
+        }
+    }
 
     /* A held transport endpoint is purged by the ACK. Clearing the lane now
      * would drop it with the recovery state. */
-    recovered = ucp_ep_recovery_get_ready_lanes(ep, failed) &
-                ~ucp_ep_tf_held_lanes(ep);
+    ready     = ucp_ep_recovery_get_ready_lanes(ep, failed);
+    held      = ucp_ep_tf_held_lanes(ep);
+    recovered = ready & ~held;
+    ucs_debug("ep %p: recovery failed=0x%" PRIx64 " ready=0x%" PRIx64
+              " held=0x%" PRIx64,
+              ep, (uint64_t)failed, (uint64_t)ready, (uint64_t)held);
     status    = ucp_ep_reconfig_clear_failed_lanes(ep, recovered);
     if (status != UCS_OK) {
         ucs_error("ep %p: failed to clear FAILED states for lanes 0x%" PRIx64,
@@ -2451,6 +2720,7 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     }
 
     failed &= ~recovered;
+    arg->sent_lanes &= failed;
     if (failed == 0) {
         /* All failed lanes recovered - drop the retry state so a later
          * round (failed == 0) does not trip the recovery_arg == NULL
@@ -2459,10 +2729,12 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
-    if (ep->ext->recovery_arg->state == UCP_EP_RECOVERY_STATE_WAIT_REPLY) {
-        /* No reply within a keepalive interval - count as a failed round. */
-        ep->ext->recovery_arg->state = UCP_EP_RECOVERY_STATE_IDLE;
-        if (--ep->ext->recovery_arg->retries_left == 0) {
+    if (arg->state == UCP_EP_RECOVERY_STATE_WAIT_REPLY) {
+        /* No reply within a keepalive interval - count as a failed round.
+         * The next idle round republishes the lanes already sent. */
+        arg->state  = UCP_EP_RECOVERY_STATE_IDLE;
+        arg->resend = 1;
+        if (--arg->retries_left == 0) {
             goto exhausted;
         }
 
@@ -2470,11 +2742,10 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
-    if ((ep->ext->recovery_arg->state == UCP_EP_RECOVERY_STATE_PROBING) ||
-        (ep->ext->recovery_arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
+    if ((arg->state == UCP_EP_RECOVERY_STATE_PROBING) ||
+        (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
         for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
-            status = ucp_ep_recovery_probe_status(
-                    &ep->ext->recovery_arg->probe[lane]);
+            status = ucp_ep_recovery_probe_status(&arg->probe[lane]);
             if (status == UCS_INPROGRESS) {
                 ret = 1;
                 goto done;
@@ -2493,16 +2764,17 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
             }
         }
 
-        if (ep->ext->recovery_arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK) {
-            /* Consume a successful probe without burning a retry. The next
-             * IDLE round re-enters address exchange so rebuild can connect. */
-            ep->ext->recovery_arg->state = UCP_EP_RECOVERY_STATE_IDLE;
-            ret                          = 1;
+        if (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK) {
+            /* Already connected. Another request would repeat the handshake
+             * after the token was released. */
+            arg->state = UCP_EP_RECOVERY_STATE_IDLE;
+            ret        = 1;
             goto done;
         }
 
-        ep->ext->recovery_arg->state = UCP_EP_RECOVERY_STATE_IDLE;
-        if (--ep->ext->recovery_arg->retries_left == 0) {
+        arg->state  = UCP_EP_RECOVERY_STATE_IDLE;
+        arg->resend = 1;
+        if (--arg->retries_left == 0) {
             goto exhausted;
         }
 
@@ -2513,7 +2785,7 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     /* Every remaining lane is rebuilt and is only waiting for the ACK.
      * Another request would republish it. */
     if (ucp_ep_recovery_get_ready_lanes(ep, failed) == failed) {
-        if (--ep->ext->recovery_arg->retries_left == 0) {
+        if (--arg->retries_left == 0) {
             goto exhausted;
         }
 
@@ -2521,33 +2793,59 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
-    ucs_debug("ep %p: recovery round (retries_left=%u, failed=0x%" PRIx64 ")",
-              ep, ep->ext->recovery_arg->retries_left, (uint64_t)failed);
+    ucs_assert(arg->state == UCP_EP_RECOVERY_STATE_IDLE);
+    resend      = arg->resend;
+    arg->resend = 0;
+    /* A lane that never went out stays eligible. A resend also republishes
+     * lanes whose previous request is still outstanding. */
+    lanes       = failed & ~arg->sent_lanes;
+    if (resend) {
+        lanes |= failed & arg->sent_lanes;
+    }
 
-    ucs_assert(ep->ext->recovery_arg->state == UCP_EP_RECOVERY_STATE_IDLE);
-    ep->ext->recovery_arg->state = UCP_EP_RECOVERY_STATE_WAIT_REPLY;
-    if (ucp_ep_recovery_send_request(ep)) {
+    /* A lane whose probe is in flight has the peer address already, and
+     * recovers once the probe succeeds. Another request would make the
+     * peer, which may already use the lane, replace its endpoint. */
+    ucs_for_each_bit(lane, failed) {
+        if (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_INPROGRESS) {
+            lanes &= ~UCS_BIT(lane);
+        }
+    }
+
+    if (lanes == 0) {
+        /* Nothing new. The next round retries the lanes already sent. */
+        arg->resend = 1;
+        ret         = 1;
+        goto done;
+    }
+
+    ucs_debug("ep %p: recovery round (retries_left=%u, failed=0x%" PRIx64
+              " lanes=0x%" PRIx64 ")",
+              ep, arg->retries_left, (uint64_t)failed, (uint64_t)lanes);
+
+    arg->state = UCP_EP_RECOVERY_STATE_WAIT_REPLY;
+    if (ucp_ep_recovery_send_request(ep, lanes)) {
         ret = 1;
     } else {
-        ep->ext->recovery_arg->state = UCP_EP_RECOVERY_STATE_IDLE;
+        /* Nothing was published. Let this keepalive round continue. */
+        arg->state  = UCP_EP_RECOVERY_STATE_IDLE;
+        arg->resend = resend;
+        ret         = 0;
     }
 
     goto done;
 
 exhausted:
-    if (ucp_ep_get_live_lanes(ep) == 0) {
-        ucs_error("ep %p: recovery retries exhausted", ep);
-        ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_ENDPOINT_TIMEOUT);
-        ret = 1;
-    } else {
-        ucs_diag("ep %p: recovery retries exhausted, giving up on "
-                 "failed lanes 0x%" PRIx64,
-                 ep, (uint64_t)failed);
-        ucp_ep_discard_lanes(ep, failed, UCS_ERR_ENDPOINT_TIMEOUT,
-                             ep->cfg_index);
-        ucp_ep_recovery_arg_free(ep);
-        ret = 1;
-    }
+    /* A fully failed endpoint is rejected above, before a retry is
+     * counted. */
+    ucs_assertv(ucp_ep_get_live_lanes(ep) != 0, "ep %p", ep);
+    ucs_diag("ep %p: recovery retries exhausted, giving up on "
+             "failed lanes 0x%" PRIx64,
+             ep, (uint64_t)failed);
+    ucp_ep_discard_lanes(ep, failed, UCS_ERR_ENDPOINT_TIMEOUT,
+                         ep->cfg_index);
+    ucp_ep_recovery_arg_free(ep);
+    ret = 1;
 
 done:
     UCS_ASYNC_UNBLOCK(&worker->async);
@@ -2558,11 +2856,11 @@ static ucp_ep_lane_tf_t *ucp_ep_tf_get(ucp_ep_h ep, ucp_lane_index_t lane)
 {
     if (!ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) ||
         (ucp_ep_get_cm_lane(ep) != UCP_NULL_LANE) ||
-        (ep->ext->recovery_arg == NULL) || (lane >= UCP_MAX_LANES)) {
+        (ucp_ep_recovery_arg(ep) == NULL) || (lane >= UCP_MAX_LANES)) {
         return NULL;
     }
 
-    return &ep->ext->recovery_arg->tf[lane];
+    return &ucp_ep_recovery_arg(ep)->tf[lane];
 }
 
 static int
@@ -2617,13 +2915,12 @@ ucp_ep_tf_lane_supported(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
     ucp_worker_iface_t *wiface;
     size_t tx_len;
 
-    if ((ep->worker->context->config.ext.failover_mode ==
-         UCP_FAILOVER_MODE_SW) ||
+    if (!ucp_context_is_token_failover(ep->worker->context) ||
         (ep->flags & UCP_EP_FLAG_FAILED) ||
         !ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) ||
-        (ucp_ep_get_cm_lane(ep) != UCP_NULL_LANE) ||
+        ucp_ep_has_cm_lane(ep) ||
         (ucp_ep_config(ep)->key.dst_version <
-         UCP_WIREUP_ADDR_TOKEN_MIN_DST_VERSION) ||
+         UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN) ||
         (ucp_ep_get_lane(ep, lane) != uct_ep)) {
         return 0;
     }
@@ -2640,11 +2937,36 @@ ucp_ep_tf_lane_supported(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
     return (tx_len > 0) && (tx_len <= UINT8_MAX);
 }
 
+/* 0 is unseen. A wrapped id stays newer until half the counter space. */
+int ucp_ep_tf_peer_req_is_newer(uint16_t seen, uint16_t request_id)
+{
+    if (seen == 0) {
+        return 1;
+    }
+
+    return (int16_t)(request_id - seen) > 0;
+}
+
+int ucp_ep_tf_accept_peer_req(ucp_ep_h ep, ucp_lane_map_t lanes,
+                              uint32_t request_id)
+{
+    ucs_assert(!ucp_ep_has_cm_lane(ep));
+
+    if ((request_id == 0) || (lanes == 0) ||
+        !ucp_ep_tf_peer_req_is_newer(ucp_ep_tf_seen_peer_id(ep),
+                                      (uint16_t)request_id)) {
+        return 0;
+    }
+
+    ucp_ep_tf_seen_peer_id_set(ep, (uint16_t)request_id);
+    return 1;
+}
+
 ucp_lane_map_t
 ucp_ep_tf_invalidate_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
                            uint32_t request_id, uint32_t peer_id)
 {
-    int have_arg               = (ep->ext->recovery_arg != NULL);
+    int have_arg               = (ucp_ep_recovery_arg(ep) != NULL);
     ucp_lane_map_t invalidated = 0;
     ucp_lane_index_t lane;
     ucp_ep_lane_tf_t *tf;
@@ -2675,7 +2997,7 @@ ucp_ep_tf_invalidate_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
 
         if (!have_arg) {
             status = ucp_ep_recovery_arm(ep);
-            if ((status != UCS_OK) || (ep->ext->recovery_arg == NULL)) {
+            if ((status != UCS_OK) || (ucp_ep_recovery_arg(ep) == NULL)) {
                 continue;
             }
 
@@ -2687,14 +3009,71 @@ ucp_ep_tf_invalidate_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
             continue;
         }
 
-        /* Outstanding purge invalidates the transport endpoint. */
         tf->state = UCP_EP_TF_LANE_INVALIDATED;
         ucp_ep_tf_note_ids(tf, request_id, peer_id);
         invalidated |= UCS_BIT(lane);
-        ucs_debug("ep %p: invalidated lane %d uct_ep %p", ep, lane, uct_ep);
+        ucs_debug("ep %p: invalidated lane %d uct_ep %p req 0x%x peer 0x%x", ep,
+                  lane, uct_ep, tf->request_id, tf->peer_id);
     }
 
     return invalidated;
+}
+
+static int ucp_ep_tf_lane_can_invalidate(ucp_ep_h ep, ucp_lane_index_t lane)
+{
+    ucp_ep_lane_tf_t *tf = ucp_ep_tf_get(ep, lane);
+    uct_ep_h uct_ep;
+
+    if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_INVALIDATED) ||
+        (tf->uct_ep != NULL)) {
+        return 0;
+    }
+
+    uct_ep = ucp_ep_get_lane(ep, lane);
+    return (uct_ep != NULL) && !ucp_is_uct_ep_failed(uct_ep) &&
+           !ucp_wireup_ep_test(uct_ep);
+}
+
+/* Invalidated lanes whose transport endpoint can still move to error. */
+ucp_lane_map_t ucp_ep_tf_lanes_to_invalidate(ucp_ep_h ep, ucp_lane_map_t lanes)
+{
+    ucp_lane_map_t pending = 0;
+    ucp_lane_index_t lane;
+
+    ucs_for_each_bit(lane, lanes) {
+        if (ucp_ep_tf_lane_can_invalidate(ep, lane)) {
+            pending |= UCS_BIT(lane);
+        }
+    }
+
+    return pending;
+}
+
+/* Move those transport endpoints to error. The completion records the range. */
+ucp_lane_map_t ucp_ep_tf_invalidate_uct_eps(ucp_ep_h ep, ucp_lane_map_t lanes)
+{
+    uct_ep_invalidate_params_t params;
+    ucp_lane_map_t armed = 0;
+    ucp_lane_index_t lane;
+    uct_ep_h uct_ep;
+    ucs_status_t status;
+
+    params.field_mask = 0;
+    ucs_for_each_bit(lane, lanes) {
+        if (!ucp_ep_tf_lane_can_invalidate(ep, lane)) {
+            continue;
+        }
+
+        uct_ep = ucp_ep_get_lane(ep, lane);
+        status = uct_ep_invalidate(uct_ep, &params);
+        ucs_debug("ep %p: lane %d invalidate uct_ep %p: %s", ep, lane, uct_ep,
+                  ucs_status_string(status));
+        if (status == UCS_OK) {
+            armed |= UCS_BIT(lane);
+        }
+    }
+
+    return armed;
 }
 
 uint8_t ucp_ep_tf_tx_len(ucp_ep_h ep, ucp_lane_index_t lane,
@@ -2713,9 +3092,10 @@ uint8_t ucp_ep_tf_tx_len(ucp_ep_h ep, ucp_lane_index_t lane,
     return tf->tx_len;
 }
 
-ucs_status_t
-ucp_ep_tf_derive_rx(ucp_ep_h ep, ucp_lane_index_t lane, const void *tx_token,
-                    uint8_t tx_len, void **rx_token_p, uint8_t *rx_len_p)
+ucs_status_t ucp_ep_tf_derive_rx(ucp_ep_h ep, ucp_lane_index_t lane,
+                                 const void *tx_token, uint8_t tx_len,
+                                 int require_open, void **rx_token_p,
+                                 uint8_t *rx_len_p)
 {
     ucp_worker_iface_t *wiface;
     uct_iface_attr_v2_t attr;
@@ -2726,8 +3106,10 @@ ucp_ep_tf_derive_rx(ucp_ep_h ep, ucp_lane_index_t lane, const void *tx_token,
     *rx_token_p = NULL;
     *rx_len_p   = 0;
 
-    /* Held, or invalidated until the error handler holds the lane. */
-    if (!ucp_ep_tf_exchange_open(ep, lane)) {
+    /* The request path derives only while the lane is held or invalidated.
+     * A reply resolves the transport endpoint from the TX token after that
+     * record is released. */
+    if (require_open && !ucp_ep_tf_exchange_open(ep, lane)) {
         return UCS_ERR_UNSUPPORTED;
     }
 
@@ -2772,7 +3154,8 @@ void ucp_ep_tf_save_rx(ucp_ep_h ep, ucp_lane_index_t lane, uint32_t request_id,
     uint32_t expect;
     void *buf;
 
-    if (!ucp_ep_tf_exchange_open(ep, lane) || (token == NULL) || (len == 0)) {
+    if ((tf == NULL) || !ucp_ep_tf_exchange_open(ep, lane) || (token == NULL) ||
+        (len == 0)) {
         return;
     }
 
@@ -2828,8 +3211,14 @@ static void ucp_ep_tf_free_tokens(ucp_ep_lane_tf_t *tf)
 
 static void ucp_ep_tf_lane_release(ucp_ep_h ep, ucp_ep_lane_tf_t *tf)
 {
+    if ((tf->uct_ep != NULL) || (tf->state != UCP_EP_TF_LANE_EMPTY)) {
+        ucs_debug("ep %p: release uct_ep %p state %u req 0x%x peer 0x%x", ep,
+                  tf->uct_ep, (unsigned)tf->state, tf->request_id, tf->peer_id);
+    }
+
     tf->uct_ep     = NULL;
     tf->state      = UCP_EP_TF_LANE_EMPTY;
+    tf->purged     = 0;
     tf->request_id = 0;
     tf->peer_id    = 0;
     ucp_ep_tf_free_tokens(tf);
@@ -2850,6 +3239,81 @@ ucp_ep_tf_abort_pending(ucs_queue_head_t *pending_q, ucs_status_t status)
                                                 priv);
         ucp_ep_err_pending_purge(uct_req, UCS_STATUS_PTR(status));
     }
+}
+
+/* Nonzero if operations of a partly sent request are in flight. On a failover
+ * endpoint, the protocols of several fragments count them in the completion of
+ * the request, and the protocols of one fragment are never partly sent. */
+static int ucp_ep_tf_req_in_flight(const ucp_request_t *req)
+{
+    return ucs_test_all_flags(req->flags,
+                              UCP_REQUEST_FLAG_PROTO_SEND |
+                              UCP_REQUEST_FLAG_PROTO_INITIALIZED) &&
+           !ucp_datatype_iter_is_begin(&req->send.state.dt_iter) &&
+           (req->send.state.uct_comp.count > 1);
+}
+
+/*
+ * Send the requests from the pending queues of held lanes once no held lane has
+ * outstanding operations left to purge, so they follow the operations which
+ * the purge reposted on the live lanes: the failed lanes can take long to
+ * recover, or never recover. A closed endpoint sends them too, since they were
+ * issued before the close, and a failed endpoint cancels them.
+ */
+static void ucp_ep_tf_resume(ucp_ep_h ep)
+{
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+    ucs_queue_head_t replay_q;
+    uct_pending_req_t *self;
+    ucp_lane_index_t lane;
+    ucp_request_t *req;
+
+    if ((arg == NULL) || ucs_queue_is_empty(&arg->tf_pending_q)) {
+        return;
+    }
+
+    ucs_for_each_bit(lane, ucp_ep_tf_held_lanes(ep)) {
+        if (!arg->tf[lane].purged) {
+            return;
+        }
+    }
+
+    /* A request of several fragments counts its operations in flight in
+     * uct_comp, plus one reference until it sends all of its data. A restart
+     * would reset that count to 1 while operations are in flight, and their
+     * completions would complete the restarted request too early. Instead,
+     * the request drops its reference with an error: when its last operation
+     * completes, the error restarts the request, or completes it on a failed
+     * endpoint, as after a failed operation. */
+    ucs_queue_head_init(&replay_q);
+    ucs_queue_for_each_extract(self, &arg->tf_pending_q, priv, 1) {
+        req = ucs_container_of(self, ucp_request_t, send.uct);
+        if (ucp_ep_tf_req_in_flight(req)) {
+            ucp_trace_req(req, "restarts after its operations in flight");
+            ucp_invoke_uct_completion(&req->send.state.uct_comp,
+                                      UCS_ERR_CANCELED);
+        } else {
+            ucs_queue_push(&replay_q, (ucs_queue_elem_t*)self->priv);
+        }
+    }
+
+    if ((ep->flags & UCP_EP_FLAG_FAILED) ||
+        !ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER)) {
+        ucp_ep_tf_abort_pending(&replay_q, UCS_ERR_CANCELED);
+    } else {
+        ucp_wireup_replay_pending_requests(ep, &replay_q);
+    }
+}
+
+static unsigned ucp_ep_tf_resume_progress(void *arg)
+{
+    ucp_ep_h ep         = arg;
+    ucp_worker_h worker = ep->worker;
+
+    UCS_ASYNC_BLOCK(&worker->async);
+    ucp_ep_tf_resume(ep);
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return 1;
 }
 
 /* Complete an outstanding operation. Teardown must not allocate a repost. */
@@ -2887,26 +3351,57 @@ ucp_ep_tf_purge_cancel(ucp_ep_h ep, ucp_lane_index_t lane, ucp_ep_lane_tf_t *tf)
         return;
     }
 
+    ucs_debug("ep %p: lane %d: purging cancel on uct_ep %p", ep, lane,
+              tf->uct_ep);
     uct_ep_pending_purge(tf->uct_ep, ucp_request_purge_enqueue_cb,
-                         &ep->ext->recovery_arg->tf_pending_q);
-    params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
-                        UCT_EP_OUTSTANDING_FIELD_ARG;
-    params.cb         = ucp_ep_tf_outstanding_cancel_cb;
-    params.arg        = UCS_STATUS_PTR(UCS_ERR_CANCELED);
-    status            = uct_ep_outstanding_purge(tf->uct_ep, &params);
-    if (status != UCS_OK) {
-        ucs_error("ep %p: outstanding purge on lane %d failed: %s", ep,
-                    lane, ucs_status_string(status));
+                         &ucp_ep_recovery_arg(ep)->tf_pending_q);
+    /* The token purge already walked these outstanding operations. Another
+     * walk is empty and the transport rejects it. */
+    if (!tf->purged) {
+        params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
+                            UCT_EP_OUTSTANDING_FIELD_ARG;
+        params.cb         = ucp_ep_tf_outstanding_cancel_cb;
+        params.arg        = UCS_STATUS_PTR(UCS_ERR_CANCELED);
+        status            = uct_ep_outstanding_purge(tf->uct_ep, &params);
+        if (status != UCS_OK) {
+            ucs_error("ep %p: outstanding purge on lane %d failed: %s", ep,
+                      lane, ucs_status_string(status));
+        }
     }
 
     uct_ep_destroy(tf->uct_ep);
     tf->uct_ep = NULL;
 }
 
-void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
-                                       uint32_t request_id, int from_ack)
+static ucs_status_t
+ucp_ep_tf_purge_lane(ucp_ep_h ep, ucp_lane_index_t lane, ucp_ep_lane_tf_t *tf)
 {
     uct_ep_outstanding_purge_params_t params;
+    ucs_status_t status;
+
+    ucs_assert(tf->rx_token != NULL);
+
+    params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
+                        UCT_EP_OUTSTANDING_FIELD_ARG |
+                        UCT_EP_OUTSTANDING_FIELD_RX_TOKEN;
+    params.cb         = ucp_ep_tf_outstanding_purge_cb;
+    params.arg        = ep;
+    params.rx_token   = tf->rx_token;
+
+    status = uct_ep_outstanding_purge(tf->uct_ep, &params);
+    if (status != UCS_OK) {
+        ucs_error("ep %p: outstanding purge on lane %d failed: %s", ep, lane,
+                  ucs_status_string(status));
+    }
+
+    return status;
+}
+
+void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
+                                       uint32_t request_id, int from_ack,
+                                       ucp_lane_map_t release_lanes)
+{
+    ucp_ep_recovery_arg_t *arg;
     ucp_ep_lane_tf_t *tf;
     ucp_lane_index_t lane;
     ucs_status_t status;
@@ -2914,37 +3409,74 @@ void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
 
     ucs_for_each_bit(lane, lanes) {
         tf = ucp_ep_tf_get(ep, lane);
-        if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_HELD) ||
-            (tf->uct_ep == NULL) || (tf->rx_token == NULL)) {
+        if (tf == NULL) {
+            ucs_trace("ep %p: lane %d skip purge, no tf", ep, lane);
+            continue;
+        }
+
+        if ((tf->state != UCP_EP_TF_LANE_HELD) || (tf->uct_ep == NULL)) {
+            ucs_trace("ep %p: lane %d skip purge state %u uct_ep %p rx %p", ep,
+                      lane, (unsigned)tf->state, tf->uct_ep, tf->rx_token);
             continue;
         }
 
         expect = from_ack ? tf->peer_id : tf->request_id;
         if ((request_id == 0) || (request_id != expect)) {
+            ucs_trace("ep %p: lane %d skip purge id 0x%x expect 0x%x"
+                      " from_ack %d",
+                      ep, lane, request_id, expect, from_ack);
             continue;
         }
 
-        params.field_mask = UCT_EP_OUTSTANDING_FIELD_RX_TOKEN |
-                            UCT_EP_OUTSTANDING_FIELD_CB |
-                            UCT_EP_OUTSTANDING_FIELD_ARG;
-        params.rx_token   = tf->rx_token;
-        params.cb         = ucp_ep_tf_outstanding_purge_cb;
-        params.arg        = ep;
-        status            = uct_ep_outstanding_purge(tf->uct_ep, &params);
-        if (status != UCS_OK) {
-            ucs_error("ep %p: outstanding purge on lane %d failed: %s", ep,
-                      lane, ucs_status_string(status));
+        if (tf->purged) {
+            ucs_trace("ep %p: lane %d already purged uct_ep %p", ep, lane,
+                      tf->uct_ep);
+        } else {
+            /* A missing token can mean the query failed, not that the
+             * transport endpoint is gone. Replaying every send would
+             * duplicate operations the peer already completed. */
+            if (tf->rx_token == NULL) {
+                ucs_debug("ep %p: lane %d: no rx token, skip purge", ep, lane);
+                continue;
+            }
+
+            ucs_debug("ep %p: lane %d: purging outstanding on uct_ep %p"
+                      " rx token %p",
+                      ep, lane, tf->uct_ep, tf->rx_token);
+            status = ucp_ep_tf_purge_lane(ep, lane, tf);
+            if (status != UCS_OK) {
+                continue;
+            }
+
+            tf->purged = 1;
+        }
+
+        /* The ACK token is the transport endpoint's receive position.
+         * Destroying the endpoint before that token is sent leaves the peer
+         * held forever. */
+        if (!(release_lanes & UCS_BIT(lane))) {
+            ucs_debug("ep %p: lane %d keep uct_ep %p until the ACK token", ep,
+                      lane, tf->uct_ep);
             continue;
         }
 
         uct_ep_destroy(tf->uct_ep);
         ucp_ep_tf_lane_release(ep, tf);
     }
+
+    /* The wireup message handler can run on the async thread, which must not
+     * send the requests of the user */
+    arg = ucp_ep_recovery_arg(ep);
+    if ((arg != NULL) && !ucs_queue_is_empty(&arg->tf_pending_q)) {
+        ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                                  ucp_ep_tf_resume_progress, ep);
+        ucp_worker_signal_internal(ep->worker);
+    }
 }
 
 static void ucp_ep_tf_cleanup(ucp_ep_h ep)
 {
-    ucp_ep_recovery_arg_t *arg = ep->ext->recovery_arg;
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
     ucp_ep_lane_tf_t *tf;
     ucp_lane_index_t lane;
 
@@ -2963,12 +3495,7 @@ static void ucp_ep_tf_cleanup(ucp_ep_h ep)
     }
 
     /* Every held lane is done, so pending requests can follow outstanding. */
-    if ((ep->flags & (UCP_EP_FLAG_FAILED | UCP_EP_FLAG_CLOSED)) ||
-        !ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER)) {
-        ucp_ep_tf_abort_pending(&arg->tf_pending_q, UCS_ERR_CANCELED);
-    } else {
-        ucp_wireup_replay_pending_requests(ep, &arg->tf_pending_q);
-    }
+    ucp_ep_tf_resume(ep);
 }
 
 static ucs_status_t
@@ -3004,12 +3531,12 @@ ucp_ep_tf_claim(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
     }
 
     status = ucp_ep_recovery_arm(ep);
-    if ((status != UCS_OK) || (ep->ext->recovery_arg == NULL)) {
+    if ((status != UCS_OK) || (ucp_ep_recovery_arg(ep) == NULL)) {
         ucs_free(buf);
         return (status != UCS_OK) ? status : UCS_ERR_UNSUPPORTED;
     }
 
-    tf = &ep->ext->recovery_arg->tf[lane];
+    tf = &ucp_ep_recovery_arg(ep)->tf[lane];
     ucs_assert((tf->state == UCP_EP_TF_LANE_EMPTY) ||
                (tf->state == UCP_EP_TF_LANE_INVALIDATED));
 
@@ -3017,6 +3544,7 @@ ucp_ep_tf_claim(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
     tf->tx_token = buf;
     tf->tx_len   = (uint8_t)tx_len;
     tf->state    = UCP_EP_TF_LANE_HELD;
+    tf->purged   = 0;
     ucs_debug("ep %p: hold lane %d uct_ep %p tx_token_len %zu", ep, lane,
               uct_ep, tx_len);
     return UCS_OK;
@@ -3039,6 +3567,7 @@ static ucs_status_t ucp_ep_tf_detach(ucp_ep_h ep, ucp_lane_index_t lane)
          * Leave the UCT ep on the lane for software discard. */
         tf->uct_ep     = NULL;
         tf->state      = UCP_EP_TF_LANE_EMPTY;
+        tf->purged     = 0;
         tf->request_id = 0;
         tf->peer_id    = 0;
         ucp_ep_tf_free_tokens(tf);
@@ -3055,7 +3584,7 @@ static ucs_status_t ucp_ep_tf_detach(ucp_ep_h ep, ucp_lane_index_t lane)
     /* Keep pending requests off this endpoint. They are replayed after
      * outstanding operations of every held lane are resolved. */
     uct_ep_pending_purge(tf->uct_ep, ucp_request_purge_enqueue_cb,
-                         &ep->ext->recovery_arg->tf_pending_q);
+                         &ucp_ep_recovery_arg(ep)->tf_pending_q);
     ucp_failed_tl_iface_get();
     ucp_ep_set_lane(ep, lane, &ucp_failed_tl_ep_discard_arg.failed_ep);
     ucs_debug("ep %p: detached lane %d uct_ep %p", ep, lane, tf->uct_ep);
@@ -3074,46 +3603,12 @@ ucs_status_t ucp_ep_tf_hold(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
     return ucp_ep_tf_detach(ep, lane);
 }
 
-ucp_lane_map_t
-ucp_ep_tf_hold_invalidated_lanes(ucp_ep_h ep, ucp_lane_map_t lanes)
+int ucp_ep_tf_is_held(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
 {
-    ucp_lane_map_t discard = 0;
-    ucp_lane_index_t lane;
-    ucp_ep_lane_tf_t *tf;
-    uct_ep_h uct_ep;
-    ucs_status_t status;
+    ucp_ep_lane_tf_t *tf = ucp_ep_tf_get(ep, lane);
 
-    ucs_for_each_bit(lane, lanes) {
-        tf = ucp_ep_tf_get(ep, lane);
-        if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_INVALIDATED) ||
-            (tf->uct_ep != NULL)) {
-            continue;
-        }
-
-        uct_ep = ucp_ep_get_lane(ep, lane);
-        if ((uct_ep == NULL) || ucp_is_uct_ep_failed(uct_ep) ||
-            ucp_wireup_ep_test(uct_ep)) {
-            continue;
-        }
-
-        status = ucp_ep_tf_hold(ep, lane, uct_ep);
-        if (status == UCS_OK) {
-            continue;
-        }
-
-        /* Detach clears the lane after a failed reconfiguration and leaves
-         * the transport endpoint installed. The endpoint cannot recover. */
-        if (tf->state == UCP_EP_TF_LANE_EMPTY) {
-            ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_CONNECTION_RESET);
-            break;
-        }
-
-        ucs_debug("ep %p: lane %d hold failed: %s", ep, lane,
-                  ucs_status_string(status));
-        discard |= UCS_BIT(lane);
-    }
-
-    return discard;
+    return (tf != NULL) && (tf->state == UCP_EP_TF_LANE_HELD) &&
+           (tf->uct_ep == uct_ep);
 }
 
 ucs_status_t
@@ -3142,6 +3637,15 @@ ucp_ep_failover_reconfig(ucp_ep_h ucp_ep, ucp_lane_map_t failed_lanes,
         return status;
     }
 
+    if (ucp_ep_get_live_lanes(ucp_ep) == 0) {
+        /* Reconfig moved cfg_index and left the old configuration
+         * referenced. Discard would set UCP_EP_FLAG_FAILED and skip the
+         * user error callback. */
+        ucp_ep_config_reactivate_worker_ifaces(ucp_ep->worker, old_cfg_index,
+                                               ucp_ep->cfg_index);
+        return ucp_ep_report_no_alternative_path(ucp_ep);
+    }
+
     ucp_ep_discard_lanes(ucp_ep, failed_lanes, discard_status, old_cfg_index);
     return ucp_ep_recovery_arm(ucp_ep);
 }
@@ -3167,11 +3671,15 @@ void ucp_ep_set_lanes_failed(ucp_ep_h ucp_ep, ucp_lane_map_t lanes,
         cm_lane == UCP_NULL_LANE) {
         reconfig_status = ucp_ep_failover_reconfig(ucp_ep, lanes, status);
         if (reconfig_status == UCS_OK) {
+            /* These lanes produce no error completion, so the parked
+             * reply must not keep waiting for one. */
+            ucp_wireup_tf_reply_lanes_failed(ucp_ep, lanes);
             return;
         }
     }
 
-    /* else: unrecoverable error, mark the endpoint as failed. */
+    /* Unrecoverable. A failed endpoint cannot send the parked reply. */
+    ucp_wireup_tf_reply_discard(ucp_ep);
     ucp_ep_set_failed(ucp_ep,
                       ((cm_lane != UCP_NULL_LANE) &&
                        (lanes == UCS_BIT(cm_lane)) ?
@@ -3205,109 +3713,83 @@ void ucp_ep_set_lanes_failed_schedule(ucp_ep_h ucp_ep, ucp_lane_map_t lanes,
     ucp_worker_signal_internal(worker);
 }
 
-static void
-ucp_ep_tf_purge_live_ep(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep)
+typedef struct {
+    ucp_ep_h         ep;
+    ucp_lane_index_t lane;
+} ucp_ep_tf_purge_arg_t;
+
+static unsigned ucp_ep_tf_purge_held_progress(void *arg)
 {
-    uct_ep_outstanding_purge_params_t params;
+    ucp_ep_tf_purge_arg_t *purge_arg = arg;
+    ucp_ep_h ep                      = purge_arg->ep;
+    ucp_lane_index_t lane            = purge_arg->lane;
+    ucp_worker_h worker              = ep->worker;
     ucp_ep_lane_tf_t *tf;
     ucs_status_t status;
 
-    ucs_assert(ep->ext->recovery_arg != NULL);
+    ucs_free(purge_arg);
+
+    UCS_ASYNC_BLOCK(&worker->async);
 
     tf = ucp_ep_tf_get(ep, lane);
-
-    /* A stored reply RX token is the peer receive position. Without one,
-     * every outstanding send is undelivered. */
-    uct_ep_pending_purge(uct_ep, ucp_request_purge_enqueue_cb,
-                         &ep->ext->recovery_arg->tf_pending_q);
-    memset(&params, 0, sizeof(params));
-    params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
-                        UCT_EP_OUTSTANDING_FIELD_ARG;
-    params.cb         = ucp_ep_tf_outstanding_purge_cb;
-    params.arg        = ep;
-    if ((tf != NULL) && (tf->rx_token != NULL)) {
-        params.field_mask |= UCT_EP_OUTSTANDING_FIELD_RX_TOKEN;
-        params.rx_token = tf->rx_token;
+    if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_HELD) ||
+        (tf->uct_ep == NULL) || (tf->rx_token == NULL) || tf->purged) {
+        goto out;
     }
 
-    status = uct_ep_outstanding_purge(uct_ep, &params);
+    status = ucp_ep_tf_purge_lane(ep, lane, tf);
     if (status != UCS_OK) {
-        ucs_error("ep %p: outstanding purge on lane %d failed: %s", ep, lane,
-                  ucs_status_string(status));
+        goto out;
     }
+
+    uct_ep_destroy(tf->uct_ep);
+    ucp_ep_tf_lane_release(ep, tf);
+    ucp_ep_tf_resume(ep);
+
+out:
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return 1;
 }
 
-void ucp_ep_tf_retire_unaware_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
-                                    uct_ep_h retired[])
+static int
+ucp_ep_tf_purge_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
 {
-    ucp_worker_cfg_index_t old_cfg_index;
-    ucp_lane_index_t lane;
-    ucp_ep_lane_tf_t *tf;
-    uct_ep_h uct_ep;
-    ucs_status_t status;
+    ucp_ep_tf_purge_arg_t *purge_arg = elem->arg;
 
-    ucs_for_each_bit(lane, lanes) {
-        tf = ucp_ep_tf_get(ep, lane);
-        if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_INVALIDATED) ||
-            (tf->uct_ep != NULL)) {
-            continue;
-        }
-
-        uct_ep = ucp_ep_get_lane(ep, lane);
-        if ((uct_ep == NULL) || ucp_is_uct_ep_failed(uct_ep) ||
-            ucp_wireup_ep_test(uct_ep)) {
-            continue;
-        }
-
-        /* Mark the lane failed before the walk, so the repost instance probed
-         * for the new configuration does not select it. Keep the transport
-         * endpoint until the walk finishes. */
-        old_cfg_index = ep->cfg_index;
-        status        = ucp_ep_reconfig_internal(ep, UCS_BIT(lane));
-        if (status != UCS_OK) {
-            /* Reconfiguration failed, so the endpoint is unrecoverable. Do not
-             * purge this lane: the current configuration still selects it. */
-            ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_CONNECTION_RESET);
-            break;
-        }
-
-        if (old_cfg_index != ep->cfg_index) {
-            ucp_ep_config_activate_worker_ifaces(ep->worker, ep->cfg_index);
-            tf->deactivate_cfg_index = old_cfg_index;
-        } else {
-            tf->deactivate_cfg_index = UCP_WORKER_CFG_INDEX_NULL;
-        }
-
-        ucp_failed_tl_iface_get();
-        ucp_ep_set_lane(ep, lane, &ucp_failed_tl_ep_discard_arg.failed_ep);
-        ucp_ep_unprogress_uct_ep(ep, uct_ep, ucp_ep_get_rsc_index(ep, lane));
-        ucp_ep_tf_purge_live_ep(ep, lane, uct_ep);
-        retired[lane] = uct_ep;
-        ucs_debug("ep %p: retired unaware lane %d uct_ep %p", ep, lane, uct_ep);
+    if (elem->cb == ucp_ep_tf_resume_progress) {
+        return elem->arg == arg;
     }
+
+    if ((elem->cb == ucp_ep_tf_purge_held_progress) && (purge_arg->ep == arg)) {
+        ucs_free(purge_arg);
+        return 1;
+    }
+
+    return 0;
 }
 
-void ucp_ep_tf_destroy_retired_lanes(ucp_ep_h ep, uct_ep_h retired[])
+void ucp_ep_tf_schedule_token_purge(ucp_ep_h ep, ucp_lane_index_t lane)
 {
-    ucp_lane_index_t lane;
-    ucp_ep_lane_tf_t *tf;
+    ucp_ep_lane_tf_t *tf = ucp_ep_tf_get(ep, lane);
+    ucp_ep_tf_purge_arg_t *purge_arg;
 
-    for (lane = 0; lane < UCP_MAX_LANES; ++lane) {
-        if (retired[lane] == NULL) {
-            continue;
-        }
-
-        uct_ep_destroy(retired[lane]);
-        retired[lane] = NULL;
-
-        tf = ucp_ep_tf_get(ep, lane);
-        if (tf == NULL) {
-            continue;
-        }
-
-        tf->uct_ep = NULL;
-        ucp_ep_tf_lane_release(ep, tf);
+    if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_HELD) ||
+        (tf->uct_ep == NULL) || (tf->rx_token == NULL) || tf->purged) {
+        return;
     }
+
+    purge_arg = ucs_malloc(sizeof(*purge_arg), "ucp_tf_purge_arg");
+    if (purge_arg == NULL) {
+        ucs_error("ep %p: failed to allocate token purge argument", ep);
+        return;
+    }
+
+    purge_arg->ep   = ep;
+    purge_arg->lane = lane;
+    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                              ucp_ep_tf_purge_held_progress, purge_arg);
+    /* A worker in wait() does not run this callback until it is signaled. */
+    ucp_worker_signal_internal(ep->worker);
 }
 
 void ucp_ep_cleanup_lanes(ucp_ep_h ep)
@@ -3315,6 +3797,10 @@ void ucp_ep_cleanup_lanes(ucp_ep_h ep)
     uct_ep_h uct_eps[UCP_MAX_LANES] = { NULL };
     ucp_lane_index_t lane;
     uct_ep_h uct_ep;
+
+    if (ep->cfg_index == UCP_WORKER_CFG_INDEX_NULL) {
+        return;
+    }
 
     ucs_debug("ep %p: cleanup lanes", ep);
 
@@ -3454,6 +3940,16 @@ ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
     return ucp_ep_close_nbx(ep, &param);
 }
 
+void ucp_ep_close_force(ucp_ep_h ep)
+{
+    /* Discard all lanes before destroying the endpoint: the lanes become
+     * failed, so the requests canceled from their pending queues are completed
+     * and not restarted on a failover endpoint */
+    ucp_ep_discard_lanes(ep, UCS_MASK(ucp_ep_num_lanes(ep)), UCS_ERR_CANCELED,
+                         ep->cfg_index);
+    ucp_ep_disconnected(ep, 1);
+}
+
 ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
 {
     ucp_worker_h  worker = ep->worker;
@@ -3479,9 +3975,7 @@ ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
     ucp_ep_update_flags(ep, UCP_EP_FLAG_CLOSED, 0);
 
     if (ucp_request_param_flags(param) & UCP_EP_CLOSE_FLAG_FORCE) {
-        ucp_ep_discard_lanes(ep, UCS_MASK(ucp_ep_num_lanes(ep)),
-                             UCS_ERR_CANCELED, ep->cfg_index);
-        ucp_ep_disconnected(ep, 1);
+        ucp_ep_close_force(ep);
     } else {
         request = ucp_ep_flush_internal(ep, 0, param, NULL,
                                         ucp_ep_close_flushed_callback, "close",
@@ -3546,11 +4040,20 @@ out:
 
 ucp_lane_index_t ucp_ep_lookup_lane(ucp_ep_h ucp_ep, uct_ep_h uct_ep)
 {
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ucp_ep);
     ucp_lane_index_t lane;
 
     for (lane = 0; lane < ucp_ep_num_lanes(ucp_ep); ++lane) {
         if ((uct_ep == ucp_ep_get_lane(ucp_ep, lane)) ||
             ucp_wireup_ep_is_owner(ucp_ep_get_lane(ucp_ep, lane), uct_ep)) {
+            return lane;
+        }
+
+        if ((ucp_ep_config(ucp_ep)->key.lanes[lane].lane_types &
+             UCS_BIT(UCP_LANE_TYPE_FAILED)) &&
+            (arg != NULL) && (arg->tf[lane].uct_ep == uct_ep)) {
+            ucs_debug("ep %p: lookup held lane %d for uct_ep %p", ucp_ep, lane,
+                      uct_ep);
             return lane;
         }
     }
@@ -5251,6 +5754,8 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
     ucp_ep_flush_state_t *flush_state;
     ucp_request_t *req;
 
+    ucp_proto_rndv_mtype_fc_ep_purge(ucp_ep, status);
+
     while (!ucs_hlist_is_empty(proto_reqs)) {
         req = ucs_hlist_head_elem(proto_reqs, ucp_request_t, send.list);
         if (ucp_ep->worker->context->config.ext.proto_enable) {
@@ -5276,6 +5781,8 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
             ucp_ep_rma_remote_request_completed(ucp_ep);
         }
     }
+
+    ucp_ep_pending_rma_reqs_purge(ucp_ep, status);
 }
 
 static ucs_status_t ucp_ep_query_transport(ucp_ep_h ep, ucp_ep_attr_t *attr)
@@ -5574,14 +6081,12 @@ ucp_lane_map_t ucp_ep_config_get_failed_lanes(const ucp_ep_config_key_t *key)
 
 static ucs_status_t ucp_rkey_update_config(ucp_rkey_h rkey, ucp_ep_h ep)
 {
-    ucp_worker_h worker                = ep->worker;
-    ucp_rkey_config_t *rkey_cfg        = ucp_rkey_config(worker, rkey);
-    ucp_rkey_config_key_t rkey_cfg_key = rkey_cfg->key;
+    ucp_worker_h worker = ep->worker;
+    ucp_rkey_config_t *rkey_cfg;
     ucs_status_t status;
 
-    rkey_cfg_key.ep_cfg_index = ep->cfg_index;
-    status = ucp_worker_rkey_config_get(worker, &rkey_cfg_key, NULL,
-                                        &rkey->cfg_index);
+    status = ucp_worker_rkey_resolve_ep_config(worker, rkey->cfg_index,
+                                               ep->cfg_index, &rkey->cfg_index);
     if (status != UCS_OK) {
         return status;
     }

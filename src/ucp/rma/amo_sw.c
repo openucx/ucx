@@ -76,7 +76,16 @@ ucp_amo_sw_progress(uct_pending_req_t *self, uct_pack_callback_t pack_cb,
                     int fetch)
 {
     ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
+    ucs_memory_type_t mem_type;
     ucs_status_t status;
+
+    mem_type = req->send.amo.rkey->mem_type;
+    if (ucs_unlikely(!UCP_MEM_IS_ACCESSIBLE_FROM_CPU(mem_type))) {
+        ucs_error("software atomics on %s memory are not supported",
+                  ucs_memory_type_names[mem_type]);
+        ucp_request_complete_send(req, UCS_ERR_UNSUPPORTED);
+        return UCS_OK;
+    }
 
     req->send.lane = ucp_ep_get_am_lane(req->send.ep);
     if (fetch) {
@@ -416,9 +425,10 @@ ucp_proto_amo_sw_progress(uct_pending_req_t *self, uct_pack_callback_t pack_cb,
 static void ucp_proto_amo_sw_probe(const ucp_proto_init_params_t *init_params,
                                    unsigned flags)
 {
-    const ucp_ep_config_key_t *ep_config_key = init_params->ep_config_key;
-    ucp_worker_h worker                      = init_params->worker;
-    ucp_proto_single_init_params_t params    = {
+    const ucp_rkey_config_key_t *rkey_config_key = init_params->rkey_config_key;
+    const ucp_ep_config_key_t *ep_config_key     = init_params->ep_config_key;
+    ucp_worker_h worker                          = init_params->worker;
+    ucp_proto_single_init_params_t params        = {
         .super.super         = *init_params,
         .super.latency       = 1.2e-6,
         .super.overhead      = worker->context->config.ext.proto_overhead_sw,
@@ -443,6 +453,13 @@ static void ucp_proto_amo_sw_probe(const ucp_proto_init_params_t *init_params,
     };
     const ucp_ep_config_key_lane_t *lane_config;
     const uct_iface_attr_t *iface_attr;
+
+    if ((rkey_config_key != NULL) &&
+        !UCP_MEM_IS_ACCESSIBLE_FROM_CPU(rkey_config_key->mem_type)) {
+        ucs_trace("software atomics not supported on %s memory",
+                  ucs_memory_type_names[rkey_config_key->mem_type]);
+        return;
+    }
 
     /* If the endpoint has device atomic lanes, it means the target worker
        expects only device atomics, so we cannot use SW atomics. */
