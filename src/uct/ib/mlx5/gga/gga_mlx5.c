@@ -787,7 +787,7 @@ static UCS_CLASS_INIT_FUNC(uct_gga_mlx5_iface_t,
                                               UCT_IB_MLX5_DP_ORDERING_OOO_RW);
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super, dp_ordering,
-                                              UCT_IB_MLX5_DP_ORDERING_OOO_ALL,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
                                               0, &config->rc_mlx5_common,
                                               "gga");
     if (status != UCS_OK) {

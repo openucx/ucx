@@ -609,7 +609,7 @@ ucs_status_t
 uct_rc_mlx5_dp_ordering_ooo_init(uct_ib_mlx5_md_t *md,
                                  uct_rc_mlx5_iface_common_t *iface,
                                  uct_ib_mlx5_dp_ordering_t dp_ordering_cap_devx,
-                                 uct_ib_mlx5_dp_ordering_t ar_max_dp_ordering,
+                                 uct_ib_mlx5_dp_ordering_t ar_min_dp_ordering,
                                  int ddp_supported_dv,
                                  uct_rc_mlx5_iface_common_config_t *config,
                                  const char *tl_name)
@@ -656,8 +656,9 @@ uct_rc_mlx5_dp_ordering_ooo_init(uct_ib_mlx5_md_t *md,
         max_dp_ordering = ucs_min(max_dp_ordering,
                                   UCT_IB_MLX5_DP_ORDERING_IBTA);
     } else if ((config->super.ar_enable == UCS_AUTO) &&
+               (max_dp_ordering < ar_min_dp_ordering) &&
                (md->flags & UCT_IB_MLX5_MD_FLAG_DP_ORDERING_FORCE)) {
-        max_dp_ordering = ucs_min(max_dp_ordering, ar_max_dp_ordering);
+        max_dp_ordering = UCT_IB_MLX5_DP_ORDERING_IBTA;
     }
 
     /*

@@ -1033,7 +1033,7 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_iface_t,
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
-                                              UCT_IB_MLX5_DP_ORDERING_OOO_ALL,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
                                               md->ddp_support_dv.rc,
                                               &config->rc_mlx5_common,
                                               "rc_mlx5");
