@@ -931,6 +931,10 @@ ucp_memh_share_parent_mds(ucp_mem_h memh, ucp_md_map_t parent_md_map)
     ucs_for_each_bit(md_index, parent_md_map) {
         memh->uct[md_index] = memh->parent->uct[md_index];
     }
+
+    if (parent_md_map & memh->context->gva_md_map[memh->mem_type]) {
+        memh->flags |= memh->parent->flags & UCP_MEMH_FLAG_HAS_AUTO_GVA;
+    }
 }
 
 static UCS_F_ALWAYS_INLINE void
@@ -945,7 +949,7 @@ ucs_status_t ucp_memh_register_user(ucp_context_h context, ucp_mem_h memh,
                                     ucp_md_map_t md_map, unsigned uct_flags,
                                     const char *alloc_name)
 {
-    ucp_md_map_t cache_md_map, shared_md_map;
+    ucp_md_map_t cache_md_map;
     ucs_status_t status;
 
     ucs_assert(ucp_memh_is_user_memh(memh));
@@ -960,12 +964,7 @@ ucs_status_t ucp_memh_register_user(ucp_context_h context, ucp_mem_h memh,
             return status;
         }
 
-        shared_md_map = cache_md_map & memh->parent->md_map;
-        ucp_memh_share_parent_mds(memh, shared_md_map);
-        if (shared_md_map & context->gva_md_map[memh->mem_type]) {
-            memh->flags |= memh->parent->flags & UCP_MEMH_FLAG_HAS_AUTO_GVA;
-        }
-
+        ucp_memh_share_parent_mds(memh, cache_md_map & memh->parent->md_map);
         md_map &= ~cache_md_map;
     }
 
