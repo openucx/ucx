@@ -440,10 +440,17 @@ static void *ucs_vfs_fuse_thread_func(void *arg)
     ucs_vfs_sock_message_t vfs_msg_in, vfs_msg_out;
     struct sockaddr_un un_addr;
     ucs_status_t status;
+    sigset_t sigset;
     int connfd;
     int ret;
 
     ucs_log_set_thread_name("f");
+
+    /* The thread inherits the signal mask of the thread which created it, and
+     * is stopped by SIGUSR1 */
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &sigset, NULL);
 
     if (!ucs_global_opts.vfs_thread_affinity) {
         ucs_vfs_fuse_thread_reset_affinity();
