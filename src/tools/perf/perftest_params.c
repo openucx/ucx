@@ -379,7 +379,8 @@ static ucs_status_t parse_op_attr(const char *opt_arg, ucx_perf_params_t *params
         {"fast_cmpl",   UCP_OP_ATTR_FLAG_FAST_CMPL},
         {"no_imm_cmpl", UCP_OP_ATTR_FLAG_NO_IMM_CMPL}
     };
-    uint32_t flags = 0;
+    uint32_t flags      = 0;
+    unsigned num_tokens = 0;
     char *str, *token, *saveptr;
     unsigned i;
 
@@ -402,9 +403,16 @@ static ucs_status_t parse_op_attr(const char *opt_arg, ucx_perf_params_t *params
             ucs_free(str);
             return UCS_ERR_INVALID_PARAM;
         }
+
+        ++num_tokens;
     }
 
     ucs_free(str);
+
+    if (num_tokens == 0) {
+        ucs_error("no request flag in '%s', use 'none' for no flag", opt_arg);
+        return UCS_ERR_INVALID_PARAM;
+    }
 
     if (ucs_test_all_flags(flags, UCP_OP_ATTR_FLAG_MULTI_SEND |
                                   UCP_OP_ATTR_FLAG_FAST_CMPL)) {
@@ -412,8 +420,8 @@ static ucs_status_t parse_op_attr(const char *opt_arg, ucx_perf_params_t *params
         return UCS_ERR_INVALID_PARAM;
     }
 
-    params->ucp.op_attr_set      = 1;
-    params->ucp.op_attr_flags    = flags;
+    params->ucp.op_attr_set   = 1;
+    params->ucp.op_attr_flags = flags;
     return UCS_OK;
 }
 
@@ -986,6 +994,11 @@ static ucs_status_t check_op_attr_params(const ucx_perf_params_t *params)
 {
     if (!params->ucp.op_attr_set) {
         return UCS_OK;
+    }
+
+    if (params->api != UCX_PERF_API_UCP) {
+        ucs_error("request flags (-J) are supported only with UCP tests");
+        return UCS_ERR_INVALID_PARAM;
     }
 
     if (params->flags & UCX_PERF_TEST_FLAG_DEVICE) {
