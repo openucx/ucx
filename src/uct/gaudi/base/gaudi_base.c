@@ -10,6 +10,7 @@
 #include "gaudi_base.h"
 
 #include <ucs/arch/atomic.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/module.h>
@@ -227,12 +228,13 @@ static int uct_gaudi_base_open_minor(int id)
     return (fd >= 0) ? fd : -errno;
 }
 
-/* device discovery - enumerate all gaudi devices and register with topology */
-ucs_status_t uct_gaudi_base_discover_devices(void)
-{
-    static pthread_mutex_t discovery_mutex = PTHREAD_MUTEX_INITIALIZER;
-    static uint32_t discovery_done         = 0;
+static pthread_mutex_t uct_gaudi_base_discovery_mutex =
+        PTHREAD_MUTEX_INITIALIZER;
+static uint32_t uct_gaudi_base_discovery_done = 0;
 
+/* device discovery - enumerate all gaudi devices and register with topology */
+static ucs_status_t uct_gaudi_base_discover_devices_internal(void)
+{
     ucs_status_t status = UCS_OK;
     ucs_sys_device_t sys_dev;
 
@@ -241,14 +243,14 @@ ucs_status_t uct_gaudi_base_discover_devices(void)
     int i, fd;
 
     /* check if already discovered - use atomic load for memory ordering */
-    if (ucs_atomic_fadd32(&discovery_done, 0)) {
+    if (ucs_atomic_fadd32(&uct_gaudi_base_discovery_done, 0)) {
         return UCS_OK;
     }
 
-    pthread_mutex_lock(&discovery_mutex);
+    pthread_mutex_lock(&uct_gaudi_base_discovery_mutex);
 
     /* double-check after acquiring lock */
-    if (ucs_atomic_fadd32(&discovery_done, 0)) {
+    if (ucs_atomic_fadd32(&uct_gaudi_base_discovery_done, 0)) {
         goto out;
     }
 
@@ -283,15 +285,48 @@ ucs_status_t uct_gaudi_base_discover_devices(void)
         ucs_debug("discovered %d gaudi devices", discovered_devices);
         status = UCS_OK;
 
-        ucs_atomic_add32(&discovery_done, 1);
+        ucs_atomic_add32(&uct_gaudi_base_discovery_done, 1);
     } else {
         ucs_debug("no gaudi devices found");
         status = UCS_ERR_NO_DEVICE;
     }
 
 out:
-    pthread_mutex_unlock(&discovery_mutex);
+    pthread_mutex_unlock(&uct_gaudi_base_discovery_mutex);
     return status;
+}
+
+ucs_status_t uct_gaudi_base_discover_devices(void)
+{
+    ucs_status_t status;
+
+    /* Querying the resources of a component does not require a memory
+     * domain, so the last release could reset the discovery meanwhile */
+    ucs_process_state_hold();
+    status = uct_gaudi_base_discover_devices_internal();
+    ucs_process_state_release();
+    return status;
+}
+
+/* The devices are registered again in the topology, which is released with
+ * the process state */
+static void uct_gaudi_base_discovery_release(void)
+{
+    pthread_mutex_lock(&uct_gaudi_base_discovery_mutex);
+    ucs_atomic_cswap32(&uct_gaudi_base_discovery_done, 1, 0);
+    pthread_mutex_unlock(&uct_gaudi_base_discovery_mutex);
+}
+
+static ucs_process_state_handler_t uct_gaudi_base_process_state_handler = {
+    .cleanup = uct_gaudi_base_discovery_release
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_gaudi_base_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_gaudi_base_process_state_handler);
 }
 
 UCS_MODULE_INIT()
