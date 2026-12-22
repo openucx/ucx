@@ -14,6 +14,12 @@
 
 typedef struct uct_rocm_ipc_component {
     uct_component_t super;
+    /* Effective CACHE_IPC_HANDLES and SIGNAL_INVALIDATE settings of the
+     * transport. They are kept here because memory registration and rkey
+     * unpack have no interface: initialized from the environment when the
+     * memory domain is opened, and updated when an interface is opened. */
+    int             enable_ipc_handle_cache;
+    int             signal_invalidate;
 } uct_rocm_ipc_component_t;
 
 extern uct_rocm_ipc_component_t uct_rocm_ipc_component;

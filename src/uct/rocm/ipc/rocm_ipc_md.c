@@ -10,6 +10,7 @@
 
 #include "rocm_ipc_md.h"
 #include "rocm_ipc_cache.h"
+#include "rocm_ipc_iface.h"
 
 #include <uct/rocm/base/rocm_base.h>
 #include <uct/api/v2/uct_v2.h>
@@ -221,13 +222,12 @@ uct_rocm_ipc_md_mem_elem_pack(uct_md_h md_h, uct_mem_h memh, uct_rkey_t rkey,
                            uct_rocm_ipc_unpacked_rkey_t);
     uct_rocm_ipc_device_mem_element_t *rocm_ipc_mem_element =
             (uct_rocm_ipc_device_mem_element_t*)mem_elem_p;
-    uct_rocm_ipc_cache_region_t *region;
     void *mapped_addr;
     ucs_status_t status;
 
-    /* GPU kernels use the mapping directly, so it must outlive the element */
-    status = uct_rocm_ipc_cache_map_memhandle(&unpacked->super, &mapped_addr,
-                                              &region);
+    /* GPU kernels use the mapping directly; it stays valid until the owner
+     * releases the memory */
+    status = uct_rocm_ipc_rkey_get_mapped_addr(unpacked, &mapped_addr);
     if (status != UCS_OK) {
         ucs_error("Failed to map IPC handle: %s", ucs_status_string(status));
         return status;
@@ -241,13 +241,8 @@ uct_rocm_ipc_md_mem_elem_pack(uct_md_h md_h, uct_mem_h memh, uct_rkey_t rkey,
               (void*)unpacked->super.address, mapped_addr,
               rocm_ipc_mem_element->mapped_offset);
 
-    *release_handle_p = region;
+    *release_handle_p = NULL;
     return UCS_OK;
-}
-
-static void uct_rocm_ipc_md_mem_elem_release(uct_md_h md, void *release_handle)
-{
-    uct_rocm_ipc_cache_unpin(release_handle);
 }
 
 static ucs_status_t
@@ -273,14 +268,15 @@ uct_rocm_ipc_md_open(uct_component_h component, const char *md_name,
                 ucs_empty_function_return_unsupported,
         .detect_memory_type = (uct_md_detect_memory_type_func_t)
                 ucs_empty_function_return_unsupported,
-        .mem_elem_release   = uct_rocm_ipc_md_mem_elem_release
+        .mem_elem_release   = (uct_md_mem_elem_release_func_t)
+                ucs_empty_function
     };
     static uct_md_t md         = {
         .ops       = &md_ops,
         .component = &uct_rocm_ipc_component.super,
     };
 
-    uct_rocm_ipc_export_init();
+    uct_rocm_ipc_component_init_config();
     /* pidfd_getfd() import requires passing the peer's ptrace check. */
     ucs_sys_pidfd_enable_peers();
     *md_p = &md;
@@ -294,6 +290,8 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
 {
     uct_rocm_ipc_key_t *packed = (uct_rocm_ipc_key_t *)rkey_buffer;
     uct_rocm_ipc_unpacked_rkey_t *unpacked;
+    uct_rocm_ipc_mapping_t *mapping;
+    ucs_status_t status;
 
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_rocm_ipc_unpacked_rkey_t");
     if (NULL == unpacked) {
@@ -302,7 +300,6 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
     }
 
     unpacked->super       = *packed;
-    unpacked->region      = NULL;
     unpacked->mapped_addr = NULL;
 
     /* Derive is_vmm from the wire flag (a legacy key leaves it clear) and
@@ -310,15 +307,21 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
     unpacked->super.is_vmm = !!(unpacked->super.pid & UCT_ROCM_IPC_RKEY_FLAG_VMM);
     unpacked->super.pid   &= ~UCT_ROCM_IPC_RKEY_FLAG_VMM;
 
-    /* Map eagerly so an import failure drops the rocm_ipc lane here and UCP
-     * falls back, instead of failing the put/get later. */
-    if (unpacked->super.is_vmm) {
-        ucs_status_t status = uct_rocm_ipc_cache_map_memhandle(
-                &unpacked->super, &unpacked->mapped_addr, &unpacked->region);
-        if (status != UCS_OK) {
-            ucs_free(unpacked);
-            return UCS_ERR_UNREACHABLE;
+    /* Map eagerly for all memory types so an import failure drops the rocm_ipc
+     * lane here and UCP falls back, instead of failing the put/get later.
+     * Without the handle cache, only check that the buffer can be mapped. */
+    if (uct_rocm_ipc_component.enable_ipc_handle_cache) {
+        status = uct_rocm_ipc_cache_map_memhandle(&unpacked->super,
+                                                  &unpacked->mapped_addr);
+    } else {
+        status = uct_rocm_ipc_mapping_create(&unpacked->super, &mapping);
+        if (status == UCS_OK) {
+            uct_rocm_ipc_mapping_destroy(mapping);
         }
+    }
+    if (status != UCS_OK) {
+        ucs_free(unpacked);
+        return UCS_ERR_UNREACHABLE;
     }
 
     *handle_p             = NULL;
@@ -335,9 +338,6 @@ static ucs_status_t uct_rocm_ipc_rkey_release(uct_component_t *component,
                            uct_rocm_ipc_unpacked_rkey_t);
 
     ucs_assert(NULL == handle);
-    if (unpacked->region != NULL) {
-        uct_rocm_ipc_cache_unpin(unpacked->region);
-    }
     ucs_free(unpacked);
     return UCS_OK;
 }
@@ -350,25 +350,21 @@ ucs_status_t uct_rocm_ipc_rkey_ptr(uct_component_t *component, uct_rkey_t rkey,
                            uct_rocm_ipc_unpacked_rkey_t);
     ptrdiff_t offset;
     ucs_status_t status;
+    void *mapped_addr;
 
-    /* The returned address is valid until the rkey is released */
-    if (unpacked->region == NULL) {
-        status = uct_rocm_ipc_cache_map_memhandle(&unpacked->super,
-                                                  &unpacked->mapped_addr,
-                                                  &unpacked->region);
-        if (status != UCS_OK) {
-            ucs_error("Failed to map IPC handle: %s",
-                      ucs_status_string(status));
-            return status;
-        }
+    /* The returned address is valid until the owner releases the memory */
+    status = uct_rocm_ipc_rkey_get_mapped_addr(unpacked, &mapped_addr);
+    if (status != UCS_OK) {
+        ucs_error("Failed to map IPC handle: %s", ucs_status_string(status));
+        return status;
     }
 
     /* Calculate offset from base address */
     offset   = UCS_PTR_BYTE_DIFF(unpacked->super.address, raddr);
-    *laddr_p = UCS_PTR_BYTE_OFFSET(unpacked->mapped_addr, offset);
+    *laddr_p = UCS_PTR_BYTE_OFFSET(mapped_addr, offset);
 
     ucs_trace("rocm_ipc rkey_ptr: raddr=%p mapped=%p offset=%ld laddr=%p",
-              (void*)raddr, unpacked->mapped_addr, offset, *laddr_p);
+              (void*)raddr, mapped_addr, offset, *laddr_p);
 
     return UCS_OK;
 }
@@ -395,6 +391,8 @@ uct_rocm_ipc_component_t uct_rocm_ipc_component = {
                       &uct_rocm_ipc_component.super),
               .flags       = 0,
               .md_vfs_init = (uct_component_md_vfs_init_func_t)
-                      ucs_empty_function}
+                      ucs_empty_function},
+    .enable_ipc_handle_cache = 1,
+    .signal_invalidate       = 0
 };
 UCT_COMPONENT_REGISTER(&uct_rocm_ipc_component.super);

@@ -33,7 +33,7 @@ static ucs_config_field_t uct_rocm_ipc_iface_config_table[] = {
 
     {"CACHE_IPC_HANDLES", "y",
      "Enable caching IPC handles (Note: caching is always enabled for device "
-     "initiated communication and for VMM buffers)",
+     "initiated communication)",
      ucs_offsetof(uct_rocm_ipc_iface_config_t, params.enable_ipc_handle_cache),
      UCS_CONFIG_TYPE_BOOL},
 
@@ -221,6 +221,14 @@ static uct_iface_ops_t uct_rocm_ipc_iface_ops = {
 };
 
 
+static void uct_rocm_ipc_component_set_config(
+        const uct_rocm_ipc_iface_config_params_t *params)
+{
+    uct_rocm_ipc_component.enable_ipc_handle_cache =
+            params->enable_ipc_handle_cache;
+    uct_rocm_ipc_component.signal_invalidate       = params->signal_invalidate;
+}
+
 static UCS_CLASS_INIT_FUNC(uct_rocm_ipc_iface_t, uct_md_h md, uct_worker_h worker,
                            const uct_iface_params_t *params,
                            const uct_iface_config_t *tl_config)
@@ -237,6 +245,9 @@ static UCS_CLASS_INIT_FUNC(uct_rocm_ipc_iface_t, uct_md_h md, uct_worker_h worke
                               UCS_STATS_ARG(UCT_ROCM_IPC_TL_NAME));
 
     self->config = config->params;
+
+    /* Memory registration, rkey unpack and zcopy must use the same settings */
+    uct_rocm_ipc_component_set_config(&config->params);
 
     ucs_mpool_params_reset(&mp_params);
     mp_params.elem_size       = sizeof(uct_rocm_base_signal_desc_t);
@@ -274,10 +285,9 @@ UCT_TL_DEFINE(&uct_rocm_ipc_component.super, rocm_ipc,
               uct_rocm_base_query_devices, uct_rocm_ipc_iface_t, "ROCM_IPC_",
               uct_rocm_ipc_iface_config_table, uct_rocm_ipc_iface_config_t);
 
-int uct_rocm_ipc_signal_invalidate_enabled(void)
+void uct_rocm_ipc_component_init_config(void)
 {
     static ucs_init_once_t once = UCS_INIT_ONCE_INITIALIZER;
-    static int enabled         = 0;
 
     UCS_INIT_ONCE(&once) {
         uct_rocm_ipc_iface_config_t config;
@@ -286,14 +296,9 @@ int uct_rocm_ipc_signal_invalidate_enabled(void)
         status = ucs_config_parser_fill_opts(&config, &uct_rocm_ipc_tl.config,
                                              UCS_DEFAULT_ENV_PREFIX, 0);
         if (status == UCS_OK) {
-            enabled = config.params.signal_invalidate;
+            uct_rocm_ipc_component_set_config(&config.params);
             ucs_config_parser_release_opts(&config,
                                            uct_rocm_ipc_iface_config_table);
         }
-        if (!enabled) {
-            ucs_diag("rocm ipc signal invalidation is disabled");
-        }
     }
-
-    return enabled;
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Advanced Micro Devices, Inc. 2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2023-2026. ALL RIGHTS RESERVED.
  */
 
 #include <ucs/arch/cpu.h>
@@ -9,9 +9,10 @@
 
 typedef struct uct_rocm_base_signal_desc {
     hsa_signal_t     signal;
-    void             *mapped_addr;
     uct_completion_t *comp;
     ucs_queue_elem_t queue;
+    void             (*unmap)(void *arg); /* post-copy cleanup; NULL = none */
+    void             *unmap_arg;
 } uct_rocm_base_signal_desc_t;
 
 extern ucs_mpool_ops_t uct_rocm_base_signal_desc_mpool_ops;
