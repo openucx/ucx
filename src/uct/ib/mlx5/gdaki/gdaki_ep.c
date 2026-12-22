@@ -473,6 +473,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_ep_t, const uct_ep_params_t *params)
     UCS_CLASS_CALL_SUPER_INIT(uct_base_ep_t, base_iface);
 
     self->dev_ep_init     = 0;
+    self->remote_rx_notif = 0;
     self->error_scheduled = 0;
     uct_rc_gdaki_ep_reset_channels(self);
 
@@ -584,6 +585,8 @@ uct_rc_gdaki_ep_connect_to_ep_v2(uct_ep_h tl_ep,
         }
     }
 
+    ep->remote_rx_notif =
+            !!(params->field_mask & UCT_EP_CONNECT_TO_EP_FLAG_REMOTE_RX_NOTIF);
     uct_rc_gdaki_ep_arm_err_events(iface, ep);
     return UCS_OK;
 }
@@ -701,6 +704,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         dev_ep->wq_stride    = sq_wqe_num * MLX5_SEND_WQE_BB + rq_bytes;
         dev_ep->sq_wqe_daddr = (uint8_t*)(ep->channel_block->gpu_ptr +
                                           dev_ep_host_size + rq_bytes);
+        dev_ep->remote_rx_notif = ep->remote_rx_notif;
 
         sq_db = iface->uar_wrap->device_ptr;
         for (i = 0; i < iface->num_channels; ++i) {

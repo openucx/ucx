@@ -1,6 +1,6 @@
 /**
  * @file        uct.h
- * @date        2014-2020
+ * @date        2014-2026
  * @copyright   NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
  * @copyright   Oak Ridge National Laboratory. All rights received.
  * @copyright   Advanced Micro Devices, Inc. All rights received.
@@ -439,6 +439,7 @@ typedef enum uct_atomic_op {
 #define UCT_IFACE_FLAG_INTER_NODE      UCS_BIT(54) /**< Interface is inter-node capable */
 #define UCT_IFACE_FLAG_DEVICE_EP       UCS_BIT(55) /**< Interface supports device endpoint */
 #define UCT_IFACE_FLAG_DEVICE_LKEY     UCS_BIT(56) /**< Interface requires lkey for device operations */
+#define UCT_IFACE_FLAG_DEVICE_RX_NOTIF UCS_BIT(57) /**< Device notification reception is enabled */
 /**
  * @}
  */

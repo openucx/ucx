@@ -343,6 +343,10 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put_with_notif(
                     src_uct_elem);
     auto cid = channel_id & ep->channel_mask;
 
+    if (ucs_unlikely(!ep->remote_rx_notif)) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
     return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
                                             local_mem_elem->lkey,
                                             remote_address, mem_elem->rkey,

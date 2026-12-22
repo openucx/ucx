@@ -600,6 +600,96 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_kernel, rc_gda,
                                         "rc,rc_gda")
 
 
+class test_ucp_device_peer_notif : public test_ucp_device_kernel {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        for (auto version : {UCP_OBJECT_VERSION_V1, UCP_OBJECT_VERSION_V2}) {
+            add_variant_values(variants, test_ucp_device::get_test_variants,
+                               UCS_DEVICE_LEVEL_THREAD, "thread");
+            add_variant_value(variants.back().values, version,
+                              (version == UCP_OBJECT_VERSION_V1) ? "v1" : "v2");
+        }
+    }
+
+protected:
+    void init() override
+    {
+        const bool v2 = get_variant_value(1) == UCP_OBJECT_VERSION_V2;
+
+        /* Create each worker with its own receive configuration below. */
+        test_base::init();
+        modify_config("ADDRESS_VERSION", v2 ? "v2" : "v1");
+        modify_config("IB_GDA_MAX_SYS_LATENCY", "1us", SETENV_IF_NOT_EXIST);
+        modify_config("RC_GDA_NUM_PRE_ALLOC_EPS", "1", SETENV_IF_NOT_EXIST);
+    }
+
+    void connect_peers(bool sender_rx, bool receiver_rx)
+    {
+        for (bool enabled : {sender_rx, receiver_rx}) {
+            ucs::scoped_setenv limit("UCX_RC_GDA_MAX_NOTIF_PER_CHANNEL",
+                                     enabled ? "32" : "0");
+            create_entity();
+        }
+
+        sender().connect(&receiver(), get_ep_params());
+        receiver().connect(&sender(), get_ep_params());
+    }
+
+    void check_rejected(const mem_list &tx)
+    {
+        auto params            = init_params();
+        params.operation       = TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF;
+        params.num_channels    = 1;
+        params.local_mem_list  = tx.local_handle();
+        params.remote_mem_list = tx.remote_handle();
+        params.notif.recv_list = nullptr;
+        ASSERT_EQ(UCS_ERR_UNSUPPORTED,
+                  launch_test_ucp_device_kernel(params).status);
+        tx.dst_pattern_check(0, mem_list::SEED_DST);
+
+        /* The same endpoint must still accept an ordinary put. */
+        params.operation                 = TEST_UCP_DEVICE_KERNEL_PUT;
+        params.put.mem_list_index        = 0;
+        params.put.remote_mem_list_index = 0;
+        params.put.length                = sizeof(uint64_t);
+        launch_kernel(params);
+        tx.dst_pattern_check(0, mem_list::SEED_SRC);
+    }
+};
+
+UCS_TEST_P(test_ucp_device_peer_notif, asymmetric, "UNIFIED_MODE=n")
+{
+    connect_peers(true, false);
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+
+    check_rejected(tx);
+    /* A peer with RX disabled can still send to one with RX enabled. */
+    launch_kernel(init_notif_params(rx, tx, 0, 1));
+}
+
+UCS_TEST_P(test_ucp_device_peer_notif, unified_disabled, "UNIFIED_MODE=y")
+{
+    connect_peers(false, false);
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    check_rejected(tx);
+}
+
+UCS_TEST_P(test_ucp_device_peer_notif, unified_enabled, "UNIFIED_MODE=y")
+{
+    connect_peers(true, true);
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+    launch_kernel(init_notif_params(tx, rx, 0, 1));
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_peer_notif, rc_gda,
+                                        "rc,rc_gda")
+
+
 class test_ucp_device_pool_with_notif : public test_ucp_device_kernel {
 protected:
     ucp_ep_params_t get_ep_params() override

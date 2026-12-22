@@ -40,8 +40,9 @@ typedef struct {
     uint32_t                     wq_stride;
     uint16_t                     rq_wqe_num;
     uint8_t                      channel_mask;
+    uint8_t                      remote_rx_notif;
 
-    uint8_t                      pad[25];
+    uint8_t                      pad[24];
 
     uct_rc_gdaki_dev_qp_t        qps[0];
 } uct_rc_gdaki_dev_ep_t;

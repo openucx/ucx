@@ -13,6 +13,7 @@
 typedef struct uct_rc_gdaki_ep {
     uct_base_ep_t                    super;
     uint8_t                          dev_ep_init;
+    uint8_t                          remote_rx_notif;
     /* An error event was received, and reporting it was scheduled */
     uint8_t                          error_scheduled;
     uct_rc_gdaki_channel_block_mem_t mem;

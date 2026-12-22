@@ -23,6 +23,14 @@ ucp_test_put_with_notif(const test_ucp_device_kernel_params_t &params)
     uint32_t notif;
     ucs_status_t status;
 
+    /* Test send rejection without first polling a disabled receiver. */
+    if (batch.recv_list == nullptr) {
+        return ucp_device_put_with_notif(params.local_mem_list, 0, 0,
+                                         params.remote_mem_list, 0, 0,
+                                         sizeof(uint64_t), 0, 0,
+                                         UCP_DEVICE_FLAG_NODELAY, nullptr);
+    }
+
     /* At wraparound the first slot still contains the previous lap's CQE. */
     status = ucp_device_read_notif(batch.recv_list, 0, 0, batch.first, &notif);
     if (status != UCS_INPROGRESS) {
