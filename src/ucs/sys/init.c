@@ -131,6 +131,7 @@ void UCS_F_CTOR ucs_init()
 
 static void UCS_F_DTOR ucs_cleanup(void)
 {
+    ucs_sys_process_state_cleanup();
     ucs_memtype_cache_cleanup();
     ucs_topo_cleanup();
     ucs_numa_cleanup();

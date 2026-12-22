@@ -795,6 +795,12 @@ const char *ucs_sys_dmi_product_name();
  */
 void ucs_sys_process_state_init(void);
 
+
+/**
+ * Unregister the cleanup registered by @ref ucs_sys_process_state_init.
+ */
+void ucs_sys_process_state_cleanup(void);
+
 END_C_DECLS
 
 #endif

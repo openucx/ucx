@@ -2031,6 +2031,7 @@ void ucs_sys_process_state_init(void)
     ucs_process_state_register(&ucs_sys_process_state_handler);
 }
 
-UCS_STATIC_CLEANUP {
+void ucs_sys_process_state_cleanup(void)
+{
     ucs_process_state_unregister(&ucs_sys_process_state_handler);
 }
