@@ -513,8 +513,6 @@ static void ucp_wireup_select_transport_affinity(
 {
     ucp_context_h context                   =
             select_params->ep->worker->context;
-    const int is_local                      =
-            ucp_wireup_select_is_local(select_params);
     const ucp_wireup_select_info_t selected = *sinfo;
     const uint16_t tl_name_csum             =
             context->tl_rscs[selected.rsc_index].tl_name_csum;
@@ -544,8 +542,8 @@ static void ucp_wireup_select_transport_affinity(
         if (is_tied &&
             ((candidate->affinity > sinfo->affinity) ||
              ((candidate->affinity == sinfo->affinity) &&
-              (ucp_wireup_select_info_index_cmp(candidate, sinfo, is_local) <
-               0)))) {
+              (ucp_wireup_select_info_tiebreak_cmp(select_params, candidate,
+                                                   sinfo) > 0)))) {
             *sinfo = *candidate;
         }
     }
@@ -621,6 +619,7 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
     ucp_wireup_select_info_t candidate_info        = {0};
     ucp_wireup_select_info_t sinfo                 = {0};
     int found                                      = 0;
+    int has_affinity                               = 0;
     ucp_wireup_select_flags_t local_iface_flags    =
             criteria->local_iface_flags;
     ucp_wireup_select_info_t *candidate_slot;
@@ -872,9 +871,11 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
             ucp_wireup_init_select_info(score, tiebreak, lane_bw, addr_index,
                                         rsc_index, priority, &candidate_info);
             candidate_info.affinity = affinity;
-            if (has_tiebreak || use_affinity) {
-                /* Save every reachable candidate so the tiebreak and affinity
-                 * passes can compare them after the best score is known. */
+            has_affinity           |= (affinity != 0);
+            /* Save the candidates which the tiebreak and affinity passes may
+             * select after the best score is known. A candidate without
+             * affinity never wins the affinity pass. */
+            if (has_tiebreak || (affinity != 0)) {
                 candidate_slot  = ucs_array_append(&candidates_array,
                                                    status = UCS_ERR_NO_MEMORY;
                                                    goto out_cleanup);
@@ -920,7 +921,7 @@ out:
                                              criteria->score_tolerance, &sinfo);
     }
 
-    if (use_affinity) {
+    if (has_affinity) {
         ucp_wireup_select_transport_affinity(select_params, &candidates_array,
                                              has_tiebreak, ref_score,
                                              criteria->score_tolerance, &sinfo);
