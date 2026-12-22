@@ -1142,8 +1142,10 @@ uct_ib_iface_roce_affinity(const uct_ib_iface_t *iface,
     uint64_t prefix_diff, id_diff;
     uint32_t ipv4_diff;
 
-    if (!(ib_addr->flags & UCT_IB_ADDRESS_FLAG_LINK_LAYER_ETH) ||
-        (iface->gid_info.roce_info.ver != UCT_IB_DEVICE_ROCE_V2) ||
+    /* A reachable remote address of a RoCE interface is RoCE, but its version
+     * and address family are not checked with the RDMACM wildcard version or
+     * the "all" reachability mode */
+    if ((iface->gid_info.roce_info.ver != UCT_IB_DEVICE_ROCE_V2) ||
         (uct_ib_address_flags_get_roce_version(ib_addr->flags) !=
          UCT_IB_DEVICE_ROCE_V2)) {
         return;
