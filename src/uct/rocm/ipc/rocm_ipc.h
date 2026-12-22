@@ -1,5 +1,6 @@
 /**
  * Copyright (c) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -57,8 +58,9 @@ uct_rocm_ipc_get_lane(unsigned &lane_id, unsigned &num_lanes)
         num_lanes = UCT_ROCM_IPC_WAVEFRONT_SIZE;
         break;
     case UCS_DEVICE_LEVEL_BLOCK:
-        lane_id   = threadIdx.x;
-        num_lanes = blockDim.x;
+        lane_id   = threadIdx.x + blockDim.x *
+                    (threadIdx.y + blockDim.y * threadIdx.z);
+        num_lanes = blockDim.x * blockDim.y * blockDim.z;
         break;
     case UCS_DEVICE_LEVEL_GRID:
         lane_id   = threadIdx.x + blockIdx.x * blockDim.x;
