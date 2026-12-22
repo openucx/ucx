@@ -2773,22 +2773,46 @@ protected:
         mock.setup(&iface->internal_ops->iface_is_reachable_v2, mock_func);
     }
 
-    typedef std::tuple<std::string, std::string, ucp_lane_type_mask_t>
-            lane_md_pair_t;
+    /* Transport, local and remote memory domain names, and types of a lane */
+    typedef std::tuple<std::string, std::string, std::string,
+                       ucp_lane_type_mask_t> lane_desc_t;
+
+    typedef std::map<std::string, uct_iface_is_reachable_v2_func_t>
+            tl_mocks_t;
+
+    static int
+    no_affinity_is_reachable_mock(const uct_iface_h tl_iface,
+                                  const uct_iface_is_reachable_params_t *params)
+    {
+        const uct_base_iface_t *iface = ucs_derived_of(tl_iface,
+                                                       uct_base_iface_t);
+        int is_reachable              =
+                m_orig_is_reachable.at(iface->internal_ops)(tl_iface, params);
+        unsigned *affinity_p          =
+                UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params, affinity,
+                                AFFINITY, NULL);
+
+        if (affinity_p != NULL) {
+            *affinity_p = 0;
+        }
+
+        return is_reachable;
+    }
 
     /*
-     * Select the lanes of an entity, on all devices of a transport, to the
-     * address of the remote entity, and return the memory domain names of the
-     * local and remote device of each lane, with the types of the lane.
+     * Select the lanes of an entity, on all devices of the transports, to the
+     * address of the remote entity, with the reachability mock of each
+     * transport, and return the descriptions of the lanes. The transport with
+     * the cross memory domain affinity must have at least two memory domains.
      */
-    std::set<lane_md_pair_t>
-    lane_md_pairs(entity &e, entity &remote, const std::string &tl_name,
-                  ucs::mock &mock)
+    std::set<lane_desc_t>
+    lane_descs(entity &e, entity &remote, const tl_mocks_t &tl_mocks,
+               ucs::mock &mock)
     {
         unpacked_address remote_address(remote.worker());
         ucp_context_h context = e.ucph();
-        std::set<lane_md_pair_t> md_pairs;
-        std::set<std::string> local_md_names;
+        std::set<lane_desc_t> lanes;
+        std::map<std::string, std::set<std::string>> tl_md_names;
         unsigned addr_indices[UCP_MAX_LANES];
         const ucp_address_entry_t *ae;
         ucp_tl_bitmap_t tl_bitmap;
@@ -2801,20 +2825,25 @@ protected:
             const ucp_tl_resource_desc_t *rsc = &context->tl_rscs[index];
             const char *name                  =
                     context->tl_mds[rsc->md_index].rsc.md_name;
+            auto tl_mock                      =
+                    tl_mocks.find(rsc->tl_rsc.tl_name);
 
-            if (tl_name != rsc->tl_rsc.tl_name) {
+            if (tl_mock == tl_mocks.end()) {
                 continue;
             }
 
-            setup_is_reachable_mock(mock, e.worker(), index,
-                                    cross_md_is_reachable_mock);
+            setup_is_reachable_mock(mock, e.worker(), index, tl_mock->second);
             m_md_names[ucp_worker_iface(e.worker(), index)->iface] = name;
-            local_md_names.insert(name);
+            tl_md_names[tl_mock->first].insert(name);
             UCS_STATIC_BITMAP_SET(&tl_bitmap, index);
         }
 
-        if (local_md_names.size() < 2) {
-            UCS_TEST_SKIP_R("less than two memory domains of " + tl_name);
+        for (const auto &tl_mock : tl_mocks) {
+            if ((tl_mock.second == cross_md_is_reachable_mock) &&
+                (tl_md_names[tl_mock.first].size() < 2)) {
+                UCS_TEST_SKIP_R("less than two memory domains of " +
+                                tl_mock.first);
+            }
         }
 
         remote_address.unpack(e.worker());
@@ -2830,16 +2859,35 @@ protected:
 
         for (ucp_lane_index_t lane = 0; lane < key.num_lanes; ++lane) {
             if (lane != key.cm_lane) {
-                ae = &remote_address.address.address_list[addr_indices[lane]];
-                md_pairs.emplace(
-                        md_name(ucp_worker_iface(e.worker(),
-                                                 key.lanes[lane].rsc_index)
-                                        ->iface),
-                        md_name(ae->dev_addr), key.lanes[lane].lane_types);
+                index = key.lanes[lane].rsc_index;
+                ae    = &remote_address.address
+                                 .address_list[addr_indices[lane]];
+                lanes.emplace(context->tl_rscs[index].tl_rsc.tl_name,
+                              md_name(ucp_worker_iface(e.worker(), index)
+                                              ->iface),
+                              md_name(ae->dev_addr),
+                              key.lanes[lane].lane_types);
             }
         }
 
-        return md_pairs;
+        return lanes;
+    }
+
+    /* Check that both peers select the same lanes, mirrored */
+    void check_symmetric_lanes(const tl_mocks_t &tl_mocks)
+    {
+        std::set<lane_desc_t> sender_lanes, receiver_lanes, mirrored_lanes;
+        ucs::mock mock;
+
+        sender_lanes   = lane_descs(sender(), receiver(), tl_mocks, mock);
+        receiver_lanes = lane_descs(receiver(), sender(), tl_mocks, mock);
+        for (const auto &lane : receiver_lanes) {
+            mirrored_lanes.emplace(std::get<0>(lane), std::get<2>(lane),
+                                   std::get<1>(lane), std::get<3>(lane));
+        }
+
+        ASSERT_FALSE(sender_lanes.empty());
+        EXPECT_EQ(sender_lanes, mirrored_lanes);
     }
 
     /*
@@ -2959,10 +3007,8 @@ UCS_TEST_P(test_ucp_wireup_affinity, older_peer_device_order)
 UCS_TEST_P(test_ucp_wireup_affinity, symmetric_device_pairs)
 {
     ucp_context_h context = sender().ucph();
-    std::set<lane_md_pair_t> sender_pairs, receiver_pairs, mirrored_pairs;
     const ucp_tl_resource_desc_t *rsc = NULL;
     ucp_rsc_index_t index;
-    ucs::mock mock;
 
     UCP_TL_BITMAP_FOR_EACH_BIT(index, &context->tl_bitmap) {
         if (context->tl_rscs[index].tl_rsc.dev_type == UCT_DEVICE_TYPE_NET) {
@@ -2975,22 +3021,65 @@ UCS_TEST_P(test_ucp_wireup_affinity, symmetric_device_pairs)
         UCS_TEST_SKIP_R("no network device");
     }
 
-    sender_pairs   = lane_md_pairs(sender(), receiver(), rsc->tl_rsc.tl_name,
-                                   mock);
-    receiver_pairs = lane_md_pairs(receiver(), sender(), rsc->tl_rsc.tl_name,
-                                   mock);
-    for (const auto &md_pair : receiver_pairs) {
-        mirrored_pairs.emplace(std::get<1>(md_pair), std::get<0>(md_pair),
-                               std::get<2>(md_pair));
-    }
-
-    ASSERT_FALSE(sender_pairs.empty());
-    EXPECT_EQ(sender_pairs, mirrored_pairs);
+    check_symmetric_lanes({{rsc->tl_rsc.tl_name, cross_md_is_reachable_mock}});
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity, rc, "rc")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity, ud, "ud")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity, tcp, "tcp")
+
+class test_ucp_wireup_affinity_mixed : public test_ucp_wireup_affinity {
+protected:
+    /* Give all the interfaces of the transports the performance of the first
+     * one, so that the candidates of both transports have equal scores */
+    void equalize_iface_perf(const std::vector<std::string> &tl_names)
+    {
+        const uct_iface_attr_t *ref = NULL;
+        ucp_rsc_index_t index;
+
+        for (entity *e : {&sender(), &receiver()}) {
+            ucp_context_h context = e->ucph();
+
+            UCP_TL_BITMAP_FOR_EACH_BIT(index, &context->tl_bitmap) {
+                uct_iface_attr_t *attr =
+                        &ucp_worker_iface(e->worker(), index)->attr;
+
+                if (std::find(tl_names.begin(), tl_names.end(),
+                              context->tl_rscs[index].tl_rsc.tl_name) ==
+                    tl_names.end()) {
+                    continue;
+                }
+
+                if (ref == NULL) {
+                    ref = attr;
+                    continue;
+                }
+
+                attr->bandwidth = ref->bandwidth;
+                attr->latency   = ref->latency;
+                attr->overhead  = ref->overhead;
+                attr->priority  = ref->priority;
+            }
+        }
+    }
+};
+
+/*
+ * Candidates of equal score from two transports, with different affinities
+ * between the devices of only one of them, are selected the same way by both
+ * peers, since the affinity is compared only within the selected transport.
+ */
+UCS_TEST_P(test_ucp_wireup_affinity_mixed, symmetric_mixed_transports)
+{
+    const std::vector<std::string> tl_names = {"rc_mlx5", "dc_mlx5"};
+
+    equalize_iface_perf(tl_names);
+    check_symmetric_lanes({{tl_names[0], no_affinity_is_reachable_mock},
+                           {tl_names[1], cross_md_is_reachable_mock}});
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_wireup_affinity_mixed, rcdcx,
+                              "rc_x,dc_x")
 
 /*
  * Without the registration cache CMA outscores RC, which pays for memory
