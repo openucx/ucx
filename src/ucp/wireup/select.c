@@ -1889,6 +1889,13 @@ ucp_proto_select_info_score_compare(const void *e1, const void *e2,
         return -score_cmp;
     }
 
+    /* Both peers get the same affinity for a pair of devices, so the pairs
+     * closer to each other, e.g. on the same rail, come first on both sides.
+     * Older peers report no affinity, and keep the order of the indexes. */
+    if (info1->affinity != info2->affinity) {
+        return (info1->affinity > info2->affinity) ? -1 : 1;
+    }
+
     index_cmp = ucp_wireup_select_info_index_cmp(info1, info2,
                                                  *(int*)is_local);
     if (index_cmp != 0) {
@@ -1920,8 +1927,10 @@ ucp_wireup_add_fast_lanes_a2a(const ucp_wireup_select_params_t *select_params,
 
     /*
      * Ensure deterministic and symmetric lane lists on both sides:
-     * - Local side: sort by score, then rsc_index.   local[i] = md[X] -> md[Y]
-     * - Remote side: sort by score, then addr_index. remote[i] = md[Y] -> md[X]
+     * - Local side: sort by score, affinity, then rsc_index.
+     *   local[i] = md[X] -> md[Y]
+     * - Remote side: sort by score, affinity, then addr_index.
+     *   remote[i] = md[Y] -> md[X]
      *
      * The asymmetry in sorting reflects the direction of the connection
      * and guarantees that local[i] matches remote[i].
