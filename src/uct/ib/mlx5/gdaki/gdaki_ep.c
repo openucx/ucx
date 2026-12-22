@@ -38,8 +38,11 @@ void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
 
     wq_umem_offset = UCT_GDAKI_DEV_EP_SIZE +
                      (UCT_GDAKI_DEV_QP_SIZE * num_channels);
-    wq_umem_offset  = uct_rc_gdaki_align_if_rx(wq_umem_offset, rx_cq_len);
-    *rx_cq_offset_p = wq_umem_offset + wq_len * num_channels;
+
+    /* Misaligned multi-page RX CQs can receive completions from adjacent CQs.
+     * Their power-of-two sizes preserve alignment after the first CQ. */
+    *rx_cq_offset_p = uct_rc_gdaki_align_if_rx(
+            wq_umem_offset + wq_len * num_channels, rx_cq_len);
     *dev_ep_size_p  = uct_rc_gdaki_align_if_rx(*rx_cq_offset_p +
                                                        rx_cq_len * num_channels,
                                                rx_cq_len);
@@ -662,8 +665,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
     ucs_status_t status;
     CUdeviceptr sq_db;
     unsigned i;
-    size_t dev_ep_host_size, rq_bytes, rx_cq_bytes;
-    uintptr_t wq_base;
+    size_t dev_ep_host_size, rq_bytes;
     unsigned sq_wqe_num, rq_wqe_num;
 
     pthread_mutex_lock(&iface->ep_init_lock);
@@ -688,8 +690,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
             goto out_ctx;
         }
 
-        rq_bytes    = rq_wqe_num * sizeof(struct mlx5_wqe_data_seg);
-        rx_cq_bytes = uct_rc_gdaki_rx_cq_size(iface);
+        rq_bytes = rq_wqe_num * sizeof(struct mlx5_wqe_data_seg);
 
         dev_ep->atomic_va    = iface->atomic_buff;
         dev_ep->atomic_lkey  = htonl(iface->atomic_mr->lkey);
@@ -698,9 +699,8 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         dev_ep->channel_mask = iface->num_channels - 1;
         dev_ep->rq_wqe_num   = rq_wqe_num;
         dev_ep->wq_stride    = sq_wqe_num * MLX5_SEND_WQE_BB + rq_bytes;
-        wq_base              = ep->channel_block->gpu_ptr + dev_ep_host_size;
-        wq_base              = uct_rc_gdaki_align_if_rx(wq_base, rx_cq_bytes);
-        dev_ep->sq_wqe_daddr = (uint8_t*)(wq_base + rq_bytes);
+        dev_ep->sq_wqe_daddr = (uint8_t*)(ep->channel_block->gpu_ptr +
+                                          dev_ep_host_size + rq_bytes);
 
         sq_db = iface->uar_wrap->device_ptr;
         for (i = 0; i < iface->num_channels; ++i) {

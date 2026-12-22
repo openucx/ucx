@@ -332,7 +332,6 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
 
     ep_qp_offset = UCT_GDAKI_DEV_EP_SIZE;
     ep_wq_offset = ep_qp_offset + iface->num_channels * UCT_GDAKI_DEV_QP_SIZE;
-    ep_wq_offset = uct_rc_gdaki_align_if_rx(ep_wq_offset, rx_cq_attr.umem_len);
     dbrec.mem_id = mem->umem->umem_id;
 
     for (channel_index = 0; channel_index < iface->num_channels;

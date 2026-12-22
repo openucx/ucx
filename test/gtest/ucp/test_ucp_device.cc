@@ -613,11 +613,13 @@ protected:
     static uct_rc_gdaki_dev_qp_t receiver_qp(const mem_list &rx)
     {
         /* Channel zero uses the first device lane of the reverse list. */
+        const auto *elem = rx.remote_handle()->mem_elements;
+        const auto *lane = static_cast<const uct_device_remote_tl_elem_t*>(
+                UCS_PTR_BYTE_OFFSET(elem, sizeof(*elem)));
         const uct_rc_gdaki_dev_ep_t *ep;
         uct_rc_gdaki_dev_qp_t qp;
-        mem_buffer::copy_from(&ep,
-                              &rx.remote_handle()->mem_elements[0].tl[0].ep,
-                              sizeof(ep), UCS_MEMORY_TYPE_CUDA);
+
+        mem_buffer::copy_from(&ep, &lane->ep, sizeof(ep), UCS_MEMORY_TYPE_CUDA);
         mem_buffer::copy_from(&qp, &ep->qps[0], sizeof(qp),
                               UCS_MEMORY_TYPE_CUDA);
         return qp;
@@ -666,6 +668,25 @@ UCS_TEST_SKIP_COND_P(test_ucp_device_pool_with_notif, reuse_after_partial_read,
     auto params       = init_notif_params(tx, rx, 0, 1);
     params.notif.base = 0x12345678u;
     launch_kernel(params);
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_device_pool_with_notif, rx_cq_alignment,
+                     get_device_level() != UCS_DEVICE_LEVEL_THREAD,
+                     "RC_GDA_EP_ALLOC_MODE?=pool",
+                     "RC_GDA_NUM_PRE_ALLOC_EPS?=1",
+                     "RC_GDA_NUM_CHANNELS?=1",
+                     "RC_GDA_MAX_NOTIF_PER_CHANNEL?=64") {
+    /* With one channel, the 2 KiB RQ used to shift the 8 KiB RX CQ by 2 KiB.
+     * Read through the last page and wrap around to the first entry. */
+    constexpr unsigned batch_size = 64;
+    constexpr unsigned count      = 3 * batch_size;
+    mem_list tx(*this, count * sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+
+    for (unsigned first = 0; first < count; first += batch_size) {
+        launch_kernel(init_notif_params(tx, rx, first, batch_size));
+    }
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_pool_with_notif, rc_gda,
