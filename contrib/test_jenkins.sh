@@ -784,6 +784,52 @@ run_ucx_perftest() {
 			echo "==== cuda-async memory is not supported, skipping ===="
 		fi
 
+		if $ucx_perftest -h 2>&1 | grep -q "cuda-vmm"
+		then
+			# Fabric allocation needs an IMEX channel, and the fabric handle
+			# granularity needs a GPU and driver which support fabric handles
+			if cuda_vmm_output=$("$ucx_perftest" -t tag_lat -m cuda-vmm \
+					     -s 8 -n 1 -w 0 -l 2>&1)
+			then
+				cuda_vmm_fabric=yes
+			elif grep -qF "cuMemCreate() failed" <<< "$cuda_vmm_output"
+			then
+				cuda_vmm_fabric=no
+			elif grep -qF "cuMemGetAllocationGranularity() failed" \
+				<<< "$cuda_vmm_output"
+			then
+				cuda_vmm_fabric=unsupported
+			else
+				printf '%s\n' "$cuda_vmm_output"
+				log_error "cuda-vmm loopback test failed"
+				return 1
+			fi
+
+			if [ "$cuda_vmm_fabric" != "unsupported" ]
+			then
+				expect_failure "larger than the allocation granularity" \
+					"$ucx_perftest" -t tag_lat -m cuda-vmm-multi -s 8 -n 1 -l
+			fi
+
+			if [ "$cuda_vmm_fabric" = "yes" ]
+			then
+				echo "==== Running ucx_perf with cuda-vmm memory ===="
+				cuda_vmm_test_args="-t ucp_put_bw -n 10 -w 1"
+				run_client_server_app "$ucx_perftest" \
+						      "$cuda_vmm_test_args -m cuda-vmm -s 8" \
+						      "$(hostname)" 0 0
+				# gdr_copy cannot register a multi-chunk buffer
+				# TODO: remove once openucx/ucx#12665 is merged
+				export UCX_TLS=^gdr_copy
+				run_client_server_app "$ucx_perftest" \
+						      "$cuda_vmm_test_args -m cuda-vmm-multi -s 8388608" \
+						      "$(hostname)" 0 0
+				unset UCX_TLS
+			else
+				echo "==== cuda-vmm fabric memory is not supported, skipping ===="
+			fi
+		fi
+
 		for memtype_cache in y n
 		do
 			for gdr in $gdr_options
