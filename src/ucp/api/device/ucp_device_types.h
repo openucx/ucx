@@ -79,4 +79,21 @@ typedef struct ucp_device_local_mem_list {
     uct_device_local_mem_elem_t mem_elements[0];
 } ucp_device_local_mem_list_t;
 
+/**
+ * @brief Device transfer context for a fixed local entry and channel.
+ *
+ * Both memory lists must outlive the context and its submitted operations.
+ * For PUT, the selected local lane must be registered when required by the transport.
+ */
+typedef struct ucp_device_xfer_ctx {
+    const uct_device_remote_mem_elem_t *remote_mem_elements;
+    const void                         *local_address;
+    const uct_device_mem_elem_t        *local_uct_elem;
+    size_t                             remote_stride;
+    uint32_t                           remote_length;
+    unsigned                           lane;
+    unsigned                           uct_channel_id;
+} ucp_device_xfer_ctx_t;
+
+
 #endif /* UCP_DEVICE_TYPES_H */

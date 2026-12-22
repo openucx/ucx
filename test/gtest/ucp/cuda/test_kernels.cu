@@ -17,19 +17,12 @@
 
 
 template<ucs_device_level_t level>
-ucs_status_t UCS_F_DEVICE
-ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
-                             uint64_t flags, ucp_device_request_t *req_ptr)
+ucs_status_t UCS_F_DEVICE ucp_test_kernel_do_operation(
+        const test_ucp_device_kernel_params_t &params, unsigned channel_id,
+        const ucp_device_xfer_ctx_t &xfer_ctx, size_t iter, uint64_t flags,
+        ucp_device_request_t *req_ptr)
 {
     ucs_status_t status;
-    unsigned channel_id;
-
-    if (level == UCS_DEVICE_LEVEL_THREAD) {
-        channel_id = threadIdx.x % params.num_channels;
-    } else if (level == UCS_DEVICE_LEVEL_WARP) {
-        channel_id = (threadIdx.x / UCS_DEVICE_NUM_THREADS_IN_WARP) %
-                     params.num_channels;
-    }
 
     switch (params.operation) {
     case TEST_UCP_DEVICE_KERNEL_PUT:
@@ -39,6 +32,11 @@ ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
                                        params.put.remote_mem_list_index, 0,
                                        params.put.length, channel_id, flags,
                                        req_ptr);
+        break;
+    case TEST_UCP_DEVICE_KERNEL_PUT_CTX:
+        status = ucp_device_put<level>(xfer_ctx, 0,
+                                       params.put.remote_mem_list_index + iter,
+                                       0, params.put.length, flags, req_ptr);
         break;
     case TEST_UCP_DEVICE_KERNEL_COUNTER_INC:
         status = ucp_device_counter_inc<level>(
@@ -134,8 +132,27 @@ ucp_test_kernel_job(const test_ucp_device_kernel_params_t &params,
     size_t loop_iters = params.use_flush ? params.num_iters :
                                            params.num_iters - 1;
 
+    const unsigned channel_id = ((level == UCS_DEVICE_LEVEL_WARP) ?
+                                         (threadIdx.x /
+                                          UCS_DEVICE_NUM_THREADS_IN_WARP) :
+                                         threadIdx.x) %
+                                params.num_channels;
+
+    ucp_device_xfer_ctx_t xfer_ctx;
+    if (params.operation == TEST_UCP_DEVICE_KERNEL_PUT_CTX) {
+        status = ucp_device_prepare_xfer_ctx(params.local_mem_list,
+                                             params.put.mem_list_index,
+                                             params.remote_mem_list, channel_id,
+                                             xfer_ctx);
+        if (status != UCS_OK) {
+            return;
+        }
+    }
+
     for (size_t i = 0; i < loop_iters; i++) {
-        status = ucp_test_kernel_do_operation<level>(params, flags, req_ptr);
+        status = ucp_test_kernel_do_operation<level>(params, channel_id,
+                                                     xfer_ctx, i, flags,
+                                                     req_ptr);
         if (status != UCS_OK) {
             return;
         }
@@ -147,7 +164,8 @@ ucp_test_kernel_job(const test_ucp_device_kernel_params_t &params,
                                          flush_flags);
     } else {
         // Last iteration must use no-delay flag, to force execution
-        status = ucp_test_kernel_do_operation<level>(params,
+        status = ucp_test_kernel_do_operation<level>(params, channel_id,
+                                                     xfer_ctx, loop_iters,
                                                      UCP_DEVICE_FLAG_NODELAY,
                                                      req.ptr());
     }

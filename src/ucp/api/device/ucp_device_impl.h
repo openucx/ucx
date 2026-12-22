@@ -112,12 +112,15 @@ UCS_F_DEVICE void ucp_device_request_init(uct_device_ep_t *device_ep,
     _uct_channel_id = _channel_id / _handle->num_lanes;
 
 
+#define UCP_DEVICE_MEM_ELEM_SIZE(_handle) \
+    (sizeof((_handle)->mem_elements[0]) + \
+     (sizeof((_handle)->mem_elements[0].tl[0]) * (_handle)->num_lanes))
+
+
 #define UCP_DEVICE_GET_ELEM(_handle, _index) \
-    static_cast<ucs_typeof(_handle->mem_elements[0])*>(UCS_PTR_BYTE_OFFSET( \
-            _handle->mem_elements, \
-            (sizeof(_handle->mem_elements[0]) + \
-             (sizeof(_handle->mem_elements[0].tl[0]) * _handle->num_lanes)) * \
-                    _index))
+    static_cast<ucs_typeof((_handle)->mem_elements[0])*>( \
+            UCS_PTR_BYTE_OFFSET((_handle)->mem_elements, \
+                                UCP_DEVICE_MEM_ELEM_SIZE(_handle) * (_index)))
 
 
 UCS_F_DEVICE ucs_status_t ucp_device_prepare_send_remote(
@@ -246,6 +249,78 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
                                     UCS_PTR_BYTE_OFFSET(address, src_offset),
                                     remote_address + dst_offset, length,
                                     uct_channel_id, flags, comp);
+}
+
+
+/** Resolve the local entry and the remote lane without selecting a peer. */
+UCS_F_DEVICE ucs_status_t ucp_device_prepare_xfer_ctx(
+        ucp_device_local_mem_list_h src_mem_list, unsigned src_index,
+        ucp_device_remote_mem_list_h dst_mem_list, unsigned channel_id,
+        ucp_device_xfer_ctx_t &xfer_ctx)
+{
+    if ((src_mem_list == nullptr) || (dst_mem_list == nullptr) ||
+        (dst_mem_list->num_lanes == 0)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    auto status = ucp_device_check_params(src_mem_list, src_index);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    status = ucp_device_check_params(dst_mem_list, 0);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    unsigned lane, uct_channel_id;
+    UCP_DEVICE_GET_LANE(dst_mem_list, channel_id, lane, uct_channel_id);
+
+    const auto *src = UCP_DEVICE_GET_ELEM(src_mem_list, src_index);
+    xfer_ctx        = {dst_mem_list->mem_elements,
+                       src->addr,
+                       src->tl + lane,
+                       UCP_DEVICE_MEM_ELEM_SIZE(dst_mem_list),
+                       dst_mem_list->length,
+                       lane,
+                       uct_channel_id};
+    return UCS_OK;
+}
+
+
+/**
+ * Submit a PUT to a remote entry using a transfer context.
+ * The destination index must be in range when parameter checking is disabled.
+ */
+template<ucs_device_level_t level = UCS_DEVICE_LEVEL_THREAD>
+UCS_F_DEVICE ucs_status_t ucp_device_put(const ucp_device_xfer_ctx_t &xfer_ctx,
+                                         size_t src_offset, unsigned dst_index,
+                                         size_t dst_offset, size_t length,
+                                         uint64_t flags,
+                                         ucp_device_request_t *req)
+{
+    if (UCP_DEVICE_ENABLE_PARAMS_CHECK &&
+        (dst_index >= xfer_ctx.remote_length)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    const auto *mem_elem = static_cast<const uct_device_remote_mem_elem_t*>(
+            UCS_PTR_BYTE_OFFSET(xfer_ctx.remote_mem_elements,
+                                xfer_ctx.remote_stride * dst_index));
+    const auto &dst_tl   = mem_elem->tl[xfer_ctx.lane];
+    auto *ep             = dst_tl.ep;
+    if (ep == nullptr) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    uct_device_completion_t *comp;
+    ucp_device_request_init(ep, req, comp);
+    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put, ep, req,
+                                    xfer_ctx.local_uct_elem, &dst_tl.uct,
+                                    UCS_PTR_BYTE_OFFSET(xfer_ctx.local_address,
+                                                        src_offset),
+                                    mem_elem->addr + dst_offset, length,
+                                    xfer_ctx.uct_channel_id, flags, comp);
 }
 
 
