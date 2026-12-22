@@ -27,9 +27,9 @@ static void mpi_send_recv(int rank, int sender, CUdeviceptr d_send,
 
 static void mpi_pingpong(const xfer_params_t *params)
 {
-    mpi_send_recv(params->rank, 0, params->send_ptr, params->recv_ptr,
+    mpi_send_recv(params->rank, 0, params->send.ptr, params->recv.ptr,
                   params->size);
-    mpi_send_recv(params->rank, 1, params->send_ptr, params->recv_ptr,
+    mpi_send_recv(params->rank, 1, params->send.ptr, params->recv.ptr,
                   params->size);
 }
 
@@ -41,8 +41,6 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    test_cuda(init_params, mpi_pingpong, NULL);
-    test_cuda_cleanup(init_params);
-
-    return 0;
+    test_cuda(init_params, mpi_pingpong, NULL, NULL, NULL);
+    return test_cuda_cleanup(init_params);
 }

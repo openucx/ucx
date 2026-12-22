@@ -1,5 +1,6 @@
 # Azure wrapper around rapidsai/ci-wheel: chmod /pyenv so the non-root UID Azure runs
-# steps as can write there (rapidsai owns it as root); + adds gdb for stack capture.
+# steps as can write there (rapidsai owns it as root); + adds gdb for stack capture;
+# + drops the RAPIDS nightly pip index.
 # One image per CUDA major: the default BASE_IMAGE is the cuda13 base, the cuda12
 # image overrides it with rapidsai/ci-wheel:26.12-cuda12.9.2-rockylinux8-py3.12.
 #
@@ -14,9 +15,10 @@
 # CI pulls these tags through the rdmz-harbor.rdmz.labs.mlnx mirror; keep the
 # image refs in buildlib/pr/main.yml in sync with the pushed tags.
 
-ARG BASE_IMAGE=rapidsai/ci-wheel:26.12-cuda13.3.0-rockylinux8-py3.12
+ARG BASE_IMAGE=rapidsai/ci-wheel:26.12-cuda13.4.3-rockylinux8-py3.12
 FROM ${BASE_IMAGE}
 
 RUN chmod -R o+rwX /pyenv \
  && dnf install -y gdb \
- && dnf clean all
+ && dnf clean all \
+ && pip config --global unset global.extra-index-url

@@ -63,41 +63,39 @@ static void request_wait(ucp_worker_h ucp_worker, void *request)
     }
 }
 
+/* State of a single test case */
+typedef struct {
+    ucp_mem_h mem;  /* Local buffer which is accessed by the peer */
+    rkey_t    rkey; /* Remote key of the buffer of the peer */
+} rma_data_t;
+
 void initiate_rma(int peer_rank, op_type_t op_type, ucp_worker_h ucp_worker,
-                  ucp_ep_h ucp_ep, void *buffer, size_t size)
+                  ucp_ep_h ucp_ep, const rkey_t *rkey, void *buffer,
+                  size_t size)
 {
     ucp_request_param_t ucp_request_param = {0};
     int ack                               = 0;
-    rkey_t rkey;
-
-    rkey = recv_rkey(peer_rank, ucp_ep);
 
     if (op_type == OP_TYPE_GET) {
         request_wait(ucp_worker,
-                     ucp_get_nbx(ucp_ep, buffer, size, rkey.remote_address,
-                                 rkey.rkey, &ucp_request_param));
+                     ucp_get_nbx(ucp_ep, buffer, size, rkey->remote_address,
+                                 rkey->rkey, &ucp_request_param));
     } else {
         request_wait(ucp_worker,
-                     ucp_put_nbx(ucp_ep, buffer, size, rkey.remote_address,
-                                 rkey.rkey, &ucp_request_param));
+                     ucp_put_nbx(ucp_ep, buffer, size, rkey->remote_address,
+                                 rkey->rkey, &ucp_request_param));
 
         request_wait(ucp_worker, ucp_ep_flush_nbx(ucp_ep, &ucp_request_param));
     }
 
     MPI_Ssend(&ack, 1, MPI_INT, peer_rank, MPI_TAG_ACK, MPI_COMM_WORLD);
-
-    ucp_rkey_destroy(rkey.rkey);
 }
 
-void complete_rma(int peer_rank, op_type_t op_type, ucp_context_h ucp_context,
-                  ucp_worker_h ucp_worker, void *buffer, size_t size)
+void complete_rma(int peer_rank, ucp_worker_h ucp_worker)
 {
     int request_complete = 0;
-    ucp_mem_h ucp_mem;
     int ack;
     MPI_Request request;
-
-    ucp_mem = send_rkey(peer_rank, buffer, size, ucp_context);
 
     MPI_Irecv(&ack, 1, MPI_INT, peer_rank, MPI_TAG_ACK, MPI_COMM_WORLD,
               &request);
@@ -106,8 +104,6 @@ void complete_rma(int peer_rank, op_type_t op_type, ucp_context_h ucp_context,
         ucp_worker_progress(ucp_worker);
         MPI_Test(&request, &request_complete, MPI_STATUS_IGNORE);
     }
-
-    ucp_mem_unmap(ucp_context, ucp_mem);
 }
 
 static const xfer_args_t *get_xfer_args(const xfer_params_t *params)
@@ -135,19 +131,66 @@ static ucp_ep_h get_ucp_ep(const xfer_params_t *params)
     return get_xfer_args(params)->ucp.ep;
 }
 
-void ucp_rma(int sender, const xfer_params_t *params)
+static int get_peer_rank(const xfer_params_t *params)
 {
-    int peer_rank = (params->rank + 1) % 2;
-    int is_sender = params->rank == sender;
-    void *buffer  = (void*)(is_sender ? params->send_ptr : params->recv_ptr);
-    op_type_t op_type = get_operation(params)->type;
+    return (params->rank + 1) % 2;
+}
+
+static void *get_remote_accessed_buffer(const xfer_params_t *params)
+{
+    return (void*)((get_operation(params)->type == OP_TYPE_PUT) ?
+                   params->recv.ptr : params->send.ptr);
+}
+
+static void ucp_rma_init(xfer_params_t *params)
+{
+    int peer_rank = get_peer_rank(params);
+    rma_data_t *data;
+
+    data = malloc(sizeof(*data));
+    if (data == NULL) {
+        fprintf(stderr, "malloc rma data failed\n");
+        exit(EXIT_FAILURE);
+    }
+
+    /* The ranks exchange the keys in the opposite order to avoid a deadlock */
+    if (params->rank == 0) {
+        data->mem  = send_rkey(peer_rank, get_remote_accessed_buffer(params),
+                               params->size, get_ucp_context(params));
+        data->rkey = recv_rkey(peer_rank, get_ucp_ep(params));
+    } else {
+        data->rkey = recv_rkey(peer_rank, get_ucp_ep(params));
+        data->mem  = send_rkey(peer_rank, get_remote_accessed_buffer(params),
+                               params->size, get_ucp_context(params));
+    }
+
+    params->xfer_data = data;
+}
+
+static void ucp_rma_cleanup(xfer_params_t *params)
+{
+    rma_data_t *data = params->xfer_data;
+
+    ucp_rkey_destroy(data->rkey.rkey);
+    ucp_mem_unmap(get_ucp_context(params), data->mem);
+    free(data);
+    params->xfer_data = NULL;
+}
+
+static void ucp_rma(int sender, const xfer_params_t *params)
+{
+    int peer_rank          = get_peer_rank(params);
+    int is_sender          = params->rank == sender;
+    void *buffer           = (void*)(is_sender ? params->send.ptr :
+                                                 params->recv.ptr);
+    op_type_t op_type      = get_operation(params)->type;
+    const rma_data_t *data = params->xfer_data;
 
     if (is_initiator(is_sender, op_type)) {
         initiate_rma(peer_rank, op_type, get_ucp_worker(params),
-                     get_ucp_ep(params), buffer, params->size);
+                     get_ucp_ep(params), &data->rkey, buffer, params->size);
     } else {
-        complete_rma(peer_rank, op_type, get_ucp_context(params),
-                     get_ucp_worker(params), buffer, params->size);
+        complete_rma(peer_rank, get_ucp_worker(params));
     }
 }
 
@@ -173,10 +216,10 @@ int main(int argc, char **argv)
          ++operation_idx) {
         xfer_args.operation = operations + operation_idx;
         PRINT_ROOT("\nTesting operation: %s\n", xfer_args.operation->name);
-        test_cuda(init_params, ucp_rma_pingpong, &xfer_args);
+        test_cuda(init_params, ucp_rma_pingpong, ucp_rma_init,
+                  ucp_rma_cleanup, &xfer_args);
     }
 
     destroy_ucp(xfer_args.ucp);
-    test_cuda_cleanup(init_params);
-    return 0;
+    return test_cuda_cleanup(init_params);
 }

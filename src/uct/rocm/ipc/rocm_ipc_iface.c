@@ -33,7 +33,7 @@ static ucs_config_field_t uct_rocm_ipc_iface_config_table[] = {
 
     {"CACHE_IPC_HANDLES", "y",
      "Enable caching IPC handles (Note: caching is always enabled for device "
-     "initiated communication)",
+     "initiated communication and for VMM buffers)",
      ucs_offsetof(uct_rocm_ipc_iface_config_t, params.enable_ipc_handle_cache),
      UCS_CONFIG_TYPE_BOOL},
 
@@ -41,7 +41,7 @@ static ucs_config_field_t uct_rocm_ipc_iface_config_table[] = {
      ucs_offsetof(uct_rocm_ipc_iface_config_t, params.sigpool_max_elems),
      UCS_CONFIG_TYPE_UINT},
 
-    {"SIGNAL_INVALIDATE", "y",
+    {"SIGNAL_INVALIDATE", "n",
      "Detach cached ROCm IPC mappings when the exported buffer is freed.\n"
      "When set to n, a mapping is replaced only when the peer's IPC handle\n"
      "changes. The packed rkey layout is the same in both cases.",
@@ -277,7 +277,7 @@ UCT_TL_DEFINE(&uct_rocm_ipc_component.super, rocm_ipc,
 int uct_rocm_ipc_signal_invalidate_enabled(void)
 {
     static ucs_init_once_t once = UCS_INIT_ONCE_INITIALIZER;
-    static int enabled         = 1;
+    static int enabled         = 0;
 
     UCS_INIT_ONCE(&once) {
         uct_rocm_ipc_iface_config_t config;

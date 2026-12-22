@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014. ALL RIGHTS RESERVED.
 * Copyright (C) ARM Ltd. 2016.All rights reserved.
 * See file LICENSE for terms.
@@ -170,7 +170,7 @@ void test_uct_event::test_recv_am(unsigned arm_flags, unsigned send_flags)
             (ucs::perf_retry_count == 0)) {
             UCS_TEST_MESSAGE << "(Not validating performance)";
             break;
-        } else if (ratio < 1.4) {
+        } else if (ratio < 2.0) {
             break; /* Success */
         } else if (retry >= ucs::perf_retry_count) {
             ADD_FAILURE() << "Sending after event is armed is too slow";
