@@ -23,6 +23,7 @@
 # Optional environment variables (could be set by job configuration):
 #  - nworkers : number of parallel executors
 #  - worker   : number of current parallel executor
+#  - DROP_TOOL: path to the fault tolerance drop tool
 #
 
 source $(dirname $0)/../buildlib/az-helpers.sh
@@ -547,7 +548,7 @@ run_ucx_perftest_fault_tolerance() {
 	echo "==== Running UCX Perftest Fault Tolerance Test ===="
 
 	test_exe="${ucx_inst}/bin/ucx_perftest"
-	drop_tool="/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool"
+	drop_tool="${DROP_TOOL:-/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool}"
 	output_file=ucx_perftest.stdout
 	settle_seconds=10
 	sl=$(( EXECUTOR_NUMBER + 1 ))
@@ -569,6 +570,28 @@ run_ucx_perftest_fault_tolerance() {
 	then
 		echo "Warning: Could not find drop tool at ${drop_tool}"
 		return 0 
+	fi
+
+	local -a python_rails=()
+	local dev mode
+	for dev in ${devices}
+	do
+		[[ "${dev}" == mlx5_* ]] || continue
+		python_rails+=("${dev}")
+	done
+
+	if (( ${#python_rails[@]} >= 2 )); then
+		for mode in auto token
+		do
+			echo "==== Running Python Fault Tolerance Test (${mode}) ===="
+			python3 -B "${WORKSPACE}/test/python/fault_tolerance.py" \
+				--perftest "${test_exe}" --drop-tool "${drop_tool}" \
+				--devices "${python_rails[0]},${python_rails[1]}" \
+				--cpu "${affinity}" --sl "${sl}" --traffic-class "${tc}" \
+				--mode "${mode}" --output "${WORKSPACE}/fault-tolerance-logs"
+		done
+	else
+		echo "==== Skip Python Fault Tolerance Test: need two active mlx5 devices ===="
 	fi
 
 	export UCX_IB_SL=${sl}
@@ -605,7 +628,7 @@ run_ucx_perftest_fault_tolerance() {
 	for dev in $(get_active_ib_devnames)
 	do
 		echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
-		${drop_tool} -d ${dev} -s ${sl} -t ${tc} &
+		"${drop_tool}" -d "${dev}" -s "${sl}" -t "${tc}" &
 		background_pids+=($!)
 		config_cnt=$((config_cnt + 1))
 
