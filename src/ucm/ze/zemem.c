@@ -1,5 +1,5 @@
 /**
- * Copyright (C) Intel Corporation, 2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2023-2026. ALL RIGHTS RESERVED.
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
@@ -16,6 +16,11 @@
 #include <ucm/util/replace.h>
 #include <pthread.h>
 
+/* Called by the override function that the macro below defines */
+static ze_result_t ucm_zeMemFreeExt(ze_context_handle_t context,
+                                    const ze_memory_free_ext_desc_t *free_desc,
+                                    void *ptr);
+
 UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemAllocHost, ze_result_t, -1,
                               ze_context_handle_t,
                               const ze_host_mem_alloc_desc_t*, size_t, size_t,
@@ -31,6 +36,9 @@ UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemAllocShared, ze_result_t, -1,
                               ze_device_handle_t, void**)
 UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemFree, ze_result_t, -1, ze_context_handle_t,
                               void*)
+UCM_DEFINE_REPLACE_DLSYM_FUNC(zeMemFreeExt, ze_result_t, -1,
+                              ze_context_handle_t,
+                              const ze_memory_free_ext_desc_t*, void*)
 
 static void
 ucm_zeMemFree_dispatch_events(ze_context_handle_t ze_context, void *ptr)
@@ -147,12 +155,31 @@ ze_result_t ucm_zeMemFree(ze_context_handle_t context, void *ptr)
     return ret;
 }
 
+static ze_result_t ucm_zeMemFreeExt(ze_context_handle_t context,
+                                    const ze_memory_free_ext_desc_t *free_desc,
+                                    void *ptr)
+{
+    ze_result_t ret;
+
+    ucm_event_enter();
+
+    ucm_trace("ucm_zeMemFreeExt(context=%p, ptr=%p)", context, ptr);
+
+    ucm_zeMemFree_dispatch_events(context, ptr);
+
+    ret = ucm_orig_zeMemFreeExt(context, free_desc, ptr);
+
+    ucm_event_leave();
+    return ret;
+}
+
 static ucm_reloc_patch_t patches[] = {{"zeMemAllocHost", ucm_zeMemAllocHost},
                                       {"zeMemAllocDevice",
                                        ucm_zeMemAllocDevice},
                                       {"zeMemAllocShared",
                                        ucm_zeMemAllocShared},
                                       {"zeMemFree", ucm_zeMemFree},
+                                      {"zeMemFreeExt", ucm_zeMemFreeExt},
                                       {NULL, NULL}};
 
 static ucs_status_t ucm_zemem_install(int events)
