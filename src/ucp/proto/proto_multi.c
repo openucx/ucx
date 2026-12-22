@@ -653,13 +653,14 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
                            ucp_lane_index_t *lanes,
                            ucp_lane_index_t *num_lanes_p)
 {
+    const ucp_lane_map_t exclude_map = params->super.exclude_map;
     ucp_lane_index_t num_lanes;
 
     /* Find first lane */
     num_lanes = ucp_proto_common_find_lanes(
             &params->super.super, params->super.flags, params->first.lane_type,
             params->first.tl_cap_flags, params->first.tl_v2_cap_flags,
-            1, 0, ucp_proto_common_filter_min_frag, lanes);
+            1, exclude_map, ucp_proto_common_filter_min_frag, lanes);
     if (num_lanes == 0) {
         ucs_trace("no lanes for %s",
                   ucp_proto_id_field(params->super.super.proto_id, name));
@@ -670,7 +671,7 @@ ucp_proto_multi_find_lanes(const ucp_proto_multi_init_params_t *params,
     num_lanes += ucp_proto_common_find_lanes(
             &params->super.super, params->super.flags, params->middle.lane_type,
             params->middle.tl_cap_flags, params->middle.tl_v2_cap_flags,
-            UCP_PROTO_MAX_LANES - 1, UCS_BIT(lanes[0]),
+            UCP_PROTO_MAX_LANES - 1, exclude_map | UCS_BIT(lanes[0]),
             ucp_proto_common_filter_min_frag, lanes + 1);
 
     *num_lanes_p = num_lanes;
