@@ -100,10 +100,14 @@ def check_recovery(perf, drop, all_rails, surviving_rails, calibrated_change):
             recovery_offset = perf.ucx_log_path.stat().st_size
 
         recovery_deadline = time.monotonic() + RECOVERY_TIMEOUT
+        if recovery_bounds == ANY_BANDWIDTH:
+            wait_for_rails(perf, all_rails, deadline=recovery_deadline,
+                           offset=recovery_offset)
+
         after = measure_bandwidth(
             perf, "After drop", deadline=recovery_deadline, bounds=recovery_bounds
         )
-        # A reused configuration may produce no new table.
+        # The bandwidth check can confirm recovery if UCX reuses a configuration.
         restored_rails = latest_put_rails(perf.ucx_log_path, recovery_offset)
         if restored_rails is not None and restored_rails != all_rails:
             raise RuntimeError(f"Unexpected recovery rails: {sorted(restored_rails)}")
@@ -114,7 +118,8 @@ def bandwidth_bounds(baseline, calibrated_change):
     capped_change = min(FAILOVER_CHANGE_CAP, max(-FAILOVER_CHANGE_CAP, calibrated_change))
     required_change = REQUIRED_FAILOVER_FRACTION * capped_change
     if abs(required_change) <= RECOVERY_TOLERANCE:
-        logger.info("Calibrated change overlaps the recovery band. Checking rails and progress.")
+        logger.info("Calibrated change overlaps the recovery band. "
+                    "Requiring a new all-rail configuration after the drop.")
         return ANY_BANDWIDTH, ANY_BANDWIDTH
 
     failover_limit = baseline * (1 + required_change)
