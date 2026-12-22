@@ -153,11 +153,14 @@ protected:
 
         bool reachable = uct_iface_is_reachable_v2(get_entity().iface(),
                                                    &params);
+        m_info_str     = info_str;
         if (!reachable) {
-            EXPECT_FALSE(std::string(info_str).empty());
+            EXPECT_FALSE(m_info_str.empty());
         }
         return reachable;
     }
+
+    std::string m_info_str;
 
     void ep_create(const std::string &dev_addr,
                    const std::vector<char> &iface_addr,
@@ -201,6 +204,7 @@ UCS_TEST_P(test_uct_iface_mm_pid_ns, other_pid_ns_unreachable)
     other_addr.replace(other_addr.size() - sizeof(other_ns), sizeof(other_ns),
                        (const char*)&other_ns, sizeof(other_ns));
     EXPECT_FALSE(is_reachable(dev_addr, other_addr));
+    EXPECT_NE(std::string::npos, m_info_str.find("pid_ns")) << m_info_str;
 
     /* A peer of an older version does not pack its PID namespace */
     EXPECT_TRUE(is_reachable(dev_addr,
@@ -218,5 +222,6 @@ UCS_TEST_P(test_uct_iface_mm_pid_ns, other_pid_ns_unreachable)
     EXPECT_TRUE(is_reachable(dev_addr, other_addr, 0));
 }
 
+_UCT_INSTANTIATE_TEST_CASE(test_uct_iface_mm_pid_ns, posix)
 _UCT_INSTANTIATE_TEST_CASE(test_uct_iface_mm_pid_ns, sysv)
 _UCT_INSTANTIATE_TEST_CASE(test_uct_iface_mm_pid_ns, xpmem)

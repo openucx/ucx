@@ -199,23 +199,6 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_sysv_rkey_release, (component, rkey, handle),
     return ucs_sysv_free(handle);
 }
 
-static size_t uct_sysv_iface_addr_length(uct_mm_md_t *md)
-{
-    return sizeof(ucs_sys_ns_t);
-}
-
-static ucs_status_t uct_sysv_iface_addr_pack(uct_mm_md_t *md, void *buffer)
-{
-    uct_mm_md_pid_ns_addr_pack(buffer);
-    return UCS_OK;
-}
-
-static int uct_sysv_is_reachable(uct_mm_md_t *md, uct_mm_seg_id_t seg_id,
-                                 const void *iface_addr, size_t iface_addr_len)
-{
-    return uct_mm_md_pid_ns_is_reachable(iface_addr, iface_addr_len, 0);
-}
-
 static uct_mm_md_mapper_ops_t uct_sysv_md_ops = {
     .super = {
         .close                  = uct_mm_md_close,
@@ -231,12 +214,11 @@ static uct_mm_md_mapper_ops_t uct_sysv_md_ops = {
         .detect_memory_type     = (uct_md_detect_memory_type_func_t)ucs_empty_function_return_unsupported
     },
     .query             = uct_sysv_query,
-    .iface_addr_length = uct_sysv_iface_addr_length,
-    .iface_addr_pack   = uct_sysv_iface_addr_pack,
+    .iface_addr_length = (uct_mm_mapper_iface_addr_length_func_t)ucs_empty_function_return_zero_size_t,
+    .iface_addr_pack   = (uct_mm_mapper_iface_addr_pack_func_t)ucs_empty_function_return_success,
     .mem_attach        = uct_sysv_mem_attach,
     .mem_detach        = uct_sysv_mem_detach,
-    .is_reachable      = uct_sysv_is_reachable,
-    .pid_ns_addr_len   = sizeof(ucs_sys_ns_t)
+    .is_reachable      = (uct_mm_mapper_is_reachable_func_t)ucs_empty_function_return_one_int
 };
 
 UCT_MM_TL_DEFINE(sysv, &uct_sysv_md_ops, uct_mm_md_open,
