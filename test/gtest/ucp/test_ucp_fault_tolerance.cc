@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -21,6 +21,9 @@ extern "C" {
 #include <ucp/proto/proto_select.inl>
 #include <ucp/wireup/wireup_ep.h>
 #include <uct/base/uct_iface.h>
+#if HAVE_MLX5_DV && HAVE_TL_RC
+#include <uct/ib/mlx5/rc/rc_mlx5.h>
+#endif
 }
 
 /**
@@ -1512,6 +1515,41 @@ protected:
                (lane != key.wireup_msg_lane);
     }
 
+    void fail_data_lane(ucp_lane_index_t &lane)
+    {
+        ucp_ep_h sender_ep   = sender().ep(0, INJECTED_EP_INDEX);
+        ucp_ep_h receiver_ep = receiver().ep(0, INJECTED_EP_INDEX);
+
+        flush_workers();
+        for (ucp_lane_index_t candidate : get_lanes(TEST_OP_AM)) {
+            if (is_data_lane(sender_ep, candidate) &&
+                is_data_lane(receiver_ep, candidate)) {
+                lane = std::min(lane, candidate);
+            }
+        }
+
+        if (lane == UCP_NULL_LANE) {
+            UCS_TEST_SKIP_R("no point-to-point AM bandwidth lane for failure");
+        }
+
+        ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep,
+                                                                lane),
+                                                0);
+        if (status == UCS_ERR_UNSUPPORTED) {
+            UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+        }
+
+        ASSERT_UCS_OK(status);
+
+        const ucp_lane_map_t lane_mask = UCS_BIT(lane);
+        wait_for_cond(
+                [sender_ep, lane_mask]() {
+                    return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
+                },
+                [this]() { sender().progress(); });
+        ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
+    }
+
     static void recovery_round(ucp_ep_h ep)
     {
         UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
@@ -1521,36 +1559,13 @@ protected:
 };
 
 UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
-           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf")
-{
+           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf", "IB_NUM_PATHS?=2") {
     ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
     ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
     ucp_lane_index_t lane = UCP_NULL_LANE;
 
-    flush_workers();
-    for (ucp_lane_index_t candidate : get_lanes(TEST_OP_AM)) {
-        if (is_data_lane(sender_ep, candidate) &&
-            is_data_lane(receiver_ep, candidate)) {
-            lane = std::min(lane, candidate);
-        }
-    }
-
-    if (lane == UCP_NULL_LANE) {
-        UCS_TEST_SKIP_R("no point-to-point AM bandwidth lane for failure");
-    }
-
-    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
-    if (status == UCS_ERR_UNSUPPORTED) {
-        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
-    }
-
-    ASSERT_UCS_OK(status);
-
+    ASSERT_NO_FATAL_FAILURE(fail_data_lane(lane));
     const ucp_lane_map_t lane_mask = UCS_BIT(lane);
-    wait_for_cond([sender_ep, lane_mask]() {
-        return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
-    }, [this]() { sender().progress(); });
-    ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
 
     /* Send one address request, then hold the probe it starts on the receiver.
      * The fixture cancels the held probe during cleanup. */
@@ -1572,6 +1587,59 @@ UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
     EXPECT_EQ(request_id, receiver_ep->ext->tf_request_id)
             << "the receiver republished a lane with a probe in flight";
 }
+
+#if HAVE_MLX5_DV && HAVE_TL_RC
+UCS_TEST_P(test_ucp_idle_recovery_probe, recovery_flag, "MAX_EAGER_LANES=8",
+           "IB_NUM_PATHS?=2", "RNDV_THRESH=inf") {
+    ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane = UCP_NULL_LANE;
+
+    ASSERT_NO_FATAL_FAILURE(fail_data_lane(lane));
+    const ucp_lane_map_t lane_mask = UCS_BIT(lane);
+
+    /* Without peer progress, recovery can create and flag the replacement,
+     * but cannot finish its connection handshake. */
+    wait_for_cond(
+            [sender_ep, lane]() {
+                auto *wireup_ep = ucp_wireup_ep(
+                        ucp_ep_get_lane(sender_ep, lane));
+                return (wireup_ep != nullptr) &&
+                       (wireup_ep->super.uct_ep != nullptr);
+            },
+            [this]() { sender().progress(); });
+
+    auto *wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(sender_ep, lane));
+    ASSERT_NE(nullptr, wireup_ep);
+    ASSERT_NE(nullptr, wireup_ep->super.uct_ep);
+    uct_ep_h replacement_uct_ep = wireup_ep->super.uct_ep;
+    auto *rc_ep = ucs_derived_of(replacement_uct_ep, uct_rc_mlx5_base_ep_t);
+    const auto recovery_flag = UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY;
+
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
+    ASSERT_NE(0, rc_ep->flags & recovery_flag);
+
+    /* Resume both peers and let the normal progress and keepalive paths
+     * complete connection, proxy replacement, and FAILED removal. */
+    wait_for_cond(
+            [sender_ep, receiver_ep, lane, lane_mask, replacement_uct_ep]() {
+                return (ucp_ep_get_lane(sender_ep, lane) ==
+                        replacement_uct_ep) &&
+                       !(ucp_ep_get_failed_lanes(sender_ep) & lane_mask) &&
+                       !ucp_wireup_ep_test(
+                               ucp_ep_get_lane(receiver_ep, lane)) &&
+                       !(ucp_ep_get_failed_lanes(receiver_ep) & lane_mask);
+            },
+            [this]() { progress(); });
+
+    ASSERT_EQ(replacement_uct_ep, ucp_ep_get_lane(sender_ep, lane));
+    ASSERT_EQ(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
+    ASSERT_FALSE(ucp_wireup_ep_test(ucp_ep_get_lane(receiver_ep, lane)));
+    ASSERT_EQ(0, ucp_ep_get_failed_lanes(receiver_ep) & lane_mask);
+    EXPECT_EQ(0, rc_ep->flags & recovery_flag);
+    EXPECT_EQ(UCS_OK, do_am_send_and_wait(sender_ep, 64 * UCS_KBYTE, true));
+}
+#endif
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
 

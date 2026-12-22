@@ -1293,7 +1293,7 @@ static void uct_rc_mlx5_ep_update_flags(uct_ep_h tl_ep, uint32_t flags_add,
     }
 
     if ((old_flags ^ ep->flags) & UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY) {
-        ucs_debug("rc mlx5 ep %p qpn=%u: recovery %s", tl_ep,
+        ucs_debug("rc mlx5 ep %p qp 0x%x: recovery %s", tl_ep,
                   ep->tx.wq.super.qp_num,
                   (ep->flags & UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY) ? "started" :
                                                                     "finished");
