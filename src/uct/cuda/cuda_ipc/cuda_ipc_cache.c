@@ -18,6 +18,7 @@
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/profile/profile.h>
 #include <ucs/sys/sys.h>
+#include <ucs/sys/stubs.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/uid.h>
@@ -232,7 +233,6 @@ uct_cuda_ipc_cache_region_remove(uct_cuda_ipc_cache_t *cache,
         if (status != UCS_OK) {
             ucs_warn("failed to remove address:%p from cache (%s)",
                      (void*)region->key.d_bptr, ucs_status_string(status));
-            return;
         }
 
         region->in_cache = 0;
@@ -799,8 +799,8 @@ out:
 }
 
 static void
-uct_cuda_ipc_cache_assert_mapped_addr(uct_cuda_ipc_cache_region_t *region,
-                                      const void *mapped_addr)
+uct_cuda_ipc_cache_assert_mapped_addr(const uct_cuda_ipc_cache_region_t *region,
+                                     const void *mapped_addr)
 {
 #if HAVE_CUDA_FABRIC
     if (region->key.ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) {
@@ -1251,11 +1251,9 @@ err:
 void uct_cuda_ipc_destroy_cache(uct_cuda_ipc_cache_t *cache, int close_handles)
 {
     uct_cuda_ipc_cache_region_t *region, *tmp;
-    ucs_list_link_t region_list;
 
-    ucs_list_head_init(&region_list);
-    ucs_pgtable_purge(&cache->pgtable, uct_cuda_ipc_cache_region_collect_callback,
-                      &region_list);
+    ucs_pgtable_purge(&cache->pgtable,
+                     (ucs_pgt_search_callback_t)ucs_empty_function, NULL);
     ucs_list_for_each_safe(region, tmp, &cache->lru_list, lru_list) {
         if (close_handles) {
             uct_cuda_ipc_close_memhandle(region);

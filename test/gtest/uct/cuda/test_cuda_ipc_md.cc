@@ -1496,6 +1496,7 @@ protected:
                                                   &region->super);
         EXPECT_EQ(UCS_OK, status);
 
+        region->in_cache = 1;
         m_cache->num_regions++;
         m_cache->total_size += REGION_SIZE;
         ucs_list_add_tail(&m_cache->lru_list, &region->lru_list);
