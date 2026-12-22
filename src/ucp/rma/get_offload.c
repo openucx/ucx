@@ -108,7 +108,9 @@ ucp_proto_get_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
                                UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS |
                                UCP_PROTO_COMMON_INIT_FLAG_RESPONSE |
                                UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING |
-                               UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
+                               UCP_PROTO_COMMON_INIT_FLAG_FAILOVER |
+                               ucp_proto_rma_offload_resume_flags(
+                                       init_params),
         .super.exclude_map   = 0,
         .super.reg_mem_info  = ucp_mem_info_unknown,
         .max_rails           = ucp_max_rails_make(
@@ -138,6 +140,20 @@ static void ucp_proto_get_offload_reset(ucp_request_t *req)
 
 static ucs_status_t ucp_proto_get_offload_bcopy_reset(ucp_request_t *req)
 {
+    ucs_status_t status;
+    int handled;
+
+    status = ucp_proto_rma_offload_reset(req, &handled);
+    if (handled) {
+        return status;
+    }
+
+    /* Posted fragments still hold this completion. */
+    status = ucp_proto_request_zcopy_reset(req);
+    if (status != UCS_OK) {
+        return status;
+    }
+
     ucp_proto_get_offload_reset(req);
     /* GET is idempotent, so a restarted request replays from the beginning
      * instead of resuming from an offset which counts posted rather than
@@ -264,12 +280,21 @@ ucp_proto_get_offload_zcopy_probe(const ucp_proto_init_params_t *init_params)
     ucp_proto_get_offload_zcopy_probe_param(
             init_params, 30,
             UCP_PROTO_COMMON_INIT_FLAG_MIN_FRAG |
-                    UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
+                    UCP_PROTO_COMMON_INIT_FLAG_FAILOVER |
+                    ucp_proto_rma_offload_resume_flags(init_params),
             0);
 }
 
 static ucs_status_t ucp_proto_get_offload_zcopy_reset(ucp_request_t *req)
 {
+    ucs_status_t status;
+    int handled;
+
+    status = ucp_proto_rma_offload_reset(req, &handled);
+    if (handled) {
+        return status;
+    }
+
     ucp_proto_get_offload_reset(req);
     return ucp_proto_offload_zcopy_reset(req);
 }

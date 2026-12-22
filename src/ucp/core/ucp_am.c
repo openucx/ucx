@@ -1929,6 +1929,13 @@ const ucp_request_send_proto_t ucp_am_reply_proto = {
 
 ucs_status_t ucp_am_proto_request_zcopy_reset(ucp_request_t *request)
 {
+    /* Fragments still in flight own the completion. Do this before releasing
+     * the header, which the in-flight pack still uses. */
+    if ((request->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED) &&
+        (request->send.state.uct_comp.count > 1)) {
+        return ucp_proto_request_zcopy_reset(request);
+    }
+
     ucs_assert(request->send.msg_proto.am.header.reg_desc != NULL);
     /* Zcopy pack function releases header if it's stored in mpool buffer
      * and set copied flag to zero. Zcopy pack function is always called
