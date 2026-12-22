@@ -539,13 +539,14 @@ kill_background_processes() {
 # Fault Tolerance Test using ucx_perftest
 #
 run_ucx_perftest_fault_tolerance() {
+	local mode=${1:-auto}
 
 	if [[ $(uname -m) != "x86_64" ]]; then
 		echo "==== Skip UCX Perftest Fault Tolerance Test on $(uname -m) ===="
 		return 0
 	fi
 
-	echo "==== Running UCX Perftest Fault Tolerance Test ===="
+	echo "==== Running UCX Perftest Fault Tolerance Test (${mode}) ===="
 
 	test_exe="${ucx_inst}/bin/ucx_perftest"
 	drop_tool="${DROP_TOOL:-/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool}"
@@ -573,7 +574,7 @@ run_ucx_perftest_fault_tolerance() {
 	fi
 
 	local -a python_rails=()
-	local dev mode
+	local dev
 	for dev in ${devices}
 	do
 		[[ "${dev}" == mlx5_* ]] || continue
@@ -581,17 +582,18 @@ run_ucx_perftest_fault_tolerance() {
 	done
 
 	if (( ${#python_rails[@]} >= 2 )); then
-		for mode in auto token
-		do
-			echo "==== Running Python Fault Tolerance Test (${mode}) ===="
-			python3 -B "${WORKSPACE}/test/python/fault_tolerance.py" \
-				--perftest "${test_exe}" --drop-tool "${drop_tool}" \
-				--devices "${python_rails[0]},${python_rails[1]}" \
-				--cpu "${affinity}" --sl "${sl}" --traffic-class "${tc}" \
-				--mode "${mode}" --output "${WORKSPACE}/fault-tolerance-logs"
-		done
+		python3 -B "${WORKSPACE}/test/python/fault_tolerance.py" \
+			--perftest "${test_exe}" --drop-tool "${drop_tool}" \
+			--devices "${python_rails[0]},${python_rails[1]}" \
+			--cpu "${affinity}" --sl "${sl}" --traffic-class "${tc}" \
+			--mode "${mode}" --output "${WORKSPACE}/fault-tolerance-logs"
 	else
 		echo "==== Skip Python Fault Tolerance Test: need two active mlx5 devices ===="
+	fi
+
+	# Run the existing all-rail drop check once, in auto mode.
+	if [[ "${mode}" != "auto" ]]; then
+		return 0
 	fi
 
 	export UCX_IB_SL=${sl}
@@ -1724,7 +1726,8 @@ run_tests() {
 	do_distributed_task 0 4 run_nt_buffer_transfer_tests
 
 	# fault tolerance tests
-	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance
+	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance auto
+	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance token
 
 	# mpi tests, last: they rebuild the tree
 	do_distributed_task 1 4 run_mpi_tests
