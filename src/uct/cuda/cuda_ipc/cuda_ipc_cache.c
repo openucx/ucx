@@ -485,6 +485,7 @@ static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
         goto err;
     }
 
+    /* Some drivers require the pointer import to precede cuMemPoolSetAccess */
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemPoolImportPointer(&dptr, *mpool,
                 (CUmemPoolPtrExportData*)&key->ph.ptr));
     if (status != UCS_OK) {
@@ -503,9 +504,9 @@ static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
     return UCS_OK;
 
 err_free_ptr:
-    cuMemFree(dptr);
+    UCT_CUDADRV_FUNC_LOG_WARN(cuMemFree(dptr));
 err_free_mpool:
-    cuMemPoolDestroy(*mpool);
+    UCT_CUDADRV_FUNC_LOG_WARN(cuMemPoolDestroy(*mpool));
 err:
     return status;
 }
@@ -543,24 +544,25 @@ uct_cuda_ipc_open_memhandle_mempool(uct_cuda_ipc_rkey_t *key, CUdevice cu_dev,
             /* Remove stale key from the hash if failed to construct new value.
              * Otherwise next lookup will return NULL value. */
             kh_del(cuda_ipc_rem_mpool_cache, hash, khiter);
-            goto err;
+            goto out;
         }
 
         kh_val(hash, khiter) = mpool;
         key->ph.pool         = mpool;
+        goto out;
     } else if (khret == UCS_KH_PUT_KEY_PRESENT) {
         key->ph.pool = kh_val(hash, khiter);
     } else {
         ucs_error("unable to use cuda_ipc remote_cache hash: %d", khret);
         status = UCS_ERR_NO_RESOURCE;
-        goto err;
+        goto out;
     }
 
 out_import_pointer:
     status = UCT_CUDADRV_FUNC(cuMemPoolImportPointer(mapped_addr, key->ph.pool,
             (CUmemPoolPtrExportData*)&key->ph.ptr), log_level);
 
-err:
+out:
     pthread_rwlock_unlock(&uct_cuda_ipc_rem_mpool_cache.lock);
     return status;
 }
