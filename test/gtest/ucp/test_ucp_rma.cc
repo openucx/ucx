@@ -2352,11 +2352,12 @@ public:
     void init() override
     {
         std::string protos = protocol();
-        if ((op() == SGL_OP_PUT) && (get_variant_value(3) == NATIVE)) {
-            protos += ",put/sgl/offload_sw";
+        if (get_variant_value(3) == NATIVE) {
+            protos += "," + protos + "_sw";
         }
-        modify_config("PROTOS", protos +
-                                ",put/offload/zcopy,get/zcopy,reconfig,repost");
+
+        modify_config("PROTOS", protos + ",put/offload/zcopy,get/zcopy,"
+                                         "get/bcopy,reconfig,repost");
         modify_config("RC_TX_QUEUE_LEN", "64", SETENV_IF_NOT_EXIST);
         modify_config("RMA_ZCOPY_MAX_SEG_SIZE", "4096");
         test_ucp_rma_sgl::init();
@@ -2460,11 +2461,9 @@ class test_ucp_rma_sgl_failover : public test_ucp_rma_sgl_restart {
 public:
     static void get_sgl_variants(variant_vec_t &variants)
     {
-        auto put = [](variant_vec_t &v) {
-            add_variant_values(v, get_memtype_variants, SGL_OP_PUT, "put");
-        };
         static const char *names[] = {"native", "emulated"};
-        add_variant_values(variants, put, UCS_MASK(2), names);
+        add_variant_values(variants, test_ucp_rma_sgl::get_test_variants,
+                           UCS_MASK(2), names);
     }
 
     static void get_test_variants(variant_vec_t &variants)
@@ -2499,13 +2498,16 @@ protected:
     {
         std::vector<std::vector<uint8_t>> expected(ctx.lengths.size());
         for (size_t i = 0; i < ctx.lengths.size(); ++i) {
-            expected[i].resize(ctx.dst[i].size(), 0xa5);
+            auto &src = data_src(ctx, i);
+            auto &dst = data_dst(ctx, i);
+
+            expected[i].resize(dst.size(), 0xa5);
             auto *data = expected[i].data() + guard;
             mem_buffer::pattern_fill(data, ctx.lengths[i], seed + i + 1);
-            ctx.src[i].memset(0x5a); /* Distinct guards expose overruns. */
-            mem_buffer::copy_to(ctx.buffers[i], data, ctx.lengths[i],
-                                src_mem_type());
-            ctx.dst[i].memset(0xa5);
+            src.memset(0x5a); /* Distinct guards expose overruns. */
+            mem_buffer::copy_to(UCS_PTR_BYTE_OFFSET(src.ptr(), guard), data,
+                                ctx.lengths[i], src.mem_type());
+            dst.memset(0xa5);
         }
 
         return expected;
@@ -2523,7 +2525,7 @@ protected:
     }
 };
 
-UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
+UCS_TEST_P(test_ucp_rma_sgl_failover, lane_failure, "KEEPALIVE_INTERVAL=0.1s",
            "RECOVERY_RETRIES=10", "GPU_NIC_ASSIGNMENT_MODE=off",
            "MULTI_LANE_MAX_RATIO=1000")
 {
@@ -2547,6 +2549,12 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
         init_sgl_ctx(other, 2, 4096);
     }
 
+    if ((scenario == PENDING) && (op() == SGL_OP_GET)) {
+        /* Exercise the short GET and SGL children of a split request. */
+        others.emplace_back();
+        init_sgl_ctx(others.back(), {1, 4096, 4096});
+    }
+
     auto *ep              = sender().ep();
     auto generation       = ep->ext->lane_generation;
     ucp_lane_index_t lane = UCP_NULL_LANE;
@@ -2564,7 +2572,7 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
 
         if (phase == INJECT) {
             if (lane == UCP_NULL_LANE) {
-                UCS_TEST_SKIP_R("SGL PUT needs two usable RMA memory domains");
+                UCS_TEST_SKIP_R("SGL needs two usable RMA memory domains");
             }
             auto *uct_ep = ucp_ep_get_lane(ep, lane);
             ASSERT_UCS_OK(uct_ep_invalidate(uct_ep, nullptr));
@@ -2651,8 +2659,9 @@ UCS_TEST_P(test_ucp_rma_sgl_failover, put, "KEEPALIVE_INTERVAL=0.1s",
         }
         for (size_t i = 0; i < sizes.size(); ++i) {
             const auto &buf = expected[i];
-            EXPECT_TRUE(mem_buffer::compare(buf.data(), ctx.dst[i].ptr(),
-                                            buf.size(), dst_mem_type())) << i;
+            const auto &dst = data_dst(ctx, i);
+            EXPECT_TRUE(mem_buffer::compare(buf.data(), dst.ptr(), buf.size(),
+                                            dst.mem_type())) << i;
         }
         for (auto *r : reqs) {
             ASSERT_UCS_OK(request_wait(r + 1));

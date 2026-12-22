@@ -52,14 +52,6 @@ public:
                 }
 
                 for (unsigned msg_size_variant : msg_size_variants) {
-                    /* TODO: close the short CUDA GET gap. Zcopy starts at
-                     * the inline CQE size, and emulation has no failover. */
-                    if ((rma_op == TEST_OP_GET) &&
-                        (mem_type == UCS_MEMORY_TYPE_CUDA) &&
-                        (msg_size_variant == TEST_MSG_SIZE_SMALL)) {
-                        continue;
-                    }
-
                     add_variant_with_value(variants, UCP_FEATURE_RMA,
                                            rma_op | msg_size_variant,
                                            op_name(rma_op | msg_size_variant));
@@ -335,6 +327,11 @@ protected:
         ucs_string_buffer_cleanup(&strb);
     }
 
+    bool missing_cuda_copy_lane() {
+        return (mem_type() == UCS_MEMORY_TYPE_CUDA) &&
+               (sender().worker()->mem_type_ep[mem_type()] == nullptr);
+    }
+
     /**
      * Walk the selected message size ranges of 'op_id' and verify that every
      * range is served by a real protocol. A range left to the 'reconfig' stub
@@ -371,14 +368,13 @@ protected:
         do {
             if (!ucp_proto_select_elem_query(worker, select_elem, range_start,
                                              &query_attr)) {
-                /* Short CUDA GET has no failover protocol below min_zcopy. */
-                if ((op_id == UCP_OP_ID_GET) &&
-                    (mem_type() == UCS_MEMORY_TYPE_CUDA) &&
-                    (range_start == 1)) {
+                /* Below min_zcopy, a device GET needs a local copy lane. */
+                if ((op_id == UCP_OP_ID_GET) && (range_start == 1) &&
+                    missing_cuda_copy_lane()) {
                     UCS_TEST_MESSAGE << "get: no protocol for message sizes "
                                      << range_start << ".."
                                      << query_attr.max_msg_length
-                                     << " (known limitation for CUDA memory)";
+                                     << " (no CUDA copy lane)";
                 } else {
                     ADD_FAILURE() << ucp_operation_names[op_id]
                                   << ": no protocol for message sizes "
@@ -584,6 +580,11 @@ protected:
     void test_rma_with_injected_failure(failure_side_t failure_side, unsigned op_mask) {
         const size_t size        = rma_msg_size();
         const std::string op_str = op_name(op_mask);
+
+        if (ucs_test_all_flags(op_mask, TEST_OP_GET | TEST_MSG_SIZE_SMALL) &&
+            missing_cuda_copy_lane()) {
+            UCS_TEST_SKIP_R("short CUDA GET needs a local copy lane");
+        }
 
         /* TODO: cover case when wireup is in progress, flush here is to complete wireup */
         flush_workers();

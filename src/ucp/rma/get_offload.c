@@ -25,24 +25,43 @@ static void ucp_proto_get_offload_bcopy_unpack(void *arg, const void *data,
     ucs_memcpy_relaxed(dest, data, length, UCS_ARCH_MEMCPY_NT_SOURCE, length);
 }
 
+static void ucp_proto_get_offload_bcopy_unpack_memtype(void *arg,
+                                                       const void *data,
+                                                       size_t length)
+{
+    ucp_request_t *req           = arg;
+    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
+
+    ucs_assert(length == dt_iter->length);
+    ucp_mem_type_unpack(req->send.ep->worker, dt_iter->type.contig.buffer,
+                        data, length, dt_iter->mem_info.type,
+                        &dt_iter->mem_info);
+}
+
 static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_get_offload_bcopy_send_func(ucp_request_t *req,
                                       const ucp_proto_multi_lane_priv_t *lpriv,
                                       ucp_datatype_iter_t *next_iter,
                                       ucp_lane_index_t *lane_shift)
 {
-    uct_rkey_t tl_rkey = ucp_rkey_get_tl_rkey(req->send.rma.rkey,
-                                              lpriv->super.rkey_index);
+    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
+    uct_unpack_callback_t unpack = ucp_proto_get_offload_bcopy_unpack;
+    uct_rkey_t tl_rkey           = ucp_rkey_get_tl_rkey(
+            req->send.rma.rkey, lpriv->super.rkey_index);
     size_t max_length, length;
-    void *dest;
+    void *arg;
 
     max_length = ucp_proto_multi_max_payload(req, lpriv, 0);
-    length     = ucp_datatype_iter_next_ptr(&req->send.state.dt_iter,
-                                            max_length, next_iter, &dest);
+    length     = ucp_datatype_iter_next_ptr(dt_iter, max_length, next_iter,
+                                            &arg);
+    if (ucs_unlikely(!UCP_MEM_IS_ACCESSIBLE_FROM_CPU(dt_iter->mem_info.type))) {
+        unpack = ucp_proto_get_offload_bcopy_unpack_memtype;
+        arg    = req;
+    }
+
     return uct_ep_get_bcopy(ucp_ep_get_lane(req->send.ep, lpriv->super.lane),
-                            ucp_proto_get_offload_bcopy_unpack, dest, length,
-                            req->send.rma.remote_addr +
-                                    req->send.state.dt_iter.offset,
+                            unpack, arg, length,
+                            req->send.rma.remote_addr + dt_iter->offset,
                             tl_rkey, &req->send.state.uct_comp);
 }
 
@@ -63,6 +82,8 @@ static ucs_status_t ucp_proto_get_offload_bcopy_progress(uct_pending_req_t *self
 
     if (!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
         ucp_proto_multi_request_init(req);
+        ucp_proto_completion_init(&req->send.state.uct_comp,
+                                  ucp_proto_get_offload_bcopy_completion);
 
         status = ucp_proto_multi_rma_init_func(req);
         if (status != UCS_OK) {
@@ -70,8 +91,6 @@ static ucs_status_t ucp_proto_get_offload_bcopy_progress(uct_pending_req_t *self
             return UCS_OK;
         }
 
-        ucp_proto_completion_init(&req->send.state.uct_comp,
-                                  ucp_proto_get_offload_bcopy_completion);
         req->flags |= UCP_REQUEST_FLAG_PROTO_INITIALIZED;
     }
 
@@ -86,6 +105,7 @@ static void
 ucp_proto_get_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
 {
     ucp_context_t *context               = init_params->worker->context;
+    ucs_memory_type_t mem_type           = init_params->select_param->mem_type;
     ucp_proto_multi_init_params_t params = {
         .super.super         = *init_params,
         .super.latency       = 0,
@@ -124,6 +144,19 @@ ucp_proto_get_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
         return;
     }
 
+    if ((init_params->ep_config_key->err_mode ==
+         UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        !UCP_MEM_IS_ACCESSIBLE_FROM_CPU(mem_type) &&
+        (init_params->worker->mem_type_ep[mem_type] != NULL)) {
+        /* Short SGL elements fall back to contiguous GET. Below min_zcopy
+         * the reply must be copied to device memory. Prefer zcopy when
+         * available and limit the fallback to one fragment so the request
+         * identifies the destination without per-fragment state. */
+        params.super.memtype_op  = UCT_EP_OP_PUT_SHORT;
+        params.super.flags      |= UCP_PROTO_COMMON_INIT_FLAG_SINGLE_FRAG;
+        params.super.cfg_thresh  = UCS_MEMUNITS_INF;
+    }
+
     ucp_proto_multi_probe(&params);
 }
 
@@ -152,7 +185,9 @@ ucp_proto_t ucp_get_offload_bcopy_proto = {
     .probe    = ucp_proto_get_offload_bcopy_probe,
     .query    = ucp_proto_multi_query,
     .progress = {ucp_proto_get_offload_bcopy_progress},
-    .abort    = ucp_proto_request_bcopy_abort,
+    /* A pending GET, including a short SGL element, must drain outstanding
+     * reads and retry through its completion on lane failure. */
+    .abort    = ucp_proto_request_zcopy_abort,
     .reset    = ucp_proto_get_offload_bcopy_reset
 };
 
@@ -232,6 +267,7 @@ ucp_proto_get_offload_zcopy_probe_param(
                                UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS |
                                UCP_PROTO_COMMON_INIT_FLAG_RESPONSE |
                                UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING |
+                               UCP_PROTO_COMMON_INIT_FLAG_FAILOVER |
                                extra_flags,
         .super.exclude_map   = 0,
         .super.reg_mem_info  = ucp_proto_common_select_param_mem_info(
@@ -260,10 +296,7 @@ static void
 ucp_proto_get_offload_zcopy_probe(const ucp_proto_init_params_t *init_params)
 {
     ucp_proto_get_offload_zcopy_probe_param(
-            init_params, 30,
-            UCP_PROTO_COMMON_INIT_FLAG_MIN_FRAG |
-                    UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
-            0);
+            init_params, 30, UCP_PROTO_COMMON_INIT_FLAG_MIN_FRAG, 0);
 }
 
 static ucs_status_t ucp_proto_get_offload_zcopy_reset(ucp_request_t *req)
