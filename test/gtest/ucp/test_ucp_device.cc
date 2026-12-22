@@ -511,6 +511,7 @@ protected:
         params.num_blocks                      = 1;
         params.level                           = get_device_level();
         params.num_iters                       = num_iters;
+        params.num_channels                    = 1;
         return params;
     }
 
@@ -758,6 +759,26 @@ UCS_TEST_P(test_ucp_device_xfer, put)
     list.dst_pattern_check(mem_list_index, mem_list::SEED_SRC);
     list.dst_pattern_check(mem_list_index + 1, mem_list::SEED_DST);
 }
+
+UCS_TEST_P(test_ucp_device_xfer, put_ctx_reuse)
+{
+    static constexpr size_t size        = 32 * UCS_KBYTE;
+    static constexpr unsigned src_index = 2;
+    mem_list list(*this, size, 4, UCS_MEMORY_TYPE_CUDA,
+                  mem_list::MODE_WITH_GAP_ELEMENT);
+
+    auto params                      = init_params_put(list, src_index, size,
+                                                       TEST_UCP_DEVICE_KERNEL_PUT_CTX);
+    params.put.remote_mem_list_index = 2;
+    params.num_iters                 = 2;
+    launch_kernel(params);
+
+    list.dst_pattern_check(0, mem_list::SEED_DST);
+    list.dst_pattern_check(1, mem_list::SEED_SRC);
+    list.dst_pattern_check(2, mem_list::SEED_SRC);
+    list.dst_pattern_check(3, mem_list::SEED_DST);
+}
+
 
 /* TODO: Enable these tests in CI */
 UCS_TEST_SKIP_COND_P(test_ucp_device_xfer, put_stress_test,
