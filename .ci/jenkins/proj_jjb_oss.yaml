@@ -61,12 +61,13 @@
     folder: "UCX-OSS"
     project-type: pipeline
     disabled: false
+    jjb_num_to_keep: 1000
     properties:
       - github:
           url: "https://github.com/openucx/ucx"
       - build-discarder:
           days-to-keep: 14
-          num-to-keep: 1000
+          num-to-keep: "{jjb_num_to_keep}"
       - inject:
           keep-system-variables: true
           properties-content: |
@@ -86,7 +87,7 @@
       - string:
           name: "sha1"
           default: "master"
-          description: "Git ref/commit to build, set by dispatcher"
+          description: "Full commit SHA or branch name to build, set by dispatcher"
       - string:
           name: "githubData"
           default: ""
@@ -110,7 +111,7 @@
             branches: [ '$sha1' ]
             shallow-clone: true
             depth: 100
-            refspec: "+refs/heads/*:refs/remotes/origin/* +refs/pull/*:refs/remotes/origin/pr/*"
+            refspec: "+refs/heads/*:refs/remotes/origin/* +$sha1:refs/remotes/origin/pinned"
             browser: githubweb
             browser-url: "https://github.com/openucx/ucx"
       script-path: ".ci/jenkins/Jenkinsfile.github"
@@ -152,6 +153,8 @@
     jjb_description: "UCX Build job (GitHub Blossom). Do NOT edit via Web GUI!"
     # Large job, limited to fit the namespace quota
     jjb_max_runs: 3
+    # The console log of one build is about 300 MB
+    jjb_num_to_keep: 60
     jobs:
       - "{jjb_proj}"
 

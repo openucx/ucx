@@ -41,12 +41,6 @@ struct init_params {
 };
 
 typedef struct {
-    CUdeviceptr ptr;
-    size_t      size;
-    void        *obj;
-} alloc_mem_t;
-
-typedef struct {
     const char *name;
     alloc_mem_t (*alloc)(size_t);
     void (*free)(alloc_mem_t*);
@@ -59,6 +53,8 @@ typedef struct test_params {
     size_t            size;
     cu_ctx_t          cu_ctx;
     xfer_t            xfer;
+    xfer_init_t       init;
+    xfer_cleanup_t    cleanup;
     const void        *xfer_args;
 } test_params_t;
 
@@ -135,6 +131,7 @@ const test_t tests[] = {
 };
 
 static unsigned total_ucx_errors_and_warnings = 0;
+static unsigned total_failed_tests            = 0; /* valid on rank 0 */
 
 void *gold_data;
 
@@ -465,30 +462,6 @@ static void cuda_memcpy(void *dest, const void *src, size_t n)
     CUDA_CHECK(cuCtxSynchronize());
 }
 
-static void alloc_mem(const test_params_t *params, alloc_mem_t *alloc_mem_send,
-                      alloc_mem_t *alloc_mem_recv)
-{
-    *alloc_mem_send = params->allocator_send->alloc(params->size);
-    *alloc_mem_recv = params->allocator_recv->alloc(params->size);
-    cuda_memcpy((void*)alloc_mem_send->ptr, gold_data, params->size);
-    CUDA_CHECK(cuMemsetD8(alloc_mem_recv->ptr, 0, params->size));
-}
-
-static xfer_params_t init_xfer_params(const test_params_t *params,
-                                      const alloc_mem_t *alloc_mem_send,
-                                      const alloc_mem_t *alloc_mem_recv)
-{
-    xfer_params_t xfer_params;
-
-    xfer_params.rank      = params->rank;
-    xfer_params.size      = params->size;
-    xfer_params.xfer_args = params->xfer_args;
-    xfer_params.send_ptr  = alloc_mem_send->ptr;
-    xfer_params.recv_ptr  = alloc_mem_recv->ptr;
-
-    return xfer_params;
-}
-
 static int check_result(CUdeviceptr dptr, size_t size)
 {
     void *h_buffer;
@@ -506,15 +479,38 @@ static int check_result(CUdeviceptr dptr, size_t size)
     return ret;
 }
 
-static int check_and_free_mem(const test_params_t *params,
-                              alloc_mem_t *alloc_mem_send,
-                              alloc_mem_t *alloc_mem_recv)
+static xfer_params_t init_xfer(const test_params_t *params)
+{
+    xfer_params_t xfer_params;
+
+    xfer_params.rank      = params->rank;
+    xfer_params.send      = params->allocator_send->alloc(params->size);
+    xfer_params.recv      = params->allocator_recv->alloc(params->size);
+    xfer_params.size      = params->size;
+    xfer_params.xfer_args = params->xfer_args;
+    xfer_params.xfer_data = NULL;
+
+    cuda_memcpy((void*)xfer_params.send.ptr, gold_data, params->size);
+    CUDA_CHECK(cuMemsetD8(xfer_params.recv.ptr, 0, params->size));
+
+    if (params->init != NULL) {
+        params->init(&xfer_params);
+    }
+
+    return xfer_params;
+}
+
+static int cleanup_xfer(const test_params_t *params, xfer_params_t xfer_params)
 {
     int ret;
 
-    ret = check_result(alloc_mem_recv->ptr, params->size);
-    params->allocator_send->free(alloc_mem_send);
-    params->allocator_recv->free(alloc_mem_recv);
+    if (params->cleanup != NULL) {
+        params->cleanup(&xfer_params);
+    }
+
+    ret = check_result(xfer_params.recv.ptr, params->size);
+    params->allocator_send->free(&xfer_params.send);
+    params->allocator_recv->free(&xfer_params.recv);
     return ret;
 }
 
@@ -529,15 +525,13 @@ static void *xfer_thread(void *arg)
 
 static int test_alloc_prim_send_prim(const test_params_t *params)
 {
-    alloc_mem_t alloc_mem_send, alloc_mem_recv;
     xfer_params_t xfer_params;
     int res;
 
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    alloc_mem(params, &alloc_mem_send, &alloc_mem_recv);
-    xfer_params = init_xfer_params(params, &alloc_mem_send, &alloc_mem_recv);
+    xfer_params = init_xfer(params);
     params->xfer(&xfer_params);
-    res = check_and_free_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    res = cleanup_xfer(params, xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
 
     return res;
@@ -545,18 +539,16 @@ static int test_alloc_prim_send_prim(const test_params_t *params)
 
 static int test_alloc_prim_send_no(const test_params_t *params)
 {
-    alloc_mem_t alloc_mem_send, alloc_mem_recv;
     xfer_params_t xfer_params;
     int res;
 
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    alloc_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    xfer_params = init_xfer(params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
     check_no_current_context();
-    xfer_params = init_xfer_params(params, &alloc_mem_send, &alloc_mem_recv);
     params->xfer(&xfer_params);
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    res = check_and_free_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    res = cleanup_xfer(params, xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
 
     return res;
@@ -564,19 +556,16 @@ static int test_alloc_prim_send_no(const test_params_t *params)
 
 static int test_alloc_prim_send_thread(const test_params_t *params)
 {
-    alloc_mem_t alloc_mem_send, alloc_mem_recv;
     thread_arg_t thread_arg;
     pthread_t thread;
     int res;
 
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    alloc_mem(params, &alloc_mem_send, &alloc_mem_recv);
-    thread_arg.xfer_params = init_xfer_params(params, &alloc_mem_send,
-                                              &alloc_mem_recv);
+    thread_arg.xfer_params = init_xfer(params);
     thread_arg.xfer        = params->xfer;
     pthread_create(&thread, NULL, xfer_thread, &thread_arg);
     pthread_join(thread, NULL);
-    res = check_and_free_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    res = cleanup_xfer(params, thread_arg.xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
 
     return res;
@@ -584,17 +573,15 @@ static int test_alloc_prim_send_thread(const test_params_t *params)
 
 static int test_alloc_prim_send_user(const test_params_t *params)
 {
-    alloc_mem_t alloc_mem_send, alloc_mem_recv;
     xfer_params_t xfer_params;
     int res;
 
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    alloc_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    xfer_params = init_xfer(params);
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.user));
-    xfer_params = init_xfer_params(params, &alloc_mem_send, &alloc_mem_recv);
     params->xfer(&xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
-    res = check_and_free_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    res = cleanup_xfer(params, xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
 
     return res;
@@ -602,17 +589,15 @@ static int test_alloc_prim_send_user(const test_params_t *params)
 
 static int test_alloc_user_send_prim(const test_params_t *params)
 {
-    alloc_mem_t alloc_mem_send, alloc_mem_recv;
     xfer_params_t xfer_params;
     int res;
 
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.user));
-    alloc_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    xfer_params = init_xfer(params);
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    xfer_params = init_xfer_params(params, &alloc_mem_send, &alloc_mem_recv);
     params->xfer(&xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
-    res = check_and_free_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    res = cleanup_xfer(params, xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
 
     return res;
@@ -620,17 +605,15 @@ static int test_alloc_user_send_prim(const test_params_t *params)
 
 static int test_alloc_prim_send_other_prim(const test_params_t *params)
 {
-    alloc_mem_t alloc_mem_send, alloc_mem_recv;
     xfer_params_t xfer_params;
     int res;
 
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.primary));
-    alloc_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    xfer_params = init_xfer(params);
     CUDA_CHECK(cuCtxPushCurrent(params->cu_ctx.other_primary));
-    xfer_params = init_xfer_params(params, &alloc_mem_send, &alloc_mem_recv);
     params->xfer(&xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
-    res = check_and_free_mem(params, &alloc_mem_send, &alloc_mem_recv);
+    res = cleanup_xfer(params, xfer_params);
     CUDA_CHECK(cuCtxPopCurrent(NULL));
 
     return res;
@@ -665,7 +648,7 @@ static void run_test_for_all_sizes(test_params_t *params, size_t test_idx)
         total_ucx_errors_and_warnings = 0;
 
         params->size = sizes[size_idx];
-        res          = tests[test_idx].func(params);
+        res          = (tests[test_idx].func(params) != 0);
 
         res += total_ucx_errors_and_warnings;
 
@@ -674,6 +657,10 @@ static void run_test_for_all_sizes(test_params_t *params, size_t test_idx)
                        MPI_COMM_WORLD);
         } else {
             MPI_Reduce(&res, NULL, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+        }
+
+        if ((params->rank == 0) && (res != 0)) {
+            ++total_failed_tests;
         }
 
         PRINT_ROOT(TEST_NAME_SIZE_FMT ": %s\n", test_idx,
@@ -741,6 +728,7 @@ err:
 }
 
 void test_cuda(const init_params_h init_params, const xfer_t xfer,
+               const xfer_init_t init, const xfer_cleanup_t cleanup,
                const void *xfer_args)
 {
     test_params_t test_params;
@@ -750,6 +738,8 @@ void test_cuda(const init_params_h init_params, const xfer_t xfer,
     test_params.rank      = init_params->rank;
     test_params.cu_ctx    = init_params->cu_ctx;
     test_params.xfer      = xfer;
+    test_params.init      = init;
+    test_params.cleanup   = cleanup;
     test_params.xfer_args = xfer_args;
 
     for (test_idx = 0; test_idx < ucs_static_array_size(tests); ++test_idx) {
@@ -798,8 +788,10 @@ void test_cuda(const init_params_h init_params, const xfer_t xfer,
     }
 }
 
-void test_cuda_cleanup(const init_params_h init_params)
+int test_cuda_cleanup(const init_params_h init_params)
 {
+    int ret = (total_failed_tests != 0) ? -1 : 0;
+
     ucs_log_pop_handler();
 
     free(gold_data);
@@ -809,4 +801,5 @@ void test_cuda_cleanup(const init_params_h init_params)
     destroy_cu_ctx(init_params);
 
     free(init_params);
+    return ret;
 }

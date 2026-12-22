@@ -16,6 +16,7 @@
 #include "ucp_ep.inl"
 #include "ucp_request.inl"
 
+#include <ucp/dt/dt.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <ucp/wireup/wireup.h>
 #include <ucp/wireup/wireup_cm.h>
@@ -33,6 +34,7 @@
 #include <ucp/rma/rma.h>
 
 #include <ucs/datastruct/queue.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/type/init_once.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/debug/log.h>
@@ -329,6 +331,11 @@ void ucp_ep_peer_mem_destroy(ucp_context_h context,
     ucp_md_map_t md_map;
     ucs_status_t UCS_V_UNUSED status;
 
+    if (ppln_data->flags & UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP) {
+        ucs_memtype_map_unregister(ppln_data->local_ptr, ppln_data->size);
+        ppln_data->flags &= ~UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
+    }
+
     md_map = (ppln_data->md_index == UCP_NULL_RESOURCE) ?
              0 : UCS_BIT(ppln_data->md_index);
     status = ucp_mem_rereg_mds(context, 0, NULL, 0, 0, NULL,
@@ -372,7 +379,8 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_ep_peer_mem_destroy(context, data);
     }
 
-    data->size = size;
+    data->size  = size;
+    data->flags = 0;
     ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0, UCS_BIT(rkey_ptr_md_index), 0,
                                 UCS_SYS_DEVICE_ID_UNKNOWN, 0, &data->rkey);
     rkey_index = ucs_bitmap2idx(data->rkey->md_map, rkey_ptr_md_index);
@@ -383,6 +391,14 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_rkey_destroy(data->rkey);
         data->size = 0; /* Make sure hash element is updated next time */
         return NULL;
+    }
+
+    if ((data->size > 0) && ucs_memtype_map_is_enabled()) {
+        ucs_memtype_map_register(data->local_ptr, data->size,
+                                 UCS_MEMORY_TYPE_HOST,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN,
+                                 UCS_MEM_FLAG_REGISTRABLE);
+        data->flags |= UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
     }
 
     /* Register remote memory segment with memtype ep MD. Without
@@ -572,7 +588,6 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucs_vfs_obj_remove(ep);
     ucs_callbackq_remove_oneshot(&worker->uct->progress_q, ep,
                                  ucp_ep_remove_filter, ep);
-    UCS_STATS_NODE_FREE(ep->stats);
     if (ep->ext->peer_mem != NULL) {
         kh_foreach_value(ep->ext->peer_mem, data, {
             ucp_ep_peer_mem_destroy(worker->context, &data);
@@ -821,6 +836,67 @@ err_free_address_buffer:
 err_cleanup_eps:
     ucp_worker_mem_type_eps_destroy(worker);
     return status;
+}
+
+static UCS_F_ALWAYS_INLINE ucp_ep_h ucp_worker_find_stream_ordered_short_lane(
+        ucp_worker_h worker, ucs_memory_type_t mem_type,
+        uct_ep_operation_t operation, unsigned missing_flags,
+        ucp_lane_index_t *lane_p)
+{
+    ucp_ep_h ep = worker->mem_type_ep[UCS_MEMORY_TYPE_CUDA];
+    const ucp_ep_config_key_t *key;
+    const uct_md_attr_v2_t *md_attr;
+    ucp_lane_index_t lane;
+    uint64_t iface_flag;
+    unsigned i;
+
+    *lane_p = UCP_NULL_LANE;
+    if ((ep == NULL) || ((unsigned)mem_type >= UCS_MEMORY_TYPE_LAST) ||
+        ((operation != UCT_EP_OP_GET_SHORT) &&
+         (operation != UCT_EP_OP_PUT_SHORT))) {
+        return NULL;
+    }
+
+    iface_flag = (operation == UCT_EP_OP_GET_SHORT) ? UCT_IFACE_FLAG_GET_SHORT :
+                                                      UCT_IFACE_FLAG_PUT_SHORT;
+    key        = &ucp_ep_config(ep)->key;
+    for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
+        lane    = key->rma_lanes[i];
+        md_attr = ucp_ep_md_attr(ep, lane);
+        if ((md_attr->stream_ordered_mem_types & UCS_BIT(mem_type)) &&
+            (ucp_ep_get_iface_attr(ep, lane)->cap.flags & iface_flag) &&
+            !(md_attr->required_mem_flags & missing_flags)) {
+            *lane_p = lane;
+            return ep;
+        }
+    }
+
+    return NULL;
+}
+
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p)
+{
+    return ucp_worker_find_stream_ordered_short_lane(worker, mem_type,
+                                                     operation, 0, lane_p);
+}
+
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p)
+{
+    if (!(mem_info->flags & UCS_MEM_FLAG_STREAM_ORDERED)) {
+        *lane_p = UCP_NULL_LANE;
+        return NULL;
+    }
+
+    return ucp_worker_find_stream_ordered_short_lane(
+            worker, mem_info->type, operation,
+            ucp_stream_ordered_missing_mem_flags(mem_info->flags), lane_p);
 }
 
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker)
@@ -2725,6 +2801,15 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     lanes       = failed & ~arg->sent_lanes;
     if (resend) {
         lanes |= failed & arg->sent_lanes;
+    }
+
+    /* A lane whose probe is in flight has the peer address already, and
+     * recovers once the probe succeeds. Another request would make the
+     * peer, which may already use the lane, replace its endpoint. */
+    ucs_for_each_bit(lane, failed) {
+        if (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_INPROGRESS) {
+            lanes &= ~UCS_BIT(lane);
+        }
     }
 
     if (lanes == 0) {

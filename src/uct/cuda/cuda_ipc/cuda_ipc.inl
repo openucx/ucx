@@ -124,6 +124,7 @@ uct_cuda_ipc_mapping_init(uct_cuda_ipc_mapping_t *mapping,
 {
     mapping->pid          = key->super.pid;
     mapping->pid_ns       = key->pid_ns;
+    mapping->uuid         = key->super.uuid;
     mapping->d_bptr       = (uintptr_t)key->super.d_bptr;
     mapping->mapped_addr  = mapped_addr;
     mapping->cache_region = cache_region;

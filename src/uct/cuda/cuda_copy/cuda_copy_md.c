@@ -340,6 +340,8 @@ typedef struct {
     int is_gdr_over_pcie;
     /* Stream-ordered memory allocated from a memory pool */
     int is_pool;
+    /* VMM range backed by several physical allocations */
+    int is_multi_alloc;
 } uct_cuda_copy_alloc_props_t;
 
 
@@ -459,7 +461,7 @@ err:
 static void uct_cuda_copy_md_sync_memops_get_address_range(
         const uct_cuda_copy_md_t *md, CUdeviceptr address, size_t length,
         CUcontext cuda_ctx, CUdevice cuda_device, int is_vmm,
-        ucs_memory_info_t *mem_info)
+        ucs_memory_info_t *mem_info, uct_cuda_copy_alloc_props_t *props)
 {
     CUcontext tmp_ctx;
     CUdeviceptr base_address;
@@ -483,8 +485,9 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
        CU_CTX_SYNC_MEMOPS flag for the current context */
     uct_cuda_copy_sync_memops(address, is_vmm);
 
-    if (md->config.alloc_whole_reg == UCS_CONFIG_OFF) {
-        /* Extending the registration range is disable by configuration */
+    /* The range of VMM memory is queried even when the registration range is
+     * not extended, to detect a range spanning several allocations */
+    if (!is_vmm && (md->config.alloc_whole_reg == UCS_CONFIG_OFF)) {
         goto out_ctx_pop;
     }
 
@@ -497,6 +500,26 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
     ucs_trace("query address 0x%llx: 0x%llx..0x%llx length %zu", address,
               base_address, base_address + alloc_length, alloc_length);
 
+    /* Host-located VMM reports a zero base */
+    if (base_address == 0) {
+        goto out_ctx_pop;
+    }
+
+    /* For multi-handle VMM, the physical allocation containing the address
+     * may not cover the whole requested range */
+    if (is_vmm && ((base_address + alloc_length) < (address + length))) {
+        ucs_trace("range 0x%llx..0x%llx spans several allocations, the first "
+                  "is 0x%llx..0x%llx", address, address + length, base_address,
+                  base_address + alloc_length);
+        props->is_multi_alloc = 1;
+        goto out_ctx_pop;
+    }
+
+    if (md->config.alloc_whole_reg == UCS_CONFIG_OFF) {
+        /* Extending the registration range is disable by configuration */
+        goto out_ctx_pop;
+    }
+
     if (md->config.alloc_whole_reg == UCS_CONFIG_AUTO) {
         total_bytes = uct_cuda_copy_md_get_total_device_mem(cuda_device);
         if (alloc_length > (total_bytes * md->config.max_reg_ratio)) {
@@ -504,13 +527,6 @@ static void uct_cuda_copy_md_sync_memops_get_address_range(
         }
     } else {
         ucs_assert(md->config.alloc_whole_reg == UCS_CONFIG_ON);
-    }
-
-    /* For multi-handle VMM, the physical allocation containing the address
-     * may not cover the whole requested range */
-    if ((base_address == 0) || /* host-located VMM reports a zero base */
-        (is_vmm && ((base_address + alloc_length) < (address + length)))) {
-        goto out_ctx_pop;
     }
 
     mem_info->base_address = (void*)base_address;
@@ -574,6 +590,7 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
     props->is_gdr_capable   = 0;
     props->is_gdr_over_pcie = 0;
     props->is_pool          = 0;
+    props->is_multi_alloc   = 0;
 
     is_vmm = uct_cuda_copy_detect_vmm(address, &mem_info->type, &cuda_device,
                                       props);
@@ -669,7 +686,7 @@ uct_cuda_copy_md_query_attributes(const uct_cuda_copy_md_t *md,
     uct_cuda_copy_md_sync_memops_get_address_range(md, (CUdeviceptr)address,
                                                    length, cuda_mem_ctx,
                                                    cuda_device, is_vmm,
-                                                   mem_info);
+                                                   mem_info, props);
     return UCS_OK;
 
 out_default_range:
@@ -844,6 +861,14 @@ uct_cuda_copy_md_is_localized_rdma_supported(ucs_sys_device_t sys_dev)
     return 0;
 }
 
+/* The driver pins GPUDirect RDMA capable memory only within a single
+ * allocation, while a dmabuf can span several */
+static int
+uct_cuda_copy_md_is_pinnable(const uct_cuda_copy_alloc_props_t *props)
+{
+    return props->is_gdr_capable && !props->is_multi_alloc;
+}
+
 static int
 uct_cuda_copy_md_is_registrable(uct_cuda_copy_md_t *md,
                                 const ucs_memory_info_t *mem_info,
@@ -872,7 +897,7 @@ uct_cuda_copy_md_is_registrable(uct_cuda_copy_md_t *md,
     if (!md->config.dmabuf_supported) {
         /* Without dmabuf the NIC pins the pages behind the virtual address,
          * which the driver only allows for GPUDirect RDMA capable memory. */
-        return props->is_gdr_capable;
+        return uct_cuda_copy_md_is_pinnable(props);
     }
 
     if (dmabuf != NULL) {
@@ -928,8 +953,13 @@ uct_cuda_copy_md_detect_mem_flags(uct_cuda_copy_md_t *md,
      * allocated for GPUDirect RDMA over PCIe, and any memory allocated under
      * an MPS MLOPart device. Memory is assumed capable when the CUDA headers
      * cannot report it. */
-    if ((mem_info->type == UCS_MEMORY_TYPE_CUDA) && props->is_gdr_capable) {
+    if ((mem_info->type == UCS_MEMORY_TYPE_CUDA) &&
+        uct_cuda_copy_md_is_pinnable(props)) {
         mem_flags |= UCS_MEM_FLAG_GDR_CAPABLE;
+    }
+
+    if (props->is_async_managed || props->is_pool) {
+        mem_flags |= UCS_MEM_FLAG_STREAM_ORDERED;
     }
 
     return mem_flags | uct_cuda_copy_md_detect_memtype_copy_flags(mem_info);
