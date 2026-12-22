@@ -623,26 +623,28 @@ static ucp_ep_h ucp_device_remote_mem_list_get_first_ep(
 
 static ucs_status_t ucp_device_remote_mem_list_fill(
         const ucp_device_mem_list_elem_t *ucp_element,
-        const ucp_tl_bitmap_t *tl_bitmap, ucp_device_remote_mem_list_t *handle,
-        size_t index, ucp_device_mem_elem_release_handles_t *release_handles)
+        const ucp_tl_bitmap_t *tl_bitmap, size_t num_lanes,
+        uct_device_remote_mem_elem_t *uct_element,
+        ucp_device_mem_elem_release_handles_t *release_handles)
 {
-    ucp_device_remote_mem_elem_t *mem_elem;
+    uct_device_remote_tl_elem_t *tl_element;
     ucp_rsc_index_t tl_id;
     ucs_status_t status;
-    size_t lane;
+    size_t i;
 
-    for (lane = 0; lane < handle->num_lanes;) {
+    uct_element->addr = ucp_element->remote_addr;
+    tl_element        = uct_element->tl;
+    for (i = 0; i < num_lanes;) {
         UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, tl_bitmap) {
-            mem_elem = ucp_device_get_remote_mem_elem(handle, index, lane);
-            mem_elem->addr = ucp_element->remote_addr;
             status = ucp_device_remote_mem_list_element_pack(ucp_element, tl_id,
-                                                             &mem_elem->tl,
+                                                             tl_element,
                                                              release_handles);
             if (status != UCS_OK) {
                 return status;
             }
 
-            ++lane;
+            tl_element = UCS_PTR_TYPE_OFFSET(tl_element, *tl_element);
+            i++;
         }
     }
 
@@ -655,10 +657,12 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
         uct_allocated_memory_t *mem,
         ucp_device_mem_elem_release_handles_t *release_handles)
 {
-    size_t uct_elem_size, handle_size;
+    size_t uct_elem_size;
+    size_t handle_size         = 0;
     ucp_tl_bitmap_t tl_bitmap[UCP_DEVICE_TL_TYPE_LAST] = {};
     const ucp_device_mem_list_elem_t *ucp_element;
     ucp_device_remote_mem_list_t *handle;
+    uct_device_remote_mem_elem_t *uct_element;
     size_t i, num_lanes;
     ucs_status_t status;
     int tl_type;
@@ -681,24 +685,17 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
         num_lanes = 1;
     }
 
-    uct_elem_size = num_lanes * sizeof(ucp_device_remote_mem_elem_t);
-    if ((params->num_elements > UINT32_MAX) ||
-        (params->num_elements > (SIZE_MAX - sizeof(*handle)) / uct_elem_size)) {
-        return UCS_ERR_EXCEEDS_LIMIT;
-    }
-
-    handle_size = sizeof(*handle) + params->num_elements * uct_elem_size;
-    handle      = ucs_calloc(1, handle_size, "ucp_device_remote_mem_list_t");
+    ucp_element   = params->elements;
+    uct_elem_size = sizeof(uct_device_remote_mem_elem_t) +
+                    (sizeof(uct_device_remote_tl_elem_t) * num_lanes);
+    handle_size   = sizeof(*handle) + (params->num_elements * uct_elem_size);
+    handle        = ucs_calloc(1, handle_size, "ucp_device_remote_mem_list_t");
     if (handle == NULL) {
         ucs_error("failed to allocate ucp_device_remote_mem_list_t");
         return UCS_ERR_NO_MEMORY;
     }
 
-    handle->version   = UCP_DEVICE_REMOTE_MEM_LIST_VERSION_V2;
-    handle->length    = params->num_elements;
-    handle->num_lanes = num_lanes;
-    ucp_element       = params->elements;
-
+    uct_element = UCS_PTR_TYPE_OFFSET(handle, *handle);
     for (i = 0; i < params->num_elements; i++) {
         if (!UCP_DEVICE_MEM_ELEMENT_IS_GAP(ucp_element)) {
             for (tl_type = UCP_DEVICE_TL_TYPE_FIRST;
@@ -717,16 +714,20 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
 
             status = ucp_device_remote_mem_list_fill(ucp_element,
                                                      &tl_bitmap[tl_type],
-                                                     handle, i,
+                                                     num_lanes, uct_element,
                                                      release_handles);
             if (status != UCS_OK) {
                 goto out;
             }
         }
+        uct_element = UCS_PTR_BYTE_OFFSET(uct_element, uct_elem_size);
         ucp_element = UCS_PTR_BYTE_OFFSET(ucp_element, params->element_size);
     }
 
-    status = ucp_device_mem_list_export_handle(
+    handle->version   = UCP_DEVICE_MEM_LIST_VERSION_V1;
+    handle->length    = params->num_elements;
+    handle->num_lanes = num_lanes;
+    status            = ucp_device_mem_list_export_handle(
             ep->worker, handle, handle_size, mem_type, local_sys_dev, mem,
             "ucp_device_remote_mem_list_handle_t");
 

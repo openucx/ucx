@@ -10,17 +10,9 @@
 #include <uct/api/device/uct_device_types.h>
 #include <uct/api/uct_def.h>
 #include <uct/api/uct.h>
-#include <ucs/sys/device_code.h>
 
 
-#define UCP_DEVICE_MEM_LIST_VERSION_V1        2
-#define UCP_DEVICE_REMOTE_MEM_LIST_VERSION_V2 3
-
-
-typedef struct {
-    uint64_t                    addr;
-    uct_device_remote_tl_elem_t tl;
-} ucp_device_remote_mem_elem_t;
+#define UCP_DEVICE_MEM_LIST_VERSION_V1 2
 
 
 /**
@@ -51,18 +43,10 @@ typedef struct ucp_device_remote_mem_list {
     uint32_t                     length;
 
     /**
-     * Fixed-size memory elements in lane-major order.
+     * UCT memory element objects are allocated contiguously.
      */
-    ucp_device_remote_mem_elem_t mem_elements[0];
+    uct_device_remote_mem_elem_t mem_elements[0];
 } ucp_device_remote_mem_list_t;
-
-
-UCS_F_HOST_DEVICE ucp_device_remote_mem_elem_t *
-ucp_device_get_remote_mem_elem(ucp_device_remote_mem_list_t *mem_list,
-                               size_t index, size_t lane)
-{
-    return &mem_list->mem_elements[lane * mem_list->length + index];
-}
 
 
 /**
@@ -94,5 +78,22 @@ typedef struct ucp_device_local_mem_list {
 
     uct_device_local_mem_elem_t mem_elements[0];
 } ucp_device_local_mem_list_t;
+
+/**
+ * @brief Device transfer context for a fixed local entry and channel.
+ *
+ * Both memory lists must outlive the context and its submitted operations.
+ * For PUT, the selected local lane must be registered when required by the transport.
+ */
+typedef struct ucp_device_xfer_ctx {
+    const uct_device_remote_mem_elem_t *remote_mem_elements;
+    const void                         *local_address;
+    const uct_device_mem_elem_t        *local_uct_elem;
+    size_t                             remote_stride;
+    uint32_t                           remote_length;
+    unsigned                           lane;
+    unsigned                           uct_channel_id;
+} ucp_device_xfer_ctx_t;
+
 
 #endif /* UCP_DEVICE_TYPES_H */

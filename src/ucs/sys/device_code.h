@@ -15,11 +15,9 @@
  * Declare GPU specific functions
  */
 #if defined(__NVCC__) || defined(__HIPCC__)
-#define UCS_F_DEVICE      __device__ __forceinline__ static
-#define UCS_F_HOST_DEVICE __host__ UCS_F_DEVICE
+#define UCS_F_DEVICE __device__ __forceinline__ static
 #else
-#define UCS_F_DEVICE      static inline
-#define UCS_F_HOST_DEVICE UCS_F_DEVICE
+#define UCS_F_DEVICE static inline
 #endif /* __NVCC__ || __HIPCC__ */
 
 
