@@ -28,6 +28,7 @@
 #include <uct/rocm/base/rocm_base.h>
 
 #include <stdbool.h>
+#include <unistd.h>
 
 
 typedef struct uct_rocm_ipc_cache_hash_key {
@@ -340,6 +341,31 @@ static int uct_rocm_ipc_dup_peer_fd(const uct_rocm_ipc_key_t *key)
     }
 
     return local_fd;
+}
+
+ucs_status_t uct_rocm_ipc_key_check_access(const uct_rocm_ipc_key_t *key)
+{
+    int local_fd;
+
+    if (!key->is_vmm) {
+        /* A pool memory IPC handle can be checked only by attaching it */
+        return UCS_OK;
+    }
+
+    /* A newer peer can send a VMM key to a build which cannot import it */
+    if (!uct_rocm_base_vmm_is_supported()) {
+        ucs_debug("cannot import vmm buffer %p: no VMM support",
+                  (void*)key->address);
+        return UCS_ERR_UNREACHABLE;
+    }
+
+    local_fd = uct_rocm_ipc_dup_peer_fd(key);
+    if (local_fd < 0) {
+        return UCS_ERR_UNREACHABLE;
+    }
+
+    close(local_fd);
+    return UCS_OK;
 }
 
 /* Import a cross-process VMM handle into the local address space: duplicate the

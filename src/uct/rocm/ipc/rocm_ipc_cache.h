@@ -58,6 +58,14 @@ ucs_status_t
 uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr);
 
 /**
+ * Check, without mapping the memory, whether the handle of @a key can be
+ * obtained from the peer. For VMM keys this catches a build without VMM
+ * support, a peer in another PID namespace and a denied or unsupported
+ * pidfd_getfd().
+ */
+ucs_status_t uct_rocm_ipc_key_check_access(const uct_rocm_ipc_key_t *key);
+
+/**
  * Create a private mapping of @a key, which bypasses the cache and is owned by
  * the caller until @ref uct_rocm_ipc_mapping_destroy.
  */

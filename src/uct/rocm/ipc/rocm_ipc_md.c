@@ -309,14 +309,17 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
     /* Map eagerly so an import failure drops the rocm_ipc lane here and UCP
      * falls back, instead of failing the put/get later. Without the handle
      * cache the buffer is not mapped here: the attach is expensive, and the
-     * rkey is also unpacked for transfers which never use the mapping. */
+     * rkey is also unpacked for transfers which never use the mapping. Only
+     * check that the handle can be obtained from the peer. */
     if (uct_rocm_ipc_component.enable_ipc_handle_cache) {
         status = uct_rocm_ipc_cache_map_memhandle(&unpacked->super,
                                                   &unpacked->mapped_addr);
-        if (status != UCS_OK) {
-            ucs_free(unpacked);
-            return UCS_ERR_UNREACHABLE;
-        }
+    } else {
+        status = uct_rocm_ipc_key_check_access(&unpacked->super);
+    }
+    if (status != UCS_OK) {
+        ucs_free(unpacked);
+        return UCS_ERR_UNREACHABLE;
     }
 
     *handle_p             = NULL;
