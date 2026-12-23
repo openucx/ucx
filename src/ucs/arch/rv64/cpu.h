@@ -94,7 +94,10 @@ static inline void ucs_arch_clear_cache(void *start, void *end)
     * implementation that ucs_clear_cache() will use if HAVE_CLEAR_CACHE is
     * defined.
     */
-    ucs_rv64_icache_flush(start, end);
+    if (ucs_rv64_icache_flush(start, end) != 0) {
+        /* Fall back to local instruction-cache synchronization if syscall fails. */
+        asm volatile("fence.i" ::: "memory");
+    }
 }
 #endif
 
