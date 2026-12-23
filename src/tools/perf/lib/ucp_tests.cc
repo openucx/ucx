@@ -282,10 +282,6 @@ public:
         params.cb.send      = cb;
         params.user_data    = this;
 
-        if (TYPE == UCX_PERF_TEST_TYPE_STREAM_UNI) {
-            params.op_attr_mask |= UCP_OP_ATTR_FLAG_MULTI_SEND;
-        }
-
         if ((CMD == UCX_PERF_CMD_FADD) || (CMD == UCX_PERF_CMD_SWAP) ||
             (CMD == UCX_PERF_CMD_CSWAP)) {
             params.op_attr_mask |= UCP_OP_ATTR_FIELD_REPLY_BUFFER;
@@ -302,9 +298,7 @@ public:
             params.memh          = memh;
         }
 
-        if (TYPE == UCX_PERF_TEST_TYPE_STREAM_UNI) {
-            params.op_attr_mask |= UCP_OP_ATTR_FLAG_MULTI_SEND;
-        }
+        params.op_attr_mask |= ucx_perf_ucp_op_attr_flags(&m_perf.params);
     }
 
     void UCS_F_ALWAYS_INLINE blocking_progress() {

@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 * Copyright (C) ARM Ltd. 2020.  ALL RIGHTS RESERVED.
 *
@@ -432,6 +432,83 @@ UCS_TEST_P(test_ucp_loopback, envelope)
 }
 
 UCP_INSTANTIATE_TEST_CASE(test_ucp_loopback)
+
+
+class test_ucp_perf_op_attr : public test_ucp_perf {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant(variants, 0);
+    }
+};
+
+UCS_TEST_P(test_ucp_perf_op_attr, bw)
+{
+    static const uint32_t op_attr_flags[] = {
+        0,
+        UCP_OP_ATTR_FLAG_MULTI_SEND,
+        UCP_OP_ATTR_FLAG_FAST_CMPL,
+        UCP_OP_ATTR_FLAG_NO_IMM_CMPL,
+        UCP_OP_ATTR_FLAG_MULTI_SEND | UCP_OP_ATTR_FLAG_NO_IMM_CMPL
+    };
+    static const ucx_perf_cmd_t commands[] = {
+        UCX_PERF_CMD_TAG, UCX_PERF_CMD_AM, UCX_PERF_CMD_PUT
+    };
+
+    std::stringstream ss;
+    ss << GetParam().transports;
+    /* coverity[tainted_string_argument] */
+    ucs::scoped_setenv tls("UCX_TLS", ss.str().c_str());
+
+    test_spec test = {"bw with request flags", "MB/sec",
+                      UCX_PERF_API_UCP, UCX_PERF_CMD_LAST,
+                      UCX_PERF_TEST_TYPE_STREAM_UNI,
+                      UCX_PERF_WAIT_MODE_POLL,
+                      UCP_PERF_DATATYPE_CONTIG, 0, 1, {2048}, 1, 1000lu,
+                      ucs_offsetof(ucx_perf_result_t, bandwidth.total_average),
+                      MB, 0.0, std::numeric_limits<double>::max(), 0,
+                      UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST, 1, 0};
+
+    for (auto flags : op_attr_flags) {
+        for (auto command : commands) {
+            test.command       = command;
+            test.op_attr_flags = flags;
+            run_test(test, 0, false, "", "");
+        }
+    }
+}
+
+/* The requests of the UCP tests take these flags, which replace the default
+ * ones of the test type when they are set, also with no flag */
+UCS_TEST_P(test_ucp_perf_op_attr, flags)
+{
+    static const ucx_perf_test_type_t test_types[] = {
+        UCX_PERF_TEST_TYPE_STREAM_UNI, UCX_PERF_TEST_TYPE_PINGPONG
+    };
+    static const uint32_t op_attr_flags[] = {
+        0,
+        UCP_OP_ATTR_FLAG_FAST_CMPL,
+        UCP_OP_ATTR_FLAG_MULTI_SEND | UCP_OP_ATTR_FLAG_NO_IMM_CMPL
+    };
+    ucx_perf_params_t params{};
+
+    params.test_type = UCX_PERF_TEST_TYPE_STREAM_UNI;
+    EXPECT_EQ((uint32_t)UCP_OP_ATTR_FLAG_MULTI_SEND,
+              ucx_perf_ucp_op_attr_flags(&params));
+    params.test_type = UCX_PERF_TEST_TYPE_PINGPONG;
+    EXPECT_EQ(0u, ucx_perf_ucp_op_attr_flags(&params));
+
+    params.ucp.op_attr_set = 1;
+    for (auto test_type : test_types) {
+        for (auto flags : op_attr_flags) {
+            params.test_type         = test_type;
+            params.ucp.op_attr_flags = flags;
+            EXPECT_EQ(flags, ucx_perf_ucp_op_attr_flags(&params));
+        }
+    }
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_perf_op_attr, shm, "shm")
 
 
 class test_ucp_wait_mem : public test_ucp_perf {

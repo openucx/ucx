@@ -2414,6 +2414,16 @@ size_t ucx_perf_get_message_size(const ucx_perf_params_t *params)
     return length;
 }
 
+uint32_t ucx_perf_ucp_op_attr_flags(const ucx_perf_params_t *params)
+{
+    if (params->ucp.op_attr_set) {
+        return params->ucp.op_attr_flags;
+    }
+
+    return (params->test_type == UCX_PERF_TEST_TYPE_STREAM_UNI) ?
+           UCP_OP_ATTR_FLAG_MULTI_SEND : 0;
+}
+
 size_t ucx_perf_get_thread_buffer_size(const ucx_perf_params_t *params)
 {
     if (params->iov_stride) {
