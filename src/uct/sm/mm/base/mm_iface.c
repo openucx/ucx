@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Huawei Technologies Co., Ltd. 2023. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
@@ -18,6 +18,7 @@
 #include <ucs/arch/bitops.h>
 #include <ucs/async/async.h>
 #include <ucs/sys/string.h>
+#include <ucs/sys/sys.h>
 #include <sys/poll.h>
 
 
@@ -90,6 +91,13 @@ ucs_config_field_t uct_mm_iface_config_table[] = {
     {NULL}
 };
 
+/* The PID namespace follows the mapper address, and older versions do not pack
+ * it */
+static size_t uct_mm_iface_pid_ns_offset(const uct_mm_md_t *md)
+{
+    return sizeof(uct_mm_iface_addr_t) + md->iface_addr_len;
+}
+
 static ucs_status_t uct_mm_iface_get_address(uct_iface_t *tl_iface,
                                              uct_iface_addr_t *addr)
 {
@@ -98,9 +106,46 @@ static ucs_status_t uct_mm_iface_get_address(uct_iface_t *tl_iface,
                                                      uct_mm_md_t);
     uct_mm_iface_addr_t *iface_addr = (void*)addr;
     uct_mm_seg_t        *seg        = iface->recv_fifo_mem.memh;
+    ucs_sys_ns_t pid_ns             = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
+    ucs_status_t status;
 
     iface_addr->fifo_seg_id = seg->seg_id;
-    return uct_mm_md_mapper_ops(md)->iface_addr_pack(md, iface_addr + 1);
+    status = uct_mm_md_mapper_ops(md)->iface_addr_pack(md, iface_addr + 1);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    /* Packed also in the default PID namespace, so that a peer in the default
+     * namespace is told apart from a peer of an older version */
+    memcpy(UCS_PTR_BYTE_OFFSET(addr, uct_mm_iface_pid_ns_offset(md)), &pid_ns,
+           sizeof(pid_ns));
+    return UCS_OK;
+}
+
+/* The mm endpoint checks that the peer is alive by its PID, which identifies
+ * the peer only from the same PID namespace. The address of an older version
+ * has no PID namespace, and is reachable as before. */
+static int
+uct_mm_iface_pid_ns_is_reachable(const uct_iface_is_reachable_params_t *params,
+                                 size_t iface_addr_len, size_t pid_ns_offset)
+{
+    ucs_sys_ns_t local_pid_ns = ucs_sys_get_ns(UCS_SYS_NS_TYPE_PID);
+    ucs_sys_ns_t remote_pid_ns;
+
+    if (iface_addr_len < (pid_ns_offset + sizeof(remote_pid_ns))) {
+        return 1;
+    }
+
+    memcpy(&remote_pid_ns,
+           UCS_PTR_BYTE_OFFSET(params->iface_addr, pid_ns_offset),
+           sizeof(remote_pid_ns));
+    if (remote_pid_ns != local_pid_ns) {
+        uct_iface_fill_info_str_buf(params, "pid_ns local %u remote %u",
+                                    local_pid_ns, remote_pid_ns);
+        return 0;
+    }
+
+    return 1;
 }
 
 ucs_status_t
@@ -131,7 +176,9 @@ uct_mm_iface_is_reachable_v2(const uct_iface_h tl_iface,
 {
     uct_mm_iface_t *iface = ucs_derived_of(tl_iface, uct_mm_iface_t);
     uct_mm_md_t *md       = ucs_derived_of(iface->super.super.md, uct_mm_md_t);
+    size_t pid_ns_offset  = uct_mm_iface_pid_ns_offset(md);
     uct_mm_iface_addr_t *iface_addr;
+    size_t iface_addr_len;
 
     if (!uct_iface_is_reachable_params_addrs_valid(params)) {
         return 0;
@@ -143,9 +190,27 @@ uct_mm_iface_is_reachable_v2(const uct_iface_h tl_iface,
         return 0;
     }
 
-    return uct_sm_iface_is_reachable(tl_iface, params) &&
-           uct_mm_md_mapper_ops(md)->is_reachable(md, iface_addr->fifo_seg_id,
-                                                  iface_addr + 1) &&
+    /* Without the length, the address may be of an older version */
+    iface_addr_len = UCS_PARAM_VALUE(UCT_IFACE_IS_REACHABLE_FIELD, params,
+                                     iface_addr_length, IFACE_ADDR_LENGTH,
+                                     pid_ns_offset);
+    if (iface_addr_len < pid_ns_offset) {
+        uct_iface_fill_info_str_buf(params, "iface address is too short");
+        return 0;
+    }
+
+    if (!uct_sm_iface_is_reachable(tl_iface, params)) {
+        return 0;
+    }
+
+    if (!uct_mm_md_mapper_ops(md)->is_reachable(md, iface_addr->fifo_seg_id,
+                                                iface_addr + 1)) {
+        uct_iface_fill_info_str_buf(params, "remote segment is not reachable");
+        return 0;
+    }
+
+    return uct_mm_iface_pid_ns_is_reachable(params, iface_addr_len,
+                                            pid_ns_offset) &&
            uct_iface_scope_is_reachable(tl_iface, params);
 }
 
@@ -204,8 +269,8 @@ static ucs_status_t uct_mm_iface_query(uct_iface_h tl_iface,
     iface_attr->cap.am.align_mtu        = iface_attr->cap.am.opt_zcopy_align;
     iface_attr->cap.am.max_iov          = SIZE_MAX;
 
-    iface_attr->iface_addr_len          = sizeof(uct_mm_iface_addr_t) +
-                                          md->iface_addr_len;
+    iface_attr->iface_addr_len          = uct_mm_iface_pid_ns_offset(md) +
+                                          sizeof(ucs_sys_ns_t);
     iface_attr->device_addr_len         = uct_sm_iface_get_device_addr_len();
     iface_attr->ep_addr_len             = 0;
     iface_attr->max_conn_priv           = 0;
