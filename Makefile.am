@@ -83,6 +83,7 @@ EXTRA_DIST += contrib/ucx_perftest_config/test_types_uct
 EXTRA_DIST += contrib/ucx_perftest_config/test_types_ucp
 EXTRA_DIST += contrib/ucx_perftest_config/test_types_ucp_daemon
 EXTRA_DIST += contrib/ucx_perftest_config/transports
+EXTRA_DIST += alpine/APKBUILD
 EXTRA_DIST += debian/changelog
 EXTRA_DIST += debian/compat
 EXTRA_DIST += debian/copyright
