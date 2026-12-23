@@ -108,7 +108,8 @@ protected:
     {
         connect_or_skip();
 
-        sgl_arrays sgl(*m_sender, *m_receiver, first_supported_mem_type(), op(),
+        ucs_memory_type_t mem_type = first_supported_mem_type();
+        sgl_arrays sgl(*m_sender, *m_receiver, mem_type, mem_type, op(),
                        std::vector<size_t>());
 
         EXPECT_EQ(UCS_OK, sgl_op(sgl));
@@ -149,13 +150,62 @@ protected:
         comp.uct.count  = 1;
         comp.uct.status = UCS_OK;
 
-        sgl_arrays sgl(*m_sender, *m_receiver, first_supported_mem_type(), op(),
+        ucs_memory_type_t mem_type = first_supported_mem_type();
+        sgl_arrays sgl(*m_sender, *m_receiver, mem_type, mem_type, op(),
                        std::vector<size_t>(count, elem_size(UCS_KBYTE)));
         for (size_t index : empty_indices) {
             sgl.lengths[index] = 0;
         }
 
         test_sgl(sgl, &comp);
+    }
+
+    void test_sgl_mem_type_pairs()
+    {
+        static const ucs_memory_type_t pairs[][2] = {
+            {UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_CUDA},
+            {UCS_MEMORY_TYPE_CUDA, UCS_MEMORY_TYPE_HOST},
+            {UCS_MEMORY_TYPE_CUDA, UCS_MEMORY_TYPE_CUDA}
+        };
+
+        connect_or_skip();
+        if (!has_transport("cuda_copy")) {
+            UCS_TEST_SKIP_R("cuda_copy only");
+        }
+
+        if (!mem_buffer::is_mem_type_supported(UCS_MEMORY_TYPE_CUDA)) {
+            UCS_TEST_SKIP_R("CUDA is not supported");
+        }
+
+        for (const auto &pair : pairs) {
+            ucs_memory_type_t local_type = (op() == SGL_OP_PUT) ?
+                                           pair[0] : pair[1];
+            ucs_memory_type_t remote_type = (op() == SGL_OP_PUT) ?
+                                            pair[1] : pair[0];
+            test_sgl({64, 256, UCS_KBYTE, 4 * UCS_KBYTE}, local_type,
+                     remote_type);
+        }
+    }
+
+    void test_sgl_large_batch()
+    {
+        static const size_t count = 16384;
+
+        connect_or_skip();
+        if (!has_transport("cuda_copy")) {
+            UCS_TEST_SKIP_R("cuda_copy only");
+        }
+
+        if (!mem_buffer::is_mem_type_supported(UCS_MEMORY_TYPE_CUDA)) {
+            UCS_TEST_SKIP_R("CUDA is not supported");
+        }
+
+        if (max_count() < count) {
+            UCS_TEST_SKIP_R("not enough sgl elements");
+        }
+
+        test_sgl(std::vector<size_t>(count, 7), UCS_MEMORY_TYPE_CUDA,
+                 UCS_MEMORY_TYPE_CUDA, NULL, true);
     }
 
 private:
@@ -166,10 +216,14 @@ private:
 
     struct sgl_arrays {
         sgl_arrays(const entity &local_ent, const entity &remote_ent,
-                   ucs_memory_type_t type, sgl_op_t op,
-                   const std::vector<size_t> &sizes)
+                   ucs_memory_type_t local_type,
+                   ucs_memory_type_t remote_type, sgl_op_t op,
+                   const std::vector<size_t> &sizes, bool contiguous = false) :
+            local_type(local_type), remote_type(remote_type),
+            contiguous(contiguous)
         {
             size_t count = sizes.size();
+            size_t offset = 0;
 
             buffers.resize(count);
             lengths.resize(count);
@@ -177,29 +231,71 @@ private:
             remote_addrs.resize(count);
             rkeys.resize(count);
 
+            if (contiguous) {
+                size_t total_size = 0;
+
+                for (size_t size : sizes) {
+                    total_size += ucs_max(size, size_t(1));
+                }
+
+                local_buffer.reset(
+                        new mapped_buffer(total_size, local_ent, 0, local_type));
+                remote_buffer.reset(new mapped_buffer(total_size, remote_ent, 0,
+                                                      remote_type));
+            }
+
             for (size_t i = 0; i < count; ++i) {
                 uint64_t local_seed  = (op == SGL_OP_PUT) ? (SEED1 + i) : SEED2;
                 uint64_t remote_seed = (op == SGL_OP_PUT) ? SEED2 : (SEED1 + i);
 
-                local.emplace_back(new mapped_buffer(sizes[i], local_seed,
-                                                     local_ent, 0, type));
-                remote.emplace_back(new mapped_buffer(sizes[i], remote_seed,
-                                                      remote_ent, 0, type));
-                buffers[i]      = local[i]->ptr();
+                if (contiguous) {
+                    buffers[i] = UCS_PTR_BYTE_OFFSET(local_buffer->ptr(),
+                                                     offset);
+                    remote_addrs[i] = remote_buffer->addr() + offset;
+                    memhs[i]        = local_buffer->memh();
+                    rkeys[i]        = remote_buffer->rkey();
+                    mem_buffer::pattern_fill(buffers[i], sizes[i], local_seed,
+                                             local_type);
+                    mem_buffer::pattern_fill((void *)remote_addrs[i], sizes[i],
+                                             remote_seed, remote_type);
+                    offset += ucs_max(sizes[i], size_t(1));
+                } else {
+                    local.emplace_back(new mapped_buffer(
+                            sizes[i], local_seed, local_ent, 0, local_type));
+                    remote.emplace_back(new mapped_buffer(
+                            sizes[i], remote_seed, remote_ent, 0, remote_type));
+                    buffers[i]      = local[i]->ptr();
+                    memhs[i]        = local[i]->memh();
+                    remote_addrs[i] = remote[i]->addr();
+                    rkeys[i]        = remote[i]->rkey();
+                }
+
                 lengths[i]      = sizes[i];
-                memhs[i]        = local[i]->memh();
-                remote_addrs[i] = remote[i]->addr();
-                rkeys[i]        = remote[i]->rkey();
             }
+        }
+
+        void check_local(size_t index, uint64_t seed) const
+        {
+            local[index]->pattern_check(seed);
+        }
+
+        void check_remote(size_t index, uint64_t seed) const
+        {
+            remote[index]->pattern_check(seed);
         }
 
         std::vector<std::unique_ptr<mapped_buffer>> local;
         std::vector<std::unique_ptr<mapped_buffer>> remote;
+        std::unique_ptr<mapped_buffer>               local_buffer;
+        std::unique_ptr<mapped_buffer>               remote_buffer;
         std::vector<void*>                          buffers;
         std::vector<size_t>                         lengths;
         std::vector<uct_mem_h>                      memhs;
         std::vector<uint64_t>                       remote_addrs;
         std::vector<uct_rkey_t>                     rkeys;
+        ucs_memory_type_t                            local_type;
+        ucs_memory_type_t                            remote_type;
+        bool                                         contiguous;
     };
 
     struct sgl_completion {
@@ -292,14 +388,35 @@ private:
 
     void check_sgl(const sgl_arrays &sgl)
     {
+        if (sgl.contiguous) {
+            const mapped_buffer *target = (op() == SGL_OP_PUT) ?
+                                          sgl.remote_buffer.get() :
+                                          sgl.local_buffer.get();
+            ucs_memory_type_t target_type = (op() == SGL_OP_PUT) ?
+                                            sgl.remote_type : sgl.local_type;
+            std::vector<uint8_t> host_buffer(target->length());
+            size_t offset = 0;
+
+            mem_buffer::copy_from(host_buffer.data(), target->ptr(),
+                                  target->length(), target_type);
+            for (size_t i = 0; i < sgl.lengths.size(); ++i) {
+                uint64_t seed = (sgl.lengths[i] == 0) ? SEED2 : (SEED1 + i);
+
+                mem_buffer::pattern_check(host_buffer.data() + offset,
+                                          sgl.lengths[i], seed);
+                offset += ucs_max(sgl.lengths[i], size_t(1));
+            }
+            return;
+        }
+
         for (size_t i = 0; i < sgl.lengths.size(); ++i) {
             /* The target of a zero-length element keeps its initial data */
             uint64_t seed = (sgl.lengths[i] == 0) ? SEED2 : (SEED1 + i);
 
             if (op() == SGL_OP_PUT) {
-                sgl.remote[i]->pattern_check(seed);
+                sgl.check_remote(i, seed);
             } else {
-                sgl.local[i]->pattern_check(seed);
+                sgl.check_local(i, seed);
             }
         }
     }
@@ -329,8 +446,18 @@ private:
     void test_sgl(const std::vector<size_t> &sizes,
                   sgl_completion *comp = NULL)
     {
-        sgl_arrays sgl(*m_sender, *m_receiver, first_supported_mem_type(),
-                       op(), sizes);
+        ucs_memory_type_t mem_type = first_supported_mem_type();
+
+        test_sgl(sizes, mem_type, mem_type, comp);
+    }
+
+    void test_sgl(const std::vector<size_t> &sizes,
+                  ucs_memory_type_t local_type,
+                  ucs_memory_type_t remote_type,
+                  sgl_completion *comp = NULL, bool contiguous = false)
+    {
+        sgl_arrays sgl(*m_sender, *m_receiver, local_type, remote_type, op(),
+                       sizes, contiguous);
 
         test_sgl(sgl, comp);
     }
@@ -384,6 +511,14 @@ UCS_TEST_P(test_uct_sgl, zero_length_first_last_elements) {
 
 UCS_TEST_P(test_uct_sgl, zero_length_all_elements) {
     test_sgl_zero_length({0, 1, 2});
+}
+
+UCS_TEST_P(test_uct_sgl, memory_type_pairs) {
+    test_sgl_mem_type_pairs();
+}
+
+UCS_TEST_P(test_uct_sgl, large_batch) {
+    test_sgl_large_batch();
 }
 
 UCT_INSTANTIATE_TEST_CASE(test_uct_sgl)
