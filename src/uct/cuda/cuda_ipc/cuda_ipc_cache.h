@@ -31,14 +31,19 @@ struct uct_cuda_ipc_cache_region {
     void                    *mapped_addr; /**< Local mapped address */
     uint64_t                refcount;     /**< Track in-flight ops before unmapping*/
     CUdevice                cu_dev;       /**< CUDA device */
+    CUmemGenericAllocationHandle handle;  /**< Imported VMM handle, released
+                                               after the mapping is unmapped */
 };
 
 
 #if HAVE_CUDA_FABRIC
 typedef struct {
-    uct_cuda_ipc_cache_region_t super;
-    ucs_interval_map_node_t     node;   /**< Entry in the multi-chunk views */
-    uint8_t                     in_map; /**< Whether the view is in the map */
+    uct_cuda_ipc_cache_region_t  super;
+    ucs_interval_map_node_t      node;      /**< Entry in multi-chunk views */
+    uint8_t                      in_map;    /**< Whether view is in the map */
+    CUmemGenericAllocationHandle handles[]; /**< Imported handle of each chunk,
+                                                 released after the view is
+                                                 unmapped */
 } uct_cuda_ipc_cache_view_t;
 #endif
 
@@ -80,6 +85,8 @@ void uct_cuda_ipc_destroy_cache(uct_cuda_ipc_cache_t *cache, int close_handles);
  * @param length            Length of the allocation to map
  * @param cu_dev            CUDA device which is granted access to the mapping
  * @param mapped_addr       Filled with the local mapped address on success
+ * @param handle_p          Filled with the imported handle on success, which
+ *                          must be released after the mapping is unmapped
  * @param shareable_handle  Shareable handle exported by the peer
  * @param handle_type       Type of @a shareable_handle
  * @param log_level         Log level for failures
@@ -89,6 +96,7 @@ void uct_cuda_ipc_destroy_cache(uct_cuda_ipc_cache_t *cache, int close_handles);
 ucs_status_t
 uct_cuda_ipc_open_memhandle_vmm(size_t length, CUdevice cu_dev,
                                 CUdeviceptr *mapped_addr,
+                                CUmemGenericAllocationHandle *handle_p,
                                 void *shareable_handle,
                                 CUmemAllocationHandleType handle_type,
                                 ucs_log_level_t log_level);
@@ -106,6 +114,9 @@ uct_cuda_ipc_open_memhandle_vmm(size_t length, CUdevice cu_dev,
  * @param key          Multi-chunk remote key
  * @param cu_dev       CUDA device which is granted access to the mapping
  * @param mapped_addr  Filled with the local address of the key base on success
+ * @param handles      Filled with the imported handle of each of the
+ *                     key->ph.vmm_multi.num_chunks chunks on success, which
+ *                     must be released after the range is unmapped
  * @param log_level    Log level for failures
  *
  * @return UCS_OK on success, or an error status on failure
@@ -113,6 +124,7 @@ uct_cuda_ipc_open_memhandle_vmm(size_t length, CUdevice cu_dev,
 ucs_status_t
 uct_cuda_ipc_open_memhandle_vmm_multi(const uct_cuda_ipc_rkey_t *key,
                                       CUdevice cu_dev, CUdeviceptr *mapped_addr,
+                                      CUmemGenericAllocationHandle *handles,
                                       ucs_log_level_t log_level);
 #endif
 
