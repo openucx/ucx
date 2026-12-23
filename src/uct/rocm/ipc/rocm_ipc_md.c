@@ -290,7 +290,6 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
 {
     uct_rocm_ipc_key_t *packed = (uct_rocm_ipc_key_t *)rkey_buffer;
     uct_rocm_ipc_unpacked_rkey_t *unpacked;
-    uct_rocm_ipc_mapping_t *mapping;
     ucs_status_t status;
 
     unpacked = ucs_malloc(sizeof(*unpacked), "uct_rocm_ipc_unpacked_rkey_t");
@@ -307,21 +306,17 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
     unpacked->super.is_vmm = !!(unpacked->super.pid & UCT_ROCM_IPC_RKEY_FLAG_VMM);
     unpacked->super.pid   &= ~UCT_ROCM_IPC_RKEY_FLAG_VMM;
 
-    /* Map eagerly for all memory types so an import failure drops the rocm_ipc
-     * lane here and UCP falls back, instead of failing the put/get later.
-     * Without the handle cache, only check that the buffer can be mapped. */
+    /* Map eagerly so an import failure drops the rocm_ipc lane here and UCP
+     * falls back, instead of failing the put/get later. Without the handle
+     * cache the buffer is not mapped here: the attach is expensive, and the
+     * rkey is also unpacked for transfers which never use the mapping. */
     if (uct_rocm_ipc_component.enable_ipc_handle_cache) {
         status = uct_rocm_ipc_cache_map_memhandle(&unpacked->super,
                                                   &unpacked->mapped_addr);
-    } else {
-        status = uct_rocm_ipc_mapping_create(&unpacked->super, &mapping);
-        if (status == UCS_OK) {
-            uct_rocm_ipc_mapping_destroy(mapping);
+        if (status != UCS_OK) {
+            ucs_free(unpacked);
+            return UCS_ERR_UNREACHABLE;
         }
-    }
-    if (status != UCS_OK) {
-        ucs_free(unpacked);
-        return UCS_ERR_UNREACHABLE;
     }
 
     *handle_p             = NULL;
