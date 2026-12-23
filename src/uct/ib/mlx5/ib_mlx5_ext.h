@@ -48,10 +48,7 @@ enum {
      * continues without the provider when attachment fails. This policy does
      * not suppress ordinary RC errors or endpoint hook errors.
      */
-    UCT_RC_MLX5_EXT_FLAG_REQUIRE_IFACE_ATTACH = UCS_BIT(0),
-
-    /* The provider implements init_flush_mr. */
-    UCT_RC_MLX5_EXT_FLAG_FLUSH_MR             = UCS_BIT(1)
+    UCT_RC_MLX5_EXT_FLAG_REQUIRE_IFACE_ATTACH = UCS_BIT(0)
 };
 
 
@@ -60,7 +57,8 @@ enum {
  */
 typedef struct uct_rc_mlx5_ext_ops {
     /**
-     * Interface attachment policy and optional provider hooks.
+     * Interface attachment policy flags; see
+     * @ref UCT_RC_MLX5_EXT_FLAG_REQUIRE_IFACE_ATTACH.
      */
     uint64_t        flags;
 
@@ -125,16 +123,6 @@ typedef struct uct_rc_mlx5_ext_ops {
      * @param [in] ep_ctx Provider context from ep_init.
      */
     void (*ep_qp_cleanup)(void *ep_ctx);
-
-    /**
-     * @brief Extend the DEVX flush mapping before its key is published.
-     *
-     * Set flush_dvmr and flush_rkey, preserving the flush bytes at offset
-     * zero and a zero low byte in the key. UCX releases the returned MR
-     * after destroying flush_dvmr. Return NULL with the MD unchanged to
-     * use the standard mapping.
-     */
-    struct ibv_mr *(*init_flush_mr)(uct_md_h md);
 } uct_rc_mlx5_ext_ops_t;
 
 

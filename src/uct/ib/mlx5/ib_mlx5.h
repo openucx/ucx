@@ -58,6 +58,7 @@
 #define UCT_IB_MLX5_AV_GRH_PRESENT       0x40 /* htonl(UCS_BIT(30)) */
 #define UCT_IB_MLX5_BF_REG_SIZE          256
 #define UCT_IB_MLX5_UAR_PAGE_SIZE        4096
+#define UCT_IB_MLX5_FLUSH_MR_SIZE        (64 * UCS_KBYTE)
 #define UCT_IB_MLX5_CQE_VENDOR_SYND_ODP  0x93
 #define UCT_IB_MLX5_CQE_VENDOR_SYND_PSN  0x99
 #define UCT_IB_MLX5_CQE_OP_OWN_ERR_MASK  0x80
@@ -477,7 +478,6 @@ typedef struct uct_ib_mlx5_md {
         uint8_t              rc;
         uint8_t              dc;
     } ddp_support_dv;
-    struct ibv_mr            *ext_flush_mr; /**< Provider's extra flush MR */
 } uct_ib_mlx5_md_t;
 
 
