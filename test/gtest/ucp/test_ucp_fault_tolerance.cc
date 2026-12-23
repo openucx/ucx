@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -1127,6 +1127,58 @@ protected:
     void run_teardown_with_outstanding_probe();
     void run_worker_flush_during_recovery();
     void run_recovery_retries_exhausted_live_lanes();
+    void run_probe_after_peer_recovery(ucs_status_t probe_status,
+                                       unsigned connect_failures = 0);
+    void run_teardown_with_pending_connect();
+
+    void run_connect_error_after_peer_recovery()
+    {
+        run_probe_after_peer_recovery(UCS_OK, 1);
+    }
+
+    void run_connect_retries_exhausted()
+    {
+        run_probe_after_peer_recovery(UCS_OK, UINT_MAX);
+    }
+
+    static unsigned m_connect_failures;
+    static ucs::mock *m_connect_mock;
+    static unsigned m_connect_count;
+
+    static ucs_status_t
+    recovery_connect_fail(uct_ep_h ep, const uct_device_addr_t *dev_addr,
+                          const uct_ep_addr_t *ep_addr,
+                          const uct_ep_connect_to_ep_params_t *params)
+    {
+        auto *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+        if (++m_connect_count <= m_connect_failures) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_connect_mock->orig_func(
+                &iface->internal_ops->ep_connect_to_ep_v2, ep, dev_addr,
+                ep_addr, params);
+    }
+
+    void run_probe_ok_after_peer_recovery()
+    {
+        run_probe_after_peer_recovery(UCS_OK);
+    }
+
+    void run_probe_error_after_peer_recovery()
+    {
+        run_probe_after_peer_recovery(UCS_ERR_ENDPOINT_TIMEOUT);
+    }
+
+    /* A p2p lane without AM, wireup or keepalive traffic of its own */
+    static bool lane_is_quiet(ucp_ep_h ep, ucp_lane_index_t lane)
+    {
+        const ucp_ep_config_key_t *key = &ucp_ep_config(ep)->key;
+
+        return ucp_ep_is_lane_p2p(ep, lane) && (lane != key->am_lane) &&
+               (lane != key->wireup_msg_lane) && (lane != key->keepalive_lane);
+    }
 
 private:
     size_t m_initiator_err_count = 0;
@@ -1138,6 +1190,9 @@ uct_completion_t *test_ucp_fault_tolerance::m_held_probe_comp = NULL;
 ucs::mock *test_ucp_fault_tolerance::m_probe_mock             = NULL;
 ucp_worker_h test_ucp_fault_tolerance::m_probe_worker         = NULL;
 unsigned test_ucp_fault_tolerance::m_probe_count              = 0;
+ucs::mock *test_ucp_fault_tolerance::m_connect_mock           = nullptr;
+unsigned test_ucp_fault_tolerance::m_connect_count            = 0;
+unsigned test_ucp_fault_tolerance::m_connect_failures         = 0;
 
 /* Same cases as test_ucp_fault_tolerance with UCX_FAILOVER_MODE=token, but
  * only on transports that support token based retransmits. */
@@ -1496,6 +1551,166 @@ void test_ucp_fault_tolerance::run_recovery_retries_exhausted_live_lanes()
             << "data did not flow on live lanes after recovery give-up";
 }
 
+/*
+ * The peer recovers a lane while the recovery probe of this side is in flight.
+ * The lane is not connected before its probe completes. A probe that succeeds
+ * connects the lane right away, without another address exchange, so the peer
+ * keeps its endpoint. A probe that fails is retried, and the lane connects to
+ * the endpoint the peer builds for the retry.
+ */
+void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
+        ucs_status_t probe_status, unsigned connect_failures)
+{
+    ucp_ep_h ep               = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h peer_ep          = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane     = UCP_NULL_LANE;
+    ucp_request_param_t param = {};
+    mem_buffer sbuf(UCS_MBYTE, UCS_MEMORY_TYPE_HOST);
+    ucp_wireup_ep_t *wireup_ep;
+    uct_ep_h peer_uct_ep;
+    uint16_t req_id, ready_id;
+    int i;
+
+    skip_unless_rc_probe_gate();
+    flush_workers();
+    for (ucp_lane_index_t l : get_lanes(TEST_OP_AM)) {
+        if (lane_is_quiet(ep, l) && lane_is_quiet(peer_ep, l)) {
+            lane = l;
+            break;
+        }
+    }
+
+    if (lane == UCP_NULL_LANE) {
+        UCS_TEST_SKIP_R("no p2p lane without traffic of its own");
+    }
+
+    {
+        /* Hold the first probe only: later ones go to the transport */
+        ucs::mock mock;
+        mock_recovery_probe(sender().worker(), mock, recovery_probe_hold);
+        ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(ep, lane), 0);
+        if (status == UCS_ERR_UNSUPPORTED) {
+            UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+        }
+        ASSERT_UCS_OK(status);
+
+        EXPECT_UCS_OK(do_am_send_and_wait(ep, am_msg_size(), true));
+        wait_for_cond(
+                [&]() {
+                    uct_ep_h uct_ep = ucp_ep_get_lane(peer_ep, lane);
+
+                    return (m_held_probe_comp != NULL) &&
+                           !(ucp_ep_get_failed_lanes(peer_ep) &
+                             UCS_BIT(lane)) &&
+                           !ucp_wireup_ep_test(uct_ep) &&
+                           !ucp_is_uct_ep_failed(uct_ep);
+                },
+                [this]() { short_progress_loop(); });
+    }
+
+    ASSERT_TRUE(m_held_probe_comp != NULL) << "no probe in flight";
+    ASSERT_FALSE(ucp_ep_get_failed_lanes(peer_ep) & UCS_BIT(lane))
+            << "the peer did not recover the lane";
+    wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+    ASSERT_NE(nullptr, wireup_ep);
+    ASSERT_FALSE(wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED)
+            << "the lane was connected before its probe completed";
+
+    ucs::mock connect_mock;
+    m_connect_mock     = &connect_mock;
+    m_connect_count    = 0;
+    m_connect_failures = connect_failures;
+    if (connect_failures != 0) {
+        auto *iface = ucs_derived_of(wireup_ep->super.uct_ep->iface,
+                                     uct_base_iface_t);
+        connect_mock.setup(&iface->internal_ops->ep_connect_to_ep_v2,
+                           recovery_connect_fail);
+    }
+
+    req_id      = ep->ext->tf_request_id;
+    peer_uct_ep = ucp_ep_get_lane(peer_ep, lane);
+    UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
+    mock_invoke_completion(probe_status);
+    UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(ep->worker);
+    if ((probe_status == UCS_OK) && (connect_failures == 0)) {
+        /* Connected from progress, not at the next keepalive round */
+        sender().progress();
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+        EXPECT_TRUE((wireup_ep == NULL) ||
+                    (wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY))
+                << "the lane was not connected right after its probe";
+    }
+
+    if (connect_failures == UINT_MAX) {
+        wait_for_cond([ep]() { return ucp_ep_recovery_arg(ep) == nullptr; },
+                      [this]() { short_progress_loop(); });
+        ASSERT_EQ(nullptr, ucp_ep_recovery_arg(ep))
+                << "connect failures did not exhaust the retry budget";
+        EXPECT_NE(0, ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane));
+        EXPECT_GE(m_connect_count, 2u);
+        EXPECT_EQ(0, total_err_count());
+        EXPECT_UCS_OK(do_am_send_and_wait(ep, am_msg_size(), true));
+        return;
+    }
+
+    wait_for_cond(
+            [&]() {
+                return (ucp_ep_get_failed_lanes(ep) == 0) &&
+                       !ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane));
+            },
+            [this]() { short_progress_loop(); });
+    ASSERT_EQ(0, ucp_ep_get_failed_lanes(ep)) << "the lane did not recover";
+    ready_id = ep->ext->tf_request_id;
+
+    if (connect_failures != 0) {
+        EXPECT_GE(m_connect_count, 2u) << "connect failure was not retried";
+    }
+
+    /* Large AMs are split across the eager lanes, so this lane is used */
+    sbuf.pattern_fill(m_seed, UCS_MBYTE);
+    for (i = 0; i < 10; ++i) {
+        EXPECT_UCS_OK(
+                request_wait(ucp_am_send_nbx(ep, AM_ID, NULL, 0, sbuf.ptr(),
+                                             UCS_MBYTE, &param)));
+    }
+
+    EXPECT_UCS_OK(request_wait(ucp_ep_flush_nbx(ep, &param)));
+    flush_workers();
+
+    EXPECT_EQ(ready_id, ep->ext->tf_request_id)
+            << "the recovered lane failed again";
+    EXPECT_EQ(0, ucp_ep_get_failed_lanes(peer_ep));
+    if ((probe_status == UCS_OK) && (connect_failures == 0)) {
+        EXPECT_EQ(req_id, ready_id) << "another address exchange";
+        EXPECT_EQ(peer_uct_ep, ucp_ep_get_lane(peer_ep, lane))
+                << "the peer replaced its endpoint of the lane";
+    }
+
+    EXPECT_EQ(0, total_err_count());
+}
+
+void test_ucp_fault_tolerance::run_teardown_with_pending_connect()
+{
+    skip_unless_rc_probe_gate();
+    ucs::mock mock;
+    mock_recovery_probe(sender().worker(), mock, recovery_probe_hold);
+    test_am_with_injected_failure(FAILURE_SIDE_INITIATOR, TEST_OP_AM);
+
+    ucp_ep_h ep = sender().ep(0, INJECTED_EP_INDEX);
+    ASSERT_TRUE(wait_for_recovery_probe_in_flight(ep, ucs::get_deadline(5.0)));
+    UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
+    mock_invoke_completion(UCS_OK);
+    UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(ep->worker);
+
+    void *request = sender().disconnect_nb(0, INJECTED_EP_INDEX,
+                                           UCP_EP_CLOSE_FLAG_FORCE);
+    ASSERT_FALSE(UCS_PTR_IS_ERR(request));
+    if (UCS_PTR_IS_PTR(request)) {
+        EXPECT_EQ(UCS_OK, request_wait(request));
+    }
+    progress();
+}
+
 class test_ucp_idle_recovery_probe : public test_ucp_fault_tolerance_tf {
 public:
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
@@ -1521,8 +1736,7 @@ protected:
 };
 
 UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
-           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf")
-{
+           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf") {
     ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
     ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
     ucp_lane_index_t lane = UCP_NULL_LANE;
@@ -1539,7 +1753,8 @@ UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
         UCS_TEST_SKIP_R("no point-to-point AM bandwidth lane for failure");
     }
 
-    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane),
+                                            0);
     if (status == UCS_ERR_UNSUPPORTED) {
         UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
     }
@@ -1547,9 +1762,11 @@ UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
     ASSERT_UCS_OK(status);
 
     const ucp_lane_map_t lane_mask = UCS_BIT(lane);
-    wait_for_cond([sender_ep, lane_mask]() {
-        return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
-    }, [this]() { sender().progress(); });
+    wait_for_cond(
+            [sender_ep, lane_mask]() {
+                return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
+            },
+            [this]() { sender().progress(); });
     ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
 
     /* Send one address request, then hold the probe it starts on the receiver.
@@ -1590,12 +1807,28 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "RECOVERY_RETRIES=100") \
     UCP_FT_TEST(_fixture, teardown_with_outstanding_probe, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000") \
-    UCP_FT_TEST(_fixture, worker_flush_during_recovery, \
-                "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000", \
-                "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, worker_flush_during_recovery, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s") \
     UCP_FT_TEST(_fixture, recovery_retries_exhausted_live_lanes, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=2", \
-                "KEEPALIVE_INTERVAL=0.1s")
+                "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, probe_ok_after_peer_recovery, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2", "RNDV_THRESH=inf") \
+    UCP_FT_TEST(_fixture, probe_error_after_peer_recovery, \
+                "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000", \
+                "KEEPALIVE_INTERVAL=0.1s", "IB_NUM_PATHS?=2", \
+                "RNDV_THRESH=inf") \
+    UCP_FT_TEST(_fixture, connect_error_after_peer_recovery, \
+                "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000", \
+                "KEEPALIVE_INTERVAL=0.1s", "IB_NUM_PATHS?=2", \
+                "RNDV_THRESH=inf") \
+    UCP_FT_TEST(_fixture, connect_retries_exhausted, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=2", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2", "RNDV_THRESH=inf") \
+    UCP_FT_TEST(_fixture, teardown_with_pending_connect, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2")
 
 UCP_FT_TESTS(test_ucp_fault_tolerance)
 UCP_FT_TESTS(test_ucp_fault_tolerance_tf)
