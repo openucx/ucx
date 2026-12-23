@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Huawei Technologies Co., Ltd. 2023. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
@@ -559,6 +559,7 @@ uct_mm_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
             perf_attr->send_pre_overhead = overhead->am_short;
             break;
         case UCT_EP_OP_AM_BCOPY:
+        case UCT_EP_OP_AM_RNDV_RTR:
             perf_attr->send_pre_overhead = overhead->am_bcopy;
             break;
         default:
@@ -574,6 +575,7 @@ uct_mm_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
             perf_attr->recv_overhead = overhead->am_short;
             break;
         case UCT_EP_OP_AM_BCOPY:
+        case UCT_EP_OP_AM_RNDV_RTR:
             perf_attr->recv_overhead = overhead->am_bcopy;
             break;
         default:

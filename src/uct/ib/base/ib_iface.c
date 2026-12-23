@@ -58,6 +58,9 @@
  */
 #define UCT_IB_XDR_READ_PATH_RATIO 0.4
 
+/* Additional per-endpoint cost of the rendezvous RTR handshake on XDR. */
+#define UCT_IB_XDR_RTR_OVERHEAD    280e-9
+
 static UCS_CONFIG_DEFINE_ARRAY(path_bits_spec,
                                sizeof(ucs_range_spec_t),
                                UCS_CONFIG_TYPE_RANGE_SPEC);
@@ -2315,6 +2318,12 @@ uct_ib_iface_estimate_path_bw(uct_ib_iface_t *iface,
     return ucs_min(iface_attr->bandwidth.shared * path_ratio, max_path_bandwidth);
 }
 
+static int uct_ib_iface_has_xdr_bandwidth(uct_ib_iface_t *iface)
+{
+    return uct_ib_iface_port_is_xdr(iface) ||
+           uct_ib_iface_is_multiplane_xdr_bw(iface);
+}
+
 static uct_ppn_bandwidth_t
 uct_ib_iface_estimate_bandwidth(uct_ib_iface_t *iface,
                                 const uct_iface_attr_t *iface_attr)
@@ -2338,6 +2347,7 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
                                               OPERATION, UCT_EP_OP_LAST);
     const uct_ib_iface_send_overhead_t *send_overhead =
             &ib_iface->config.send_overhead;
+    double rtr_overhead = 0.0;
     uct_iface_attr_t iface_attr;
     double max_bandwidth;
     ucs_status_t status;
@@ -2347,8 +2357,13 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
         return status;
     }
 
+    if ((op == UCT_EP_OP_AM_RNDV_RTR) &&
+        uct_ib_iface_has_xdr_bandwidth(ib_iface)) {
+        rtr_overhead = UCT_IB_XDR_RTR_OVERHEAD;
+    }
+
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD) {
-        perf_attr->send_pre_overhead = send_overhead->wqe_post;
+        perf_attr->send_pre_overhead = send_overhead->wqe_post + rtr_overhead;
         if (uct_ep_op_is_bcopy(op)) {
             perf_attr->send_pre_overhead += send_overhead->bcopy;
         }
@@ -2362,15 +2377,13 @@ uct_ib_iface_estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_RECV_OVERHEAD) {
-        perf_attr->recv_overhead = iface_attr.overhead;
+        perf_attr->recv_overhead = iface_attr.overhead + rtr_overhead;
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_BANDWIDTH) {
         perf_attr->bandwidth = uct_ib_iface_estimate_bandwidth(ib_iface,
                                                                &iface_attr);
-        if (uct_ep_op_is_get(op) &&
-            (uct_ib_iface_port_is_xdr(ib_iface) ||
-             uct_ib_iface_is_multiplane_xdr_bw(ib_iface))) {
+        if (uct_ep_op_is_get(op) && uct_ib_iface_has_xdr_bandwidth(ib_iface)) {
             max_bandwidth = perf_attr->bandwidth.shared *
                             iface_attr.dev_num_paths * UCT_IB_XDR_READ_PATH_RATIO;
             perf_attr->bandwidth.shared = ucs_min(perf_attr->bandwidth.shared,

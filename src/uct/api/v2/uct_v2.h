@@ -52,6 +52,7 @@ typedef enum uct_ep_operation {
     UCT_EP_OP_ATOMIC_FETCH, /**< Atomic fetch */
     UCT_EP_OP_PUT_SGL_ZCOPY, /**< Scatter-gather zero-copy put */
     UCT_EP_OP_GET_SGL_ZCOPY, /**< Scatter-gather zero-copy get */
+    UCT_EP_OP_AM_RNDV_RTR,   /**< Estimate for a buffered ready-to-receive AM */
     UCT_EP_OP_LAST
 } uct_ep_operation_t;
 
