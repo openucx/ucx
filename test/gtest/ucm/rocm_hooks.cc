@@ -145,7 +145,7 @@ UCS_TEST_F(rocm_hooks, test_hipMem_vmm_map_unmap) {
     int dev = 0;
     void *ptr;
 
-    if (!mem_buffer::is_rocm_vmm_supported()) {
+    if (!mem_buffer::is_vmm_supported(UCS_MEMORY_TYPE_ROCM)) {
         UCS_TEST_SKIP_R("ROCm VMM is not supported");
     }
 

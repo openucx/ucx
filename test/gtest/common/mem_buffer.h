@@ -116,9 +116,6 @@ public:
     /* returns whether ROCM device supports managed memory */
     static bool is_rocm_managed_supported();
 
-    /* returns whether ROCM device supports virtual memory management (VMM) */
-    static bool is_rocm_vmm_supported();
-
     /* returns whether VMM allocation is supported for the memory type */
     static bool is_vmm_supported(ucs_memory_type_t mem_type);
 
@@ -174,6 +171,9 @@ private:
     static bool is_cuda_supported();
 
     static bool is_rocm_supported();
+
+    /* returns whether ROCM device supports virtual memory management (VMM) */
+    static bool is_rocm_vmm_supported();
 
     static bool is_ze_supported();
 
