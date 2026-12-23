@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -12,6 +12,7 @@
 #include <ucs/vfs/sock/vfs_sock.h>
 #include <ucs/vfs/base/vfs_obj.h>
 #include <ucs/sys/compiler.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/debug/log.h>
@@ -29,6 +30,9 @@
 #endif
 
 
+#define UCS_VFS_FUSE_CONNECT_RETRY_USEC 100000
+
+
 typedef struct {
     void            *buf;
     fuse_fill_dir_t filler;
@@ -40,6 +44,7 @@ static struct {
     pthread_mutex_t mutex;
     struct fuse     *fuse;
     int             fuse_fd;
+    int             sock_fd;
     int             stop;
     int             inotify_fd;
     int             watch_desc;
@@ -48,6 +53,7 @@ static struct {
     .mutex      = PTHREAD_MUTEX_INITIALIZER,
     .fuse       = NULL,
     .fuse_fd    = -1,
+    .sock_fd    = -1,
     .stop       = 0,
     .inotify_fd = -1,
     .watch_desc = -1
@@ -399,15 +405,52 @@ static void ucs_vfs_fuse_thread_reset_affinity()
     }
 }
 
+static int ucs_vfs_fuse_is_stopped()
+{
+    int stop;
+
+    pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
+    stop = ucs_vfs_fuse_context.stop;
+    pthread_mutex_unlock(&ucs_vfs_fuse_context.mutex);
+    return stop;
+}
+
+/* A non-blocking connect() fails with EAGAIN while the backlog of the daemon
+ * is full, and the socket cannot be polled for it, so retry until stopped */
+static int ucs_vfs_fuse_connect(int connfd, const struct sockaddr_un *un_addr)
+{
+    int ret;
+
+    do {
+        ret = connect(connfd, (const struct sockaddr*)un_addr,
+                      sizeof(*un_addr));
+        if ((ret == 0) || (errno != EAGAIN)) {
+            return ret;
+        }
+
+        usleep(UCS_VFS_FUSE_CONNECT_RETRY_USEC);
+    } while (!ucs_vfs_fuse_is_stopped());
+
+    errno = ECANCELED;
+    return -1;
+}
+
 static void *ucs_vfs_fuse_thread_func(void *arg)
 {
     ucs_vfs_sock_message_t vfs_msg_in, vfs_msg_out;
     struct sockaddr_un un_addr;
     ucs_status_t status;
+    sigset_t sigset;
     int connfd;
     int ret;
 
     ucs_log_set_thread_name("f");
+
+    /* The thread inherits the signal mask of the thread which created it, and
+     * is stopped by SIGUSR1 */
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &sigset, NULL);
 
     if (!ucs_global_opts.vfs_thread_affinity) {
         ucs_vfs_fuse_thread_reset_affinity();
@@ -419,11 +462,22 @@ static void *ucs_vfs_fuse_thread_func(void *arg)
         goto out;
     }
 
+    status = ucs_sys_fcntl_modfl(connfd, O_NONBLOCK, 0);
+    if (status != UCS_OK) {
+        goto out_close;
+    }
+
+    /* Stopping the thread shuts the socket down, to wake it while it waits for
+     * the daemon */
+    pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
+    ucs_vfs_fuse_context.sock_fd = connfd;
+    pthread_mutex_unlock(&ucs_vfs_fuse_context.mutex);
+
 again:
     ucs_vfs_sock_get_address(&un_addr);
     ucs_debug("connecting vfs socket %d to daemon on '%s'", connfd,
               un_addr.sun_path);
-    ret = connect(connfd, (const struct sockaddr*)&un_addr, sizeof(un_addr));
+    ret = ucs_vfs_fuse_connect(connfd, &un_addr);
     if (ret < 0) {
         /* VFS daemon is not listening. Set up a file watch on the unix socket
          * path, to retry when the daemon is started.
@@ -436,14 +490,24 @@ again:
                 goto again;
             }
 
-            if (!ucs_vfs_fuse_context.stop) {
+            if (!ucs_vfs_fuse_is_stopped()) {
                 ucs_diag("failed to watch on '%s': %s, VFS will be disabled",
                          un_addr.sun_path, ucs_status_string(status));
             }
-        } else {
+        } else if (errno != ECANCELED) {
             ucs_diag("failed to connect to vfs socket '%s': %m",
                      un_addr.sun_path);
         }
+        goto out_close;
+    }
+
+    /* Shutting down the socket before it was connected does not wake it */
+    if (ucs_vfs_fuse_is_stopped()) {
+        goto out_close;
+    }
+
+    status = ucs_sys_fcntl_modfl(connfd, 0, O_NONBLOCK);
+    if (status != UCS_OK) {
         goto out_close;
     }
 
@@ -451,15 +515,20 @@ again:
     vfs_msg_out.action = UCS_VFS_SOCK_ACTION_MOUNT;
     ret                = ucs_vfs_sock_send(connfd, &vfs_msg_out);
     if (ret < 0) {
-        ucs_warn("failed to send mount action to vfs daemon: %s",
-                 strerror(-ret));
+        /* Stopping the thread shuts the socket down */
+        if (!ucs_vfs_fuse_is_stopped()) {
+            ucs_warn("failed to send mount action to vfs daemon: %s",
+                     strerror(-ret));
+        }
         goto out_close;
     }
 
     ret = ucs_vfs_sock_recv(connfd, &vfs_msg_in);
     if (ret < 0) {
-        ucs_warn("failed to receive mount reply from vfs daemon: %s",
-                 strerror(-ret));
+        if (!ucs_vfs_fuse_is_stopped()) {
+            ucs_warn("failed to receive mount reply from vfs daemon: %s",
+                     strerror(-ret));
+        }
         goto out_close;
     }
 
@@ -468,6 +537,9 @@ again:
     close(vfs_msg_in.fd);
 
 out_close:
+    pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
+    ucs_vfs_fuse_context.sock_fd = -1;
+    pthread_mutex_unlock(&ucs_vfs_fuse_context.mutex);
     close(connfd);
 out:
     return NULL;
@@ -492,10 +564,9 @@ static void ucs_fuse_replace_fd_devnull()
 
 static void ucs_fuse_thread_stop()
 {
-    sighandler_t orig_handler;
+    struct sigaction sigact, orig_sigact;
+    int sigusr1_replaced = 0;
     int ret;
-
-    orig_handler = signal(SIGUSR1, (sighandler_t)ucs_empty_function);
 
     pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
 
@@ -514,8 +585,22 @@ static void ucs_fuse_thread_stop()
 #endif
     }
 
+    /* If the thread waits for a reply from the daemon, wake it */
+    if (ucs_vfs_fuse_context.sock_fd >= 0) {
+        shutdown(ucs_vfs_fuse_context.sock_fd, SHUT_RDWR);
+    }
+
     /* If the thread is in fuse loop, terminate it */
     if (ucs_vfs_fuse_context.fuse != NULL) {
+        /* Restore the flags and mask of the application handler too. Replace
+         * it only to wake the fuse loop, so that the application does not
+         * lose a signal while the thread waits for the daemon. */
+        sigact.sa_handler = (sighandler_t)ucs_empty_function;
+        sigact.sa_flags   = SA_RESTART;
+        sigemptyset(&sigact.sa_mask);
+        sigaction(SIGUSR1, &sigact, &orig_sigact);
+        sigusr1_replaced = 1;
+
         fuse_exit(ucs_vfs_fuse_context.fuse);
         ucs_fuse_replace_fd_devnull();
         pthread_kill(ucs_vfs_fuse_context.thread_id, SIGUSR1);
@@ -529,7 +614,9 @@ static void ucs_fuse_thread_stop()
                  ucs_vfs_fuse_context.thread_id);
     }
 
-    signal(SIGUSR1, orig_handler);
+    if (sigusr1_replaced) {
+        sigaction(SIGUSR1, &orig_sigact, NULL);
+    }
 }
 
 static void ucs_vfs_fuse_atfork_child()
@@ -543,18 +630,45 @@ static void ucs_vfs_fuse_atfork_child()
     ucs_vfs_fuse_context.watch_desc = -1;
 }
 
-void UCS_F_CTOR ucs_vfs_fuse_init()
+static void ucs_vfs_fuse_thread_start()
 {
-    if (ucs_global_opts.vfs_enable) {
-        pthread_atfork(NULL, NULL, ucs_vfs_fuse_atfork_child);
+    if (ucs_vfs_fuse_context.thread_id == -1) {
+        /* A stopped thread leaves the stop flag set */
+        pthread_mutex_lock(&ucs_vfs_fuse_context.mutex);
+        ucs_vfs_fuse_context.stop = 0;
+        pthread_mutex_unlock(&ucs_vfs_fuse_context.mutex);
+
         ucs_pthread_create(&ucs_vfs_fuse_context.thread_id,
                            ucs_vfs_fuse_thread_func, NULL, "fuse");
     }
 }
 
-void UCS_F_DTOR ucs_vfs_fuse_cleanup()
+static void ucs_vfs_fuse_thread_cleanup()
 {
     if (ucs_vfs_fuse_context.thread_id != -1) {
         ucs_fuse_thread_stop();
+        ucs_vfs_fuse_context.thread_id = -1;
     }
+}
+
+/* The thread runs only while there are users */
+static ucs_process_state_handler_t ucs_vfs_fuse_process_state_handler = {
+    .init    = ucs_vfs_fuse_thread_start,
+    .cleanup = ucs_vfs_fuse_thread_cleanup
+};
+
+void UCS_F_CTOR ucs_vfs_fuse_init()
+{
+    if (ucs_global_opts.vfs_enable) {
+        pthread_atfork(NULL, NULL, ucs_vfs_fuse_atfork_child);
+        ucs_process_state_register(&ucs_vfs_fuse_process_state_handler);
+    }
+}
+
+void UCS_F_DTOR ucs_vfs_fuse_cleanup()
+{
+    if (ucs_global_opts.vfs_enable) {
+        ucs_process_state_unregister(&ucs_vfs_fuse_process_state_handler);
+    }
+    ucs_vfs_fuse_thread_cleanup();
 }

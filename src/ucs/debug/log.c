@@ -16,6 +16,7 @@
 #include <ucs/datastruct/string_buffer.h>
 #include <ucs/sys/compiler.h>
 #include <ucs/sys/checker.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/math.h>
@@ -566,6 +567,18 @@ static void ucs_log_atfork_post()
     ucs_log_pid = getpid();
 }
 
+/* The host name is read again by the next user, since the process may be
+ * restored from a checkpoint on another host */
+static void ucs_log_update_hostname(void)
+{
+    ucs_strncpy_zero(ucs_log_hostname, ucs_get_host_name(),
+                     sizeof(ucs_log_hostname));
+}
+
+static ucs_process_state_handler_t ucs_log_process_state_handler = {
+    .init = ucs_log_update_hostname
+};
+
 void ucs_log_init()
 {
     const char *next_token;
@@ -590,7 +603,8 @@ void ucs_log_init()
     ucs_spinlock_init(&ucs_log_global_filter_lock, 0);
     kh_init_inplace(ucs_log_filter, &ucs_log_global_filter);
 
-    strcpy(ucs_log_hostname, ucs_get_host_name());
+    ucs_log_update_hostname();
+    ucs_process_state_register(&ucs_log_process_state_handler);
     ucs_log_file           = stdout;
     ucs_log_file_base_name = NULL;
     ucs_log_file_close     = 0;
@@ -614,6 +628,7 @@ void ucs_log_cleanup()
 
     ucs_assert(ucs_log_initialized);
 
+    ucs_process_state_unregister(&ucs_log_process_state_handler);
     ucs_log_flush();
     if (ucs_log_file_close) {
         fclose(ucs_log_file);

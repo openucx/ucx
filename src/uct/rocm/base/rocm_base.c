@@ -14,6 +14,7 @@
 #include <ucs/sys/module.h>
 #include <ucs/sys/sock.h>
 #include <ucs/memory/memtype_cache.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/type/init_once.h>
 #include <sys/utsname.h>
 #include <pthread.h>
@@ -94,13 +95,43 @@ uct_rocm_base_get_initial_device(ucs_sys_device_t *sys_dev_p)
     *sys_dev_p = sys_dev;
 }
 
-static hsa_status_t uct_rocm_hsa_agent_callback(hsa_agent_t agent, void* data)
+static ucs_init_once_t uct_rocm_base_topo_init_once = UCS_INIT_ONCE_INITIALIZER;
+
+static void uct_rocm_base_topo_register_gpus(void)
 {
     const unsigned sys_device_priority = 10;
-    hsa_device_type_t device_type;
     ucs_sys_device_t sys_dev;
     char device_name[10];
-    ucs_status_t status;
+    int i;
+
+    for (i = 0; i < uct_rocm_base_agents.num_gpu; ++i) {
+        if (uct_rocm_base_get_sys_dev(uct_rocm_base_agents.gpu_agents[i],
+                                      &sys_dev) != UCS_OK) {
+            continue;
+        }
+
+        ucs_snprintf_safe(device_name, sizeof(device_name), "GPU%d", i);
+        ucs_topo_sys_device_set_name(sys_dev, device_name,
+                                     sys_device_priority);
+        ucs_topo_sys_device_set_class(sys_dev, UCS_TOPO_DEVICE_CLASS_ACC);
+    }
+}
+
+/* The GPUs are registered again in the topology, which is released with the
+ * process state */
+static void uct_rocm_base_topo_release(void)
+{
+    UCS_CLEANUP_ONCE(&uct_rocm_base_topo_init_once) {
+    }
+}
+
+static ucs_process_state_handler_t uct_rocm_base_process_state_handler = {
+    .cleanup = uct_rocm_base_topo_release
+};
+
+static hsa_status_t uct_rocm_hsa_agent_callback(hsa_agent_t agent, void* data)
+{
+    hsa_device_type_t device_type;
 
     ucs_assert(uct_rocm_base_agents.num < MAX_AGENTS);
 
@@ -110,15 +141,6 @@ static hsa_status_t uct_rocm_hsa_agent_callback(hsa_agent_t agent, void* data)
     }
     else if (device_type == HSA_DEVICE_TYPE_GPU) {
         uct_rocm_base_agents.gpu_agents[uct_rocm_base_agents.num_gpu] = agent;
-
-        status = uct_rocm_base_get_sys_dev(agent, &sys_dev);
-        if (status == UCS_OK) {
-            ucs_snprintf_safe(device_name, sizeof(device_name), "GPU%d",
-                              uct_rocm_base_agents.num_gpu);
-            ucs_topo_sys_device_set_name(sys_dev, device_name,
-                                         sys_device_priority);
-            ucs_topo_sys_device_set_class(sys_dev, UCS_TOPO_DEVICE_CLASS_ACC);
-        }
         ucs_trace("found gpu agent %lu", agent.handle);
         uct_rocm_base_agents.num_gpu++;
     }
@@ -169,6 +191,17 @@ hsa_status_t uct_rocm_base_init(void)
 
 end:
     pthread_mutex_unlock(&rocm_init_mutex);
+
+    if (status == HSA_STATUS_SUCCESS) {
+        /* Querying the resources of a component does not require a memory
+         * domain, so the last release could reset the registration meanwhile */
+        ucs_process_state_hold();
+        UCS_INIT_ONCE(&uct_rocm_base_topo_init_once) {
+            uct_rocm_base_topo_register_gpus();
+        }
+        ucs_process_state_release();
+    }
+
     return status;
 }
 
@@ -739,6 +772,11 @@ UCS_MODULE_INIT() {
     return UCS_OK;
 }
 
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_rocm_base_process_state_handler);
+}
+
 UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_rocm_base_process_state_handler);
     uct_rocm_base_vmm_registry_cleanup();
 }

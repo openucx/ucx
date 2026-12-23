@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Shanghai Zhaoxin Semiconductor Co., Ltd. 2020. ALL RIGHTS RESERVED.
 *
@@ -381,8 +381,11 @@ void ucs_x86_init_tsc_freq()
             freq = ucs_arch_x86_tsc_freq_measure();
         }
 
+        /* Threads which read the clock without holding the process state
+         * must not see the TSC enabled with a zero frequency */
+        ucs_arch_x86_tsc_freq = freq;
+        ucs_memory_cpu_store_fence();
         ucs_arch_x86_enable_rdtsc = UCS_YES;
-        ucs_arch_x86_tsc_freq     = freq;
     } else {
         ucs_arch_x86_enable_rdtsc = UCS_NO;
     }

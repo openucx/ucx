@@ -20,6 +20,7 @@ extern "C" {
 #include <ucp/rndv/proto_rndv.h>
 #include <uct/base/uct_iface.h>
 #include <ucs/memory/numa.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/topo/base/topo.h>
 #include <ucs/type/cpu_set.h>
@@ -2974,6 +2975,13 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_mock_rcx_trio_local_distance_get,
 
 class test_ucp_proto_mock_scoped_acc_devices {
 protected:
+    /* The mock GPUs are registered in the topology, which is released with the
+     * last UCP context of the test, before this destructor runs */
+    test_ucp_proto_mock_scoped_acc_devices()
+    {
+        ucs_process_state_hold();
+    }
+
     ~test_ucp_proto_mock_scoped_acc_devices()
     {
         for (auto sys_dev : m_gpus) {
@@ -2984,6 +2992,8 @@ protected:
                         UCS_OK);
             }
         }
+
+        ucs_process_state_release();
     }
 
     static ucs_sys_device_t register_mock_gpu(uint8_t slot)

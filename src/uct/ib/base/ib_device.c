@@ -17,6 +17,7 @@
 #include <ucs/debug/log.h>
 #include <ucs/async/async.h>
 #include <ucs/sys/compiler.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/netlink.h>
 #include <ucs/sys/sock.h>
@@ -102,6 +103,8 @@ UCS_ARRAY_DECLARE_TYPE(uct_ib_device_subnet_array_t, unsigned,
 KHASH_MAP_INIT_INT(uct_ib_device_to_ndev, unsigned);
 
 static khash_t(uct_ib_device_to_ndev) ib_dev_to_ndev_map;
+static pthread_mutex_t uct_ib_device_to_ndev_cache_lock =
+        PTHREAD_MUTEX_INITIALIZER;
 
 #ifdef ENABLE_STATS
 static ucs_stats_class_t uct_ib_device_stats_class = {
@@ -1625,8 +1628,6 @@ ucs_status_t
 uct_ib_device_get_roce_ndev_index(uct_ib_device_t *dev, uint8_t port_num,
                                   uint8_t gid_index, unsigned *ndev_index_p)
 {
-    static pthread_mutex_t uct_ib_device_to_ndev_cache_lock =
-                                          PTHREAD_MUTEX_INITIALIZER;
     ucs_status_t status;
     khint32_t ib_key;
     char ndev_name[IFNAMSIZ];
@@ -1769,3 +1770,23 @@ int uct_ib_device_is_smi(struct ibv_device *ibv_device)
     return 0;
 }
 #endif
+
+/* Network device indexes depend on the network namespace */
+static void uct_ib_device_global_cleanup(void)
+{
+    pthread_mutex_lock(&uct_ib_device_to_ndev_cache_lock);
+    kh_clear(uct_ib_device_to_ndev, &ib_dev_to_ndev_map);
+    pthread_mutex_unlock(&uct_ib_device_to_ndev_cache_lock);
+}
+
+static ucs_process_state_handler_t uct_ib_device_process_state_handler = {
+    .cleanup = uct_ib_device_global_cleanup
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_ib_device_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_ib_device_process_state_handler);
+}

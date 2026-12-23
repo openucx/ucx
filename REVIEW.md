@@ -169,6 +169,12 @@ Focused checks:
   reporting a finding. For keyed or cached resources, trace the key/value scope
   end to end and check whether cleanup affects only the intended key, all
   matching keys, or unrelated live users.
+- When a PR adds or changes process-wide state, check that the cleanup of its
+  last user releases or resets it, as the process-wide state rule in
+  `src/AGENTS.md` requires, and that no object which is not a user can still
+  use it after the cleanup. Look for global or static variables, caches,
+  `UCS_INIT_ONCE` blocks, `UCS_STATIC_INIT` and `UCS_STATIC_CLEANUP`, threads,
+  file descriptors, and init/shutdown calls of other libraries such as NVML.
 - When a change marks, initializes, validates, or reclassifies an object/state,
   trace the object from acquisition to first use. The fix should be placed at
   the earliest point where the invariant becomes true, before any consumer can

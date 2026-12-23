@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -13,6 +13,8 @@ extern "C" {
 }
 
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <time.h>
 
 
@@ -101,6 +103,28 @@ UCS_TEST_F(test_vfs_sock, send_recv_mount_reply) {
 
     close(msg_out.fd);
     close(fd);
+}
+
+UCS_TEST_F(test_vfs_sock, send_after_shutdown) {
+    ucs_vfs_sock_message_t msg = {};
+    int status;
+    pid_t pid;
+
+    /* Stopping the VFS thread shuts its socket down, which must fail the send
+     * instead of terminating the process */
+    ASSERT_EQ(0, shutdown(m_sockets[0], SHUT_RDWR)) << strerror(errno);
+
+    pid = fork();
+    ASSERT_NE(-1, pid) << strerror(errno);
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        msg.action = UCS_VFS_SOCK_ACTION_MOUNT;
+        _exit((ucs_vfs_sock_send(m_sockets[0], &msg) == -EPIPE) ? 0 : 1);
+    }
+
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status)) << ucs::exit_status_info(status);
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
 UCS_TEST_F(test_vfs_sock, send_recv_nop) {

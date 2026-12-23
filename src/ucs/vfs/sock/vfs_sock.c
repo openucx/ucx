@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -123,8 +123,9 @@ int ucs_vfs_sock_send(int sockfd, const ucs_vfs_sock_message_t *vfs_msg)
         memcpy(CMSG_DATA(cmsgp), &vfs_msg->fd, sizeof(vfs_msg->fd));
     }
 
+    /* The socket can be shut down meanwhile to stop the VFS thread */
     do {
-        nsent = sendmsg(sockfd, &msgh, 0);
+        nsent = sendmsg(sockfd, &msgh, MSG_NOSIGNAL);
     } while ((nsent < 0) && (errno == EINTR));
     return ucs_vfs_sock_retval(nsent, iov.iov_len);
 }
