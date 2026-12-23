@@ -15,6 +15,11 @@ typedef struct uct_rc_gdaki_ep {
     uint8_t                          dev_ep_init;
     /* An error event was received, and reporting it was scheduled */
     uint8_t                          error_scheduled;
+    /* The device endpoint was obtained with
+     * UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER */
+    uint8_t                          failover;
+    /* Paused by uct_ep_failover_pause(), until failed */
+    uint8_t                          paused;
     uct_rc_gdaki_channel_block_mem_t mem;
     uct_rc_gdaki_channel_block_t     *channel_block;
 } uct_rc_gdaki_ep_t;
@@ -54,6 +59,8 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg);
 
 
 ucs_status_t
-uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p);
+uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p);
 
 #endif /* UCT_GDAKI_EP_H */

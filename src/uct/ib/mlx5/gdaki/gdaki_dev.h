@@ -29,13 +29,23 @@ typedef struct {
     uct_device_ep_t              super;
     void                         *atomic_va;
     uint8_t                      *sq_wqe_daddr;
+    /* How long device operations wait for failover of a failed QP */
+    uint64_t                     failover_timeout_ns;
 
     uint32_t                     atomic_lkey;
     uint16_t                     sq_wqe_num;
     uint16_t                     sq_fc_mask;
     uint8_t                      channel_mask;
+    /* The host fails over failed QPs, see
+     * UCT_EP_GET_DEVICE_EP_FLAG_FAILOVER */
+    uint8_t                      failover;
+    /* Set by the host while it fails over, see uct_ep_failover_pause() */
+    uint8_t                      paused;
+    /* Set by the host when a QP failed with an error that failover does not
+     * handle, so the device reports it instead of waiting */
+    uint8_t                      error;
 
-    uint8_t                      pad[31];
+    uint8_t                      pad[20];
 
     uct_rc_gdaki_dev_qp_t        qps[0];
 } uct_rc_gdaki_dev_ep_t;
