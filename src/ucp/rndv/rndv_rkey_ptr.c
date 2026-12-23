@@ -376,7 +376,7 @@ ucp_proto_rndv_rkey_ptr_mtype_copy_progress(uct_pending_req_t *uct_req)
                                     req->send.state.dt_iter.length,
                                     rkey_buffer, local_mem_type,
                                     rpriv->dst_md_index);
-    if (ppln_data->rkey == NULL) {
+    if (ppln_data == NULL) {
         ucs_error("ep %p: failed to get local ptr for address 0x%" PRIx64
                   " length %zu mem_type %s on md_index %u",
                   req->send.ep, remote_address, req->send.state.dt_iter.length,

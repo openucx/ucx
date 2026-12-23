@@ -192,6 +192,7 @@ protected:
                                    &sys_distance);
     std::vector<ucs_sys_dev_distance_t> collect_sys_distances(
                                              const ucp_memory_info_t &mem_info);
+    void pack_sysv_rkey(ucp_mem_h *memh_p, void **rkey_buffer_p);
 
 private:
     void check_distance_precision(double rkey_value, double topo_value,
@@ -1334,6 +1335,97 @@ UCS_TEST_P(test_ucp_mmap, rkey_api_lanes_distance)
         status = ucp_mem_unmap(sender().ucph(), memh);
         ASSERT_UCS_OK(status);
     }
+}
+
+/* Allocate a sysv segment on the receiver, which the sender can reach, and
+ * pack its remote key */
+void test_ucp_mmap::pack_sysv_rkey(ucp_mem_h *memh_p, void **rkey_buffer_p)
+{
+    ucp_mem_map_params_t params;
+    size_t rkey_size;
+
+    params.field_mask = UCP_MEM_MAP_PARAM_FIELD_LENGTH |
+                        UCP_MEM_MAP_PARAM_FIELD_FLAGS;
+    params.length     = 4096;
+    params.flags      = UCP_MEM_MAP_ALLOCATE;
+    if (ucp_mem_map(receiver().ucph(), &params, memh_p) != UCS_OK) {
+        UCS_TEST_SKIP_R("sysv allocation is not supported");
+    }
+
+    if (!(ucp_ep_config(sender().ep())->key.reachable_md_map &
+          UCS_BIT((*memh_p)->alloc_md_index))) {
+        ASSERT_UCS_OK(ucp_mem_unmap(receiver().ucph(), *memh_p));
+        UCS_TEST_SKIP_R("sysv md is not reachable");
+    }
+
+    ASSERT_UCS_OK(ucp_rkey_pack(receiver().ucph(), *memh_p, rkey_buffer_p,
+                                &rkey_size));
+}
+
+UCS_TEST_P(test_ucp_mmap, peer_mem_get_unreachable, "ALLOC_PRIO=md:sysv")
+{
+    ucp_mem_h memh;
+    void *rkey_buffer;
+
+    pack_sysv_rkey(&memh, &rkey_buffer);
+
+    ucp_md_index_t md_index = memh->alloc_md_index;
+    uint64_t address        = (uintptr_t)ucp_memh_address(memh);
+    size_t length           = ucp_memh_length(memh);
+
+    /* Remove the segment, so the sender cannot attach it */
+    ASSERT_UCS_OK(ucp_mem_unmap(receiver().ucph(), memh));
+
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(nullptr,
+                  ucp_ep_peer_mem_get(sender().ucph(), sender().ep(), address,
+                                      length, rkey_buffer,
+                                      UCS_MEMORY_TYPE_HOST, md_index));
+    }
+
+    ucp_rkey_buffer_release(rkey_buffer);
+}
+
+/*
+ * A valid entry which is too small for a request is destroyed and the peer
+ * memory is mapped again for the larger size. If that mapping fails, the entry
+ * is removed rather than left destroyed for the next request.
+ */
+UCS_TEST_P(test_ucp_mmap, peer_mem_get_larger_unreachable, "ALLOC_PRIO=md:sysv")
+{
+    /* A mapping needs a memory type endpoint to register it */
+    const ucs_memory_type_t local_mem_type = UCS_MEMORY_TYPE_CUDA;
+    ucp_mem_h memh;
+    void *rkey_buffer;
+
+    if (sender().worker()->mem_type_ep[local_mem_type] == NULL) {
+        UCS_TEST_SKIP_R("no cuda memory type endpoint");
+    }
+
+    pack_sysv_rkey(&memh, &rkey_buffer);
+
+    ucp_md_index_t md_index = memh->alloc_md_index;
+    uint64_t address        = (uintptr_t)ucp_memh_address(memh);
+    size_t length           = ucp_memh_length(memh);
+
+    for (size_t size : {length / 4, length / 2}) {
+        EXPECT_NE(nullptr,
+                  ucp_ep_peer_mem_get(sender().ucph(), sender().ep(), address,
+                                      size, rkey_buffer, local_mem_type,
+                                      md_index));
+    }
+
+    /* Remove the segment, which the destroyed entry was the last to attach */
+    ASSERT_UCS_OK(ucp_mem_unmap(receiver().ucph(), memh));
+
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(nullptr,
+                  ucp_ep_peer_mem_get(sender().ucph(), sender().ep(), address,
+                                      length, rkey_buffer, local_mem_type,
+                                      md_index));
+    }
+
+    ucp_rkey_buffer_release(rkey_buffer);
 }
 
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_mmap)
