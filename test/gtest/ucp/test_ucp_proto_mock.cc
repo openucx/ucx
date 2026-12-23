@@ -1564,7 +1564,7 @@ private:
         }
 
         if (m_affinity_set) {
-            ucs_sys_setaffinity(&m_orig_affinity);
+            EXPECT_EQ(0, ucs_sys_setaffinity(&m_orig_affinity));
             m_affinity_set = false;
         }
     }
