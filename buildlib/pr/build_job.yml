@@ -92,6 +92,9 @@ jobs:
           musa_amd64:
             CONTAINER: musa_amd64
             build_mode: musa
+          ubuntu2404_obj_size:
+            CONTAINER: ubuntu2404
+            build_mode: obj_size
       # ICC/PGI matrix
       ${{ if contains(parameters.name, 'icc_pgi') }}:
         matrix:
