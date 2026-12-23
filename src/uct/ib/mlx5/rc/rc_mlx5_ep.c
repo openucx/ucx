@@ -2348,7 +2348,7 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
 
     ep->super.super.atomic_mr_offset = uct_ib_md_atomic_offset(
             rc_addr->atomic_mr_id);
-    ep->super.flush_mr_64k          = 0;
+    ep->super.peer_addr_flags       = 0;
     ep->super.super.flags           |= UCT_RC_EP_FLAG_CONNECTED;
 
     addr_length = UCS_PARAM_VALUE(UCT_EP_CONNECT_TO_EP_PARAM_FIELD, params,
@@ -2362,8 +2362,7 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
     if ((ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) &&
         (addr_length >= sizeof(*ext_addr) + sizeof(uint16_t))) {
-        ep->super.flush_mr_64k     = !!(ext_addr->flags &
-                                        UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_MR_64K);
+        ep->super.peer_addr_flags  = ext_addr->flags;
         ptr                        = ext_addr + 1;
         flush_rkey_hi              = *ucs_serialize_next(&ptr, uint16_t);
         ep->super.super.flush_rkey = (flush_rkey_hi << 16) |
