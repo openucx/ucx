@@ -68,7 +68,7 @@ public:
         MULTI_THREAD_WORKER   /* workers are multi-threaded, context is mt-single */
     };
 
-    virtual std::string init_skip_filter() const
+    virtual std::vector<std::string> init_skip_filters() const
     {
         return {};
     }
@@ -202,8 +202,8 @@ public:
 
         void set_ep(ucp_ep_h ep, int worker_index, int ep_index);
 
-        /* Find filtered init error since first_error matching the test's
-         * init_skip_filter() */
+        /* Find filtered init error since first_error matching one of the
+         * test's init_skip_filters() */
         std::vector<std::string>::iterator
         find_filtered_init_error(size_t first_error) const;
 
