@@ -204,6 +204,17 @@ typedef ucs_status_t (*ucp_proto_rma_sgl_post_func_t)(
         const uint64_t *remote_addrs, uct_rkey_t const *rkeys, size_t count);
 
 
+/**
+ * Equal pieces of an RMA SGL element, each contiguous on both sides.
+ */
+typedef struct {
+    size_t length;        /* Length of each piece */
+    size_t count;         /* Number of pieces in the element */
+    size_t local_stride;  /* Distance between local pieces */
+    size_t remote_stride; /* Distance between remote pieces */
+} ucp_proto_rma_sgl_pieces_t;
+
+
 ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
                                   const char *perf_name,
                                   ucp_proto_perf_t **perf_p,
