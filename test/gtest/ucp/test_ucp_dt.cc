@@ -391,6 +391,8 @@ protected:
     {
         EXPECT_EQ(offset, m_dt_iter.offset);
         EXPECT_EQ(frag_offset, m_dt_iter.type.sgl.frag_offset);
+        EXPECT_EQ((offset == 0) && (frag_offset == 0),
+                  !!ucp_datatype_iter_is_begin(&m_dt_iter));
     }
 
     void start_partial_elem(size_t max_frag_length)

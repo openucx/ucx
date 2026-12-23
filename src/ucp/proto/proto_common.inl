@@ -102,7 +102,7 @@ ucp_proto_request_restart_or_complete(ucp_request_t *req, ucs_status_t status,
     if (ucs_unlikely(status != UCS_OK) &&
         ucp_ep_err_mode_eq(req->send.ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
         !(req->send.ep->flags & UCP_EP_FLAG_FAILED)) {
-        ucp_proto_request_restart(req);
+        ucp_proto_request_restart_from_completion(req);
         return;
     }
 

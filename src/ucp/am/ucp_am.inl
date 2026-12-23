@@ -1,5 +1,5 @@
 /**
- * Copyright (C) 2022, NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2022-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -10,6 +10,7 @@
 #include <ucp/core/ucp_request.h>
 #include <ucp/proto/proto_init.h>
 #include <ucp/proto/proto_select.inl>
+#include <ucs/datastruct/mpool.inl>
 
 
 #define UCP_PROTO_AM_OP_ID_MASK \
@@ -22,6 +23,14 @@ ucp_am_fill_header(ucp_am_hdr_t *hdr, ucp_request_t *req)
     hdr->am_id         = req->send.msg_proto.am.am_id;
     hdr->flags         = req->send.msg_proto.am.flags;
     hdr->header_length = req->send.msg_proto.am.header.length;
+}
+
+static UCS_F_ALWAYS_INLINE void
+ucp_am_zcopy_release_header(ucp_request_t *req)
+{
+    ucs_assert(req->send.msg_proto.am.header.reg_desc != NULL);
+    ucs_mpool_put_inline(req->send.msg_proto.am.header.reg_desc);
+    req->send.msg_proto.am.header.reg_desc = NULL;
 }
 
 static UCS_F_ALWAYS_INLINE int

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -274,15 +274,17 @@ static UCS_F_ALWAYS_INLINE ucs_status_t ucp_proto_multi_zcopy_progress(
         status = ucp_proto_request_zcopy_init(req, mpriv->reg_md_map,
                                               uct_comp_cb, uct_mem_flags,
                                               dt_mask);
-        if (status != UCS_OK) {
-            goto out_abort;
+        if (ucs_unlikely(status != UCS_OK)) {
+            ucp_proto_request_zcopy_reg_failed(req, status);
+            return UCS_OK;
         }
 
         ucp_proto_multi_request_init(req);
         if (init_func != NULL) {
             status = init_func(req);
             if (status != UCS_OK) {
-                goto out_abort;
+                ucp_proto_request_abort(req, status);
+                return UCS_OK;
             }
         }
 
@@ -291,9 +293,6 @@ static UCS_F_ALWAYS_INLINE ucs_status_t ucp_proto_multi_zcopy_progress(
 
     return ucp_proto_multi_progress(req, mpriv, send_func, complete_func,
                                     dt_mask);
-out_abort:
-    ucp_proto_request_abort(req, status);
-    return UCS_OK; /* remove from pending after request is completed */
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t ucp_proto_multi_lane_map_progress(
@@ -403,8 +402,16 @@ static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_multi_rma_init_func(ucp_request_t *req)
 {
     const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
+    ucp_ep_h ep                         = req->send.ep;
 
-    return ucp_ep_rma_handle_fence(req->send.ep, req, mpriv->lane_map);
+    /* A failed lane can leave the flush set before its completions arrive. */
+    if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        !(req->flags & UCP_REQUEST_FLAG_PENDING_RMA) &&
+        (req->id == UCS_PTR_MAP_KEY_INVALID)) {
+        ucp_ep_pending_rma_reqs_add(req);
+    }
+
+    return ucp_ep_rma_handle_fence(ep, req, mpriv->lane_map);
 }
 
 /* Split the SGL by its total length, like a multi-lane contiguous message */
