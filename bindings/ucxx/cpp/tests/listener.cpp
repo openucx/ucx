@@ -2,7 +2,17 @@
  * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <functional>
+#include <future>
+#include <iostream>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <tuple>
 #include <ucs/config/types.h>
 #include <ucs/type/status.h>
@@ -39,7 +49,9 @@ static void listenerCallback(ucp_conn_request_h connRequest, void* arg)
   attr.field_mask = UCP_CONN_REQUEST_ATTR_FIELD_CLIENT_ADDR;
 
   listenerContainer->status = ucp_conn_request_query(connRequest, &attr);
-  if (listenerContainer->status != UCS_OK) return;
+  if (listenerContainer->status != UCS_OK) {
+    return;
+  }
 
   listenerContainer->endpoint = listenerContainer->listener->endpointBuilder(connRequest)
                                   .endpointErrorHandling(listenerContainer->endpointErrorHandling)
@@ -119,8 +131,9 @@ TEST_P(ListenerTest, EndpointSendRecv)
   auto ep = _worker->endpointBuilder("127.0.0.1", listener->getPort())
               .endpointErrorHandling(_endpointErrorHandling)
               .build();
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     progress();
+  }
 
   std::vector<std::shared_ptr<ucxx::Request>> requests;
 
@@ -160,16 +173,18 @@ TEST_P(ListenerTest, IsAlive)
   auto ep = _worker->endpointBuilder("127.0.0.1", listener->getPort())
               .endpointErrorHandling(_endpointErrorHandling)
               .build();
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     _worker->progress();
+  }
 
   ASSERT_TRUE(ep->isAlive());
 
   std::vector<int> buf{123};
   std::shared_ptr<ucxx::Request> send_req =
     ep->tagSendBuilder(buf.data(), buf.size() * sizeof(int), ucxx::Tag{0}).build();
-  while (!send_req->isCompleted())
+  while (!send_req->isCompleted()) {
     _worker->progress();
+  }
 
   listenerContainer->endpoint = nullptr;
 
@@ -178,10 +193,11 @@ TEST_P(ListenerTest, IsAlive)
     return !ep->isAlive();
   });
 
-  if (_endpointErrorHandling)
+  if (_endpointErrorHandling) {
     ASSERT_FALSE(ep->isAlive());
-  else
+  } else {
     ASSERT_TRUE(ep->isAlive());
+  }
 }
 
 TEST_P(ListenerTest, RaiseOnError)
@@ -193,8 +209,9 @@ TEST_P(ListenerTest, RaiseOnError)
   auto ep = _worker->endpointBuilder("127.0.0.1", listener->getPort())
               .endpointErrorHandling(_endpointErrorHandling)
               .build();
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     _worker->progress();
+  }
 
   listenerContainer->endpoint = nullptr;
 
@@ -208,7 +225,9 @@ TEST_P(ListenerTest, RaiseOnError)
     return false;
   });
 
-  if (_endpointErrorHandling) EXPECT_THROW(ep->raiseOnError(), ucxx::Error);
+  if (_endpointErrorHandling) {
+    EXPECT_THROW(ep->raiseOnError(), ucxx::Error);
+  }
 }
 
 TEST_P(ListenerTest, EndpointCloseCallback)
@@ -235,8 +254,9 @@ TEST_P(ListenerTest, EndpointCloseCallback)
     },
     callbackData);
 
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     _worker->progress();
+  }
 
   ASSERT_FALSE(callbackData->closed);
   ASSERT_EQ(callbackData->status, UCS_INPROGRESS);
@@ -262,8 +282,9 @@ TEST_P(ListenerTest, EndpointNonBlockingClose)
               .endpointErrorHandling(_endpointErrorHandling)
               .build();
 
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     _worker->progress();
+  }
 
   auto closeRequest = ep->closeBuilder().build();
 
@@ -273,10 +294,11 @@ TEST_P(ListenerTest, EndpointNonBlockingClose)
   };
   loopWithTimeout(std::chrono::milliseconds(5000), f);
 
-  if (_endpointErrorHandling)
+  if (_endpointErrorHandling) {
     ASSERT_FALSE(ep->isAlive());
-  else
+  } else {
     ASSERT_TRUE(ep->isAlive());
+  }
   EXPECT_NE(closeRequest->getStatus(), UCS_INPROGRESS);
 }
 
@@ -298,8 +320,9 @@ TEST_P(ListenerTest, EndpointNonBlockingCloseWithCallbacks)
               .build();
   ep->setCloseCallback(closeCallback, closeCallbackEndpoint);
 
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     _worker->progress();
+  }
 
   auto closeRequest = ep->closeBuilder()
                         .pythonFuture(false)
@@ -313,10 +336,11 @@ TEST_P(ListenerTest, EndpointNonBlockingCloseWithCallbacks)
   };
   loopWithTimeout(std::chrono::milliseconds(5000), f);
 
-  if (_endpointErrorHandling)
+  if (_endpointErrorHandling) {
     ASSERT_FALSE(ep->isAlive());
-  else
+  } else {
     ASSERT_TRUE(ep->isAlive());
+  }
   EXPECT_NE(closeRequest->getStatus(), UCS_INPROGRESS);
   ASSERT_NE(*closeCallbackEndpoint, UCS_INPROGRESS);
   ASSERT_NE(*closeCallbackRequest, UCS_INPROGRESS);
@@ -330,10 +354,11 @@ TEST_P(ListenerPortTest, Port)
   auto listener          = buildListener(listenerContainer);
   _worker->progress();
 
-  if (GetParam() == 0)
+  if (GetParam() == 0) {
     ASSERT_GE(listener->getPort(), 1024);
-  else
+  } else {
     ASSERT_EQ(listener->getPort(), 12345);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(PortAssignment, ListenerPortTest, ::testing::Values(0, 12345));
@@ -424,8 +449,9 @@ class ListenerCudaCloseAfterSendTest : public ::testing::Test {
     std::vector<size_t> sizes(NumBuffers, BufferSize);
     std::vector<int> isCuda(NumBuffers, true);
 
-    for (const auto& buffer : buffers)
+    for (const auto& buffer : buffers) {
       pointers.push_back(buffer->data());
+    }
 
     return endpoint->tagMultiSendBuilder(pointers, sizes, isCuda, Tag).pythonFuture(false).build();
   }
@@ -450,8 +476,11 @@ class ListenerCudaCloseAfterSendTest : public ::testing::Test {
     const std::shared_ptr<ucxx::RequestTagMulti>& request)
   {
     std::vector<std::shared_ptr<ucxx::Buffer>> buffers;
-    for (const auto& child : request->_bufferRequests)
-      if (child->buffer) buffers.push_back(child->buffer);
+    for (const auto& child : request->_bufferRequests) {
+      if (child->buffer) {
+        buffers.push_back(child->buffer);
+      }
+    }
     return buffers;
   }
 
@@ -608,8 +637,9 @@ TEST_F(ListenerHostTest, BindToHost)
   ASSERT_GE(listener->getPort(), 1024);
 
   auto ep = _worker->endpointBuilder("127.0.0.1", listener->getPort()).build();
-  while (listenerContainer->endpoint == nullptr)
+  while (listenerContainer->endpoint == nullptr) {
     progress();
+  }
 
   std::vector<std::shared_ptr<ucxx::Request>> requests;
 
@@ -635,5 +665,393 @@ TEST_F(ListenerHostTest, BindToInvalidHost)
                                .build(),
                ucxx::Error);
 }
+
+enum class ListenerCloseAction {
+  Accept,
+  AcceptAndClose,
+  Reject,
+};
+
+struct ListenerCloseContainer {
+  std::mutex mutex{};
+  std::condition_variable cv{};
+  std::shared_ptr<ucxx::Listener> listener{nullptr};
+  std::vector<std::shared_ptr<ucxx::Endpoint>> endpoints{};
+  std::vector<std::string> errors{};
+  size_t callbackCount{0};
+  ListenerCloseAction action{ListenerCloseAction::Accept};
+  std::function<void()> onCallbackEnter{};  ///< Called on entry, without holding `mutex`
+};
+
+static void listenerCloseCallback(ucp_conn_request_h connRequest, void* arg)
+{
+  auto container = reinterpret_cast<ListenerCloseContainer*>(arg);
+  if (container->onCallbackEnter) {
+    container->onCallbackEnter();
+  }
+  {
+    std::lock_guard<std::mutex> lock(container->mutex);
+    ++container->callbackCount;
+    if (container->listener == nullptr) {
+      container->errors.push_back("callback called after the listener was released");
+    } else if (container->action == ListenerCloseAction::Reject) {
+      container->listener->reject(connRequest);
+    } else {
+      try {
+        container->endpoints.push_back(
+          container->listener->endpointBuilder(connRequest).endpointErrorHandling(true).build());
+      } catch (const ucxx::Error& e) {
+        container->errors.push_back(std::string("endpoint creation failed: ") + e.what());
+      }
+      if (container->action == ListenerCloseAction::AcceptAndClose) {
+        container->listener->close();
+      }
+    }
+  }
+  container->cv.notify_all();
+}
+
+class ListenerCloseTest : public ::testing::Test,
+                          public ::testing::WithParamInterface<ProgressMode> {
+ protected:
+  // Safety net only to prevent hangs, tests synchronize on state changes.
+  static constexpr std::chrono::seconds SafetyTimeout{30};
+
+  std::shared_ptr<ucxx::Context> _context{
+    ucxx::contextBuilder(ucxx::Context::defaultFeatureFlags).build()};
+  std::shared_ptr<ucxx::Worker> _worker{nullptr};
+  ProgressMode _progressMode{ProgressMode::Polling};
+  ListenerCloseContainer _container{};
+  std::vector<std::shared_ptr<ucxx::Endpoint>> _clients{};
+
+  void SetUp() override
+  {
+    _progressMode = GetParam();
+    _worker       = _context->workerBuilder().build();
+    if (_progressMode == ProgressMode::ThreadPolling) {
+      _worker->startProgressThread(true);
+    } else if (_progressMode == ProgressMode::ThreadBlocking) {
+      _worker->startProgressThread(false);
+    }
+  }
+
+  void TearDown() override
+  {
+    _clients.clear();
+    {
+      std::lock_guard<std::mutex> lock(_container.mutex);
+      _container.endpoints.clear();
+      _container.listener = nullptr;
+    }
+    if (isProgressThreadMode()) {
+      _worker->stopProgressThread();
+    }
+  }
+
+  bool isProgressThreadMode() const
+  {
+    return _progressMode == ProgressMode::ThreadPolling ||
+           _progressMode == ProgressMode::ThreadBlocking;
+  }
+
+  std::shared_ptr<ucxx::Listener> buildListener()
+  {
+    std::lock_guard<std::mutex> lock(_container.mutex);
+    _container.listener = _worker->listenerBuilder(0, listenerCloseCallback, &_container).build();
+    return _container.listener;
+  }
+
+  std::shared_ptr<ucxx::Endpoint> connect(uint16_t port)
+  {
+    auto ep = _worker->endpointBuilder("127.0.0.1", port).endpointErrorHandling(true).build();
+    _clients.push_back(ep);
+    return ep;
+  }
+
+  size_t callbackCount()
+  {
+    std::lock_guard<std::mutex> lock(_container.mutex);
+    return _container.callbackCount;
+  }
+
+  std::vector<std::string> callbackErrors()
+  {
+    std::lock_guard<std::mutex> lock(_container.mutex);
+    return _container.errors;
+  }
+
+  size_t serverEndpointCount()
+  {
+    std::lock_guard<std::mutex> lock(_container.mutex);
+    return _container.endpoints.size();
+  }
+
+  /**
+   * Wait until the listener callback has been called `count` times.
+   *
+   * Progress is driven explicitly in polling mode, otherwise wait for the progress thread
+   * to notify.
+   */
+  bool waitForCallbacks(size_t count)
+  {
+    if (isProgressThreadMode()) {
+      std::unique_lock<std::mutex> lock(_container.mutex);
+      return _container.cv.wait_for(
+        lock, SafetyTimeout, [this, count]() { return _container.callbackCount >= count; });
+    }
+    return loopWithTimeout(SafetyTimeout, [this, count]() {
+      _worker->progress();
+      return callbackCount() >= count;
+    });
+  }
+
+  /**
+   * Wait until `client` reached a terminal state or the listener callback was called
+   * more than `count` times.
+   *
+   * The connection attempt to a closed listener is refused and the client endpoint
+   * errors. Once that happened the server will never deliver a connection request for
+   * it, proving the callback was not called. If the listener was not closed the
+   * callback is called instead and the wait finishes too.
+   *
+   * The port of the closed listener cannot be taken by another listener in the
+   * meantime: the accepted connection of the server endpoint, which the tests keep
+   * alive, remains bound to it, and Linux never assigns a port that is still bound
+   * when binding to port 0, even with `SO_REUSEADDR`.
+   */
+  bool waitForRejectionOrCallback(std::shared_ptr<ucxx::Endpoint> client, size_t count)
+  {
+    return loopWithTimeout(SafetyTimeout, [this, client, count]() {
+      if (!isProgressThreadMode()) {
+        _worker->progress();
+      }
+      return !client->isAlive() || callbackCount() > count;
+    });
+  }
+};
+
+TEST_P(ListenerCloseTest, CloseStopsCallbacks)
+{
+  auto listener = buildListener();
+  auto port     = listener->getPort();
+
+  connect(port);
+  ASSERT_TRUE(waitForCallbacks(1));
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_EQ(serverEndpointCount(), 1u);
+
+  ASSERT_FALSE(listener->isClosed());
+  ASSERT_NE(listener->getHandle(), nullptr);
+
+  listener->close();
+  ASSERT_TRUE(listener->isClosed());
+  ASSERT_EQ(listener->getHandle(), nullptr);
+  ASSERT_EQ(listener->getPort(), port);
+
+  // Closing is idempotent.
+  listener->close();
+  ASSERT_TRUE(listener->isClosed());
+
+  // Only the server endpoint keeps the listener object alive.
+  {
+    std::lock_guard<std::mutex> lock(_container.mutex);
+    _container.listener = nullptr;
+  }
+  std::weak_ptr<ucxx::Listener> weakListener = listener;
+  listener                                   = nullptr;
+  ASSERT_FALSE(weakListener.expired());
+
+  // The callback must not be called for connections after `close()`.
+  auto client = connect(port);
+  ASSERT_TRUE(waitForRejectionOrCallback(client, 1));
+  ASSERT_EQ(callbackCount(), 1u);
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_FALSE(client->isAlive());
+}
+
+TEST_P(ListenerCloseTest, CloseFromCallback)
+{
+  _container.action = ListenerCloseAction::AcceptAndClose;
+  auto listener     = buildListener();
+  auto port         = listener->getPort();
+
+  connect(port);
+  ASSERT_TRUE(waitForCallbacks(1));
+  ASSERT_TRUE(listener->isClosed());
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_EQ(serverEndpointCount(), 1u);
+
+  auto client = connect(port);
+  ASSERT_TRUE(waitForRejectionOrCallback(client, 1));
+  ASSERT_EQ(callbackCount(), 1u);
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_FALSE(client->isAlive());
+}
+
+TEST_P(ListenerCloseTest, RejectFromCallback)
+{
+  _container.action = ListenerCloseAction::Reject;
+  auto listener     = buildListener();
+
+  auto client = connect(listener->getPort());
+  ASSERT_TRUE(waitForCallbacks(1));
+  ASSERT_TRUE(waitForRejectionOrCallback(client, 1));
+  ASSERT_EQ(callbackCount(), 1u);
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_EQ(serverEndpointCount(), 0u);
+  ASSERT_FALSE(client->isAlive());
+}
+
+TEST_P(ListenerCloseTest, ConcurrentClose)
+{
+  if (!isProgressThreadMode()) {
+    GTEST_SKIP() << "Without a progress thread `close()` must be called from the thread "
+                    "progressing the worker";
+  }
+
+  auto listener = buildListener();
+
+  constexpr size_t numThreads = 8;
+  std::mutex mutex{};
+  std::condition_variable cv{};
+  bool start = false;
+  std::vector<int> closedAfterReturn(numThreads, -1);
+  std::vector<std::thread> threads;
+  for (size_t i = 0; i < numThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&start]() { return start; });
+      }
+      listener->close();
+      // Every caller must observe the listener closed once `close()` returns.
+      closedAfterReturn[i] = listener->isClosed();
+    });
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    start = true;
+  }
+  cv.notify_all();
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  ASSERT_EQ(closedAfterReturn, std::vector<int>(numThreads, 1));
+}
+
+/**
+ * Close the listener from another thread while a listener callback is executing in a
+ * `progress()` call on the thread progressing the worker, without a progress thread.
+ *
+ * `close()` then blocks in `ucp_listener_destroy()` until the ongoing progress call
+ * returns, the listener callback must still be able to use the listener meanwhile.
+ */
+static void closeFromOtherThreadDuringCallback(ListenerCloseContainer* container,
+                                               std::shared_ptr<ucxx::Worker> worker,
+                                               std::shared_ptr<ucxx::Listener> listener,
+                                               std::function<void()> connect,
+                                               std::chrono::seconds safetyTimeout)
+{
+  std::mutex mutex{};
+  std::condition_variable cv{};
+  bool inCallback            = false;
+  bool closing               = false;
+  container->onCallbackEnter = [&]() {
+    std::unique_lock<std::mutex> lock(mutex);
+    inCallback = true;
+    cv.notify_all();
+    cv.wait(lock, [&closing]() { return closing; });
+    lock.unlock();
+    // Give `close()` time to block waiting for this progress call to return. This only
+    // makes the interleaving that used to deadlock likely, the test passes regardless.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  };
+
+  std::atomic<bool> stop{false};
+  std::thread progressThread([&]() {
+    while (!stop) {
+      worker->progress();
+      std::this_thread::yield();
+    }
+  });
+
+  connect();
+  bool callbackEntered = false;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    callbackEntered = cv.wait_for(lock, safetyTimeout, [&inCallback]() { return inCallback; });
+  }
+  if (!callbackEntered) {
+    stop = true;
+    progressThread.join();
+    FAIL() << "The listener callback was not called";
+  }
+
+  auto closeFuture = std::async(std::launch::async, [&]() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      closing = true;
+    }
+    cv.notify_all();
+    listener->close();
+  });
+  if (closeFuture.wait_for(safetyTimeout) != std::future_status::ready) {
+    // The threads are deadlocked and cannot be joined.
+    std::cerr << "close() did not complete, deadlock" << std::endl;
+    std::abort();
+  }
+
+  stop = true;
+  progressThread.join();
+  container->onCallbackEnter = nullptr;
+
+  ASSERT_TRUE(listener->isClosed());
+}
+
+TEST_P(ListenerCloseTest, CloseFromOtherThreadDuringAcceptingCallback)
+{
+  if (isProgressThreadMode()) {
+    GTEST_SKIP() << "Requires progressing the worker explicitly";
+  }
+
+  auto listener = buildListener();
+  closeFromOtherThreadDuringCallback(
+    &_container,
+    _worker,
+    listener,
+    [this, port = listener->getPort()]() { connect(port); },
+    SafetyTimeout);
+
+  ASSERT_EQ(callbackCount(), 1u);
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_EQ(serverEndpointCount(), 1u);
+}
+
+TEST_P(ListenerCloseTest, CloseFromOtherThreadDuringRejectingCallback)
+{
+  if (isProgressThreadMode()) {
+    GTEST_SKIP() << "Requires progressing the worker explicitly";
+  }
+
+  _container.action = ListenerCloseAction::Reject;
+  auto listener     = buildListener();
+  closeFromOtherThreadDuringCallback(
+    &_container,
+    _worker,
+    listener,
+    [this, port = listener->getPort()]() { connect(port); },
+    SafetyTimeout);
+
+  ASSERT_EQ(callbackCount(), 1u);
+  ASSERT_EQ(callbackErrors(), std::vector<std::string>{});
+  ASSERT_EQ(serverEndpointCount(), 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(ProgressModes,
+                         ListenerCloseTest,
+                         ::testing::Values(ProgressMode::Polling,
+                                           ProgressMode::ThreadPolling,
+                                           ProgressMode::ThreadBlocking));
 
 }  // namespace

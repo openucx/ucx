@@ -34,6 +34,11 @@ endif()
 if(NOT rapids-cmake-branch)
   set(rapids-cmake-branch "${_rapids_branch}")
 endif()
+# rapids-cmake is fetched at this commit, so the build does not follow the branch. ci/check_style.sh
+# takes the cmake-format configuration from the same commit.
+if(NOT rapids-cmake-sha)
+  set(rapids-cmake-sha "5489a8cd07f1999714bd3535c31a999fab6a75b7")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/RAPIDS.cmake")
 
 # Don't use sccache-dist for CMake's compiler tests
