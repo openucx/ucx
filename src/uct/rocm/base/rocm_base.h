@@ -48,6 +48,16 @@ uct_rocm_base_is_vmem_type(hsa_amd_pointer_type_t hsa_mem_type)
 #endif
 }
 
+/* True if this build can export and import VMM memory. */
+static UCS_F_ALWAYS_INLINE int uct_rocm_base_vmm_is_supported(void)
+{
+#ifdef HAVE_ROCM_VMM_TYPE
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 /* True for GPU-accessible HSA pointer types: pool (HSA) and VMM-mapped (HSA_VMEM). */
 static UCS_F_ALWAYS_INLINE int
 uct_rocm_base_is_gpu_hsa_mem_type(hsa_amd_pointer_type_t hsa_mem_type)

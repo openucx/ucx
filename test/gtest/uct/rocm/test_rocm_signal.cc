@@ -74,8 +74,7 @@ UCS_TEST_F(test_rocm_signal, async_error) {
             ucs_mpool_get(&m_signal_pool));
     ASSERT_NE(nullptr, signal_desc);
 
-    signal_desc->comp        = &comp;
-    signal_desc->mapped_addr = nullptr;
+    signal_desc->comp = &comp;
     hsa_signal_store_screlease(signal_desc->signal, -1);
     ucs_queue_push(&m_signal_queue, &signal_desc->queue);
 
