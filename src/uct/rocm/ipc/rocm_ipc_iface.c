@@ -221,14 +221,6 @@ static uct_iface_ops_t uct_rocm_ipc_iface_ops = {
 };
 
 
-static void uct_rocm_ipc_component_set_config(
-        const uct_rocm_ipc_iface_config_params_t *params)
-{
-    uct_rocm_ipc_component.enable_ipc_handle_cache =
-            params->enable_ipc_handle_cache;
-    uct_rocm_ipc_component.signal_invalidate       = params->signal_invalidate;
-}
-
 static UCS_CLASS_INIT_FUNC(uct_rocm_ipc_iface_t, uct_md_h md, uct_worker_h worker,
                            const uct_iface_params_t *params,
                            const uct_iface_config_t *tl_config)
@@ -246,8 +238,8 @@ static UCS_CLASS_INIT_FUNC(uct_rocm_ipc_iface_t, uct_md_h md, uct_worker_h worke
 
     self->config = config->params;
 
-    /* Memory registration, rkey unpack and zcopy must use the same settings */
-    uct_rocm_ipc_component_set_config(&config->params);
+    /* Memory registration and the mapping cache have no interface */
+    uct_rocm_ipc_component.signal_invalidate = config->params.signal_invalidate;
 
     ucs_mpool_params_reset(&mp_params);
     mp_params.elem_size       = sizeof(uct_rocm_base_signal_desc_t);
@@ -296,7 +288,8 @@ void uct_rocm_ipc_component_init_config(void)
         status = ucs_config_parser_fill_opts(&config, &uct_rocm_ipc_tl.config,
                                              UCS_DEFAULT_ENV_PREFIX, 0);
         if (status == UCS_OK) {
-            uct_rocm_ipc_component_set_config(&config.params);
+            uct_rocm_ipc_component.signal_invalidate =
+                    config.params.signal_invalidate;
             ucs_config_parser_release_opts(&config,
                                            uct_rocm_ipc_iface_config_table);
         }

@@ -306,17 +306,12 @@ uct_rocm_ipc_rkey_unpack(uct_component_t *component, const void *rkey_buffer,
     unpacked->super.is_vmm = !!(unpacked->super.pid & UCT_ROCM_IPC_RKEY_FLAG_VMM);
     unpacked->super.pid   &= ~UCT_ROCM_IPC_RKEY_FLAG_VMM;
 
-    /* Map eagerly so an import failure drops the rocm_ipc lane here and UCP
-     * falls back, instead of failing the put/get later. Without the handle
-     * cache the buffer is not mapped here: the attach is expensive, and the
-     * rkey is also unpacked for transfers which never use the mapping. Only
-     * check that the handle can be obtained from the peer. */
-    if (uct_rocm_ipc_component.enable_ipc_handle_cache) {
-        status = uct_rocm_ipc_cache_map_memhandle(&unpacked->super,
-                                                  &unpacked->mapped_addr);
-    } else {
-        status = uct_rocm_ipc_key_check_access(&unpacked->super);
-    }
+    /* The buffer is not mapped here: the rkey is also unpacked for transfers
+     * which never use the mapping, and whether a mapping is cached is decided
+     * by the interface which uses the rkey. Only check that the handle can be
+     * obtained from the peer, so that a failure drops the rocm_ipc lane here
+     * and UCP falls back, instead of failing the put/get later. */
+    status = uct_rocm_ipc_key_check_access(&unpacked->super);
     if (status != UCS_OK) {
         ucs_free(unpacked);
         return UCS_ERR_UNREACHABLE;
@@ -390,7 +385,6 @@ uct_rocm_ipc_component_t uct_rocm_ipc_component = {
               .flags       = 0,
               .md_vfs_init = (uct_component_md_vfs_init_func_t)
                       ucs_empty_function},
-    .enable_ipc_handle_cache = 1,
-    .signal_invalidate       = 0
+    .signal_invalidate = 0
 };
 UCT_COMPONENT_REGISTER(&uct_rocm_ipc_component.super);

@@ -115,8 +115,8 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
 
     /* All GPU agents are granted access to the remote buffer when it is
      * mapped; the local buffer is granted below. */
-    if (uct_rocm_ipc_component.enable_ipc_handle_cache) {
-        /* Reuse the cached mapping created at rkey unpack. */
+    if (iface->config.enable_ipc_handle_cache) {
+        /* Cached mapping, created on the first use of the rkey. */
         ret = uct_rocm_ipc_rkey_get_mapped_addr(
                 ucs_derived_of(key, uct_rocm_ipc_unpacked_rkey_t),
                 &remote_base_addr);
