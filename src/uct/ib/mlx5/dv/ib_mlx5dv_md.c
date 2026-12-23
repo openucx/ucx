@@ -10,6 +10,7 @@
 
 #include <uct/ib/base/ib_log.inl>
 #include <uct/ib/mlx5/ib_mlx5.h>
+#include <uct/ib/mlx5/ib_mlx5_ext.h>
 #include <uct/api/device/uct_device_types.h>
 
 #include <ucs/arch/bitops.h>
@@ -1971,7 +1972,9 @@ uct_ib_mlx5_devx_check_event_channel(struct ibv_context *ctx)
 
 static uct_ib_md_ops_t uct_ib_mlx5_devx_md_ops;
 
-static void uct_ib_mlx5_devx_init_flush_mr(uct_ib_mlx5_md_t *md)
+static void
+uct_ib_mlx5_devx_init_flush_mr(uct_ib_mlx5_md_t *md,
+                               const uct_rc_mlx5_ext_ops_t *ops)
 {
     uct_md_mem_reg_params_t params;
     ucs_status_t status;
@@ -1991,6 +1994,15 @@ static void uct_ib_mlx5_devx_init_flush_mr(uct_ib_mlx5_md_t *md)
                            UCT_IB_MEM_ACCESS_FLAGS, NULL, &md->flush_mr);
     if (status != UCS_OK) {
         goto err;
+    }
+
+    if ((ops != NULL) && (ops->flags & UCT_RC_MLX5_EXT_FLAG_FLUSH_MR) &&
+        (ops->init_flush_mr != NULL)) {
+        md->ext_flush_mr = ops->init_flush_mr(&md->super.super);
+        if (md->ext_flush_mr != NULL) {
+            ucs_assert(uct_ib_md_is_flush_rkey_valid(md->super.flush_rkey));
+            return;
+        }
     }
 
     status = uct_ib_mlx5_devx_reg_ksm_data_addr(md, md->zero_buf,
@@ -2357,6 +2369,7 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
     uct_ib_mlx5_md_t *md;
     unsigned max_rd_atomic_dc;
     ucs_mpool_params_t mp_params;
+    const uct_rc_mlx5_ext_ops_t *rc_ops;
     int ksm_atomic;
     int odp_version;
     int relaxed_order_required;
@@ -2486,6 +2499,9 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, fixed_buffer_size)) {
         md->flags |= UCT_IB_MLX5_MD_FLAG_KSM;
     }
+
+    rc_ops = UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, imaicl) ?
+             uct_ib_mlx5_ext_get_rc_provider() : NULL;
 
     if (UCT_IB_MLX5DV_GET(cmd_hca_cap, cap, dump_fill_mkey)) {
         md->flags |= UCT_IB_MLX5_MD_FLAG_DUMP_FILL_MKEY;
@@ -2688,7 +2704,7 @@ ucs_status_t uct_ib_mlx5_devx_md_open_common(const char *name, size_t size,
         uct_ib_mlx5dv_check_dm_ksm_reg(md);
     }
 
-    uct_ib_mlx5_devx_init_flush_mr(md);
+    uct_ib_mlx5_devx_init_flush_mr(md, rc_ops);
 
     /*
      * Device capabilities do not allow reliable check whether XGVMI for
@@ -2757,6 +2773,9 @@ static void uct_ib_mlx5_devx_cleanup_flush_mr(uct_ib_mlx5_md_t *md)
     }
 
     uct_ib_mlx5_devx_obj_destroy(md->flush_dvmr, "flush_dvmr");
+    if ((md->ext_flush_mr != NULL) && ibv_dereg_mr(md->ext_flush_mr)) {
+        ucs_warn("ibv_dereg_mr(ext_flush_mr) failed: %m");
+    }
 
     status = uct_ib_dereg_mr(md->flush_mr);
     if (status != UCS_OK) {

@@ -477,6 +477,7 @@ typedef struct uct_ib_mlx5_md {
         uint8_t              rc;
         uint8_t              dc;
     } ddp_support_dv;
+    struct ibv_mr            *ext_flush_mr; /**< Provider's extra flush MR */
 } uct_ib_mlx5_md_t;
 
 

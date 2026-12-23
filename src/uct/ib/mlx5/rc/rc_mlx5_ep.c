@@ -2187,6 +2187,11 @@ ucs_status_t uct_rc_mlx5_ep_get_address(uct_ep_h tl_ep, uct_ep_addr_t *addr)
         ext_addr->flags                     = UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY;
         ptr                                 = ext_addr + 1;
         *ucs_serialize_next(&ptr, uint16_t) = md->flush_rkey >> 16;
+        if ((iface->ext_ctx != NULL) &&
+            (ucs_derived_of(md, uct_ib_mlx5_md_t)->ext_flush_mr != NULL)) {
+            ext_addr->flags |= UCT_RC_MLX5_EP_ADDR_FLAG_EXT_FLUSH;
+        }
+
         if (!md->config.enable_indirect_atomic) {
             ext_addr->flags |= UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET;
         }
@@ -2347,6 +2352,7 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
 
     ep->super.super.atomic_mr_offset = uct_ib_md_atomic_offset(
             rc_addr->atomic_mr_id);
+    ep->super.ext_flush             = 0;
     ep->super.super.flags           |= UCT_RC_EP_FLAG_CONNECTED;
 
     addr_length = UCS_PARAM_VALUE(UCT_EP_CONNECT_TO_EP_PARAM_FIELD, params,
@@ -2358,7 +2364,10 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     }
 
     ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
-    if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) {
+    if ((ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) &&
+        (addr_length >= sizeof(*ext_addr) + sizeof(uint16_t))) {
+        ep->super.ext_flush        = !!(ext_addr->flags &
+                                        UCT_RC_MLX5_EP_ADDR_FLAG_EXT_FLUSH);
         ptr                        = ext_addr + 1;
         flush_rkey_hi              = *ucs_serialize_next(&ptr, uint16_t);
         ep->super.super.flush_rkey = (flush_rkey_hi << 16) |

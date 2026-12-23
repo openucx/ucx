@@ -49,7 +49,9 @@ enum {
     /* EP address includes flush_rkey value */
     UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY       = UCS_BIT(0),
     /* atomic key has no offset */
-    UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET = UCS_BIT(1)
+    UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET = UCS_BIT(1),
+    /* The flush key includes the provider extension. */
+    UCT_RC_MLX5_EP_ADDR_FLAG_EXT_FLUSH        = UCS_BIT(2)
 };
 
 
@@ -62,6 +64,7 @@ typedef struct uct_rc_mlx5_base_ep {
         uct_ib_mlx5_txwq_t   wq;
     } tx;
     uint8_t                  err_handler_inprogress;
+    uint8_t                  ext_flush; /* Peer uses the provider flush MR */
     void                    *ext_ctx;
 } uct_rc_mlx5_base_ep_t;
 
