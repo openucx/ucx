@@ -44,12 +44,14 @@ typedef struct {
     uct_rc_mlx5_iface_common_config_t mlx5;
     uct_rc_gdaki_ep_alloc_mode_t      ep_alloc_mode;
     unsigned                          num_channels;
+    unsigned                          max_notif_per_channel;
     unsigned                          num_eps;
 } uct_rc_gdaki_iface_config_t;
 
 typedef struct {
     uint64_t pgsz_bitmap;
     size_t   dev_ep_size;
+    size_t   rx_cq_offset;
 } uct_rc_gdaki_pool_priv_t;
 
 static const char *uct_rc_gdaki_ep_alloc_mode_names[] = {
@@ -71,6 +73,13 @@ ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
      "Number of channels. \nRounded up to the next power-of-2 value.\n"
      "Maximum value is 256.",
      ucs_offsetof(uct_rc_gdaki_iface_config_t, num_channels),
+     UCS_CONFIG_TYPE_UINT},
+
+    {"MAX_NOTIF_PER_CHANNEL", "0",
+     "Maximum number of outstanding notifications per peer and channel.\n"
+     "Values from 2 through 16384 are rounded up to a power of two.\n"
+     "Zero disables notification reads.",
+     ucs_offsetof(uct_rc_gdaki_iface_config_t, max_notif_per_channel),
      UCS_CONFIG_TYPE_UINT},
 
     {"EP_ALLOC_MODE", "pool",
@@ -162,14 +171,15 @@ uct_rc_gdaki_pool_chunk_alloc(ucs_mpool_t *mp, size_t *size_p, void **chunk_p)
 
     gpu_alloc_size = num_elems * priv->dev_ep_size;
     status = uct_rc_gdaki_init_umem(iface, priv->pgsz_bitmap, gpu_alloc_size,
-                                    hdr);
+                                    priv->dev_ep_size, priv->rx_cq_offset, hdr);
     if (status != UCS_OK) {
         goto err_free_hdr;
     }
 
     status = uct_rc_gdaki_init_channel_chunk(
             iface, hdr, priv->dev_ep_size, mp,
-            ucs_mpool_chunk_elems(mp, (void*)(hdr + 1)), num_elems);
+            ucs_mpool_chunk_elems(mp, (void*)(hdr + 1)), num_elems,
+            priv->rx_cq_offset);
     if (status != UCS_OK) {
         goto err_umem;
     }
@@ -236,12 +246,15 @@ uct_rc_gdaki_iface_init_channel_pool(uct_rc_gdaki_iface_t *iface,
     }
 
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
-                           iface->super.super.config.tx_qp_len, 0, NULL);
+                           iface->super.super.config.tx_qp_len,
+                           iface->rx_qp_len, NULL);
     uct_ib_mlx5_wq_calc_sizes(&qp_attr);
 
     priv = ucs_mpool_priv(&iface->channel_pool);
     uct_rc_gdaki_calc_dev_ep_layout(iface->num_channels, qp_attr.len,
-                                    &priv->dev_ep_size, &priv->pgsz_bitmap);
+                                    uct_rc_gdaki_rx_cq_size(iface),
+                                    &priv->dev_ep_size, &priv->rx_cq_offset,
+                                    &priv->pgsz_bitmap);
 
     return UCS_OK;
 }
@@ -332,6 +345,10 @@ uct_rc_gdaki_iface_query(uct_iface_h tl_iface, uct_iface_attr_t *iface_attr)
                             UCT_IFACE_FLAG_DEVICE_EP |
                             UCT_IFACE_FLAG_DEVICE_LKEY |
                             UCT_IFACE_FLAG_ERRHANDLE_PEER_FAILURE;
+
+    if (iface->rx_qp_len != 0) {
+        iface_attr->cap.flags |= UCT_IFACE_FLAG_DEVICE_RX_NOTIF;
+    }
 
     iface_attr->ep_addr_len    = sizeof(uct_ib_uint24_t) * iface->num_channels;
     iface_attr->iface_addr_len = sizeof(uint8_t);
@@ -601,6 +618,7 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
 {
     uct_rc_gdaki_iface_config_t *config =
             ucs_derived_of(tl_config, uct_rc_gdaki_iface_config_t);
+    unsigned max_notif                 = config->max_notif_per_channel;
     uct_ib_mlx5_md_t *md = ucs_derived_of(tl_md, uct_ib_mlx5_md_t);
     uct_ib_iface_init_attr_t init_attr = {};
     uct_md_mem_reg_params_t reg_params = {};
@@ -614,6 +632,15 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
 
     if (config->num_channels > UINT8_MAX + 1) {
         ucs_error("num_channels exceeds maximum value of 256");
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    /* Four 16-byte RQ entries align the SQ. The 4-bit log_rq_size limits
+     * the two halves of the RQ to 32768 entries in total. */
+    if ((max_notif != 0) && ((max_notif < 2) || (max_notif > 16384))) {
+        ucs_error("rc_gda MAX_NOTIF_PER_CHANNEL must be 0 or between 2 and "
+                  "16384 (got %u)",
+                  max_notif);
         return UCS_ERR_INVALID_PARAM;
     }
 
@@ -641,6 +668,9 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
                               &uct_rc_gdaki_iface_tl_ops,
                               &uct_rc_gdaki_internal_ops, tl_md, worker, params,
                               &config->super, &config->mlx5, &init_attr);
+
+    /* Each half of the RQ and RX CQ must hold a full notification budget. */
+    self->rx_qp_len = 2 * max_notif;
 
     if (memcmp(gpu_name, UCT_DEVICE_CUDA_NAME, UCT_DEVICE_CUDA_NAME_LEN)) {
         ucs_error("wrong device name: %s\n", gpu_name);

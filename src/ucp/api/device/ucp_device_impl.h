@@ -251,6 +251,117 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
 
 /**
  * @ingroup UCP_DEVICE
+ * @brief Posts a put operation with a 32-bit notification.
+ *
+ * The receiver reads @a notif with ucp_device_read_notif() on the same
+ * channel. A successful read makes this write and all earlier puts to the
+ * same peer on this channel visible to the reading thread.
+ *
+ * The sender must ensure that the number of outstanding notifications
+ * per peer and channel does not exceed the receiver's configured limit.
+ *
+ * @tparam      level              Level of cooperation of the transfer.
+ * @param [in]  src_mem_list_h     Local memory descriptor list handle to use.
+ * @param [in]  src_mem_list_index Index in descriptor list pointing to the memory
+ * @param [in]  src_offset         Local offset to send data from.
+ * @param [in]  dst_mem_list_h     Remote memory descriptor list handle to use.
+ * @param [in]  dst_mem_list_index Index in descriptor list pointing to the memory
+ * @param [in]  dst_offset         Remote offset to send data to.
+ * @param [in]  length             Length in bytes of the data to send.
+ * @param [in]  notif              32-bit notification value in host byte order.
+ * @param [in]  channel_id         Channel ID to use for the transfer.
+ * @param [in]  flags              Flags usable to modify the function behavior.
+ * @param [out] req                Request populated by the call.
+ *
+ * @return UCS_INPROGRESS        - Operation posted. If @a req is not NULL, use
+ *                                 ucp_device_progress_req() to check status.
+ * @return UCS_ERR_INVALID_PARAM - Parameter checking detected an invalid
+ *                                 memory list version or index.
+ * @return UCS_ERR_UNSUPPORTED   - The transport does not support notifications.
+ */
+template<ucs_device_level_t level = UCS_DEVICE_LEVEL_THREAD>
+UCS_F_DEVICE ucs_status_t ucp_device_put_with_notif(
+        ucp_device_local_mem_list_h src_mem_list_h, unsigned src_mem_list_index,
+        size_t src_offset, ucp_device_remote_mem_list_h dst_mem_list_h,
+        unsigned dst_mem_list_index, size_t dst_offset, size_t length,
+        uint32_t notif, unsigned channel_id, uint64_t flags,
+        ucp_device_request_t *req)
+{
+    unsigned uct_channel_id, lane;
+    const void *address;
+    const uct_device_mem_elem_t *uct_elem, *src_uct_elem;
+    uint64_t remote_address;
+    uct_device_completion_t *comp;
+    uct_device_ep_t *device_ep;
+    ucs_status_t status;
+
+    UCP_DEVICE_GET_LANE(dst_mem_list_h, channel_id, lane, uct_channel_id);
+    status = ucp_device_prepare_send(src_mem_list_h, src_mem_list_index,
+                                     dst_mem_list_h, dst_mem_list_index,
+                                     address, remote_address, lane, req,
+                                     device_ep, src_uct_elem, uct_elem, comp);
+    if (status != UCS_OK) {
+        return status;
+    }
+    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put_with_notif,
+                                    device_ep, req, src_uct_elem, uct_elem,
+                                    UCS_PTR_BYTE_OFFSET(address, src_offset),
+                                    remote_address + dst_offset, length, notif,
+                                    uct_channel_id, flags, comp);
+}
+
+/**
+ * @ingroup UCP_DEVICE
+ * @brief Reads a notification at the given index on an endpoint's channel.
+ *
+ * Notification indices start at zero on each channel of a new endpoint.
+ *
+ * On UCS_OK, the call performs a system-scope acquire and writes the
+ * notification to @a notif. Each reader increments its own notification
+ * index by one after a successful read.
+ *
+ * The receiver must successfully read each notification at least once
+ * to make room for new notifications. A notification remains outstanding
+ * until all intended readers have finished reading it.
+ *
+ * On the receiving rc_gda interface, UCX_RC_GDA_MAX_NOTIF_PER_CHANNEL sets the
+ * maximum number of outstanding notifications per channel. Values from
+ * 2 through 16384 are rounded up to a power of two. The default of 0
+ * disables notification reads.
+ *
+ * @param [in]  mem_list_h  Remote memory descriptor list handle.
+ * @param [in]  index       Index of the entry identifying the sending peer.
+ * @param [in]  channel_id  Channel ID used by the sender.
+ * @param [in]  notif_index Absolute notification index on this channel.
+ * @param [out] notif       32-bit value in host byte order, written only on
+ *                          success.
+ *
+ * @return UCS_OK                - Notification read successfully.
+ * @return UCS_INPROGRESS        - Notification pending. Retry with the same
+ *                                 @a notif_index.
+ * @return UCS_ERR_INVALID_PARAM - Parameter checking detected an invalid
+ *                                 memory list version or index.
+ * @return UCS_ERR_UNSUPPORTED   - Notifications are disabled or unsupported.
+ * @return UCS_ERR_IO_ERROR      - The transport reported an error or an
+ *                                 unexpected completion.
+ */
+UCS_F_DEVICE ucs_status_t ucp_device_read_notif(
+        const ucp_device_remote_mem_list_h mem_list_h, unsigned index,
+        unsigned channel_id, uint64_t notif_index, uint32_t *notif)
+{
+    ucs_status_t status = ucp_device_check_params(mem_list_h, index);
+    unsigned lane, uct_channel_id;
+    if (status != UCS_OK) {
+        return status;
+    }
+    UCP_DEVICE_GET_LANE(mem_list_h, channel_id, lane, uct_channel_id);
+    const auto elem = UCP_DEVICE_GET_ELEM(mem_list_h, index);
+    return uct_device_ep_read_notif(elem->tl[lane].ep, uct_channel_id,
+                                    notif_index, notif);
+}
+
+/**
+ * @ingroup UCP_DEVICE
  * @brief Posts one memory increment operation.
  *
  * This device routine posts one increment operation using memory descriptor

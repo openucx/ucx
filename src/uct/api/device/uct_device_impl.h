@@ -135,6 +135,104 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
 
 /**
  * @ingroup UCT_DEVICE
+ * @brief Posts one memory put operation with a notification.
+ *
+ * This device routine writes a single memory block from @a address to
+ * @a remote_address and produces a remote receive completion carrying
+ * @a notif. The local memory element @a src_uct_elem and remote memory
+ * element @a mem_elem must describe the transferred memory regions.
+ *
+ * The remote peer reads @a notif with uct_device_ep_read_notif() on the same
+ * channel.
+ *
+ * The sender must ensure that the number of outstanding notifications
+ * per peer and channel does not exceed the receiver's configured limit.
+ *
+ * @tparam      level           Level of cooperation of the transfer.
+ * @param [in]  device_ep       Device endpoint to be used for the operation.
+ * @param [in]  src_uct_elem    Local memory element for the source region.
+ * @param [in]  mem_elem        Remote memory element for the destination.
+ * @param [in]  address         Local virtual address to send data from.
+ * @param [in]  remote_address  Remote virtual address to write data to.
+ * @param [in]  length          Length in bytes of the data to send.
+ * @param [in]  notif           32-bit notification value in host byte order.
+ * @param [in]  channel_id      Channel ID to use for the transfer.
+ * @param [in]  flags           Flags to modify the function behavior.
+ * @param [out] comp            Optional sender-side completion object.
+ *
+ * @return UCS_INPROGRESS      - Operation posted. If @a comp is not NULL, use
+ *                               uct_device_ep_progress() and
+ *                               uct_device_ep_check_completion() to track it.
+ * @return UCS_ERR_NO_RESOURCE - No send queue space. Retry the operation.
+ * @return UCS_ERR_UNSUPPORTED - The transport does not support notifications.
+ */
+template<ucs_device_level_t level>
+UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
+        uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_uct_elem,
+        const uct_device_mem_elem_t *mem_elem, const void *address,
+        uint64_t remote_address, size_t length, uint32_t notif,
+        unsigned channel_id, uint64_t flags, uct_device_completion_t *comp)
+{
+#if UCT_RC_MLX5_GDA_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
+        return uct_rc_mlx5_gda_ep_put_with_notif<level>(device_ep, src_uct_elem,
+                                                        mem_elem, address,
+                                                        remote_address, length,
+                                                        notif, channel_id,
+                                                        flags, comp);
+    }
+#endif
+    return UCS_ERR_UNSUPPORTED;
+}
+
+/**
+ * @ingroup UCT_DEVICE
+ * @brief Reads a notification at the given index on an endpoint's channel.
+ *
+ * Notification indices start at zero on each channel of a new endpoint.
+ *
+ * On UCS_OK, the call performs a system-scope acquire and writes the
+ * notification to @a notif. Each reader increments its own notification
+ * index by one after a successful read.
+ *
+ * The receiver must successfully read each notification at least once
+ * to make room for new notifications. A notification remains outstanding
+ * until all intended readers have finished reading it.
+ *
+ * On the receiving rc_gda interface, UCX_RC_GDA_MAX_NOTIF_PER_CHANNEL sets the
+ * maximum number of outstanding notifications per channel. Values from
+ * 2 through 16384 are rounded up to a power of two. The default of 0
+ * disables notification reads.
+ *
+ * @param [in]  device_ep   Device endpoint for the sending peer.
+ * @param [in]  channel_id  Channel ID used by the sender.
+ * @param [in]  notif_index Absolute notification index on this channel.
+ * @param [out] notif       32-bit value in host byte order, written only on
+ *                          success.
+ *
+ * @return UCS_OK              - Notification read successfully.
+ * @return UCS_INPROGRESS      - Notification pending. Retry with the same
+ *                               @a notif_index.
+ * @return UCS_ERR_UNSUPPORTED - Notification reads are disabled or unsupported.
+ * @return UCS_ERR_IO_ERROR    - The transport reported an error or an
+ *                               unexpected completion.
+ */
+UCS_F_DEVICE ucs_status_t uct_device_ep_read_notif(uct_device_ep_h device_ep,
+                                                   unsigned channel_id,
+                                                   uint64_t notif_index,
+                                                   uint32_t *notif)
+{
+#if UCT_RC_MLX5_GDA_SUPPORTED
+    if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
+        return uct_rc_mlx5_gda_ep_read_notif(device_ep, channel_id, notif_index,
+                                             notif);
+    }
+#endif
+    return UCS_ERR_UNSUPPORTED;
+}
+
+/**
+ * @ingroup UCT_DEVICE
  * @brief Posts one atomic add operation.
  *
  * This device routine increments a single memory value by @a inc_value using the
