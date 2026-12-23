@@ -192,7 +192,10 @@ out:
 
 static ucm_event_installer_t ucm_ze_initializer = {
     .install      = ucm_zemem_install,
-    .path_pattern = "/dev/dri"
+    .path_pattern = "/dev/dri",
+    .mem_types    = UCS_BIT(UCS_MEMORY_TYPE_ZE_HOST)   |
+                    UCS_BIT(UCS_MEMORY_TYPE_ZE_DEVICE) |
+                    UCS_BIT(UCS_MEMORY_TYPE_ZE_MANAGED)
 };
 
 UCS_STATIC_INIT
