@@ -13,9 +13,106 @@
 
 #include <ucp/proto/proto_debug.h>
 #include <ucp/rma/rma_rndv.h>
+#include <ucs/algorithm/qsort_r.h>
+#include <ucs/sys/topo/base/topo.h>
+#include <string.h>
 
 
 #define UCP_PROTO_RNDV_GET_DESC "read from remote"
+
+static int
+ucp_proto_rndv_get_path_cmp(const void *a, const void *b, void *arg)
+{
+    const ucp_proto_init_params_t *params = arg;
+    const ucp_lane_index_t lane1          = *(const ucp_lane_index_t*)a;
+    const ucp_lane_index_t lane2          = *(const ucp_lane_index_t*)b;
+    const uct_tl_resource_desc_t *rsc1    =
+            ucp_proto_common_get_tl_rsc(params, lane1);
+    const uct_tl_resource_desc_t *rsc2    =
+            ucp_proto_common_get_tl_rsc(params, lane2);
+    int cmp;
+
+    if (rsc1->sys_device != rsc2->sys_device) {
+        /* Place devices without PCI information after known devices. */
+        if ((rsc1->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN) ||
+            (rsc2->sys_device == UCS_SYS_DEVICE_ID_UNKNOWN)) {
+            return rsc1->sys_device - rsc2->sys_device;
+        }
+
+        return ucs_topo_sys_device_cmp(rsc1->sys_device, rsc2->sys_device);
+    }
+
+    cmp = strcmp(rsc1->dev_name, rsc2->dev_name);
+    if (cmp != 0) {
+        return cmp;
+    }
+
+    return params->ep_config_key->lanes[lane1].path_index -
+           params->ep_config_key->lanes[lane2].path_index;
+}
+
+static void
+ucp_proto_rndv_get_select_first_net_lane(const ucp_proto_init_params_t *params,
+                                         ucp_proto_multi_priv_t *mpriv)
+{
+    const ucp_context_t *context       = params->worker->context;
+    ucp_proto_multi_lane_priv_t *lanes = mpriv->lanes;
+    ucp_lane_map_t net_slots           = 0;
+    ucp_lane_index_t num_fast_lanes    = 0;
+    float max_bandwidth                = 0;
+    ucp_lane_index_t fast_lanes[UCP_MAX_LANES], i, first, selected;
+
+    if (context->config.ext.proto_use_single_net_device ||
+        (context->config.node_local_id >= UCS_ULUNITS_AUTO)) {
+        return;
+    }
+
+    for (i = 0; i < mpriv->num_lanes; ++i) {
+        if (ucp_proto_common_is_net_dev(params, lanes[i].super.lane)) {
+            net_slots    |= UCS_BIT(i);
+            max_bandwidth = ucs_max(max_bandwidth, lanes[i].bandwidth);
+        }
+    }
+
+    if (ucs_popcount(net_slots) < 2) {
+        return;
+    }
+
+    ucs_for_each_bit(i, net_slots) {
+        if (ucs_fp_compare(lanes[i].bandwidth, max_bandwidth) == 0) {
+            fast_lanes[num_fast_lanes++] = lanes[i].super.lane;
+        }
+    }
+
+    ucs_assert(num_fast_lanes > 0);
+
+    /* NUMA affinity can give ranks different lane orders for the same NICs. */
+    ucs_qsort_r(fast_lanes, num_fast_lanes, sizeof(fast_lanes[0]),
+                ucp_proto_rndv_get_path_cmp, (void*)params);
+
+    /* The original protocol slots follow set bits in the lane map. */
+    first    = ucs_ffs64(net_slots);
+    i        = context->config.node_local_id % num_fast_lanes;
+    selected = ucs_bitmap2idx(mpriv->lane_map, fast_lanes[i]);
+    if (first == selected) {
+        return;
+    }
+
+    /* Convert cumulative boundaries to per-lane contributions for the swap. */
+    for (i = selected; i > 0; --i) {
+        lanes[i].weight_sum      = lanes[i].weight;
+        lanes[i].max_frag_sum    = lanes[i].max_frag;
+        lanes[i].min_end_offset -= lanes[i - 1].min_end_offset;
+    }
+    ucs_swap(&lanes[first], &lanes[selected]);
+
+    /* Fragment offsets after the selected slot already have the correct sum. */
+    for (i = 1; i <= selected; ++i) {
+        lanes[i].weight_sum     += lanes[i - 1].weight_sum;
+        lanes[i].max_frag_sum   += lanes[i - 1].max_frag_sum;
+        lanes[i].min_end_offset += lanes[i - 1].min_end_offset;
+    }
+}
 
 static void
 ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
@@ -74,6 +171,7 @@ ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
         return;
     }
 
+    ucp_proto_rndv_get_select_first_net_lane(init_params, &rpriv.mpriv);
     ucp_proto_select_add_proto(&params.super.super, params.super.cfg_thresh,
                                params.super.cfg_priority, perf, &rpriv,
                                UCP_PROTO_MULTI_EXTENDED_PRIV_SIZE(&rpriv,
