@@ -55,6 +55,12 @@ enum {
 };
 
 
+enum {
+    UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS = UCS_BIT(0),
+    UCT_RC_MLX5_EP_FLAG_PEER_FLUSH_MR_64K      = UCS_BIT(1)
+};
+
+
 /**
  * RC base remote endpoint
  */
@@ -63,8 +69,7 @@ typedef struct uct_rc_mlx5_base_ep {
     struct {
         uct_ib_mlx5_txwq_t   wq;
     } tx;
-    uint8_t                  err_handler_inprogress;
-    uint8_t                  peer_addr_flags; /* UCT_RC_MLX5_EP_ADDR_FLAG_* */
+    uint8_t                  flags; /* UCT_RC_MLX5_EP_FLAG_* */
     void                    *ext_ctx;
 } uct_rc_mlx5_base_ep_t;
 

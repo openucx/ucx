@@ -1981,7 +1981,8 @@ static void uct_ib_mlx5_devx_init_flush_mr(uct_ib_mlx5_md_t *md)
         return;
     }
 
-    UCS_STATIC_ASSERT(UCT_IB_MD_FLUSH_REMOTE_LENGTH <= UCT_IB_MLX5_FLUSH_MR_SIZE);
+    UCS_STATIC_ASSERT(UCT_IB_MD_FLUSH_REMOTE_LENGTH <=
+                      UCT_IB_MLX5_FLUSH_MR_SIZE);
     memset(md->zero_buf, 0, UCT_IB_MLX5_FLUSH_MR_SIZE);
 
     params.field_mask = UCT_MD_MEM_REG_FIELD_FLAGS;
