@@ -2184,7 +2184,9 @@ ucs_status_t uct_rc_mlx5_ep_get_address(uct_ep_h tl_ep, uct_ep_addr_t *addr)
 
     ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
     if (uct_rc_iface_flush_rkey_enabled(&iface->super)) {
-        ext_addr->flags                     = UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY;
+        ext_addr->flags = UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY |
+                          UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_MR_64K;
+
         ptr                                 = ext_addr + 1;
         *ucs_serialize_next(&ptr, uint16_t) = md->flush_rkey >> 16;
         if (!md->config.enable_indirect_atomic) {
@@ -2347,6 +2349,7 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
 
     ep->super.super.atomic_mr_offset = uct_ib_md_atomic_offset(
             rc_addr->atomic_mr_id);
+    ep->super.flags                 &= ~UCT_RC_MLX5_EP_FLAG_PEER_FLUSH_MR_64K;
     ep->super.super.flags           |= UCT_RC_EP_FLAG_CONNECTED;
 
     addr_length = UCS_PARAM_VALUE(UCT_EP_CONNECT_TO_EP_PARAM_FIELD, params,
@@ -2358,11 +2361,15 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     }
 
     ext_addr = ucs_derived_of(rc_addr, uct_rc_mlx5_ep_ext_address_t);
-    if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) {
+    if ((ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY) &&
+        (addr_length >= sizeof(*ext_addr) + sizeof(uint16_t))) {
         ptr                        = ext_addr + 1;
         flush_rkey_hi              = *ucs_serialize_next(&ptr, uint16_t);
         ep->super.super.flush_rkey = (flush_rkey_hi << 16) |
                                      ((uint32_t)rc_addr->atomic_mr_id << 8);
+        if (ext_addr->flags & UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_MR_64K) {
+            ep->super.flags |= UCT_RC_MLX5_EP_FLAG_PEER_FLUSH_MR_64K;
+        }
     } else {
         ep->super.super.flush_rkey = UCT_IB_MD_INVALID_FLUSH_RKEY;
     }
@@ -2565,8 +2572,8 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_base_ep_t, const uct_ep_params_t *params)
 
     UCS_CLASS_CALL_SUPER_INIT(uct_rc_ep_t, &iface->super,
                               self->tx.wq.super.qp_num, params);
-    self->err_handler_inprogress = 0;
-    self->ext_ctx                = NULL;
+    self->flags   = 0;
+    self->ext_ctx = NULL;
 
     if (self->tx.wq.super.type == UCT_IB_MLX5_OBJ_TYPE_VERBS) {
         status = uct_rc_iface_qp_init(&iface->super,
