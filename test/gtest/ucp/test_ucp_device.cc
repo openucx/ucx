@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 #include <ucp/ucp_test.h>
+#include <ucp/core/ucp_context.h>
+#include <ucp/core/ucp_mm.h>
 
 #include <ucp/api/device/ucp_device_types.h>
 extern "C" {
@@ -27,6 +29,8 @@ public:
 
 protected:
     static constexpr size_t MAX_THREADS = 128;
+
+    typedef ucs::handle<ucp_mem_h, ucp_context_h> memh_handle_t;
 
     class mem_list {
     public:
@@ -77,6 +81,9 @@ protected:
 
     static uint64_t
     counter_read(const mapped_buffer &buffer, size_t remote_offset = 0);
+
+    static void mem_map(ucp_context_h context, const mem_buffer &buffer,
+                        memh_handle_t &memh_handle);
 
     void launch_kernel(const test_ucp_device_kernel_params_t &params);
 };
@@ -303,11 +310,104 @@ test_ucp_device::counter_read(const mapped_buffer &buffer, size_t remote_offset)
                                                        remote_offset));
 }
 
+void test_ucp_device::mem_map(ucp_context_h context, const mem_buffer &buffer,
+                              memh_handle_t &memh_handle)
+{
+    ucp_mem_map_params_t params;
+    params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                        UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+    params.address    = buffer.ptr();
+    params.length     = buffer.size();
+
+    ucp_mem_h memh;
+    ASSERT_UCS_OK(ucp_mem_map(context, &params, &memh));
+    memh_handle.reset(
+            memh,
+            [](ucp_mem_h memh, ucp_context_h context) {
+                static_cast<void>(ucp_mem_unmap(context, memh));
+            },
+            context);
+}
+
 UCS_TEST_P(test_ucp_device, create_success)
 {
     mem_list list(*this, 4 * UCS_MBYTE, 4);
     EXPECT_NE(nullptr, list.local_handle());
     EXPECT_NE(nullptr, list.remote_handle());
+}
+
+UCS_TEST_P(test_ucp_device, create_local_map_before_worker,
+           "MAX_HCA_PER_GPU=0")
+{
+    if (!has_transport("rc_gda")) {
+        UCS_TEST_SKIP_R("no device transport selecting its own HCAs");
+    }
+
+    const int num_gpus = mem_buffer::get_device_count();
+    scoped_cuda_device device_guard;
+    ucs::handle<ucp_context_h> context;
+    UCS_TEST_CREATE_HANDLE(ucp_context_h, context, ucp_cleanup, ucp_init,
+                           &get_variant_ctx_params(), m_ucp_config);
+
+    /* No worker has opened the device lanes yet when the memory is mapped */
+    std::vector<std::unique_ptr<mem_buffer>> buffers;
+    std::vector<memh_handle_t> memhs(num_gpus);
+    for (int gpu = 0; gpu < num_gpus; ++gpu) {
+        mem_buffer::set_device(gpu);
+        buffers.emplace_back(new mem_buffer(4096, UCS_MEMORY_TYPE_CUDA));
+        mem_map(context, *buffers.back(), memhs[gpu]);
+    }
+
+    ucp_worker_params_t worker_params = get_worker_params();
+    ucs::handle<ucp_worker_h> worker;
+    UCS_TEST_CREATE_HANDLE(ucp_worker_h, worker, ucp_worker_destroy,
+                           ucp_worker_create, context, &worker_params);
+
+    int num_reg_gpus = 0;
+    for (int gpu = 0; gpu < num_gpus; ++gpu) {
+        mem_buffer::set_device(gpu);
+        ucp_mem_h memh      = memhs[gpu];
+        ucp_md_map_t md_map = memh->md_map;
+
+        ucp_device_mem_list_elem_t elem;
+        elem.field_mask = UCP_DEVICE_MEM_LIST_ELEM_FIELD_MEMH |
+                          UCP_DEVICE_MEM_LIST_ELEM_FIELD_LOCAL_ADDR;
+        elem.memh       = memh;
+        elem.local_addr = buffers[gpu]->ptr();
+
+        ucp_device_mem_list_params_t list_params;
+        list_params.field_mask   = UCP_DEVICE_MEM_LIST_PARAMS_FIELD_ELEMENTS |
+                                   UCP_DEVICE_MEM_LIST_PARAMS_FIELD_NUM_ELEMENTS |
+                                   UCP_DEVICE_MEM_LIST_PARAMS_FIELD_WORKER |
+                                   UCP_DEVICE_MEM_LIST_PARAMS_FIELD_ELEMENT_SIZE;
+        list_params.element_size = sizeof(elem);
+        list_params.num_elements = 1;
+        list_params.elements     = &elem;
+        list_params.worker       = worker;
+
+        ucp_device_local_mem_list_h handle = nullptr;
+        ASSERT_UCS_OK(ucp_device_local_mem_list_create(&list_params, &handle));
+        ucp_device_mem_list_release(handle);
+
+        if (memh->md_map != md_map) {
+            ++num_reg_gpus;
+        }
+
+        /* The rcache parent must own the cacheable registrations added to the
+         * memh, since mapping the buffer again can extend the parent with them */
+        EXPECT_EQ(0, memh->md_map & ~memh->parent->md_map &
+                             context->cache_md_map[memh->mem_type])
+                << "GPU " << gpu << ": memh md_map 0x" << std::hex
+                << memh->md_map << " parent md_map 0x"
+                << memh->parent->md_map;
+
+        memh_handle_t memh_again;
+        mem_map(context, *buffers[gpu], memh_again);
+    }
+
+    if (num_reg_gpus == 0) {
+        UCS_TEST_SKIP_R("no GPU memory was missing a device lane registration");
+    }
 }
 
 UCS_TEST_P(test_ucp_device, create_local_fail)
@@ -757,6 +857,26 @@ UCS_TEST_P(test_ucp_device_xfer, put)
     list.dst_pattern_check(mem_list_index - 1, mem_list::SEED_DST);
     list.dst_pattern_check(mem_list_index, mem_list::SEED_SRC);
     list.dst_pattern_check(mem_list_index + 1, mem_list::SEED_DST);
+}
+
+UCS_TEST_P(test_ucp_device_xfer, put_max_hca, "MAX_HCA_PER_GPU=1")
+{
+    if (!has_transport("rc_gda")) {
+        UCS_TEST_SKIP_R("no device transport selecting its own HCAs");
+    }
+
+    static constexpr size_t size = 4 * UCS_KBYTE;
+    scoped_cuda_device device_guard;
+
+    /* The local memory and the receiver's rkey must cover the HCAs of all the
+     * device lanes of the GPU, whichever HCAs MAX_HCA_PER_GPU selects */
+    for (int gpu = 0; gpu < mem_buffer::get_device_count(); ++gpu) {
+        mem_buffer::set_device(gpu);
+        mem_list list(*this, size, 1);
+
+        launch_kernel(init_params_put(list, 0, size));
+        list.dst_pattern_check(0, mem_list::SEED_SRC);
+    }
 }
 
 /* TODO: Enable these tests in CI */
