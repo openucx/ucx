@@ -317,7 +317,7 @@ ucp_proto_put_offload_zcopy_progress(uct_pending_req_t *self)
 static void
 ucp_proto_put_offload_zcopy_probe_param(
         const ucp_proto_init_params_t *init_params, unsigned cfg_priority,
-        uint64_t extra_flags, uint64_t tl_v2_cap_flags)
+        uint64_t tl_v2_cap_flags)
 {
     ucp_context_t *context               = init_params->worker->context;
     ucp_proto_multi_init_params_t params = {
@@ -342,7 +342,7 @@ ucp_proto_put_offload_zcopy_probe_param(
                                   UCP_PROTO_COMMON_INIT_FLAG_RECV_ZCOPY    |
                                   UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS |
                                   UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING  |
-                                  extra_flags,
+                                  UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
         .super.exclude_map      = 0,
         .super.reg_mem_info     = ucp_proto_common_select_param_mem_info(
                                                      init_params->select_param),
@@ -368,8 +368,7 @@ ucp_proto_put_offload_zcopy_probe_param(
 static void
 ucp_proto_put_offload_zcopy_probe(const ucp_proto_init_params_t *init_params)
 {
-    ucp_proto_put_offload_zcopy_probe_param(
-            init_params, 30, UCP_PROTO_COMMON_INIT_FLAG_FAILOVER, 0);
+    ucp_proto_put_offload_zcopy_probe_param(init_params, 30, 0);
 }
 
 ucp_proto_t ucp_put_offload_zcopy_proto = {
@@ -389,7 +388,7 @@ static void
 ucp_proto_put_sgl_offload_probe(const ucp_proto_init_params_t *init_params)
 {
     ucp_proto_put_offload_zcopy_probe_param(
-            init_params, 30, 0, UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY);
+            init_params, 30, UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -464,7 +463,7 @@ ucp_proto_t ucp_put_sgl_offload_proto = {
 static void
 ucp_proto_put_sgl_offload_sw_probe(const ucp_proto_init_params_t *init_params)
 {
-    ucp_proto_put_offload_zcopy_probe_param(init_params, 20, 0, 0);
+    ucp_proto_put_offload_zcopy_probe_param(init_params, 20, 0);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
