@@ -13,13 +13,15 @@
 typedef struct {
     uct_base_ep_t                    super;
     uint8_t                          dev_ep_init;
+    uint8_t                          remote_rx_notif;
     uct_rc_gdaki_channel_block_mem_t mem;
     uct_rc_gdaki_channel_block_t     *channel_block;
 } uct_rc_gdaki_ep_t;
 
 
 void uct_rc_gdaki_calc_dev_ep_layout(size_t num_channels, size_t wq_len,
-                                     size_t *dev_ep_size_p,
+                                     size_t rx_cq_len, size_t *dev_ep_size_p,
+                                     size_t *rx_cq_offset_p,
                                      uint64_t *pgsz_bitmap_p);
 
 
