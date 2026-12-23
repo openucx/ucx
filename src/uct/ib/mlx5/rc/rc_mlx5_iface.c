@@ -237,7 +237,7 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
         ep->tx.wq.ft_ci            = ep->tx.wq.prev_sw_pi -
                                      (ep->tx.wq.bb_max -
                                       uct_rc_txqp_available(&ep->super.txqp));
-        ep->flags |= UCT_RC_MLX5_BASE_EP_FLAG_ERR_HANDLER_INPROGRESS;
+        ep->err_handler_inprogress = 1;
 
         ucs_debug("ep %p outstanding WQE range (%u, %u)", ep, ep->tx.wq.ft_ci,
                   ep->tx.wq.sw_pi);
@@ -252,7 +252,7 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
     uct_ib_mlx5_completion_with_err(ib_iface, arg, &ep->tx.wq, log_lvl);
 
 out_update_tx_res:
-    if (!(ep->flags & UCT_RC_MLX5_BASE_EP_FLAG_ERR_HANDLER_INPROGRESS)) {
+    if (!(ep->err_handler_inprogress)) {
         uct_rc_txqp_purge_outstanding(iface, &ep->super.txqp, ep_status, pi, 0);
         uct_rc_mlx5_ep_update_tx_qp_res(ep, pi);
     }
@@ -1278,29 +1278,6 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
     return UCS_OK;
 }
 
-static void uct_rc_mlx5_ep_update_flags(uct_ep_h tl_ep, uint32_t flags_add,
-                                        uint32_t flags_remove)
-{
-    uct_rc_mlx5_base_ep_t *ep = ucs_derived_of(tl_ep, uct_rc_mlx5_base_ep_t);
-    uint8_t old_flags         = ep->flags;
-
-    if (flags_add & UCT_BASE_EP_FLAG_RECOVERY) {
-        ep->flags |= UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY;
-    }
-
-    if (flags_remove & UCT_BASE_EP_FLAG_RECOVERY) {
-        ep->flags &= ~UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY;
-    }
-
-    if ((old_flags ^ ep->flags) & UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY) {
-        ucs_debug("rc mlx5 ep %p qp 0x%x: recovery %s", tl_ep,
-                  ep->tx.wq.super.qp_num,
-                  (ep->flags & UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY) ? "started" :
-                                                                    "finished");
-    }
-}
-
-/* clang-format off */
 static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .super = {
         .super = {
@@ -1316,8 +1293,7 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
             .ep_put_sgl_zcopy       = uct_rc_mlx5_ep_put_sgl_zcopy,
             .ep_get_sgl_zcopy       = uct_rc_mlx5_ep_get_sgl_zcopy,
             .ep_outstanding_purge   = uct_rc_mlx5_ep_outstanding_purge,
-            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler,
-            .ep_update_flags        = uct_rc_mlx5_ep_update_flags
+            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
         .destroy_cq     = uct_rc_mlx5_iface_common_destroy_cq,
@@ -1332,7 +1308,6 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .ep_post_check   = uct_rc_mlx5_base_ep_post_check,
     .ep_vfs_populate = uct_rc_mlx5_base_ep_vfs_populate
 };
-/* clang-format on */
 
 static uct_iface_ops_t uct_rc_mlx5_iface_tl_ops = {
     .ep_put_short             = uct_rc_mlx5_base_ep_put_short,

@@ -54,19 +54,6 @@ enum {
 
 
 /**
- * RC MLX5 base EP flags
- */
-enum {
-    /* Error handler was scheduled on the EP and is in progress */
-    UCT_RC_MLX5_BASE_EP_FLAG_ERR_HANDLER_INPROGRESS = UCS_BIT(0),
-
-    /* EP is recovering from a failure: the upper layer is restoring its
-     * data path, so provider-generated path probing is gated */
-    UCT_RC_MLX5_BASE_EP_FLAG_RECOVERY               = UCS_BIT(1)
-};
-
-
-/**
  * RC base remote endpoint
  */
 typedef struct uct_rc_mlx5_base_ep {
@@ -74,7 +61,7 @@ typedef struct uct_rc_mlx5_base_ep {
     struct {
         uct_ib_mlx5_txwq_t   wq;
     } tx;
-    uint8_t                 flags;
+    uint8_t                  err_handler_inprogress;
     void                    *ext_ctx;
 } uct_rc_mlx5_base_ep_t;
 
