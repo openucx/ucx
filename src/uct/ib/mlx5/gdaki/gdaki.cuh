@@ -382,6 +382,8 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
     }
 
     if (opcode != MLX5_CQE_REQ_ERR) {
+        /* Do not let reuse of the source buffer move before the CQE load */
+        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
         return UCS_OK;
     }
 
