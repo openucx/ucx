@@ -620,8 +620,10 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     self->num_channels  = ucs_roundup_pow2(config->num_channels);
     self->ep_alloc_mode = config->ep_alloc_mode;
 
+    /* Allow AR only along with DDP */
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_ALL,
                                               md->ddp_support_dv.rc,
                                               &config->mlx5, "rc_gda");
     if (status != UCS_OK) {

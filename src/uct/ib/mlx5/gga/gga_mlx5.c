@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2024. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2024-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -786,8 +786,10 @@ static UCS_CLASS_INIT_FUNC(uct_gga_mlx5_iface_t,
     dp_ordering                     = ucs_min(md->dp_ordering_cap_devx.rc,
                                               UCT_IB_MLX5_DP_ORDERING_OOO_RW);
 
-    status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super, dp_ordering, 0,
-                                              &config->rc_mlx5_common, "gga");
+    status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super, dp_ordering,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
+                                              0, &config->rc_mlx5_common,
+                                              "gga");
     if (status != UCS_OK) {
         return status;
     }
