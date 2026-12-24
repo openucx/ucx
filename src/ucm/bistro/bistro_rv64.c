@@ -15,6 +15,7 @@
 #include <ucm/bistro/bistro_int.h>
 #include <ucs/debug/assert.h>
 #include <ucs/sys/math.h>
+#include <ucs/sys/ptr_arith.h>
 #include <ucm/util/sys.h>
 
 #include <assert.h>
@@ -65,6 +66,8 @@
 #define LD(_regs, _regd, _imm) \
     (((_imm) << 20) | ((_regs) << 15) | (0b011 << 12) | ((_regd) << 7) | (0x3))
 
+#define C_JR(_regs) ((0b100 << 13) | ((_regs) << 7) | (0b10))
+
 void ucm_bistro_patch_lock(void *dst)
 {
     static const ucm_bistro_lock_t self_jmp = {
@@ -77,16 +80,26 @@ ucs_status_t ucm_bistro_patch(void *func_ptr, void *hook, const char *symbol,
                               void **orig_func_p,
                               ucm_bistro_restore_point_t **rp)
 {
-    ucs_status_t status;
+    ucs_status_t       status;
     ucm_bistro_patch_t patch;
+    uint8_t            *buf = (uint8_t*)&patch;
+    uint32_t           auipc = AUIPC(X31, 0);
+    uint64_t           addr  = (uintptr_t)hook;
+#if defined(__riscv_compressed)
+    uint16_t           jump  = C_JR(X31);
+#else
+    uint32_t           jump  = JALR(X31, X0, 0);
+#endif
+    /* Align the literal at the final code address, not in the local copy. */
+    size_t offset = ucs_align_up_pow2((uintptr_t)func_ptr + 8 + sizeof(jump),
+                                      sizeof(addr)) - (uintptr_t)func_ptr;
+    uint32_t ld   = LD(X31, X31, offset);
 
-    patch = (ucm_bistro_patch_t) {
-        .auipc   = AUIPC(X31, 0),
-        .ld      = LD(31, 31, 0x10),
-        .jalr    = JALR(X31, X0, 0),
-        .spare   = 0,
-        .address = (uintptr_t)hook
-    };
+    memset(buf, 0, sizeof(patch));
+    memcpy(buf, &auipc, sizeof(auipc));
+    memcpy(buf + 4, &ld, sizeof(ld));
+    memcpy(buf + 8, &jump, sizeof(jump));
+    memcpy(buf + offset, &addr, sizeof(addr));
 
     if (orig_func_p != NULL) {
         return UCS_ERR_UNSUPPORTED;
