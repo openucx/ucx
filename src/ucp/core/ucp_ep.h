@@ -505,6 +505,7 @@ typedef struct ucp_ep_recovery_probe {
     ucp_ep_h          ep;
     ucp_lane_index_t  lane;
     void              *peer_addr;
+    uint32_t          request_id;
 } ucp_ep_recovery_probe_t;
 
 

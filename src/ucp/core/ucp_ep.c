@@ -1970,6 +1970,7 @@ ucp_ep_recovery_install_wireup_ep(ucp_ep_h ep, ucp_lane_index_t lane)
         ucs_assert(probe->comp.count == 0);
         ucp_ep_recovery_peer_addr_free(probe);
         ucp_ep_recovery_reset_probe(probe);
+        probe->request_id = 0;
     }
 
     return UCS_OK;
@@ -2468,10 +2469,46 @@ ucp_ep_recovery_rebuild_lanes(ucp_ep_h ep, ucp_lane_map_t lanes_to_rebuild,
 {
     ucp_lane_map_t rebuilt = 0;
     ucp_lane_index_t lane;
+    ucp_ep_recovery_arg_t *arg;
+    const ucp_address_entry_t *address_entry;
+    const ucp_address_entry_ep_addr_t *ep_entry;
+    ucp_wireup_ep_t *wireup_ep;
     ucs_status_t status;
 
     ucs_for_each_bit(lane, lanes_to_rebuild) {
         if (ucp_ep_is_lane_p2p(ep, lane)) {
+            arg       = ucp_ep_recovery_arg(ep);
+            wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+            if ((arg != NULL) && (wireup_ep != NULL) &&
+                (wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED)) {
+                status = ucp_wireup_find_remote_p2p_addr(ep, lane,
+                                                         remote_address,
+                                                         &address_entry,
+                                                         &ep_entry);
+                if (status != UCS_OK) {
+                    continue;
+                }
+
+                if (!ucp_wireup_is_lane_connected(ep, lane, address_entry)) {
+                    /* A new peer QP cannot reuse this connected endpoint. */
+                    ucp_wireup_ep_destroy_aux_ep(wireup_ep);
+                    status = ucp_ep_failover_reconfig(ep, UCS_BIT(lane),
+                                                      UCS_ERR_CONNECTION_RESET);
+                    if (status == UCS_OK) {
+                        arg->sent_lanes &= ~UCS_BIT(lane);
+                        /* Keep this request on the new proxy while its address
+                         * exchange waits for a fresh local endpoint. */
+                        status = ucp_ep_recovery_install_wireup_ep(ep, lane);
+                    }
+                    if (status != UCS_OK) {
+                        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+                        break;
+                    }
+
+                    continue;
+                }
+            }
+
             status = ucp_ep_recovery_rebuild_p2p_lane(ep, lane, remote_address,
                                                       address, address_length);
         } else {
@@ -2526,6 +2563,8 @@ ucp_ep_recovery_prepare_lanes(ucp_ep_h ep, ucp_lane_map_t lanes)
 static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
 {
     ucp_lane_map_t recovery_lanes;
+    ucp_lane_index_t lane;
+    ucp_ep_recovery_probe_t *probe;
 
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
@@ -2546,6 +2585,10 @@ static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
         ep->ext->tf_request_id = 1;
     }
 
+    ucs_for_each_bit(lane, recovery_lanes) {
+        probe             = &ucp_ep_recovery_arg(ep)->probe[lane];
+        probe->request_id = ep->ext->tf_request_id;
+    }
     ucp_ep_tf_set_request_id(ep, recovery_lanes, ep->ext->tf_request_id);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REQUEST, 0,
                                    recovery_lanes, ep->ext->tf_request_id,
