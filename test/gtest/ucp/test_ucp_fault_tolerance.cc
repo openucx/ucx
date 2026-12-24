@@ -1142,6 +1142,11 @@ protected:
 
     void run_probe_after_peer_recovery(ucs_status_t probe_status);
 
+    void run_probe_error_with_peer_traffic()
+    {
+        run_probe_after_peer_recovery(UCS_ERR_ENDPOINT_TIMEOUT);
+    }
+
     void run_probe_ok_with_peer_traffic()
     {
         run_probe_after_peer_recovery(UCS_OK);
@@ -1811,6 +1816,10 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2") \
     UCP_FT_TEST(_fixture, probe_ok_with_peer_traffic, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
+                "RC_RETRY_COUNT?=2") \
+    UCP_FT_TEST(_fixture, probe_error_with_peer_traffic, "MAX_EAGER_LANES=8", \
                 "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2")
