@@ -92,7 +92,8 @@ ucs_status_t uct_rc_mlx5_base_ep_query(uct_ep_h tl_ep, uct_ep_attr_t *ep_attr)
 
     if (ep_attr->field_mask & UCT_EP_ATTR_FIELD_BANDWIDTH) {
         status = UCS_ERR_UNSUPPORTED;
-        if ((iface->ext_ops != NULL) && (iface->ext_ops->ep_query != NULL)) {
+        if ((ep->ext_ctx != NULL) && (iface->ext_ops != NULL) &&
+            (iface->ext_ops->ep_query != NULL)) {
             status = iface->ext_ops->ep_query(ep->ext_ctx, &result);
         }
 
@@ -2291,6 +2292,27 @@ int uct_rc_mlx5_base_ep_is_connected(const uct_ep_h tl_ep,
                                   addr_qp);
 }
 
+ucs_status_t uct_rc_mlx5_ep_ext_init(uct_ep_h tl_ep)
+{
+    UCT_RC_MLX5_EP_DECL(tl_ep, iface, ep);
+    void *ctx = NULL;
+    ucs_status_t status;
+
+    if ((ep->super.ext_ctx != NULL) || (iface->ext_ops == NULL) ||
+        (iface->ext_ops->ep_init == NULL)) {
+        return UCS_OK;
+    }
+
+    ucs_assert(ep->super.super.flags & UCT_RC_EP_FLAG_CONNECTED);
+    status = iface->ext_ops->ep_init(tl_ep, iface->ext_ctx, &ctx);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    ep->super.ext_ctx = ctx;
+    return UCS_OK;
+}
+
 ucs_status_t
 uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
                                 const uct_device_addr_t *device_addr,
@@ -2646,21 +2668,7 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_ep_t, const uct_ep_params_t *params)
     }
 
     self->mp.free = 1;
-    if ((iface->ext_ops != NULL) && (iface->ext_ops->ep_init != NULL)) {
-        status = iface->ext_ops->ep_init(
-                &self->super.super.super.super, iface->ext_ctx,
-                &self->super.ext_ctx);
-        if (status != UCS_OK) {
-            self->super.ext_ctx = NULL;
-            goto err_ext_ep_init;
-        }
-    }
-
     return UCS_OK;
-
-err_ext_ep_init:
-    uct_rc_mlx5_ep_t_cleanup(self);
-    return status;
 
 err_destroy_tm_qp:
     uct_ib_mlx5_destroy_qp(md, &self->tm_qp);

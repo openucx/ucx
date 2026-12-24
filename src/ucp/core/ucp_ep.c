@@ -114,6 +114,8 @@ static void ucp_ep_tf_set_request_id(ucp_ep_h ep, ucp_lane_map_t lanes,
                                      uint32_t request_id);
 static int ucp_ep_tf_purge_remove_filter(const ucs_callbackq_elem_t *elem,
                                          void *arg);
+static unsigned ucp_ep_recovery_connect_progress(void *arg);
+static void ucp_ep_recovery_reset_probe(ucp_ep_recovery_probe_t *probe);
 static uct_iface_h ucp_failed_tl_iface;
 static ucs_init_once_t ucp_failed_tl_iface_once = UCS_INIT_ONCE_INITIALIZER;
 
@@ -543,6 +545,13 @@ static int ucp_ep_wireup_eps_progress_filter(const ucs_callbackq_elem_t *elem,
     return (elem->cb == ucp_wireup_eps_progress) && (elem->arg == arg);
 }
 
+static int
+ucp_ep_recovery_connect_remove_filter(const ucs_callbackq_elem_t *elem,
+                                      void *arg)
+{
+    return (elem->cb == ucp_ep_recovery_connect_progress) && (elem->arg == arg);
+}
+
 static int ucp_ep_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
 {
     if (ucp_wireup_msg_ack_cb_pred(elem, arg) ||
@@ -552,6 +561,7 @@ static int ucp_ep_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
         ucp_ep_wireup_eps_progress_filter(elem, arg) ||
         ucp_proto_rndv_mtype_fc_reschedule_filter(elem, arg) ||
         ucp_ep_tf_purge_remove_filter(elem, arg) ||
+        ucp_ep_recovery_connect_remove_filter(elem, arg) ||
         ucp_ep_pending_rma_reqs_resume_filter(elem, arg)) {
         return 1;
     }
@@ -1881,6 +1891,34 @@ out:
     return UCS_OK;
 }
 
+void ucp_ep_lane_ext_init(ucp_ep_h ep, ucp_lane_index_t lane)
+{
+    uct_ep_h uct_ep = ucp_ep_get_lane(ep, lane);
+    ucs_status_t status;
+
+    if ((uct_ep == NULL) ||
+        (ep->flags & (UCP_EP_FLAG_FAILED | UCP_EP_FLAG_CLOSED)) ||
+        ucp_wireup_ep_test(uct_ep) || ucp_is_uct_ep_failed(uct_ep) ||
+        (ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane))) {
+        return;
+    }
+
+    /* Legacy failover has no message confirming the peer's replacement QP.
+     * Keep providers detached rather than probing an unconfirmed path. */
+    if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        (ucp_ep_config(ep)->key.dst_version <
+         UCP_MIN_DST_VERSION_WIREUP_RECOVERY_READY)) {
+        return;
+    }
+
+    status = uct_ep_ext_init(uct_ep);
+    if (status != UCS_OK) {
+        ucs_diag("ep %p: lane %d extension initialization failed: %s", ep, lane,
+                 ucs_status_string(status));
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+    }
+}
+
 ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
                                                 ucp_lane_map_t lanes)
 {
@@ -1925,6 +1963,10 @@ ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
     }
 
     ucp_ep_set_cfg_index(ep, new_cfg_index, 1);
+    ucs_for_each_bit(lane, lanes) {
+        ucp_ep_lane_ext_init(ep, lane);
+    }
+
     ucs_debug("ep %p: cleared FAILED states for lanes 0x%" PRIx64
               " (cfg_index %u -> %u, am_lane=%d)",
               ep, (uint64_t)lanes, old_cfg_index, ep->cfg_index, ep->am_lane);
@@ -1939,6 +1981,12 @@ ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
     return UCS_OK;
 }
 
+static void ucp_ep_recovery_peer_addr_free(ucp_ep_recovery_probe_t *probe)
+{
+    ucs_free(probe->peer_addr);
+    probe->peer_addr = NULL;
+}
+
 /* Install an empty wireup proxy on the lane, replacing any failed-stub UCT
  * EP left by a preceding ucp_ep_failover_reconfig(). The inner UCT EP is
  * attached separately by ucp_ep_recovery_set_next_ep(). */
@@ -1947,6 +1995,7 @@ ucp_ep_recovery_install_wireup_ep(ucp_ep_h ep, ucp_lane_index_t lane)
 {
     uct_ep_h old_uct_ep = ucp_ep_get_lane(ep, lane);
     uct_ep_h wireup_ep_uct;
+    ucp_ep_recovery_probe_t *probe;
     ucs_status_t status;
 
     ucs_assert(old_uct_ep != NULL);
@@ -1970,6 +2019,18 @@ ucp_ep_recovery_install_wireup_ep(ucp_ep_h ep, ucp_lane_index_t lane)
               old_uct_ep, wireup_ep_uct);
     ucp_ep_set_lane(ep, lane, wireup_ep_uct);
     uct_ep_destroy(old_uct_ep);
+    if (ucp_ep_recovery_arg(ep) != NULL) {
+        probe = &ucp_ep_recovery_arg(ep)->probe[lane];
+        ucs_assert(probe->comp.count == 0);
+        ucp_ep_recovery_peer_addr_free(probe);
+        ucp_ep_recovery_reset_probe(probe);
+        probe->request_id      = 0;
+        probe->peer_request_id = 0;
+        probe->remote_ready_id = 0;
+        probe->ready_sent      = 0;
+        probe->remote_ready    = 0;
+    }
+
     return UCS_OK;
 }
 
@@ -2220,13 +2281,20 @@ static void ucp_ep_recovery_arg_free(ucp_ep_h ep)
 {
     ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
     uint16_t seen_peer_id;
+    ucp_lane_index_t lane;
 
     ucs_assert(arg != NULL);
 
     seen_peer_id = arg->seen_peer_id;
     ucp_ep_refcount_assert(ep, probe, ==, 0);
+    ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
+                                 ucp_ep_recovery_connect_remove_filter, ep);
     ucp_wireup_tf_reply_discard(ep);
     ucp_ep_tf_cleanup(ep);
+    for (lane = 0; lane < UCP_MAX_LANES; ++lane) {
+        ucp_ep_recovery_peer_addr_free(&arg->probe[lane]);
+    }
+
     ucs_free(arg);
     ep->ext->recovery_arg = NULL;
     ucp_ep_tf_seen_peer_id_set(ep, seen_peer_id);
@@ -2234,8 +2302,18 @@ static void ucp_ep_recovery_arg_free(ucp_ep_h ep)
 
 static void ucp_ep_recovery_probe_complete(ucp_ep_h ep, ucs_status_t status)
 {
-    if ((status == UCS_OK) && (ucp_ep_recovery_arg(ep) != NULL)) {
-        ucp_ep_recovery_arg(ep)->state = UCP_EP_RECOVERY_STATE_PROBE_OK;
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+
+    if ((status != UCS_OK) || (arg == NULL)) {
+        return;
+    }
+
+    arg->state = UCP_EP_RECOVERY_STATE_PROBE_OK;
+    if (!arg->connect_scheduled) {
+        arg->connect_scheduled = 1;
+        ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                                  ucp_ep_recovery_connect_progress, ep);
+        ucp_worker_signal_internal(ep->worker);
     }
 }
 
@@ -2279,61 +2357,101 @@ ucp_ep_recovery_arm_probe(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h aux_ep)
     return status;
 }
 
-/* The probe succeeded, so this connected lane may leave FAILED. */
-static void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane)
+/* Keep the packed peer address to retry a failed auxiliary probe. The
+ * unpacked one points into the message, which is released after the
+ * exchange. */
+static ucs_status_t
+ucp_ep_recovery_peer_addr_save(ucp_ep_h ep, ucp_lane_index_t lane,
+                               const void *address, size_t address_length)
 {
-    ucp_wireup_ep_t *wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
-    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+    ucp_ep_recovery_probe_t *probe = &ucp_ep_recovery_arg(ep)->probe[lane];
 
-    /* Consumed here, including when this lane cannot become ready yet.
-     * A stale success would skip arming the next probe. */
-    if (arg != NULL) {
-        ucp_ep_recovery_reset_probe(&arg->probe[lane]);
+    ucs_assert(probe->peer_addr == NULL);
+    probe->peer_addr = ucs_malloc(address_length, "ucp_recovery_peer_addr");
+    if (probe->peer_addr == NULL) {
+        ucs_diag("ep %p: no memory for the peer address of recovery lane %d",
+                 ep, lane);
+        return UCS_ERR_NO_MEMORY;
     }
 
-    /* A probe can finish after connect failed. That lane stays failed. */
-    if ((wireup_ep == NULL) ||
-        (wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY)) {
-        return;
-    }
-
-    if (!(wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED)) {
-        /* Not connected, so this success must not end the round. */
-        if ((arg != NULL) &&
-            (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
-            arg->state = UCP_EP_RECOVERY_STATE_PROBING;
-        }
-
-        return;
-    }
-
-    ucp_wireup_ep_destroy_aux_ep(wireup_ep);
-
-    ucp_wireup_update_flags(ep, UCS_BIT(lane),
-                            UCP_WIREUP_EP_FLAG_READY |
-                            UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED);
-    ucs_debug("ep %p: recovered p2p-lane[%d] via rsc[%d]", ep, lane,
-              ucp_ep_get_rsc_index(ep, lane));
-    /* Rebuild schedules this only when the probe already finished. An
-     * asynchronous probe has to switch the proxy on after it completes. */
-    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
-                              ucp_wireup_eps_progress, ep);
-    ucp_worker_signal_internal(ep->worker);
+    memcpy(probe->peer_addr, address, address_length);
+    return UCS_OK;
 }
 
 static ucs_status_t
-ucp_ep_recovery_rebuild_p2p_lane(
-        ucp_ep_h ep, ucp_lane_index_t lane,
-        const ucp_unpacked_address_t *remote_address)
+ucp_ep_recovery_probe_lane(ucp_ep_h ep, ucp_lane_index_t lane)
+{
+    ucp_ep_recovery_probe_t *probe = &ucp_ep_recovery_arg(ep)->probe[lane];
+    ucp_wireup_ep_t *wireup_ep     = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+    const ucp_address_entry_t *address_entry;
+    const ucp_address_entry_ep_addr_t *ep_entry;
+    ucp_unpacked_address_t remote_address;
+    uct_ep_h aux_ep;
+    ucp_rsc_index_t aux_rsc_index;
+    ucs_status_t status = ucp_ep_recovery_probe_status(probe);
+
+    if ((status == UCS_OK) || (status == UCS_INPROGRESS)) {
+        return status;
+    }
+
+    if ((status == UCS_ERR_NO_RESOURCE) && (wireup_ep->aux_ep != NULL)) {
+        return ucp_ep_recovery_arm_probe(ep, lane, wireup_ep->aux_ep);
+    }
+
+    if (probe->peer_addr == NULL) {
+        return UCS_ERR_UNREACHABLE;
+    }
+
+    status = ucp_address_unpack(ep->worker, probe->peer_addr,
+                                UCP_ADDRESS_PACK_FLAGS_ALL, &remote_address);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    status = ucp_wireup_find_remote_p2p_addr(ep, lane, &remote_address,
+                                             &address_entry, &ep_entry);
+    if (status == UCS_OK) {
+        ucp_wireup_ep_destroy_aux_ep(wireup_ep);
+        status = ucp_ep_recovery_create_aux(ep, lane, &remote_address,
+                                            UCS_BIT(address_entry->dev_index),
+                                            &aux_ep, &aux_rsc_index);
+        if (status == UCS_OK) {
+            ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
+            status = ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
+        } else {
+            ucs_debug("ep %p: cannot create aux for p2p lane %d: %s", ep, lane,
+                      ucs_status_string(status));
+        }
+    }
+
+    ucs_free(remote_address.address_list);
+    return status;
+}
+
+static unsigned ucp_ep_recovery_connect_progress(void *arg)
+{
+    ucp_ep_h ep = arg;
+
+    UCS_ASYNC_BLOCK(&ep->worker->async);
+    if (ucp_ep_recovery_arg(ep) != NULL) {
+        ucp_ep_recovery_arg(ep)->connect_scheduled = 0;
+        if (!(ep->flags & UCP_EP_FLAG_FAILED)) {
+            ucp_wireup_recovery_progress(ep);
+        }
+    }
+
+    UCS_ASYNC_UNBLOCK(&ep->worker->async);
+    return 1;
+}
+
+static ucs_status_t
+ucp_ep_recovery_rebuild_p2p_lane(ucp_ep_h ep, ucp_lane_index_t lane,
+                                 const ucp_unpacked_address_t *remote_address,
+                                 const void *address, size_t address_length)
 {
     const ucp_address_entry_t *address_entry;
     const ucp_address_entry_ep_addr_t *ep_entry;
-    ucp_wireup_ep_t *wireup_ep;
     ucp_ep_recovery_probe_t *probe;
-    ucp_ep_recovery_arg_t *arg;
-    uct_ep_h aux_ep;
-    ucp_rsc_index_t aux_rsc_index;
-    ucp_lane_index_t remote_lane;
     ucs_status_t status;
 
     if (ucp_ep_recovery_is_lane_connected(ep, lane)) {
@@ -2346,12 +2464,7 @@ ucp_ep_recovery_rebuild_p2p_lane(
         return UCS_ERR_CANCELED;
     }
 
-    /* Symmetric assumption: the peer's lane index mirrors ours.
-     * ucp_address_pack() with lanes2remote==NULL stamps the sender-side local
-     * lane as the remote_lane tag in the ep_addr, so we look up by our own
-     * lane index. */
-    remote_lane = lane;
-    status = ucp_wireup_find_remote_p2p_addr(ep, remote_lane, remote_address,
+    status = ucp_wireup_find_remote_p2p_addr(ep, lane, remote_address,
                                              &address_entry, &ep_entry);
     if (status != UCS_OK) {
         ucs_debug("ep %p: no remote ep_addr for p2p lane %d", ep, lane);
@@ -2363,36 +2476,10 @@ ucp_ep_recovery_rebuild_p2p_lane(
         return status;
     }
 
+    probe  = &ucp_ep_recovery_arg(ep)->probe[lane];
     status = ucp_ep_recovery_set_next_ep(ep, lane, NULL);
     if (status != UCS_OK) {
         return status;
-    }
-
-    wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
-    ucs_assert(wireup_ep != NULL);
-    probe = &ucp_ep_recovery_arg(ep)->probe[lane];
-
-    /* Connect with the address in hand. FAILED stays set until the probe
-     * succeeds, including when that success is already known here. */
-    status = ucp_ep_recovery_probe_status(probe);
-    if (status != UCS_INPROGRESS) {
-        if ((status == UCS_ERR_NO_RESOURCE) && (wireup_ep->aux_ep != NULL)) {
-            ucp_ep_recovery_arm_probe(ep, lane, wireup_ep->aux_ep);
-        } else if (status != UCS_OK) {
-            ucp_wireup_ep_destroy_aux_ep(wireup_ep);
-            status = ucp_ep_recovery_create_aux(
-                    ep, lane, remote_address,
-                    UCS_BIT(address_entry->dev_index), &aux_ep,
-                    &aux_rsc_index);
-            if (status != UCS_OK) {
-                ucs_debug("ep %p: cannot create aux for p2p lane %d: %s", ep,
-                          lane, ucs_status_string(status));
-                return UCS_INPROGRESS;
-            }
-
-            ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
-            ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
-        }
     }
 
     status = ucp_wireup_ep_connect_to_ep_v2(ucp_ep_get_lane(ep, lane),
@@ -2400,26 +2487,19 @@ ucp_ep_recovery_rebuild_p2p_lane(
     if (status != UCS_OK) {
         ucs_diag("ep %p: connect_to_ep_v2 failed for recovery p2p lane %d: %s",
                  ep, lane, ucs_status_string(status));
-        /* The transport owns an in-flight completion. A finished probe is
-         * dropped, and progress counts the round from PROBING. */
-        if (ucp_ep_recovery_probe_status(probe) != UCS_INPROGRESS) {
-            arg = ucp_ep_recovery_arg(ep);
-            ucp_ep_recovery_reset_probe(probe);
-            if ((arg->state == UCP_EP_RECOVERY_STATE_IDLE) ||
-                (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
-                arg->state = UCP_EP_RECOVERY_STATE_PROBING;
-            }
-        }
-
         return status;
     }
 
-    if (ucp_ep_recovery_probe_status(probe) == UCS_OK) {
-        ucp_ep_recovery_lane_ready(ep, lane);
-        return UCS_OK;
+    if (probe->peer_addr == NULL) {
+        status = ucp_ep_recovery_peer_addr_save(ep, lane, address,
+                                                address_length);
+        if (status != UCS_OK) {
+            return status;
+        }
     }
 
-    return UCS_INPROGRESS;
+    ucp_ep_recovery_probe_lane(ep, lane);
+    return UCS_OK;
 }
 
 /* For each lane in `lanes_to_rebuild`, bring its UCT resources back online.
@@ -2428,16 +2508,53 @@ ucp_ep_recovery_rebuild_p2p_lane(
  * stay UCP_LANE_TYPE_FAILED and will be retried on a future recovery round. */
 ucp_lane_map_t
 ucp_ep_recovery_rebuild_lanes(ucp_ep_h ep, ucp_lane_map_t lanes_to_rebuild,
-                              const ucp_unpacked_address_t *remote_address)
+                              const ucp_unpacked_address_t *remote_address,
+                              const void *address, size_t address_length)
 {
     ucp_lane_map_t rebuilt = 0;
     ucp_lane_index_t lane;
+    ucp_ep_recovery_arg_t *arg;
+    const ucp_address_entry_t *address_entry;
+    const ucp_address_entry_ep_addr_t *ep_entry;
+    ucp_wireup_ep_t *wireup_ep;
     ucs_status_t status;
 
     ucs_for_each_bit(lane, lanes_to_rebuild) {
         if (ucp_ep_is_lane_p2p(ep, lane)) {
-            status = ucp_ep_recovery_rebuild_p2p_lane(ep, lane,
-                                                      remote_address);
+            arg       = ucp_ep_recovery_arg(ep);
+            wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+            if ((arg != NULL) && (wireup_ep != NULL) &&
+                (wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED)) {
+                status = ucp_wireup_find_remote_p2p_addr(ep, lane,
+                                                         remote_address,
+                                                         &address_entry,
+                                                         &ep_entry);
+                if (status != UCS_OK) {
+                    continue;
+                }
+
+                if (!ucp_wireup_is_lane_connected(ep, lane, address_entry)) {
+                    /* A new peer QP cannot reuse this connected endpoint. */
+                    ucp_wireup_ep_destroy_aux_ep(wireup_ep);
+                    status = ucp_ep_failover_reconfig(ep, UCS_BIT(lane),
+                                                      UCS_ERR_CONNECTION_RESET);
+                    if (status == UCS_OK) {
+                        arg->sent_lanes &= ~UCS_BIT(lane);
+                        /* Keep this request on the new proxy while its address
+                         * exchange waits for a fresh local endpoint. */
+                        status = ucp_ep_recovery_install_wireup_ep(ep, lane);
+                    }
+                    if (status != UCS_OK) {
+                        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+                        break;
+                    }
+
+                    continue;
+                }
+            }
+
+            status = ucp_ep_recovery_rebuild_p2p_lane(ep, lane, remote_address,
+                                                      address, address_length);
         } else {
             status = ucp_ep_recovery_rebuild_iface_lane(ep, lane,
                                                         remote_address);
@@ -2490,6 +2607,8 @@ ucp_ep_recovery_prepare_lanes(ucp_ep_h ep, ucp_lane_map_t lanes)
 static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
 {
     ucp_lane_map_t recovery_lanes;
+    ucp_lane_index_t lane;
+    ucp_ep_recovery_probe_t *probe;
 
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
@@ -2510,6 +2629,12 @@ static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
         ep->ext->tf_request_id = 1;
     }
 
+    ucs_for_each_bit(lane, recovery_lanes) {
+        probe               = &ucp_ep_recovery_arg(ep)->probe[lane];
+        probe->request_id   = ep->ext->tf_request_id;
+        probe->ready_sent   = 0;
+        probe->remote_ready = 0;
+    }
     ucp_ep_tf_set_request_id(ep, recovery_lanes, ep->ext->tf_request_id);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REQUEST, 0,
                                    recovery_lanes, ep->ext->tf_request_id,
@@ -2633,6 +2758,7 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     ucp_worker_h worker = ep->worker;
     int ret             = 0;
     int resend;
+    int probing = 0;
     ucp_lane_map_t failed, ready, held, recovered, lanes;
     ucp_lane_index_t lane;
     ucp_wireup_ep_t *wireup_ep;
@@ -2695,12 +2821,8 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
 
     ucs_assert(arg->retries_left > 0);
 
-    /* The probe finished after connect. This lane can leave FAILED. */
-    for (lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
-        if (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_OK) {
-            ucp_ep_recovery_lane_ready(ep, lane);
-        }
-    }
+    /* Finish successful probes before checking bilateral readiness. */
+    ucp_wireup_recovery_progress(ep);
 
     /* A held transport endpoint is purged by the ACK. Clearing the lane now
      * would drop it with the recovery state. */
@@ -2807,12 +2929,27 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
      * recovers once the probe succeeds. Another request would make the
      * peer, which may already use the lane, replace its endpoint. */
     ucs_for_each_bit(lane, failed) {
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
         if (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_INPROGRESS) {
+            probing = 1;
+            lanes  &= ~UCS_BIT(lane);
+        } else if ((wireup_ep != NULL) &&
+                   (wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED)) {
             lanes &= ~UCS_BIT(lane);
+            if ((ucp_ep_recovery_probe_status(&arg->probe[lane]) != UCS_OK) &&
+                !(wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY)) {
+                arg->state = UCP_EP_RECOVERY_STATE_PROBING;
+                ucp_ep_recovery_probe_lane(ep, lane);
+                probing = 1;
+            }
         }
     }
 
     if (lanes == 0) {
+        if (!probing && (--arg->retries_left == 0)) {
+            goto exhausted;
+        }
+
         /* Nothing new. The next round retries the lanes already sent. */
         arg->resend = 1;
         ret         = 1;

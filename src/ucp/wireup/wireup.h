@@ -52,6 +52,7 @@ enum {
     UCP_WIREUP_MSG_LANES_ADDR_REQUEST,
     UCP_WIREUP_MSG_LANES_ADDR_REPLY,
     UCP_WIREUP_MSG_LANES_ADDR_ACK,
+    UCP_WIREUP_MSG_LANES_READY,
 
     UCP_WIREUP_MSG_LAST
 };
@@ -186,6 +187,24 @@ typedef struct ucp_wireup_msg_tokens_info_t {
 } UCS_S_PACKED ucp_wireup_msg_tokens_info_t;
 
 
+/* Entries follow the lane bitmap in increasing lane order. Each echoes the
+ * latest address requests associated with the connected endpoints. */
+typedef struct {
+    uint32_t src_request_id;
+    uint32_t dst_request_id;
+} UCS_S_PACKED ucp_wireup_lane_ready_t;
+
+
+typedef struct {
+    ucp_lane_map_t          lanes;
+    ucp_wireup_lane_ready_t eps[];
+} UCS_S_PACKED ucp_wireup_msg_lanes_ready_t;
+
+
+/* Notify peer of lanes whose local connection and auxiliary probe succeeded. */
+ucs_status_t ucp_wireup_send_lanes_ready(ucp_ep_h ep, ucp_lane_map_t lanes);
+
+
 typedef struct {
     double          score;
     double          tiebreak;
@@ -266,6 +285,9 @@ void ucp_wireup_replay_pending_requests(ucp_ep_h ucp_ep,
 /* add flags to all wireup_ep->flags */
 void ucp_wireup_update_flags(ucp_ep_h ep, ucp_lane_map_t lanes,
                              uint32_t new_flags);
+
+/* Advance recovery lanes after local and peer readiness changes. */
+void ucp_wireup_recovery_progress(ucp_ep_h ep);
 
 void ucp_wireup_remote_connected(ucp_ep_h ep);
 

@@ -1278,6 +1278,7 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
     return UCS_OK;
 }
 
+/* clang-format off */
 static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .super = {
         .super = {
@@ -1293,7 +1294,8 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
             .ep_put_sgl_zcopy       = uct_rc_mlx5_ep_put_sgl_zcopy,
             .ep_get_sgl_zcopy       = uct_rc_mlx5_ep_get_sgl_zcopy,
             .ep_outstanding_purge   = uct_rc_mlx5_ep_outstanding_purge,
-            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler
+            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler,
+            .ep_ext_init            = uct_rc_mlx5_ep_ext_init
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
         .destroy_cq     = uct_rc_mlx5_iface_common_destroy_cq,
@@ -1308,6 +1310,8 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .ep_post_check   = uct_rc_mlx5_base_ep_post_check,
     .ep_vfs_populate = uct_rc_mlx5_base_ep_vfs_populate
 };
+
+/* clang-format on */
 
 static uct_iface_ops_t uct_rc_mlx5_iface_tl_ops = {
     .ep_put_short             = uct_rc_mlx5_base_ep_put_short,
