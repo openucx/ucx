@@ -477,7 +477,7 @@ ucs_status_t uct_ze_base_export_dmabuf(ze_context_handle_t context,
      * DMA-BUF to register the memory, and until the memory is released the
      * driver can use the same fd for other exports. */
     if (export_fd.fd != UCT_DMABUF_FD_INVALID) {
-        dmabuf_fd = dup(export_fd.fd);
+        dmabuf_fd = fcntl(export_fd.fd, F_DUPFD_CLOEXEC, 0);
         if (dmabuf_fd < 0) {
             ucs_error("failed to duplicate DMA-BUF fd %d for %p: %m",
                       export_fd.fd, ptr);
