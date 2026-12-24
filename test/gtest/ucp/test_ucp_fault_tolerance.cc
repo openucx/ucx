@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -1018,6 +1018,18 @@ protected:
         }
     }
 
+    std::vector<ucp_lane_index_t> get_p2p_am_lanes()
+    {
+        std::vector<ucp_lane_index_t> lanes;
+        for (ucp_lane_index_t lane : get_lanes(TEST_OP_AM)) {
+            if (ucp_ep_is_lane_p2p(sender().ep(0, INJECTED_EP_INDEX), lane) &&
+                ucp_ep_is_lane_p2p(receiver().ep(0, INJECTED_EP_INDEX), lane)) {
+                lanes.push_back(lane);
+            }
+        }
+        return lanes;
+    }
+
     static ucs_status_t recovery_probe_fail(uct_ep_h ep, unsigned flags,
                                             uct_completion_t *comp)
     {
@@ -1128,6 +1140,34 @@ protected:
     void run_worker_flush_during_recovery();
     void run_recovery_retries_exhausted_live_lanes();
 
+    void run_connect_failure(unsigned failures);
+
+    void run_connect_error_during_recovery()
+    {
+        run_connect_failure(1);
+    }
+
+    static unsigned m_connect_failures;
+    static ucs::mock *m_connect_mock;
+    static unsigned m_connect_count;
+
+    static ucs_status_t
+    recovery_connect_fail(uct_ep_h ep, const uct_device_addr_t *dev_addr,
+                          const uct_ep_addr_t *ep_addr,
+                          const uct_ep_connect_to_ep_params_t *params)
+    {
+        auto *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+        if (++m_connect_count <= m_connect_failures) {
+            return UCS_ERR_NO_RESOURCE;
+        }
+
+        return m_connect_mock->orig_func(
+                &iface->internal_ops->ep_connect_to_ep_v2, ep, dev_addr,
+                ep_addr, params);
+    }
+
+
 private:
     size_t m_initiator_err_count = 0;
     size_t m_total_err_count     = 0;
@@ -1138,6 +1178,10 @@ uct_completion_t *test_ucp_fault_tolerance::m_held_probe_comp = NULL;
 ucs::mock *test_ucp_fault_tolerance::m_probe_mock             = NULL;
 ucp_worker_h test_ucp_fault_tolerance::m_probe_worker         = NULL;
 unsigned test_ucp_fault_tolerance::m_probe_count              = 0;
+
+ucs::mock *test_ucp_fault_tolerance::m_connect_mock   = nullptr;
+unsigned test_ucp_fault_tolerance::m_connect_count    = 0;
+unsigned test_ucp_fault_tolerance::m_connect_failures = 0;
 
 /* Same cases as test_ucp_fault_tolerance with UCX_FAILOVER_MODE=token, but
  * only on transports that support token based retransmits. */
@@ -1496,6 +1540,65 @@ void test_ucp_fault_tolerance::run_recovery_retries_exhausted_live_lanes()
             << "data did not flow on live lanes after recovery give-up";
 }
 
+void test_ucp_fault_tolerance::run_connect_failure(unsigned failures)
+{
+    skip_unless_rc_probe_gate();
+    flush_workers();
+    ucp_ep_h ep           = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h peer_ep      = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane = UCP_NULL_LANE;
+
+    const auto lanes = get_p2p_am_lanes();
+    if (!lanes.empty()) {
+        lane = lanes.front();
+    }
+    if (lane == UCP_NULL_LANE) {
+        UCS_TEST_SKIP_R("no p2p AM bandwidth lane");
+    }
+
+    ucs::mock mock;
+    m_connect_mock     = &mock;
+    m_connect_count    = 0;
+    m_connect_failures = failures;
+    auto *iface        = ucs_derived_of(ucp_ep_get_lane(ep, lane)->iface,
+                                        uct_base_iface_t);
+    mock.setup(&iface->internal_ops->ep_connect_to_ep_v2,
+               recovery_connect_fail);
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(ep, lane), 0);
+    if (status == UCS_ERR_UNSUPPORTED) {
+        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+    }
+    ASSERT_UCS_OK(status);
+    wait_for_cond(
+            [ep, lane]() {
+                return ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane);
+            },
+            [this]() { sender().progress(); });
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane));
+    wait_for_cond([]() { return m_connect_count != 0; },
+                  [this]() { short_progress_loop(); });
+    ASSERT_NE(0u, m_connect_count);
+
+    if (failures == UINT_MAX) {
+        wait_for_cond([ep]() { return ucp_ep_recovery_arg(ep) == nullptr; },
+                      [this]() { short_progress_loop(); });
+        ASSERT_EQ(nullptr, ucp_ep_recovery_arg(ep));
+        EXPECT_NE(0, ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane));
+    } else {
+        wait_for_cond(
+                [ep, peer_ep]() {
+                    return (ucp_ep_get_failed_lanes(ep) == 0) &&
+                           (ucp_ep_get_failed_lanes(peer_ep) == 0);
+                },
+                [this]() { short_progress_loop(); });
+        ASSERT_EQ(0, ucp_ep_get_failed_lanes(ep));
+        ASSERT_EQ(0, ucp_ep_get_failed_lanes(peer_ep));
+        EXPECT_GE(m_connect_count, 2u);
+    }
+    EXPECT_UCS_OK(do_am_send_and_wait(ep, am_msg_size(), true));
+    EXPECT_EQ(0, total_err_count());
+}
+
 class test_ucp_idle_recovery_probe : public test_ucp_fault_tolerance_tf {
 public:
     static void get_test_variants(std::vector<ucp_test_variant> &variants)
@@ -1590,12 +1693,15 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "RECOVERY_RETRIES=100") \
     UCP_FT_TEST(_fixture, teardown_with_outstanding_probe, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000") \
-    UCP_FT_TEST(_fixture, worker_flush_during_recovery, \
-                "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000", \
-                "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, worker_flush_during_recovery, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s") \
     UCP_FT_TEST(_fixture, recovery_retries_exhausted_live_lanes, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=2", \
-                "KEEPALIVE_INTERVAL=0.1s")
+                "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, connect_error_during_recovery, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
+                "RC_RETRY_COUNT?=2")
 
 UCP_FT_TESTS(test_ucp_fault_tolerance)
 UCP_FT_TESTS(test_ucp_fault_tolerance_tf)
