@@ -1147,6 +1147,11 @@ protected:
         run_connect_failure(1);
     }
 
+    void run_connect_retries_exhausted()
+    {
+        run_connect_failure(UINT_MAX);
+    }
+
     static unsigned m_connect_failures;
     static ucs::mock *m_connect_mock;
     static unsigned m_connect_count;
@@ -1700,6 +1705,10 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "KEEPALIVE_INTERVAL=0.1s") \
     UCP_FT_TEST(_fixture, connect_error_during_recovery, "MAX_EAGER_LANES=8", \
                 "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
+                "RC_RETRY_COUNT?=2") \
+    UCP_FT_TEST(_fixture, connect_retries_exhausted, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=2", "KEEPALIVE_INTERVAL=0.1s", \
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2")
 
