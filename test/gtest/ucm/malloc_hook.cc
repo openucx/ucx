@@ -1128,6 +1128,46 @@ UCS_TEST_F(malloc_hook_cplusplus, remap_override_multi_threads) {
 
 typedef int (munmap_f_t)(void *addr, size_t len);
 
+#if defined(__riscv) && (__riscv_xlen == 64)
+UCS_TEST_SKIP_COND_F(malloc_hook, bistro_rv64_alignment, RUNNING_ON_VALGRIND)
+{
+#ifdef __riscv_compressed
+    const size_t alignment = 2;
+#else
+    const size_t alignment = 4;
+#endif
+    const size_t size = ucs_get_page_size();
+    void *page        = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *hook        = (void*)bistro_hook<0>::munmap;
+
+    ASSERT_NE(MAP_FAILED, page);
+    for (size_t i = 0; i < sizeof(uint64_t); i += alignment) {
+        uint8_t *code = static_cast<uint8_t*>(page) + i;
+        uint32_t ld;
+        void *target;
+        ucs_status_t status = ucm_bistro_patch(code, hook, "alignment",
+                                                NULL, NULL);
+        EXPECT_EQ(UCS_OK, status) << i;
+        if (status != UCS_OK) {
+            break;
+        }
+
+        /* Decode the offset used by the load following AUIPC. */
+        memcpy(&ld, code + 4, sizeof(ld));
+        size_t offset = ld >> 20;
+        EXPECT_LE(offset + sizeof(target), sizeof(ucm_bistro_patch_t));
+        if (offset + sizeof(target) > sizeof(ucm_bistro_patch_t)) {
+            break;
+        }
+        EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(code + offset) % sizeof(target));
+        memcpy(&target, code + offset, sizeof(target));
+        EXPECT_EQ(hook, target);
+    }
+    EXPECT_EQ(0, munmap(page, size));
+}
+#endif
+
 UCS_TEST_SKIP_COND_F(malloc_hook, bistro_patch, RUNNING_ON_VALGRIND) {
     const size_t max_patch_size = 32;
     std::vector<uint8_t> patched(max_patch_size, 0);
