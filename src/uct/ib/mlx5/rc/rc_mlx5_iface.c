@@ -1279,6 +1279,7 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
     return UCS_OK;
 }
 
+/* clang-format off */
 static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .super = {
         .super = {
@@ -1310,6 +1311,8 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .ep_post_check   = uct_rc_mlx5_base_ep_post_check,
     .ep_vfs_populate = uct_rc_mlx5_base_ep_vfs_populate
 };
+
+/* clang-format on */
 
 static uct_iface_ops_t uct_rc_mlx5_iface_tl_ops = {
     .ep_put_short             = uct_rc_mlx5_base_ep_put_short,
