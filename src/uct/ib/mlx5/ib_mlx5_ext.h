@@ -81,6 +81,9 @@ typedef struct uct_rc_mlx5_ext_ops {
     /**
      * @brief Initialize provider state on an existing RC endpoint.
      *
+     * Called by uct_ep_ext_init() after the upper layer confirms both
+     * endpoints are ready for data transfer, rather than during EP creation.
+     *
      * @param [in]  ep        Existing RC endpoint.
      * @param [in]  iface_ctx Provider context from iface_init.
      * @param [out] ep_ctx_p  Provider context, published only on success.

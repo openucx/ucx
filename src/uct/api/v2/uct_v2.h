@@ -1468,6 +1468,23 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
 
 /**
  * @ingroup UCT_RESOURCE
+ * @brief Initialize optional endpoint extension state after wireup completes.
+ *
+ * The caller must ensure that both local and remote transport endpoints are
+ * ready for data transfer. Until this call, the extension must not generate
+ * endpoint traffic. Repeated calls after successful initialization have no
+ * effect. Transports without an endpoint extension return UCS_OK.
+ *
+ * @param [in] ep A real transport endpoint, not a wireup proxy.
+ * @return UCS_OK on success, or the extension initialization error.
+ * @note Call from the endpoint's worker progress thread, serialized with other
+ * endpoint operations. Endpoint destruction releases initialized extension state.
+ */
+ucs_status_t uct_ep_ext_init(uct_ep_h ep);
+
+
+/**
+ * @ingroup UCT_RESOURCE
  * @brief Register a callback for endpoint-specific events.
  *
  * This routine sets the endpoint-specific event handler on @a iface.
