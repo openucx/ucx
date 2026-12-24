@@ -761,6 +761,7 @@ unsigned ucp_wireup_eps_progress(void *arg)
 
         /* Switch to real transport and destroy proxy endpoint (aux_ep as well) */
         ucp_proxy_ep_replace(&wireup_ep->super);
+        ucp_ep_lane_ext_init(ucp_ep, lane);
     }
 
     /* Replay pending requests */
@@ -2361,6 +2362,7 @@ ucp_wireup_connect_lane_to_iface(ucp_ep_h ep, ucp_lane_index_t lane,
         ucp_wireup_ep_lane_set_next_ep(ep, lane, uct_ep);
     }
 
+    ucp_ep_lane_ext_init(ep, lane);
     if (ucp_wireup_should_activate_wiface(wiface, ep, lane)) {
         ucp_worker_iface_progress_ep(wiface);
     }

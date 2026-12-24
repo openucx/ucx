@@ -1150,6 +1150,10 @@ ucs_status_t ucp_ep_flush_mem_progress(uct_pending_req_t *self);
 ucp_lane_map_t ucp_ep_config_get_failed_lanes(const ucp_ep_config_key_t *key);
 
 
+/* Initialize a lane extension once its proxy and FAILED state are gone. */
+void ucp_ep_lane_ext_init(ucp_ep_h ep, ucp_lane_index_t lane);
+
+
 /**
  * @brief Clear UCP_LANE_TYPE_FAILED for a subset of previously failed lanes
  *        that have just been recovered and reconfigure the endpoint.

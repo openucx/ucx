@@ -1876,6 +1876,33 @@ out:
     return UCS_OK;
 }
 
+void ucp_ep_lane_ext_init(ucp_ep_h ep, ucp_lane_index_t lane)
+{
+    uct_ep_h uct_ep = ucp_ep_get_lane(ep, lane);
+    ucs_status_t status;
+
+    if ((uct_ep == NULL) ||
+        (ep->flags & (UCP_EP_FLAG_FAILED | UCP_EP_FLAG_CLOSED)) ||
+        ucp_wireup_ep_test(uct_ep) || ucp_is_uct_ep_failed(uct_ep) ||
+        (ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane))) {
+        return;
+    }
+
+    /* Legacy failover has no message confirming the peer's replacement QP.
+     * Keep providers detached rather than probing an unconfirmed path. */
+    if (ucp_ep_err_mode_eq(ep, UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        (ucp_ep_config(ep)->key.dst_version <
+         UCP_MIN_DST_VERSION_WIREUP_RECOVERY_READY)) {
+        return;
+    }
+
+    status = uct_ep_ext_init(uct_ep);
+    if (status != UCS_OK) {
+        ucs_diag("ep %p: lane %d extension initialization failed: %s", ep, lane,
+                 ucs_status_string(status));
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+    }
+}
 
 ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
                                                 ucp_lane_map_t lanes)
@@ -1921,6 +1948,10 @@ ucs_status_t ucp_ep_reconfig_clear_failed_lanes(ucp_ep_h ep,
     }
 
     ucp_ep_set_cfg_index(ep, new_cfg_index, 1);
+    ucs_for_each_bit(lane, lanes) {
+        ucp_ep_lane_ext_init(ep, lane);
+    }
+
     ucs_debug("ep %p: cleared FAILED states for lanes 0x%" PRIx64
               " (cfg_index %u -> %u, am_lane=%d)",
               ep, (uint64_t)lanes, old_cfg_index, ep->cfg_index, ep->am_lane);
