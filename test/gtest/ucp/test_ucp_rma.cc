@@ -2838,3 +2838,368 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_contig, ib, "ib")
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_sgl_data, all, "all")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_sgl_data, tcp, "tcp")
+
+
+class test_ucp_rma_split : public test_ucp_rma {
+public:
+    test_ucp_rma_split() :
+        m_num_checked(0), m_start_lanes(0), m_num_lanes(0), m_sgl_elems(1),
+        m_sgl_op_attr(0), m_no_rotation(false)
+    {
+        /* Set before the configuration of a test, which can override it */
+        modify_config("MAX_RMA_RAILS", "4");
+        modify_config("MIN_RMA_CHUNK_SIZE", "16k,rotate:32k");
+    }
+
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA, 0, "put");
+        add_variant_with_value(variants, UCP_FEATURE_RMA, GET, "get");
+    }
+
+    virtual void init() override
+    {
+        modify_config("ZCOPY_THRESH", "0");
+        test_ucp_rma::init();
+    }
+
+    void split_xfer(size_t size, void *expected_data, ucp_mem_h memh,
+                    void *target_ptr, ucp_rkey_h rkey, void *arg)
+    {
+        ucs_memory_type_t *mem_types = static_cast<ucs_memory_type_t*>(arg);
+        ucp_ep_h ep                  = sender().ep();
+        ucp_lane_index_t next_lane   = ep->ext->rma_lane;
+        ucp_request_param_t param;
+        ucs_status_ptr_t sptr;
+
+        request_param_init(&param, memh);
+        param.op_attr_mask |= UCP_OP_ATTR_FLAG_NO_IMM_CMPL;
+        if (is_get()) {
+            sptr = ucp_get_nbx(ep, expected_data, size, (uintptr_t)target_ptr,
+                               rkey, &param);
+        } else {
+            mem_buffer::pattern_fill(expected_data, size, ucs::rand(),
+                                     mem_types[0]);
+            sptr = ucp_put_nbx(ep, expected_data, size, (uintptr_t)target_ptr,
+                               rkey, &param);
+        }
+
+        ASSERT_TRUE(UCS_PTR_IS_PTR(sptr));
+        if (m_no_rotation) {
+            check_no_rotation(sptr, size, next_lane);
+        } else {
+            check_split(sptr, size, next_lane);
+        }
+        ASSERT_UCS_OK(request_wait(sptr));
+    }
+
+protected:
+    enum {
+        GET = UCS_BIT(2)
+    };
+
+    bool is_get()
+    {
+        return get_variant_value() & GET;
+    }
+
+    /* The multi-lane protocol named 'proto_name' of a request sent at once, or
+     * NULL */
+    const ucp_proto_multi_priv_t *
+    multi_priv(ucs_status_ptr_t sptr, const char *proto_name)
+    {
+        const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
+        const ucp_proto_multi_priv_t *mpriv;
+
+        if ((strcmp(req->send.proto_config->proto->name, proto_name) != 0) ||
+            (req->send.state.dt_iter.offset != req->send.state.dt_iter.length) ||
+            (sender().ep()->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+            return NULL;
+        }
+
+        mpriv = static_cast<const ucp_proto_multi_priv_t*>(
+                req->send.proto_config->priv);
+        return (mpriv->num_lanes < 2) ? NULL : mpriv;
+    }
+
+    /* Whether all lanes have the same weight, and can take 'frag_size' and
+     * 'sgl_elems' in one fragment */
+    bool equal_lanes(const ucp_proto_multi_priv_t *mpriv, size_t frag_size,
+                     size_t sgl_elems)
+    {
+        for (ucp_lane_index_t lane = 0; lane < mpriv->num_lanes; ++lane) {
+            if ((mpriv->lanes[lane].weight != mpriv->lanes[0].weight) ||
+                (mpriv->lanes[lane].max_frag < frag_size) ||
+                ((sgl_elems > 1) &&
+                 (mpriv->lanes[lane].max_sgl_zcopy_count < sgl_elems))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /* A request must end on lane 'last' and leave 'next' as the endpoint's
+     * next lane. A request which rotates starts on the endpoint's next lane, and
+     * posts one fragment on each of the following lanes. */
+    void check_lanes(const ucp_request_t *req,
+                     const ucp_proto_multi_priv_t *mpriv, size_t size,
+                     size_t last, size_t next)
+    {
+        EXPECT_EQ(last % mpriv->num_lanes,
+                  static_cast<size_t>(req->send.multi_lane_idx))
+                << "size " << size << " lanes " << (int)mpriv->num_lanes;
+        EXPECT_EQ(next, static_cast<size_t>(sender().ep()->ext->rma_lane))
+                << "size " << size << " lanes " << (int)mpriv->num_lanes;
+        ++m_num_checked;
+        m_num_lanes = mpriv->num_lanes;
+    }
+
+    void check_rotation(const ucp_request_t *req,
+                        const ucp_proto_multi_priv_t *mpriv, size_t size,
+                        ucp_lane_index_t next_lane, size_t num_frags)
+    {
+        size_t start = next_lane % mpriv->num_lanes;
+
+        check_lanes(req, mpriv, size, start + num_frags - 1,
+                    (start + num_frags) % mpriv->num_lanes);
+        m_start_lanes |= UCS_BIT(start);
+    }
+
+    void check_split(ucs_status_ptr_t sptr, size_t size,
+                     ucp_lane_index_t next_lane)
+    {
+        const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
+        const ucp_proto_multi_priv_t *mpriv;
+
+        mpriv = multi_priv(sptr, is_get() ? "get/zcopy" : "put/offload/zcopy");
+        if ((mpriv == NULL) || !mpriv->rma_rotate) {
+            return;
+        }
+
+        if (size < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) {
+            check_lanes(req, mpriv, size, 0, next_lane);
+        } else if (size >= (mpriv->num_lanes * mpriv->min_chunk)) {
+            if (equal_lanes(mpriv, size / mpriv->num_lanes + 1, 1)) {
+                check_lanes(req, mpriv, size, mpriv->num_lanes - 1, next_lane);
+            }
+        } else if (equal_lanes(mpriv, size, 1)) {
+            check_rotation(req, mpriv, size, next_lane,
+                           std::max<size_t>(1, std::min<size_t>(
+                                   mpriv->num_lanes - 1,
+                                   size / mpriv->min_chunk)));
+        }
+    }
+
+    /* Without rotation, the protocol must not rotate, and keep the endpoint's
+     * next lane */
+    void check_no_rotation(ucs_status_ptr_t sptr, size_t size,
+                           ucp_lane_index_t next_lane)
+    {
+        const ucp_proto_multi_priv_t *mpriv;
+
+        mpriv = multi_priv(sptr, is_get() ? "get/zcopy" : "put/offload/zcopy");
+        if (mpriv == NULL) {
+            return;
+        }
+
+        EXPECT_FALSE(mpriv->rma_rotate) << "size " << size;
+        EXPECT_EQ(static_cast<int>(next_lane),
+                  static_cast<int>(sender().ep()->ext->rma_lane))
+                << "size " << size;
+        ++m_num_checked;
+    }
+
+    /* Post the buffer as an SGL of m_sgl_elems equal elements */
+    void sgl_split_xfer(size_t size, void *expected_data, ucp_mem_h memh,
+                        void *target_ptr, ucp_rkey_h rkey, void *arg)
+    {
+        ucs_memory_type_t *mem_types = static_cast<ucs_memory_type_t*>(arg);
+        ucp_ep_h ep                  = sender().ep();
+        ucp_lane_index_t next_lane   = ep->ext->rma_lane;
+        size_t elem_size             = size / m_sgl_elems;
+        std::vector<void*> buffers(m_sgl_elems);
+        std::vector<size_t> lengths(m_sgl_elems, elem_size);
+        std::vector<ucp_mem_h> memhs(m_sgl_elems, memh);
+        std::vector<uint64_t> remote_addrs(m_sgl_elems);
+        std::vector<ucp_rkey_h> rkeys(m_sgl_elems, rkey);
+        ucp_dt_local_sgl_t local   = {};
+        ucp_dt_remote_sgl_t remote = {};
+        ucp_request_param_t param  = {};
+        ucs_status_ptr_t sptr;
+
+        for (size_t i = 0; i < m_sgl_elems; ++i) {
+            buffers[i]      = UCS_PTR_BYTE_OFFSET(expected_data, i * elem_size);
+            remote_addrs[i] = (uintptr_t)target_ptr + (i * elem_size);
+        }
+
+        local.field_mask    = UCP_DT_LOCAL_SGL_FIELD_BUFFERS |
+                              UCP_DT_LOCAL_SGL_FIELD_LENGTHS |
+                              ((memh != NULL) ? UCP_DT_LOCAL_SGL_FIELD_MEMHS : 0);
+        local.buffers       = buffers.data();
+        local.lengths       = lengths.data();
+        local.memhs         = memhs.data();
+        remote.field_mask   = UCP_DT_REMOTE_SGL_FIELD_REMOTE_ADDRS |
+                              UCP_DT_REMOTE_SGL_FIELD_LENGTHS |
+                              UCP_DT_REMOTE_SGL_FIELD_RKEYS;
+        remote.remote_addrs = remote_addrs.data();
+        remote.lengths      = lengths.data();
+        remote.rkeys        = rkeys.data();
+
+        param.op_attr_mask    = UCP_OP_ATTR_FIELD_DATATYPE |
+                                UCP_OP_ATTR_FIELD_REMOTE_DATATYPE |
+                                UCP_OP_ATTR_FIELD_REMOTE |
+                                UCP_OP_ATTR_FIELD_REMOTE_COUNT |
+                                UCP_OP_ATTR_FLAG_NO_IMM_CMPL | m_sgl_op_attr;
+        param.datatype        = ucp_dt_make_sgl();
+        param.remote_datatype = ucp_dt_make_sgl();
+        param.remote          = &remote;
+        param.remote_count    = m_sgl_elems;
+
+        if (is_get()) {
+            sptr = ucp_get_nbx(ep, &local, m_sgl_elems, UCP_REMOTE_ADDR_INVALID,
+                               UCP_RKEY_INVALID, &param);
+        } else {
+            mem_buffer::pattern_fill(expected_data, size, ucs::rand(),
+                                     mem_types[0]);
+            sptr = ucp_put_nbx(ep, &local, m_sgl_elems, UCP_REMOTE_ADDR_INVALID,
+                               UCP_RKEY_INVALID, &param);
+        }
+
+        ASSERT_TRUE(UCS_PTR_IS_PTR(sptr));
+        check_sgl_split(sptr, size, next_lane);
+        ASSERT_UCS_OK(request_wait(sptr));
+    }
+
+    /* A single SGL request of many elements must post one fragment on every
+     * lane, from the first one, and keep the endpoint's next lane. With
+     * UCP_OP_ATTR_FLAG_MULTI_SEND, or with a few elements, an SGL request of
+     * one fragment must take the next lane in turn. */
+    void check_sgl_split(ucs_status_ptr_t sptr, size_t size,
+                         ucp_lane_index_t next_lane)
+    {
+        const ucp_request_t *req = static_cast<const ucp_request_t*>(sptr) - 1;
+        const ucp_proto_multi_priv_t *mpriv;
+
+        mpriv = multi_priv(sptr, is_get() ? "get/sgl/offload" :
+                                            "put/sgl/offload");
+        if ((mpriv == NULL) || !mpriv->rma_rotate ||
+            !equal_lanes(mpriv, size, m_sgl_elems)) {
+            return;
+        }
+
+        if (!(m_sgl_op_attr & UCP_OP_ATTR_FLAG_MULTI_SEND) &&
+            (m_sgl_elems >=
+             (UCP_PROTO_RMA_SGL_SPREAD_ELEMS * mpriv->num_lanes))) {
+            check_lanes(req, mpriv, size, mpriv->num_lanes - 1, next_lane);
+        } else if (size < (2 * mpriv->min_chunk)) {
+            check_rotation(req, mpriv, size, next_lane, 1);
+        }
+    }
+
+    void sgl_split_test(size_t size, size_t num_elems, uint32_t op_attr)
+    {
+        ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
+                                         UCS_MEMORY_TYPE_HOST};
+
+        m_sgl_elems   = num_elems;
+        m_sgl_op_attr = op_attr;
+        test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::sgl_split_xfer),
+                  size, 6, 1, UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST, 0,
+                  is_ep_flush(), false, mem_types);
+    }
+
+    size_t           m_num_checked;
+    ucp_lane_map_t   m_start_lanes;
+    ucp_lane_index_t m_num_lanes;
+    size_t           m_sgl_elems;
+    uint32_t         m_sgl_op_attr;
+    bool             m_no_rotation;
+};
+
+UCS_TEST_P(test_ucp_rma_split, even_split_rotating_lane)
+{
+    static const size_t sizes[] = {4 * UCS_KBYTE,   16 * UCS_KBYTE,
+                                   32 * UCS_KBYTE,  48 * UCS_KBYTE,
+                                   64 * UCS_KBYTE,  100 * UCS_KBYTE,
+                                   128 * UCS_KBYTE, 256 * UCS_KBYTE,
+                                   UCS_MBYTE};
+
+    for (ucs_memory_type_t mem_type : mem_buffer::supported_mem_types()) {
+        if ((mem_type != UCS_MEMORY_TYPE_HOST) &&
+            (mem_type != UCS_MEMORY_TYPE_CUDA)) {
+            continue;
+        }
+
+        ucs_memory_type_t mem_types[] = {mem_type, mem_type};
+        for (size_t size : sizes) {
+            test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::split_xfer),
+                      size, 3, 1, mem_type, mem_type, 0, is_ep_flush(), false,
+                      mem_types);
+        }
+    }
+
+    if (m_num_checked == 0) {
+        UCS_TEST_SKIP_R("no multi-lane zcopy protocol");
+    }
+
+    UCS_TEST_MESSAGE << m_num_checked << " requests checked";
+}
+
+/* Without rotation, the protocols do not rotate, and requests keep the
+ * endpoint's next lane */
+UCS_TEST_P(test_ucp_rma_split, no_rotation, "MIN_RMA_CHUNK_SIZE=32k")
+{
+    static const size_t sizes[] = {16 * UCS_KBYTE, 48 * UCS_KBYTE,
+                                   100 * UCS_KBYTE, UCS_MBYTE};
+    ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
+                                     UCS_MEMORY_TYPE_HOST};
+
+    m_no_rotation = true;
+    for (size_t size : sizes) {
+        test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::split_xfer),
+                  size, 8, 1, UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST, 0,
+                  is_ep_flush(), false, mem_types);
+    }
+
+    if (m_num_checked == 0) {
+        UCS_TEST_SKIP_R("no multi-lane zcopy protocol");
+    }
+}
+
+/* Requests of one and a half minimal chunks are posted in one fragment each,
+ * and must still start on every lane in turn, also on three equal lanes */
+UCS_TEST_P(test_ucp_rma_split, fixed_size_every_lane, "MAX_RMA_RAILS=3")
+{
+    ucs_memory_type_t mem_types[] = {UCS_MEMORY_TYPE_HOST,
+                                     UCS_MEMORY_TYPE_HOST};
+
+    test_xfer(static_cast<send_func_t>(&test_ucp_rma_split::split_xfer),
+              48 * UCS_KBYTE, 12, 1, UCS_MEMORY_TYPE_HOST, UCS_MEMORY_TYPE_HOST,
+              0, is_ep_flush(), false, mem_types);
+
+    if ((m_num_checked == 0) || (m_num_checked < m_num_lanes)) {
+        UCS_TEST_SKIP_R("not enough multi-lane zcopy requests");
+    }
+
+    EXPECT_EQ(static_cast<ucp_lane_map_t>(UCS_MASK(m_num_lanes)), m_start_lanes)
+            << m_num_checked << " requests on " << (int)m_num_lanes
+            << " lanes";
+}
+
+/* A single SGL request of many elements is split on all lanes from the first
+ * one. A request of a few elements, or sent with UCP_OP_ATTR_FLAG_MULTI_SEND,
+ * takes the lanes in turn, like a contiguous one. */
+UCS_TEST_P(test_ucp_rma_split, sgl_split)
+{
+    sgl_split_test(32 * UCS_KBYTE, 32, 0);
+    sgl_split_test(256 * UCS_KBYTE, 64, 0);
+    sgl_split_test(32 * UCS_KBYTE, 2, 0);
+    sgl_split_test(32 * UCS_KBYTE, 32, UCP_OP_ATTR_FLAG_MULTI_SEND);
+
+    if (m_num_checked == 0) {
+        UCS_TEST_SKIP_R("no multi-lane SGL zcopy protocol");
+    }
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_rma_split, rcx, "rc_x")

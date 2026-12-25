@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -399,21 +399,152 @@ ucp_proto_am_zcopy_multi_common_send_func(
                            &req->send.state.uct_comp);
 }
 
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_length(const ucp_request_t *req)
+{
+    return (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL) ?
+           req->send.rma.sgl.length : req->send.state.dt_iter.length;
+}
+
+/* Without UCP_OP_ATTR_FLAG_MULTI_SEND, an SGL request is not expected to have
+ * others in flight to take the other lanes, and it completes with its last
+ * element, so if it has many elements, it is split on all lanes rather than
+ * kept on one */
+static UCS_F_ALWAYS_INLINE int
+ucp_proto_rma_sgl_is_spread(const ucp_request_t *req,
+                            const ucp_proto_multi_priv_t *mpriv)
+{
+    return (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL) &&
+           (req->send.state.dt_iter.length >=
+            (UCP_PROTO_RMA_SGL_SPREAD_ELEMS * mpriv->num_lanes)) &&
+           !(req->send.proto_config->select_param.op_attr &
+             ucp_proto_select_op_attr_pack(UCP_OP_ATTR_FLAG_MULTI_SEND,
+                                           UCP_PROTO_SELECT_OP_ATTR_MASK));
+}
+
+/* Shortest message which is split on all lanes, by their weights */
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_all_lanes_length(const ucp_proto_multi_priv_t *mpriv)
+{
+    return mpriv->num_lanes * mpriv->min_chunk;
+}
+
+/* A shorter message is split into equal fragments of at least the smallest
+ * minimal chunk, on fewer lanes than there are */
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_num_frags(const ucp_proto_multi_priv_t *mpriv, size_t length)
+{
+    return ucs_max(ucs_min((size_t)mpriv->num_lanes - 1,
+                           length / mpriv->min_chunk),
+                   1);
+}
+
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_frag_size(const ucp_proto_multi_priv_t *mpriv,
+                        const ucp_proto_multi_lane_priv_t *lpriv, size_t length)
+{
+    size_t frag_size;
+
+    if (length >= ucp_proto_rma_all_lanes_length(mpriv)) {
+        frag_size = ucp_proto_multi_scaled_length(lpriv->weight, length);
+    } else {
+        frag_size = ucs_div_round_up(length,
+                                     ucp_proto_rma_num_frags(mpriv, length));
+    }
+
+    return ucs_min(ucs_max(frag_size, 1), lpriv->max_frag);
+}
+
+static UCS_F_ALWAYS_INLINE size_t
+ucp_proto_rma_max_payload(ucp_request_t *req,
+                          const ucp_proto_multi_lane_priv_t *lpriv)
+{
+    const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
+
+    /* Path samples, and requests which do not rotate their start lane, split
+     * the message by the lane positions */
+    if (ucs_unlikely(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED) ||
+        !mpriv->rma_rotate) {
+        return ucp_proto_multi_max_payload(req, lpriv, 0);
+    }
+
+    return ucp_proto_rma_frag_size(mpriv, lpriv,
+                                   req->send.state.dt_iter.length);
+}
+
+/* Start on the endpoint's next lane, and move it past the lanes of the
+ * request, so that the lanes take requests in turn. A request shorter than
+ * UCP_PROTO_RMA_MIN_ROTATE_LENGTH, a request split on all lanes, or an SGL
+ * request split on all lanes, starts on the first lane, and keeps the next
+ * lane. */
+static UCS_F_ALWAYS_INLINE void
+ucp_proto_rma_start_lane(ucp_request_t *req,
+                         const ucp_proto_multi_priv_t *mpriv)
+{
+    ucp_ep_ext_t *ep_ext      = req->send.ep->ext;
+    size_t length             = ucp_proto_rma_length(req);
+    ucp_lane_index_t lane_idx = ep_ext->rma_lane;
+    ucp_lane_index_t next_idx;
+
+    if ((length < UCP_PROTO_RMA_MIN_ROTATE_LENGTH) ||
+        (length >= ucp_proto_rma_all_lanes_length(mpriv)) ||
+        ucp_proto_rma_sgl_is_spread(req, mpriv)) {
+        req->send.multi_lane_idx = 0;
+        return;
+    }
+
+    /* The next lane starts random, and protocols of more lanes move it too */
+    if (ucs_unlikely(lane_idx >= mpriv->num_lanes)) {
+        lane_idx %= mpriv->num_lanes;
+    }
+
+    next_idx = lane_idx + ucp_proto_rma_num_frags(mpriv, length);
+    if (next_idx >= mpriv->num_lanes) {
+        next_idx -= mpriv->num_lanes;
+    }
+
+    req->send.multi_lane_idx = lane_idx;
+    ep_ext->rma_lane         = next_idx;
+}
+
 static UCS_F_ALWAYS_INLINE ucs_status_t
 ucp_proto_multi_rma_init_func(ucp_request_t *req)
 {
     const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
 
+    if (mpriv->rma_rotate &&
+        !(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED)) {
+        ucp_proto_rma_start_lane(req, mpriv);
+    }
+
     return ucp_ep_rma_handle_fence(req->send.ep, req, mpriv->lane_map);
 }
 
-/* Split the SGL by its total length, like a multi-lane contiguous message */
+/* With rotation, split the SGL by its total length, like a multi-lane
+ * contiguous message, or a single SGL request of many elements on all lanes by
+ * their weights */
 static UCS_F_ALWAYS_INLINE size_t
 ucp_proto_rma_sgl_max_payload(const ucp_request_t *req,
                               const ucp_proto_multi_lane_priv_t *lpriv)
 {
-    size_t length = req->send.rma.sgl.length;
+    const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
+    size_t length                       = req->send.rma.sgl.length;
 
+    if (mpriv->rma_rotate &&
+        ucs_likely(!(req->send.ep->flags & UCP_EP_FLAG_PATH_DEGRADED))) {
+        if ((length >= UCP_PROTO_RMA_MIN_ROTATE_LENGTH) &&
+            ucp_proto_rma_sgl_is_spread(req, mpriv)) {
+            return ucs_min(
+                    ucs_max(ucp_proto_multi_scaled_length(lpriv->weight,
+                                                          length), 1),
+                    lpriv->max_frag);
+        }
+
+        return ucp_proto_rma_frag_size(mpriv, lpriv, length);
+    }
+
+    /* Path samples, and requests which do not rotate their start lane, split
+     * the message by the lane positions */
     return ucp_proto_multi_lane_payload(lpriv, length, length,
                                         lpriv->max_frag);
 }
