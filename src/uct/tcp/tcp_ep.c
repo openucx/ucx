@@ -519,10 +519,6 @@ void uct_tcp_ep_set_failed(uct_tcp_ep_t *ep, ucs_status_t status)
 static inline void uct_tcp_ep_ctx_move(uct_tcp_ep_ctx_t *to_ctx,
                                        uct_tcp_ep_ctx_t *from_ctx)
 {
-    if (!uct_tcp_ep_ctx_buf_need_progress(from_ctx)) {
-        return;
-    }
-
     memcpy(to_ctx, from_ctx, sizeof(*to_ctx));
     memset(from_ctx, 0, sizeof(*from_ctx));
 }
@@ -738,8 +734,20 @@ void uct_tcp_ep_replace_ep(uct_tcp_ep_t *to_ep, uct_tcp_ep_t *from_ep)
 
     to_ep->conn_retries++;
 
-    uct_tcp_ep_ctx_move(&to_ep->tx, &from_ep->tx);
-    uct_tcp_ep_ctx_move(&to_ep->rx, &from_ep->rx);
+    if (uct_tcp_ep_ctx_buf_need_progress(&from_ep->tx)) {
+        uct_tcp_ep_ctx_move(&to_ep->tx, &from_ep->tx);
+    }
+
+    /* PUT ACK, which is sent by the new EP, has to acknowledge the last PUT
+     * received by the internal EP */
+    to_ep->rx.put_sn = from_ep->rx.put_sn;
+
+    /* If PUT RX is in progress, the RX buffer keeps the PUT header, although
+     * RX offset and length are 0 */
+    if (uct_tcp_ep_ctx_buf_need_progress(&from_ep->rx) ||
+        (from_ep->flags & UCT_TCP_EP_FLAG_PUT_RX)) {
+        uct_tcp_ep_ctx_move(&to_ep->rx, &from_ep->rx);
+    }
 
     ucs_queue_splice(&to_ep->pending_q, &from_ep->pending_q);
     ucs_queue_splice(&to_ep->put_comp_q, &from_ep->put_comp_q);
@@ -749,6 +757,7 @@ void uct_tcp_ep_replace_ep(uct_tcp_ep_t *to_ep, uct_tcp_ep_t *from_ep)
                                       UCT_TCP_EP_FLAG_PUT_TX_WAITING_ACK |
                                       UCT_TCP_EP_FLAG_PUT_RX_SENDING_ACK |
                                       UCT_TCP_EP_FLAG_NEED_FLUSH);
+    from_ep->flags &= ~UCT_TCP_EP_FLAG_PUT_RX;
 
     if (uct_tcp_ep_ctx_buf_need_progress(&to_ep->rx)) {
         /* If some data was already read, we have to process it */
