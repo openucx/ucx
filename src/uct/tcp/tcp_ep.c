@@ -19,6 +19,7 @@ static unsigned uct_tcp_ep_progress_data_tx(void *arg);
 static unsigned uct_tcp_ep_progress_data_rx(void *arg);
 static unsigned uct_tcp_ep_progress_magic_number_rx(void *arg);
 static unsigned uct_tcp_ep_destroy_progress(void *arg);
+static void uct_tcp_ep_pending_purge_cb(uct_pending_req_t *self, void *arg);
 
 const uct_tcp_cm_state_t uct_tcp_ep_cm_state[] = {
     [UCT_TCP_EP_CONN_STATE_CLOSED] = {
@@ -375,11 +376,16 @@ static UCS_CLASS_CLEANUP_FUNC(uct_tcp_ep_t)
 {
     uct_tcp_iface_t *iface = ucs_derived_of(self->super.super.iface,
                                             uct_tcp_iface_t);
+    uct_pending_req_priv_queue_t UCS_V_UNUSED *priv;
+    uct_tcp_ep_pending_purge_arg_t purge_arg;
 
-    uct_ep_pending_purge(
-            &self->super.super,
-            (uct_pending_purge_callback_t)ucs_empty_function_do_assert_void,
-            NULL);
+    purge_arg.cb  = (uct_pending_purge_callback_t)
+            ucs_empty_function_do_assert_void;
+    purge_arg.arg = NULL;
+
+    /* Release the connection events as well, the EP cannot send them anymore */
+    uct_pending_queue_purge(priv, &self->pending_q, 1,
+                            uct_tcp_ep_pending_purge_cb, &purge_arg);
 
     if (self->flags & UCT_TCP_EP_FLAG_ON_MATCH_CTX) {
         uct_tcp_cm_remove_ep(iface, self);
@@ -2226,13 +2232,18 @@ void uct_tcp_ep_pending_purge(uct_ep_h tl_ep, uct_pending_purge_callback_t cb,
                               void *arg)
 {
     uct_tcp_ep_t *ep = ucs_derived_of(tl_ep, uct_tcp_ep_t);
-    uct_pending_req_priv_queue_t UCS_V_UNUSED *priv;
+    uct_pending_req_priv_queue_t *priv;
     uct_tcp_ep_pending_purge_arg_t purge_arg;
 
     purge_arg.cb  = cb;
     purge_arg.arg = arg;
 
-    uct_pending_queue_purge(priv, &ep->pending_q, 1,
+    /* Keep the connection events in the queue: the EP can still be used after
+     * the purge, and the peer waits for them */
+    uct_pending_queue_purge(priv, &ep->pending_q,
+                            ucs_container_of(priv, uct_pending_req_t,
+                                             priv)->func !=
+                                    uct_tcp_cm_send_event_pending_cb,
                             uct_tcp_ep_pending_purge_cb, &purge_arg);
 }
 

@@ -670,6 +670,76 @@ UCS_TEST_P(test_uct_tcp, connect_back_while_put_rx, "TCP_SNDBUF=64k",
     EXPECT_EQ(0, memcmp(sendbuf.ptr(), recvbuf.ptr(), length));
 }
 
+/* The peer connects back while the TX buffer is busy, so CONN_ACK is pending:
+ * purging the pending queue removes the user request only, and CONN_ACK is still
+ * sent */
+UCS_TEST_P(test_uct_tcp, pending_purge_keeps_conn_ack, "TCP_SNDBUF=64k",
+           "TCP_RCVBUF=64k")
+{
+    const size_t length   = 4 * UCS_MBYTE;
+    uct_completion_t comp = {(uct_completion_callback_t)ucs_empty_function, 2,
+                             UCS_OK};
+    uct_pending_req_t req = {(uct_pending_callback_t)
+                                     ucs_empty_function_return_success};
+    auto purge_cb         = [](uct_pending_req_t *self, void *arg) {
+        static_cast<std::vector<uct_pending_req_t*>*>(arg)->push_back(self);
+    };
+    auto tcp_ep           = [](const entity &e) {
+        return ucs_derived_of(e.ep(0), uct_tcp_ep_t);
+    };
+    std::vector<uct_pending_req_t*> purged;
+    ucs_status_t status;
+    entity *peer;
+
+    if (m_ent->tcp_vrf_drops_loopback()) {
+        UCS_TEST_SKIP_R("same-host traffic in VRF is dropped");
+    }
+
+    peer = uct_test::create_entity(0);
+    m_entities.push_back(peer);
+
+    mapped_buffer sendbuf(length, 0, *m_ent);
+    mapped_buffer recvbuf(length, 0, *peer);
+    UCS_TEST_GET_BUFFER_IOV(iov, iovcnt, sendbuf.ptr(), length, sendbuf.memh(),
+                            1);
+
+    m_ent->connect_to_iface(0, *peer);
+    do {
+        progress();
+        status = uct_ep_put_zcopy(m_ent->ep(0), iov, iovcnt, recvbuf.addr(),
+                                  recvbuf.rkey(), &comp);
+    } while (status == UCS_ERR_NO_RESOURCE);
+    ASSERT_EQ(UCS_INPROGRESS, status);
+
+    /* The peer does not progress, so the PUT keeps the TX buffer busy when
+     * CONN_REQ arrives */
+    peer->connect_to_iface(0, *m_ent);
+    wait_for_cond([&]() {
+                      return tcp_ep(*m_ent)->flags &
+                             UCT_TCP_EP_FLAG_CTX_TYPE_RX;
+                  },
+                  [this]() { m_ent->progress(); });
+    ASSERT_FALSE(ucs_queue_is_empty(&tcp_ep(*m_ent)->pending_q));
+    ASSERT_EQ(UCT_TCP_EP_CONN_STATE_WAITING_ACK, tcp_ep(*peer)->conn_state);
+
+    ASSERT_UCS_OK(uct_ep_pending_add(m_ent->ep(0), &req, 0));
+    uct_ep_pending_purge(m_ent->ep(0), purge_cb, &purged);
+    ASSERT_EQ(1u, purged.size());
+    EXPECT_EQ(&req, purged.front());
+
+    wait_for_cond([&]() {
+                      return tcp_ep(*peer)->conn_state ==
+                             UCT_TCP_EP_CONN_STATE_CONNECTED;
+                  },
+                  [this]() { progress(); });
+    ASSERT_EQ(UCT_TCP_EP_CONN_STATE_CONNECTED, tcp_ep(*peer)->conn_state);
+
+    /* The PUT is completed by the ACK which the connected peer sends */
+    wait_for_cond([&]() { return comp.count == 1; }, [this]() { progress(); });
+    EXPECT_EQ(1, comp.count);
+    EXPECT_EQ(UCS_OK, comp.status);
+}
+
 /* The peer closes the connection while the rest of the last message is not
  * sent: the endpoint, closed on CONN_FIN, still sends it */
 UCS_TEST_P(test_uct_tcp, peer_fin_while_send_pending, "TCP_SNDBUF=64k",
