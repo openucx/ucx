@@ -1592,7 +1592,7 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
  * remote cache entry. */
 UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if HAVE_CUDA_MEMPOOL
     static const uint8_t patterns[] = {0xAA, 0xBB};
     const size_t size               = 4096;
     cuda_posix_fd_mem_buffer buf_a(size, UCS_MEMORY_TYPE_CUDA);
