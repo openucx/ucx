@@ -2,6 +2,7 @@
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
+# Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -269,7 +270,8 @@ build_debug() {
 #undef __NR_pidfd_getfd
 EOF
 	CPATH="$old_headers${CPATH:+:$CPATH}" $MAKEP
-	$MAKEP -C test/gtest test GTEST_FILTER=test_sys.pidfd_getfd_attempts_syscalls
+	CPATH="$old_headers${CPATH:+:$CPATH}" \
+		$MAKEP -C test/gtest test GTEST_FILTER=test_sys.pidfd_getfd_attempts_syscalls
 	check_ib_symbol_versions
 
 	# Show UCX info
