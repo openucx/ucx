@@ -7,6 +7,7 @@
 # Copyright (C) ARM Ltd. 2020.  ALL RIGHTS RESERVED.
 # Copyright (C) NextSilicon Ltd. 2021.  ALL RIGHTS RESERVED.
 # Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
+# Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -277,6 +278,13 @@ gtest_SOURCES += \
     uct/ib/test_srd.cc
 endif
 endif # HAVE_IB
+
+if HAVE_MUSA
+gtest_SOURCES += uct/test_musa_contract.cc
+gtest_CPPFLAGS += $(MUSA_CPPFLAGS)
+gtest_LDFLAGS += $(MUSA_LDFLAGS)
+gtest_LDADD += $(top_builddir)/src/uct/musa/libuct_musa.la $(MUSA_LIBS)
+endif
 
 if HAVE_CUDA
 gtest_SOURCES += \

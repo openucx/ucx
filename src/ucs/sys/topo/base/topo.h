@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019-2026. ALL RIGHTS RESERVED.
+* Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -423,6 +424,17 @@ ucs_sys_pci_id_t ucs_topo_get_sysfs_pci_id(const char *dev_name,
  */
 const char *
 ucs_topo_sys_device_bdf_name(ucs_sys_device_t sys_dev, char *buffer, size_t max);
+
+
+/**
+ * Parse a PCI bus ID: "<domain>:<bus>:<device>.<function>".
+ *
+ * @param [in]  name    PCI bus ID string.
+ * @param [out] bus_id  Parsed PCI bus ID.
+ *
+ * @return nonzero if the string was parsed successfully, zero otherwise.
+ */
+int ucs_topo_parse_bus_id(const char *name, ucs_sys_bus_id_t *bus_id);
 
 
 /**

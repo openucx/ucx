@@ -490,8 +490,14 @@ build_musa() {
 		azure_log_error "musa_cpy MD not found with the MUSA mock"
 		exit 1
 	fi
+	# The mock device must be registered in the topology at discovery
+	info=$(env "${preload}" UCX_LOG_LEVEL=debug "${ucx_inst}/bin/ucx_info" -d)
+	if ! grep -q 'bus id fffa:00:00.0 .* with user value 0' <<< "${info}"; then
+		azure_log_error "mock musa device not registered in the topology"
+		exit 1
+	fi
 	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
-		UCX_HANDLE_ERRORS=bt GTEST_FILTER='musa_cpy/test_md.*'
+		UCX_HANDLE_ERRORS=bt GTEST_FILTER='*musa*'
 	make_clean distclean
 
 	echo "==== Build without MUSA ===="
