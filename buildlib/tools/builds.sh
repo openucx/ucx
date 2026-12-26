@@ -2,6 +2,7 @@
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
+# Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -258,7 +259,19 @@ build_pgi() {
 build_debug() {
 	echo "==== Build with --enable-debug option ===="
 	${WORKSPACE}/contrib/configure-devel --prefix=$ucx_inst --enable-debug --enable-examples
-	$MAKEP
+	# Simulate Linux headers predating pidfd even on modern build workers.
+	local old_headers="$PWD/old-headers"
+	mkdir -p "$old_headers/sys"
+	cat > "$old_headers/sys/syscall.h" <<'EOF'
+#include_next <sys/syscall.h>
+#undef SYS_pidfd_open
+#undef SYS_pidfd_getfd
+#undef __NR_pidfd_open
+#undef __NR_pidfd_getfd
+EOF
+	CPATH="$old_headers${CPATH:+:$CPATH}" $MAKEP
+	CPATH="$old_headers${CPATH:+:$CPATH}" \
+		$MAKEP -C test/gtest test GTEST_FILTER=test_sys.pidfd_getfd_attempts_syscalls
 	check_ib_symbol_versions
 
 	# Show UCX info
