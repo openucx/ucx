@@ -465,7 +465,7 @@ build_ze() {
 
 build_musa() {
 	local preload="LD_PRELOAD=${ucx_build_dir}/libmusamock.so"
-	local info hide_sysfs
+	local info
 
 	echo "==== Build with MUSA ===="
 	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
@@ -483,16 +483,19 @@ build_musa() {
 		exit 1
 	fi
 
-	# With /dev/dri present, discovery must also work without sysfs.
+	# The mock library reports one MUSA device.
 	$MAKE -f "${WORKSPACE}/contrib/musamock/Makefile"
-	for hide_sysfs in 0 1; do
-		info=$(env "${preload}" MUSAMOCK_HIDE_SYSFS=$hide_sysfs \
-			"${ucx_inst}/bin/ucx_info" -d)
-		if ! grep -q musa_cpy <<< "${info}"; then
-			azure_log_error "musa_cpy MD not found with MUSAMOCK_HIDE_SYSFS=$hide_sysfs"
-			exit 1
-		fi
-	done
+	info=$(env "${preload}" "${ucx_inst}/bin/ucx_info" -d)
+	if ! grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD not found with the MUSA mock"
+		exit 1
+	fi
+	# The mock device must be registered in the topology at discovery
+	info=$(env "${preload}" UCX_LOG_LEVEL=debug "${ucx_inst}/bin/ucx_info" -d)
+	if ! grep -q 'bus id fffa:00:00.0 .* with user value 0' <<< "${info}"; then
+		azure_log_error "mock musa device not registered in the topology"
+		exit 1
+	fi
 	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
 		UCX_HANDLE_ERRORS=bt GTEST_FILTER='*musa*'
 	make_clean distclean

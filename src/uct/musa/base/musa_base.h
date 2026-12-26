@@ -12,9 +12,7 @@
 
 BEGIN_C_DECLS
 
-unsigned uct_musa_base_get_device_count(void);
-
-ucs_sys_device_t uct_musa_base_get_sys_dev(unsigned device);
+ucs_sys_device_t uct_musa_base_get_sys_dev(int device);
 
 int uct_musa_base_get_device_by_sys_dev(ucs_sys_device_t sys_dev);
 

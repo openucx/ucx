@@ -10,112 +10,79 @@
 
 #include "musa_base.h"
 
+#include <ucs/debug/assert.h>
 #include <ucs/debug/log.h>
 #include <ucs/sys/string.h>
 #include <ucs/type/init_once.h>
 
 #include <musa_runtime_api.h>
-#include <errno.h>
-#include <stdint.h>
 #include <unistd.h>
 
 #define UCT_MUSA_PCI_BUS_ID_LEN          32
 #define UCT_MUSA_SYS_DEVICE_NAME_PRIORITY 10
 
-typedef struct {
-    unsigned          num_devices;
-    ucs_sys_device_t  sys_devices[UCS_SYS_DEVICE_ID_COUNT];
-} uct_musa_base_devices_t;
-
-static int uct_musa_base_path_missing(const char *path)
-{
-    return (access(path, F_OK) != 0) && (errno == ENOENT);
-}
-
-static ucs_sys_device_t uct_musa_base_query_sys_dev(unsigned device)
+ucs_sys_device_t uct_musa_base_get_sys_dev(int device)
 {
     ucs_sys_bus_id_t bus_id;
     ucs_sys_device_t sys_dev;
     char pci_bus_id[UCT_MUSA_PCI_BUS_ID_LEN];
-    char device_name[10];
     ucs_status_t status;
     musaError_t err;
 
     /* MUSA runtime exposes the PCI location only as a
      * "domain:bus:slot.function" string (no per-attribute query). */
-    err = musaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), (int)device);
+    err = musaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), device);
     if (err != musaSuccess) {
-        ucs_debug("device %u: musaDeviceGetPCIBusId() failed: %s", device,
+        ucs_debug("failed to get PCI bus id of musa device %d: %s", device,
                   musaGetErrorString(err));
         return UCS_SYS_DEVICE_ID_UNKNOWN;
     }
 
     if (!ucs_topo_parse_bus_id(pci_bus_id, &bus_id)) {
-        ucs_debug("device %u: failed to parse MUSA PCI bus id \"%s\"", device,
-                  pci_bus_id);
+        ucs_debug("failed to parse PCI bus id %s of musa device %d",
+                  pci_bus_id, device);
         return UCS_SYS_DEVICE_ID_UNKNOWN;
     }
 
-    status = ucs_topo_find_device_by_bus_id_and_user_value(
-            &bus_id, (uintptr_t)device, &sys_dev);
+    status = ucs_topo_find_device_by_bus_id_and_user_value(&bus_id, device,
+                                                           &sys_dev);
     if (status != UCS_OK) {
-        ucs_debug("device %u: failed to find PCI bus id %s: %s", device,
-                  pci_bus_id, ucs_status_string(status));
+        ucs_debug("failed to add musa device %d bus id %s to the topology: %s",
+                  device, pci_bus_id, ucs_status_string(status));
         return UCS_SYS_DEVICE_ID_UNKNOWN;
     }
 
     status = ucs_topo_sys_device_set_class(sys_dev, UCS_TOPO_DEVICE_CLASS_ACC);
     if (status != UCS_OK) {
-        ucs_debug("device %u: failed to set sys_dev %u class: %s", device,
-                  sys_dev, ucs_status_string(status));
-        return UCS_SYS_DEVICE_ID_UNKNOWN;
-    }
-
-    ucs_snprintf_safe(device_name, sizeof(device_name), "GPU%u", device);
-    status = ucs_topo_sys_device_set_name(sys_dev, device_name,
-                                          UCT_MUSA_SYS_DEVICE_NAME_PRIORITY);
-    if (status != UCS_OK) {
-        ucs_debug("device %u: failed to set sys_dev %u name %s: %s", device,
-                  sys_dev, device_name, ucs_status_string(status));
-        return UCS_SYS_DEVICE_ID_UNKNOWN;
-    }
-
-    status = ucs_topo_sys_device_enable_aux_path(sys_dev);
-    if (status != UCS_OK) {
-        ucs_debug("device %u: failed to enable aux path for sys_dev %u: %s",
+        ucs_debug("failed to set class for musa device %d sys_dev %u: %s",
                   device, sys_dev, ucs_status_string(status));
         return UCS_SYS_DEVICE_ID_UNKNOWN;
     }
 
-    ucs_debug("MUSA device %u bus id %s is sys_dev %u", device, pci_bus_id,
-              sys_dev);
     return sys_dev;
 }
 
-static const uct_musa_base_devices_t *uct_musa_base_init_devices(void)
+static unsigned uct_musa_base_init_devices(void)
 {
     static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    static uct_musa_base_devices_t devices;
+    static unsigned num_devices;
     musaError_t error;
-    int count;
-    unsigned i;
-    int dri_missing;
-    int sysfs_missing;
-    int mtgpu_missing;
+    ucs_sys_device_t sys_dev;
+    ucs_status_t status;
+    char device_name[10];
+    int count, device;
 
     UCS_INIT_ONCE(&init_once) {
-        /* Avoid the driver's stdout diagnostic on hosts without MUSA.
-         * If sysfs is hidden, let the runtime probe the DRM devices. */
-        dri_missing    = uct_musa_base_path_missing("/dev/dri");
-        sysfs_missing  = uct_musa_base_path_missing("/sys/module");
-        mtgpu_missing  = !sysfs_missing &&
-                         uct_musa_base_path_missing("/sys/module/mtgpu");
-        if (dri_missing || mtgpu_missing) {
-            if (dri_missing) {
-                ucs_debug("MUSA discovery skipped: /dev/dri is unavailable");
-            } else {
-                ucs_debug("MUSA discovery skipped: mtgpu module is not loaded");
-            }
+        /* The MUSA runtime prints to stdout when it cannot use a device */
+        if (access("/sys/module/mtgpu", F_OK) != 0) {
+            ucs_debug("skipping musa device discovery: "
+                      "mtgpu module is not loaded");
+            continue;
+        }
+
+        if (access("/dev/dri", F_OK) != 0) {
+            ucs_debug("skipping musa device discovery: "
+                      "/dev/dri does not exist");
             continue;
         }
 
@@ -123,53 +90,65 @@ static const uct_musa_base_devices_t *uct_musa_base_init_devices(void)
         if (error != musaSuccess) {
             ucs_debug("musaGetDeviceCount() failed: %s",
                       musaGetErrorString(error));
-        } else if (count > 0) {
-            if ((unsigned)count > UCS_SYS_DEVICE_ID_COUNT) {
-                ucs_diag("MUSA runtime reports %d devices, limiting to %u",
-                         count, UCS_SYS_DEVICE_ID_COUNT);
-            }
-
-            devices.num_devices = ucs_min((unsigned)count,
-                                          (unsigned)UCS_SYS_DEVICE_ID_COUNT);
-            for (i = 0; i < devices.num_devices; ++i) {
-                devices.sys_devices[i] = uct_musa_base_query_sys_dev(i);
-            }
-            ucs_debug("MUSA discovery found %u devices", devices.num_devices);
+            continue;
         }
+
+        if (count <= 0) {
+            ucs_debug("found no musa devices");
+            continue;
+        }
+
+        num_devices = count;
+        for (device = 0; device < count; ++device) {
+            sys_dev = uct_musa_base_get_sys_dev(device);
+            if (sys_dev == UCS_SYS_DEVICE_ID_UNKNOWN) {
+                ucs_diag("failed to initialize musa device %d", device);
+                continue;
+            }
+
+            ucs_snprintf_safe(device_name, sizeof(device_name), "GPU%d",
+                              device);
+            status = ucs_topo_sys_device_set_name(
+                    sys_dev, device_name, UCT_MUSA_SYS_DEVICE_NAME_PRIORITY);
+            if (status != UCS_OK) {
+                ucs_debug("failed to set name %s for musa device %d "
+                          "sys_dev %u: %s",
+                          device_name, device, sys_dev,
+                          ucs_status_string(status));
+            }
+            ucs_assert_always(status == UCS_OK);
+        }
+
+        ucs_debug("found %u musa devices", num_devices);
     }
 
-    return &devices;
-}
-
-unsigned uct_musa_base_get_device_count(void)
-{
-    return uct_musa_base_init_devices()->num_devices;
-}
-
-ucs_sys_device_t uct_musa_base_get_sys_dev(unsigned device)
-{
-    const uct_musa_base_devices_t *devices = uct_musa_base_init_devices();
-
-    if (device >= devices->num_devices) {
-        return UCS_SYS_DEVICE_ID_UNKNOWN;
-    }
-
-    return devices->sys_devices[device];
+    return num_devices;
 }
 
 int uct_musa_base_get_device_by_sys_dev(ucs_sys_device_t sys_dev)
 {
-    const uct_musa_base_devices_t *devices = uct_musa_base_init_devices();
-    unsigned i;
+    uintptr_t user_value;
+    unsigned num_devices;
 
-    for (i = 0; i < devices->num_devices; ++i) {
-        if ((devices->sys_devices[i] != UCS_SYS_DEVICE_ID_UNKNOWN) &&
-            (devices->sys_devices[i] == sys_dev)) {
-            return (int)i;
-        }
+    user_value = ucs_topo_sys_device_get_user_value(sys_dev);
+    if (user_value == UCS_SYS_DEVICE_USER_VALUE_EMPTY) {
+        return -1;
     }
 
-    return -1;
+    /*
+     * Topology user values are shared by GPU backends. Validate the MUSA
+     * ordinal against its PCI mapping before returning it.
+     */
+    num_devices = uct_musa_base_init_devices();
+    if (user_value >= (uintptr_t)num_devices) {
+        return -1;
+    }
+
+    if (uct_musa_base_get_sys_dev((int)user_value) != sys_dev) {
+        return -1;
+    }
+
+    return (int)user_value;
 }
 
 ucs_status_t
@@ -177,7 +156,7 @@ uct_musa_base_query_md_resources(uct_component_h component,
                                  uct_md_resource_desc_t **resources_p,
                                  unsigned *num_resources_p)
 {
-    if (uct_musa_base_get_device_count() == 0) {
+    if (uct_musa_base_init_devices() == 0) {
         return uct_md_query_empty_md_resource(resources_p, num_resources_p);
     }
 
