@@ -150,6 +150,14 @@ static void test_flush_pending_purge_stored(uct_ep_h,
     }
 }
 
+static ucs_status_t test_flush_get_bcopy(uct_ep_h, uct_unpack_callback_t, void*,
+                                         size_t, uint64_t, uct_rkey_t,
+                                         uct_completion_t*)
+{
+    ++test_flush_call_count;
+    return UCS_ERR_NO_RESOURCE;
+}
+
 class test_flush_worker_cs_guard {
 public:
     explicit test_flush_worker_cs_guard(ucp_worker_h worker) : m_worker(worker)
@@ -1080,6 +1088,38 @@ UCS_TEST_P(test_ucp_flush_failover, force_close_cancels_queued_flush)
 
     ASSERT_TRUE(UCS_PTR_IS_PTR(request));
     force_close_and_check(request);
+    EXPECT_EQ(UCS_ERR_CANCELED, ucp_request_check_status(request));
+    ucp_request_release(request);
+}
+
+/* A canceled flush does not start the memory flush on the discarded lanes */
+UCS_TEST_P(test_ucp_flush_failover, force_close_skips_memory_flush)
+{
+    ucp_ep_h ep = sender().ep();
+    ucs::mock mock;
+    ucs_status_ptr_t request;
+    uct_ep_h uct_ep;
+
+    ASSERT_UCS_OK(ucp_ep_resolve_remote_id(ep, 0));
+    flush_ep(sender());
+    {
+        test_flush_worker_cs_guard cs_guard(ep->worker);
+
+        uct_ep = ucp_ep_get_lane(ep, 0);
+        mock.setup(&uct_ep->iface->ops.ep_get_bcopy, test_flush_get_bcopy);
+        ucp_worker_remote_flush_hash_put(&ep->worker->remote_flush_hash, ep, 0,
+                                         0, uct_ep, 0);
+        ep->ext->flush_sys_dev_map |= UCS_BIT(0);
+
+        ep->flags |= UCP_EP_FLAG_BLOCK_FLUSH;
+        request    = start_flush("force_close_skips_memory_flush",
+                                 UCT_FLUSH_FLAG_LOCAL);
+        ep->flags &= ~UCP_EP_FLAG_BLOCK_FLUSH;
+    }
+
+    ASSERT_TRUE(UCS_PTR_IS_PTR(request));
+    force_close_and_check(request);
+    EXPECT_EQ(0, test_flush_call_count);
     EXPECT_EQ(UCS_ERR_CANCELED, ucp_request_check_status(request));
     ucp_request_release(request);
 }

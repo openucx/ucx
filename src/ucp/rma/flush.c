@@ -288,6 +288,13 @@ static ucs_status_t ucp_ep_flush_mem_start(ucp_request_t *req)
     ucp_worker_remote_flush_key_t key;
     khiter_t khiter;
 
+    if (req->status != UCS_OK) {
+        /* The lanes used by the memory flush may already be discarded */
+        ucp_trace_req(req, "flush mem: skipped after %s",
+                      ucs_status_string(req->status));
+        return UCS_OK;
+    }
+
     if (ep->ext->flush_sys_dev_map == 0) {
         /* No other potentially related flushes on this EP */
         ucp_trace_req(req, "flush mem: no work to do");
