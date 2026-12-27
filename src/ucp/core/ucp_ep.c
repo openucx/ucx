@@ -3942,6 +3942,9 @@ ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
 
 void ucp_ep_close_force(ucp_ep_h ep)
 {
+    /* The progress queue must not resume a flush on a destroyed endpoint */
+    ucp_ep_flush_resume_purge(ep, UCS_ERR_CANCELED);
+
     /* Discard all lanes before destroying the endpoint: the lanes become
      * failed, so the requests canceled from their pending queues are completed
      * and not restarted on a failover endpoint */

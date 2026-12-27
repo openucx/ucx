@@ -343,7 +343,7 @@ static int ucp_flush_check_completion(ucp_request_t *req)
     }
 
     ucp_trace_req(req, "flush ep %p completed", req->send.ep);
-    ucs_callbackq_remove_oneshot(&worker->uct->progress_q, req,
+    ucs_callbackq_remove_oneshot(&worker->uct->progress_q, req->send.ep,
                                  ucp_ep_flush_slow_path_remove_filter, req);
     status = ucp_ep_flush_mem_start(req);
     if (status == UCS_OK) {
@@ -424,7 +424,8 @@ static void ucp_ep_flush_request_resched(ucp_ep_h ep, ucp_request_t *req)
 
     ucp_trace_req(req, "flush ep %p adding slow-path callback to resume flush",
                   ep);
-    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, req,
+    /* Use the endpoint as a key, to find its requests when it is closed */
+    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
                               ucp_ep_flush_resume_slow_path_callback, req);
 }
 
@@ -618,6 +619,38 @@ void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status)
     ucp_ep_flush_request_update_uct_comp(req, -num_comps, ff_lanes);
     uct_completion_update_status(&req->send.state.uct_comp, status);
     ucp_send_request_invoke_uct_completion(req);
+}
+
+static int ucp_ep_flush_resume_purge_filter(const ucs_callbackq_elem_t *elem,
+                                            void *arg)
+{
+    ucs_hlist_head_t *reqs = arg;
+    ucp_request_t *req     = elem->arg;
+
+    if (elem->cb != ucp_ep_flush_resume_slow_path_callback) {
+        return 0;
+    }
+
+    /* The request is not on another list before all its lanes are flushed */
+    ucs_assertv(req->send.flush.sw_state == UCP_FLUSH_SW_STATE_NOT_STARTED,
+                "req=%p sw_state=%d", req, req->send.flush.sw_state);
+    ucs_hlist_add_tail(reqs, &req->send.list);
+    return 1;
+}
+
+void ucp_ep_flush_resume_purge(ucp_ep_h ep, ucs_status_t status)
+{
+    ucs_hlist_head_t reqs;
+    ucp_request_t *req;
+
+    ucs_hlist_head_init(&reqs);
+    ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
+                                 ucp_ep_flush_resume_purge_filter, &reqs);
+
+    ucs_hlist_for_each_extract(req, &reqs, send.list) {
+        ucp_trace_req(req, "flush ep %p purge before resume", ep);
+        ucp_ep_flush_request_ff(req, status);
+    }
 }
 
 void ucp_ep_flush_remote_completed(ucp_request_t *req)
