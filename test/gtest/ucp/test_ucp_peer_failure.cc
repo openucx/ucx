@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2017. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -677,7 +677,7 @@ UCS_TEST_P(test_ucp_peer_failure_keepalive, kill_receiver,
     scoped_log_handler warn_handler(hide_warns_logger);
 
     /* initiate p2p pairing */
-    ucp_ep_resolve_remote_id(failing_sender(), 0);
+    ASSERT_UCS_OK(ucp_ep_resolve_remote_id(failing_sender(), 0));
     smoke_test(true); /* allow wireup to complete */
     smoke_test(false);
 
