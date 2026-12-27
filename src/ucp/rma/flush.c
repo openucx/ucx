@@ -343,8 +343,12 @@ static int ucp_flush_check_completion(ucp_request_t *req)
     }
 
     ucp_trace_req(req, "flush ep %p completed", req->send.ep);
-    ucs_callbackq_remove_oneshot(&worker->uct->progress_q, req->send.ep,
-                                 ucp_ep_flush_slow_path_remove_filter, req);
+    if (req->send.flush.resume_queued) {
+        ucs_callbackq_remove_oneshot(&worker->uct->progress_q, req->send.ep,
+                                     ucp_ep_flush_slow_path_remove_filter, req);
+        req->send.flush.resume_queued = 0;
+    }
+
     status = ucp_ep_flush_mem_start(req);
     if (status == UCS_OK) {
         /* Nothing more to perform regarding memory specific flush */
@@ -361,6 +365,7 @@ static unsigned ucp_ep_flush_resume_slow_path_callback(void *arg)
     ucp_trace_req(req, "resume slow path callback comp %d",
                   req->send.state.uct_comp.count);
 
+    req->send.flush.resume_queued = 0;
     ucp_ep_flush_progress(req);
     ucp_flush_check_completion(req);
     return 0;
@@ -422,8 +427,13 @@ static void ucp_ep_flush_request_resched(ucp_ep_h ep, ucp_request_t *req)
         req->send.lane = UCP_NULL_LANE;
     }
 
+    if (req->send.flush.resume_queued) {
+        return;
+    }
+
     ucp_trace_req(req, "flush ep %p adding slow-path callback to resume flush",
                   ep);
+    req->send.flush.resume_queued = 1;
     /* Use the endpoint as a key, to find its requests when it is closed */
     ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
                               ucp_ep_flush_resume_slow_path_callback, req);
@@ -565,8 +575,8 @@ void ucp_ep_flush_completion(uct_completion_t *self)
                           "and restart", ucs_status_string(status));
             req->send.flush.sw_state = UCP_FLUSH_SW_STATE_RESTART_PENDING;
             ucs_callbackq_add_oneshot(&req->send.ep->worker->uct->progress_q,
-                                      req, ucp_ep_flush_failover_oneshot_cb,
-                                      req);
+                                      req->send.ep,
+                                      ucp_ep_flush_failover_oneshot_cb, req);
             ucp_worker_signal_internal(req->send.ep->worker);
             return;
         }
@@ -595,7 +605,7 @@ void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status)
         }
 
         /* A terminal endpoint cannot use the queued restart. */
-        ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, req,
+        ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
                                      ucp_ep_flush_restart_remove_filter, req);
         req->send.flush.sw_state = UCP_FLUSH_SW_STATE_NOT_STARTED;
     }
@@ -621,34 +631,42 @@ void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status)
     ucp_send_request_invoke_uct_completion(req);
 }
 
-static int ucp_ep_flush_resume_purge_filter(const ucs_callbackq_elem_t *elem,
-                                            void *arg)
+static int ucp_ep_flush_queued_reqs_filter(const ucs_callbackq_elem_t *elem,
+                                           void *arg)
 {
     ucs_hlist_head_t *reqs = arg;
     ucp_request_t *req     = elem->arg;
 
-    if (elem->cb != ucp_ep_flush_resume_slow_path_callback) {
+    if (elem->cb == ucp_ep_flush_failover_oneshot_cb) {
+        ucs_hlist_add_tail(reqs, &req->send.list);
+        return 1;
+    } else if (elem->cb != ucp_ep_flush_resume_slow_path_callback) {
         return 0;
     }
 
-    /* The request is not on another list before all its lanes are flushed */
-    ucs_assertv(req->send.flush.sw_state == UCP_FLUSH_SW_STATE_NOT_STARTED,
-                "req=%p sw_state=%d", req, req->send.flush.sw_state);
-    ucs_hlist_add_tail(reqs, &req->send.list);
+    req->send.flush.resume_queued = 0;
+
+    /* In other cases the request is found by its restart callback, or it is on
+     * an endpoint list which is purged by @ref ucp_ep_reqs_purge */
+    if ((req->send.flush.sw_state == UCP_FLUSH_SW_STATE_NOT_STARTED) &&
+        !(req->flags & UCP_REQUEST_FLAG_PENDING_RMA)) {
+        ucs_hlist_add_tail(reqs, &req->send.list);
+    }
+
     return 1;
 }
 
-void ucp_ep_flush_resume_purge(ucp_ep_h ep, ucs_status_t status)
+void ucp_ep_flush_queued_reqs_purge(ucp_ep_h ep, ucs_status_t status)
 {
     ucs_hlist_head_t reqs;
     ucp_request_t *req;
 
     ucs_hlist_head_init(&reqs);
     ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
-                                 ucp_ep_flush_resume_purge_filter, &reqs);
+                                 ucp_ep_flush_queued_reqs_filter, &reqs);
 
     ucs_hlist_for_each_extract(req, &reqs, send.list) {
-        ucp_trace_req(req, "flush ep %p purge before resume", ep);
+        ucp_trace_req(req, "flush ep %p purge from progress queue", ep);
         ucp_ep_flush_request_ff(req, status);
     }
 }
@@ -769,6 +787,7 @@ ucp_ep_flush_request_get(ucp_ep_h ep, unsigned req_flags,
     req->send.flush.uct_flags_orig    = uct_flags;
     req->send.flush.lane_mask         = lane_mask;
     req->send.flush.wait_rma_reqs     = 0;
+    req->send.flush.resume_queued     = 0;
     ucp_ep_flush_request_reset(req);
 
     req->send.uct.func                = ucp_ep_flush_progress_pending;
