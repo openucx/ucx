@@ -8,6 +8,7 @@
 #include <ucp/ucp_test.h>
 
 #include <ucp/api/device/ucp_device_types.h>
+#include <ucp/core/ucp_types.h>
 #include <uct/ib/mlx5/gdaki/gdaki_dev.h>
 
 #include <common/cuda.h>
