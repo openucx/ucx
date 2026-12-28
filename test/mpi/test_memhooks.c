@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2015. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -504,6 +504,22 @@ int main(int argc, char **argv)
             usage();
             return -1;
         }
+    }
+
+    /* If MPI already loaded UCS as its dependency, the hooks are installed in
+     * bistro mode, and it is too late to change the mode or to disable them */
+    dl = dlopen("libucs.so.0", RTLD_LAZY | RTLD_NOLOAD);
+    if (dl != NULL) {
+        dlclose(dl);
+        if ((mmap_mode == UCM_MMAP_HOOK_RELOC) ||
+            (test->run == ext_event_run)) {
+            printf("%s: SKIP (UCS is already loaded)\n", test->name);
+            return 0;
+        }
+
+        /* Use the loaded libraries, to avoid initializing UCS twice */
+        ucs_path = "libucs.so.0";
+        ucm_path = "libucm.so.0";
     }
 
     /* Some tests need to modify UCM config before to call ucp_init,
