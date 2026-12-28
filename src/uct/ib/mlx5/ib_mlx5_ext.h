@@ -86,7 +86,8 @@ typedef struct uct_rc_mlx5_ext_ops {
      *
      * @param [in]  ep        Existing RC endpoint.
      * @param [in]  iface_ctx Provider context from iface_init.
-     * @param [out] ep_ctx_p  Provider context, published only on success.
+     * @param [out] ep_ctx_p  Non-NULL provider context required on success,
+     *                       published only on success.
      * @return UCS_OK on success, or an error if initialization failed.
      */
     ucs_status_t (*ep_init)(uct_ep_h ep, void *iface_ctx, void **ep_ctx_p);

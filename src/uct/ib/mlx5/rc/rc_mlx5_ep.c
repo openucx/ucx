@@ -2309,6 +2309,14 @@ ucs_status_t uct_rc_mlx5_ep_ext_init(uct_ep_h tl_ep)
         return status;
     }
 
+    if (ctx == NULL) {
+        ucs_error(
+                "rc mlx5 ep %p: extension ep_init returned success with a null "
+                "context",
+                tl_ep);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
     ep->super.ext_ctx = ctx;
     return UCS_OK;
 }
