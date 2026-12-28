@@ -3390,6 +3390,31 @@ UCS_TEST_P(test_rc_mlx5, ep_event_handler)
     EXPECT_EQ(nullptr, iface->ep_event_arg);
 }
 
+UCS_TEST_SKIP_COND_P(test_rc_mlx5, sgl_provider_caps,
+                     !check_caps_v2(UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY))
+{
+    auto *iface = ucs_derived_of(m_e1->iface(), uct_rc_mlx5_iface_common_t);
+    uct_rc_mlx5_ext_ops_t ops = {};
+    ucs::handle<uct_rc_mlx5_iface_common_t*, const uct_rc_mlx5_ext_ops_t*>
+            restore(iface, [](uct_rc_mlx5_iface_common_t *iface,
+                              const uct_rc_mlx5_ext_ops_t *ops) {
+                iface->ext_ops = ops;
+            }, iface->ext_ops);
+
+    iface->ext_ops = NULL;
+    EXPECT_FALSE(m_e1->check_caps_v2(UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY));
+
+    ops.ep_put_sgl_zcopy = [](void*, uct_ep_h, void* const*, const size_t*,
+                              uct_mem_h const*, const uint64_t*,
+                              uct_rkey_t const*, const size_t*, const size_t*,
+                              size_t, uct_completion_t*) {
+        return UCS_ERR_UNSUPPORTED;
+    };
+    iface->ext_ops = &ops;
+    EXPECT_TRUE(m_e1->check_caps_v2(UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY));
+    EXPECT_FALSE(m_e1->check_caps_v2(UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY));
+}
+
 _UCT_INSTANTIATE_TEST_CASE(test_rc_mlx5, rc_mlx5)
 
 
