@@ -1468,6 +1468,20 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
 
 /**
  * @ingroup UCT_RESOURCE
+ * @brief Notify the transport that endpoint recovery has completed.
+ *
+ * The caller must ensure that both local and remote endpoints are ready for
+ * data transfer.
+ *
+ * @param [in] ep Recovered endpoint.
+ *
+ * @return Error code returned by the transport.
+ */
+ucs_status_t uct_ep_recovered(uct_ep_h ep);
+
+
+/**
+ * @ingroup UCT_RESOURCE
  * @brief Register a callback for endpoint-specific events.
  *
  * This routine sets the endpoint-specific event handler on @a iface.
