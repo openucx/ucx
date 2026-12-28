@@ -1602,7 +1602,8 @@ static ucs_status_t uct_dc_mlx5_calc_sq_length(uct_ib_mlx5_md_t *md,
             return status;
         }
 
-        *sq_length_p = ucs_roundup_pow2(tx_queue_len * md->dv_tx_wqe_ratio.dc);
+        *sq_length_p = ucs_roundup_pow2_or0(tx_queue_len *
+                                            md->dv_tx_wqe_ratio.dc);
     }
 
     return UCS_OK;

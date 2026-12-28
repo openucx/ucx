@@ -1012,7 +1012,7 @@ static UCS_CLASS_INIT_FUNC(uct_ud_mlx5_iface_t, uct_md_h tl_md,
         return status;
     }
 
-    sq_length = ucs_roundup_pow2(tx_queue_len * md->dv_tx_wqe_ratio.ud);
+    sq_length = ucs_roundup_pow2_or0(tx_queue_len * md->dv_tx_wqe_ratio.ud);
 
     init_attr.flags                 = UCT_IB_CQ_IGNORE_OVERRUN;
     init_attr.cq_len[UCT_IB_DIR_TX] = sq_length;
