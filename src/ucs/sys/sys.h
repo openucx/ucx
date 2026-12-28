@@ -2,6 +2,7 @@
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2014-2019. ALL RIGHTS RESERVED.
  * Copyright (C) ARM Ltd. 2016.  ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -548,6 +549,34 @@ ucs_status_t ucs_sys_get_proc_cap(uint32_t *effective);
  * @return 1 if peer processes are allowed to access the current process.
  */
 int ucs_sys_ptrace_enable_peers();
+
+
+/**
+ * Duplicate a file descriptor of another process into the current process with
+ * pidfd_open() and pidfd_getfd(). The current process must pass the ptrace
+ * access check against the other process, see
+ * @ref ucs_sys_pidfd_enable_peers.
+ *
+ * @param [in]  pid        Process that owns the file descriptor.
+ * @param [in]  fd         File descriptor number in that process.
+ * @param [in]  err_level  Log level of a failure.
+ * @param [out] fd_p       Filled with the new file descriptor, which has
+ *                         close-on-exec set.
+ *
+ * @return UCS_OK, UCS_ERR_UNSUPPORTED if UCX is built without pidfd_open() and
+ *         pidfd_getfd(), or UCS_ERR_IO_ERROR.
+ */
+ucs_status_t
+ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p);
+
+
+/**
+ * Attempt to allow peer processes to import file descriptors of the current
+ * process with @ref ucs_sys_pidfd_getfd, see @ref ucs_sys_ptrace_enable_peers.
+ * The ptrace exception it may set affects the whole process. Does nothing if
+ * UCX is built without pidfd_open() and pidfd_getfd().
+ */
+void ucs_sys_pidfd_enable_peers();
 
 
 /**

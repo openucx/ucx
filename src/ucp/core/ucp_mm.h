@@ -56,7 +56,12 @@ enum {
      * The memory was added to the memtype map, and must be removed from it.
      * Recorded at registration, since the global options may change later.
      */
-    UCP_MEMH_FLAG_MEMTYPE_MAP        = UCS_BIT(6)
+    UCP_MEMH_FLAG_MEMTYPE_MAP        = UCS_BIT(6),
+
+    /**
+     * The memory is registered on all usable memory domains for its memory type.
+     */
+    UCP_MEMH_FLAG_FULLY_REGISTERED   = UCS_BIT(7)
 };
 
 
@@ -195,6 +200,7 @@ ucs_status_t ucp_mem_rereg_mds(ucp_context_h context, ucp_md_map_t reg_md_map,
 ucs_status_t ucp_mem_type_reg_buffers(ucp_worker_h worker, void *remote_addr,
                                       size_t length, ucs_memory_type_t mem_type,
                                       ucp_md_index_t md_index,
+                                      unsigned uct_reg_flags,
                                       ucp_mtype_pack_context_t *pack_context);
 
 void ucp_mem_type_unreg_buffers(ucp_worker_h worker,

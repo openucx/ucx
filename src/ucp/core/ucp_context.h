@@ -123,6 +123,8 @@ typedef struct ucp_context_config {
     double                                 multi_lane_max_ratio;
     /* Bandwidth efficiency ratio */
     double                                 multi_path_ratio;
+    /** Whether to guarantee device lanes which can access host memory */
+    int                                    host_mem_device_lanes;
     /** Threshold for switching UCP to zero copy protocol */
     size_t                                 zcopy_thresh;
     /** Communication scheme in RNDV protocol */
@@ -179,6 +181,8 @@ typedef struct ucp_context_config {
     ucp_max_rails_t                        max_rndv_rails;
     /** RMA multi-lane limits */
     ucp_max_rails_t                        max_rma_rails;
+    /** Active-message lane mode */
+    ucp_am_lane_mode_t                     am_lane_mode;
     /** Minimum allowed chunk size when splitting rndv message over multiple
      *  lanes */
     size_t                                 min_rndv_chunk_size;

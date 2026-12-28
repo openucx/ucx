@@ -626,6 +626,16 @@ static inline uct_ib_device_t* uct_ib_iface_device(uct_ib_iface_t *iface)
     return &uct_ib_iface_md(iface)->dev;
 }
 
+static inline unsigned uct_ib_iface_roce_lag_level(uct_ib_iface_t *iface)
+{
+    uct_ib_device_t *dev = uct_ib_iface_device(iface);
+
+    return (dev->lag_level != 0) ?
+                   dev->lag_level :
+                   uct_ib_device_get_roce_lag_level(dev, iface->config.port_num,
+                                                    iface->gid_info.gid_index);
+}
+
 static inline struct ibv_port_attr* uct_ib_iface_port_attr(uct_ib_iface_t *iface)
 {
     return uct_ib_device_port_attr(uct_ib_iface_device(iface), iface->config.port_num);

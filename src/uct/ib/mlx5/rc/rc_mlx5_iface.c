@@ -660,6 +660,11 @@ uct_rc_mlx5_iface_qp_cleanup(uct_rc_iface_qp_cleanup_ctx_t *rc_cleanup_ctx)
 
     uct_ib_mlx5_destroy_qp(md, &cleanup_ctx->qp);
     uct_ib_mlx5_qp_mmio_cleanup(&cleanup_ctx->qp, cleanup_ctx->reg);
+
+    if ((cleanup_ctx->ext_ctx != NULL) &&
+        (iface->ext_ops->ep_qp_cleanup != NULL)) {
+        iface->ext_ops->ep_qp_cleanup(cleanup_ctx->ext_ctx);
+    }
 }
 
 static uint8_t uct_rc_mlx5_iface_get_address_type(uct_iface_h tl_iface)

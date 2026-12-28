@@ -87,6 +87,7 @@ typedef struct {
     uct_ib_mlx5_qp_t              qp; /* Main QP */
     uct_ib_mlx5_qp_t              tm_qp; /* TM Rendezvous QP */
     uct_ib_mlx5_mmio_reg_t        *reg; /* Doorbell register */
+    void                          *ext_ctx; /* Provider endpoint context */
 } uct_rc_mlx5_iface_qp_cleanup_ctx_t;
 
 typedef struct uct_rc_mlx5_base_ep_address {

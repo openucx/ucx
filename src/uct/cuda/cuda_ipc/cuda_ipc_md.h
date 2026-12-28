@@ -67,11 +67,17 @@ typedef struct uct_cuda_ipc_md_handle {
     union {
         CUmemPoolPtrExportData        ptr;
         uct_cuda_ipc_vmm_multi_info_t vmm_multi;
+        /* Machine of a LEGACY or NO_IPC key, 0 if sent by an older peer */
+        uint64_t                      system_id;
     };
     CUmemoryPool              pool;
 #endif
     unsigned long long        buffer_id;
 } uct_cuda_ipc_md_handle_t;
+
+
+/* Channels are character devices numbered by their minor, which is below 2^20 */
+#define UCT_CUDA_IPC_IMEX_CHANNEL_INVALID UINT32_MAX
 
 
 /**
@@ -80,7 +86,10 @@ typedef struct uct_cuda_ipc_md_handle {
 typedef struct uct_cuda_ipc_md {
     uct_md_t                 super;             /**< Domain info */
     int                      enable_mnnvl;      /**< Multi-node NVLINK support status */
-    int                      fabric_supported;  /**< CUDA fabric support status */
+    /** IMEX channel used to export and import fabric handles. Fabric handles
+     *  can be imported only by a process which has access to the same
+     *  channel. */
+    uint32_t                 imex_channel;
     /** NVLink domain of the GPU fabric, valid if enable_mnnvl. GPUs on
      *  different nodes can reach each other over multi-node NVLINK only if
      *  both are equal. */
@@ -88,6 +97,13 @@ typedef struct uct_cuda_ipc_md {
     /** Identifies this host to cuda_ipc peers */
     uint64_t                 system_uuid;
 } uct_cuda_ipc_md_t;
+
+
+static UCS_F_ALWAYS_INLINE int
+uct_cuda_ipc_md_fabric_supported(const uct_cuda_ipc_md_t *md)
+{
+    return md->imex_channel != UCT_CUDA_IPC_IMEX_CHANNEL_INVALID;
+}
 
 
 typedef struct {
@@ -104,8 +120,9 @@ typedef enum {
     UCT_CUDA_IPC_ACCESS_UNKNOWN = 0,
     /* Remote memory handles can be mapped */
     UCT_CUDA_IPC_ACCESS_OK,
-    /* NVML reports P2P access, but the remote buffer has no IPC handle, so
-     * other memory of the same peer may still be accessible, and vice versa */
+    /* NVML reports P2P access, but the remote buffer has no IPC handle, or it
+     * cannot be passed from the peer process, so other memory of the same peer
+     * may still be accessible, and vice versa */
     UCT_CUDA_IPC_ACCESS_NO_HANDLE,
     /* The remote device is not accessible: NVML reports no native P2P access,
      * or mapping a remote memory handle failed */
@@ -123,6 +140,23 @@ typedef struct {
 
 ucs_ternary_auto_value_t
 uct_cuda_ipc_nvml_peer_accessible(CUdevice cu_dev, const CUuuid *remote_uuid);
+
+
+static UCS_F_ALWAYS_INLINE int
+uct_cuda_ipc_uuid_is_equal(const CUuuid *uuid1, const CUuuid *uuid2)
+{
+    return memcmp(uuid1->bytes, uuid2->bytes, sizeof(uuid1->bytes)) == 0;
+}
+
+
+static UCS_F_ALWAYS_INLINE uint64_t
+uct_cuda_ipc_uuid_hash(const CUuuid *uuid)
+{
+    uint64_t value[2];
+
+    memcpy(value, uuid->bytes, sizeof(value));
+    return value[0] ^ value[1];
+}
 
 
 static UCS_F_ALWAYS_INLINE int
@@ -171,7 +205,7 @@ typedef struct uct_cuda_ipc_md_config {
     ucs_ternary_auto_value_t enable_mnnvl;
     /** Emulated NVLink domain and host, "<domain>[:<host>]" or "auto" */
     char                     *nvlink_domain;
-    unsigned long            cache_max_regions; /**< Max cached IPC regions per peer */
+    unsigned long            cache_max_regions; /**< Max cached IPC regions per cache */
     size_t                   cache_max_size;    /**< Max total cached IPC mapping size */
     /** Enable remote IPC memory handle mapping cache */
     int                      enable_remote_cache;

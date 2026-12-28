@@ -466,6 +466,7 @@ static ucs_status_t
 ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
                                        uct_ep_h uct_ep, ucs_status_t status)
 {
+    UCS_STRING_BUFFER_ONSTACK(strb, 64);
     ucp_wireup_ep_t *wireup_ep;
 
     if (ucp_ep->flags & UCP_EP_FLAG_FAILED) {
@@ -482,6 +483,17 @@ ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
             ucp_ep_set_failed(ucp_ep, lane, status);
             return UCS_OK;
         }
+    }
+
+    /* Device code reaches the transport endpoint of a device lane through
+     * memory lists, so the host lane failure flows must not destroy it, and
+     * the device operations on the lane fail */
+    if (ucp_ep_config(ucp_ep)->key.lanes[lane].lane_types &
+        UCS_BIT(UCP_LANE_TYPE_DEVICE)) {
+        ucs_diag(UCP_EP_LANE_FMT ": device lane failed: %s",
+                 UCP_EP_LANE_ARG(ucp_ep, lane, &strb),
+                 ucs_status_string(status));
+        return UCS_OK;
     }
 
     /* The lane slot may already be the replacement. This error belongs
@@ -3397,16 +3409,13 @@ ucp_worker_discard_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
     return 0;
 }
 
-/* Fast-forward UCT EP discarding operation */
 static void
 ucp_worker_discard_uct_ep_purge(uct_pending_req_t *self, void *arg)
 {
-    ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
-
     /* If there is a pending request during UCT EP discarding, it means
      * UCS_ERR_NO_RESOURCE was returned from the flush operation, the operation
-     * was added to a pending queue, complete the discarding operation */
-    ucp_worker_discard_uct_ep_complete(req);
+     * was added to a pending queue */
+    *(int*)arg = 1;
 }
 
 static void ucp_worker_discard_uct_ep_cleanup(ucp_worker_h worker)
@@ -3414,6 +3423,7 @@ static void ucp_worker_discard_uct_ep_cleanup(ucp_worker_h worker)
     ucp_request_t *req;
     ucp_ep_h ucp_ep;
     uct_ep_h uct_ep;
+    int is_purged;
 
     /* Destroying UCP EP in ucp_ep_disconnected() could start UCT EP discarding
      * operations. Do cleanup of discarding functionality after trying to
@@ -3427,10 +3437,18 @@ static void ucp_worker_discard_uct_ep_cleanup(ucp_worker_h worker)
          * ucp_worker_discard_uct_ep_complete() since
          * ucp_request_t::send.state.uct_comp.func of another operation could
          * access it */
-        ucp_ep = req->send.ep;
+        ucp_ep    = req->send.ep;
+        is_purged = 0;
         ucp_ep_refcount_add(ucp_ep, discard);
-        uct_ep_pending_purge(uct_ep, ucp_worker_discard_uct_ep_purge, NULL);
+        uct_ep_pending_purge(uct_ep, ucp_worker_discard_uct_ep_purge,
+                             &is_purged);
         uct_ep_destroy(uct_ep);
+        /* Complete the discarding operation after the UCT EP is destroyed, so
+         * the operations posted on it complete before the UCP EP requests are
+         * purged, as when the flush completes */
+        if (is_purged) {
+            ucp_worker_discard_uct_ep_complete(req);
+        }
         ucp_ep_refcount_remove(ucp_ep, discard);
 
         /* We must do this operation as a last step, because uct_ep_destroy()

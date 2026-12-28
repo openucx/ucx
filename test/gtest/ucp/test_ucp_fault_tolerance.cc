@@ -44,10 +44,30 @@ public:
         };
 
         for (unsigned rma_op : rma_ops) {
-            for (unsigned msg_size_variant : msg_size_variants) {
-                add_variant_with_value(variants, UCP_FEATURE_RMA,
-                                       rma_op | msg_size_variant,
-                                       op_name(rma_op | msg_size_variant));
+            for (ucs_memory_type_t mem_type :
+                 mem_buffer::supported_mem_types()) {
+                /* CUDA managed memory is unsupported for now. */
+                if (mem_type == UCS_MEMORY_TYPE_CUDA_MANAGED) {
+                    continue;
+                }
+
+                for (unsigned msg_size_variant : msg_size_variants) {
+                    /* TODO: close the short CUDA GET gap. Zcopy starts at
+                     * the inline CQE size, and emulation has no failover. */
+                    if ((rma_op == TEST_OP_GET) &&
+                        (mem_type == UCS_MEMORY_TYPE_CUDA) &&
+                        (msg_size_variant == TEST_MSG_SIZE_SMALL)) {
+                        continue;
+                    }
+
+                    add_variant_with_value(variants, UCP_FEATURE_RMA,
+                                           rma_op | msg_size_variant,
+                                           op_name(rma_op | msg_size_variant));
+                    /* Memory type is variant value 1. Value 0 holds the
+                     * operation bits. */
+                    add_variant_value(variants.back().values, mem_type,
+                                      ucs_memory_type_names[mem_type]);
+                }
             }
 
             add_variant_with_value(variants, UCP_FEATURE_RMA,
@@ -108,10 +128,20 @@ protected:
     static constexpr size_t SMALL_MSG_SIZE  = 1;
     static constexpr size_t MEDIUM_MSG_SIZE = UCS_KBYTE;
     static constexpr size_t LARGE_MSG_SIZE  = 100 * UCS_MBYTE;
+    static constexpr size_t RMA_IOV_COUNT   = 8;
 
     void init() override {
-        if (get_variant_value() & TEST_OP_ALL_LANES_FAILED) {
-            modify_config("RECOVERY_RETRIES", "1");
+        const ::testing::TestInfo *test_info =
+                ::testing::UnitTest::GetInstance()->current_test_info();
+        const std::string test_name = (test_info == NULL) ? "" :
+                                       test_info->name();
+        /* This test passes a finite retry count. Keep it. */
+        const bool exhaustion_test  =
+                test_name.find("recovery_retries_exhausted_live_lanes") == 0;
+
+        if ((get_variant_value() & TEST_OP_ALL_LANES_FAILED) &&
+            !exhaustion_test) {
+            modify_config("RECOVERY_RETRIES", "inf");
             modify_config("KEEPALIVE_INTERVAL", std::to_string(3) + "s");
         }
 
@@ -119,9 +149,14 @@ protected:
 
         ucp_ep_params_t ep_params = get_ep_params();
         sender().connect(&receiver(), ep_params, GOOD_EP_INDEX);
-        sender().connect(&receiver(), ep_params, INJECTED_EP_INDEX);
         receiver().connect(&sender(), ep_params, GOOD_EP_INDEX);
-        receiver().connect(&sender(), ep_params, INJECTED_EP_INDEX);
+
+        /* The injected endpoint is created by the test after the peer is
+         * destroyed */
+        if (!(get_variant_value() & TEST_OP_WIREUP)) {
+            sender().connect(&receiver(), ep_params, INJECTED_EP_INDEX);
+            receiver().connect(&sender(), ep_params, INJECTED_EP_INDEX);
+        }
 
         if (get_variant_value() & TEST_OP_AM) {
             set_am_handler();
@@ -129,9 +164,17 @@ protected:
     }
 
     void cleanup() override {
+        /* A probe still held fails before the endpoints are destroyed */
+        if (m_held_probe_comp != NULL) {
+            UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(m_probe_worker);
+            mock_invoke_completion(UCS_ERR_CANCELED);
+            UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(m_probe_worker);
+        }
+
         test_ucp_memheap::cleanup();
 
         m_probe_mock      = NULL;
+        m_probe_worker    = NULL;
         m_probe_count     = 0;
         m_held_probe_comp = NULL;
     }
@@ -309,6 +352,7 @@ protected:
         bool gap_found;
 
         ucp_memory_info_set_host(&mem_info);
+        mem_info.type = mem_type();
         ucp_proto_select_param_init(&select_param, op_id, 0, 0,
                                     UCP_DATATYPE_CONTIG, &mem_info, 1);
 
@@ -327,11 +371,21 @@ protected:
         do {
             if (!ucp_proto_select_elem_query(worker, select_elem, range_start,
                                              &query_attr)) {
-                ADD_FAILURE() << ucp_operation_names[op_id]
-                              << ": no protocol for message sizes "
-                              << range_start << ".."
-                              << query_attr.max_msg_length;
-                gap_found = true;
+                /* Short CUDA GET has no failover protocol below min_zcopy. */
+                if ((op_id == UCP_OP_ID_GET) &&
+                    (mem_type() == UCS_MEMORY_TYPE_CUDA) &&
+                    (range_start == 1)) {
+                    UCS_TEST_MESSAGE << "get: no protocol for message sizes "
+                                     << range_start << ".."
+                                     << query_attr.max_msg_length
+                                     << " (known limitation for CUDA memory)";
+                } else {
+                    ADD_FAILURE() << ucp_operation_names[op_id]
+                                  << ": no protocol for message sizes "
+                                  << range_start << ".."
+                                  << query_attr.max_msg_length;
+                    gap_found = true;
+                }
             }
 
             range_start = query_attr.max_msg_length + 1;
@@ -362,7 +416,7 @@ protected:
         }
 
         /* RMA protocols are selected per remote key configuration */
-        mapped_buffer rbuf(1, receiver());
+        mapped_buffer rbuf(1, receiver(), 0, mem_type());
         ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
 
         proto_select = ucp_proto_select_get(sender().worker(), ep->cfg_index,
@@ -536,8 +590,8 @@ protected:
 
         std::vector<ucp_lane_index_t> rma_bw_lanes = get_lanes(op_mask);
 
-        mem_buffer lbuf(size, UCS_MEMORY_TYPE_HOST);
-        mapped_buffer rbuf(size, receiver());
+        mem_buffer lbuf(size, mem_type());
+        mapped_buffer rbuf(size, receiver(), 0, mem_type());
         ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
 
         if (op_mask & TEST_OP_PUT) {
@@ -624,8 +678,8 @@ protected:
         }
 
         if (op_mask & TEST_OP_PUT) {
-            mem_buffer lbuf(rma_msg_size(), UCS_MEMORY_TYPE_HOST);
-            mapped_buffer rbuf(rma_msg_size(), receiver());
+            mem_buffer lbuf(rma_msg_size(), mem_type());
+            mapped_buffer rbuf(rma_msg_size(), receiver(), 0, mem_type());
             ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
             lbuf.pattern_fill(m_seed);
             ucs_status_t status = do_put_and_wait(sender().ep(0, INJECTED_EP_INDEX), lbuf, rbuf,
@@ -635,8 +689,8 @@ protected:
         }
 
         if (op_mask & TEST_OP_GET) {
-            mem_buffer lbuf(rma_msg_size(), UCS_MEMORY_TYPE_HOST);
-            mapped_buffer rbuf(rma_msg_size(), receiver());
+            mem_buffer lbuf(rma_msg_size(), mem_type());
+            mapped_buffer rbuf(rma_msg_size(), receiver(), 0, mem_type());
             ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
             rbuf.pattern_fill(m_seed);
             ucs_status_t status = do_get_and_wait(sender().ep(0, INJECTED_EP_INDEX), lbuf, rbuf,
@@ -650,26 +704,41 @@ protected:
         UCS_TEST_MESSAGE << "All lanes are operational";
     }
 
-    /* Destroy the peer before any wait, so the handshake cannot finish. */
+    /* Destroy the peer before connecting to it, so the handshake cannot
+     * finish. */
     void test_target_wireup() {
-        ucp_ep_h ep = sender().ep(0, INJECTED_EP_INDEX);
         mem_buffer sbuf(am_msg_size(), UCS_MEMORY_TYPE_HOST);
+        ucp_address_t *address;
+        size_t address_length;
         ucs_status_t status;
         ucs_time_t deadline;
         uct_ep_h am_ep;
+        ucp_ep_h ep;
 
         sender().set_ib_ud_peer_timeout(3.);
-        sender().progress();
 
-        am_ep = ucp_ep_get_lane(ep, ucp_ep_config(ep)->key.am_lane);
-        ASSERT_NE((uct_ep_h)NULL, am_ep);
-        ASSERT_TRUE(ucp_wireup_ep_test(am_ep));
-        ASSERT_FALSE(ep->flags & UCP_EP_FLAG_REMOTE_CONNECTED);
+        ASSERT_UCS_OK(ucp_worker_get_address(receiver().worker(), &address,
+                                             &address_length));
+        std::string address_copy(reinterpret_cast<const char*>(address),
+                                 address_length);
+        ucp_worker_release_address(receiver().worker(), address);
 
         {
             scoped_log_handler slh(hide_errors_logger);
 
             receiver().destroy_worker();
+            sender().connect_to_address(
+                    0, reinterpret_cast<const ucp_address_t*>(
+                               address_copy.data()),
+                    get_ep_params(), INJECTED_EP_INDEX);
+            sender().progress();
+
+            ep    = sender().ep(0, INJECTED_EP_INDEX);
+            am_ep = ucp_ep_get_lane(ep, ucp_ep_config(ep)->key.am_lane);
+            ASSERT_NE((uct_ep_h)NULL, am_ep);
+            ASSERT_TRUE(ucp_wireup_ep_test(am_ep));
+            ASSERT_FALSE(ep->flags & UCP_EP_FLAG_REMOTE_CONNECTED);
+
             status = request_wait(ucp_am_send_nbx(ep, AM_ID, NULL, 0,
                                                   sbuf.ptr(), am_msg_size(),
                                                   &m_req_empty_param));
@@ -747,6 +816,12 @@ protected:
     size_t rma_msg_size() const {
         return msg_size_by_variant(LARGE_MSG_SIZE /
                                    ucs::test_time_multiplier());
+    }
+
+    /* Variant value 1 is the memory type from the RMA size loop.
+     * Variants that do not set it keep the default, which is host. */
+    ucs_memory_type_t mem_type() const {
+        return static_cast<ucs_memory_type_t>(get_variant_value(1));
     }
 
     size_t am_msg_size() const {
@@ -834,11 +909,48 @@ protected:
         return UCS_OK;
     }
 
+    /* Datatype of the local buffer of do_put_and_wait() and do_get_and_wait() */
+    virtual bool rma_iov() const {
+        return false;
+    }
+
+    /* The local buffer of an RMA operation: contiguous, or with rma_iov() split
+     * into RMA_IOV_COUNT equal elements (not the random lengths of
+     * ucp::data_type_desc_t: GET zero-copy of very short elements is a
+     * separate issue) */
+    void rma_local_buffer(void *buffer, size_t size, std::vector<ucp_dt_iov_t> &iov,
+                          void *&ptr, size_t &count, ucp_request_param_t &param) {
+        param.op_attr_mask = 0;
+        if (!rma_iov()) {
+            ptr   = buffer;
+            count = size;
+            return;
+        }
+
+        const size_t elem = size / RMA_IOV_COUNT;
+        iov.resize(RMA_IOV_COUNT);
+        for (size_t i = 0; i < RMA_IOV_COUNT; ++i) {
+            iov[i].buffer = UCS_PTR_BYTE_OFFSET(buffer, i * elem);
+            iov[i].length = (i == RMA_IOV_COUNT - 1) ? size - i * elem : elem;
+        }
+
+        ptr                = iov.data();
+        count              = iov.size();
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_DATATYPE;
+        param.datatype     = ucp_dt_make_iov();
+    }
+
     ucs_status_t do_put_and_wait(ucp_ep_h ep, mem_buffer &lbuf, mapped_buffer &rbuf,
                                  ucp_rkey_h rkey, size_t size, bool flush) {
+        std::vector<ucp_dt_iov_t> iov;
+        ucp_request_param_t param;
+        size_t count;
+        void *ptr;
+
+        rma_local_buffer(lbuf.ptr(), size, iov, ptr, count, param);
         rbuf.memset(0);
-        ucs_status_ptr_t put_status_ptr   = ucp_put_nbx(ep, lbuf.ptr(), size, uintptr_t(rbuf.ptr()),
-                                                        rkey, &m_req_empty_param);
+        ucs_status_ptr_t put_status_ptr   = ucp_put_nbx(ep, ptr, count, uintptr_t(rbuf.ptr()),
+                                                        rkey, &param);
         ucs_status_ptr_t flush_status_ptr = flush ? ucp_ep_flush_nbx(ep, &m_req_empty_param) : NULL;
         ucs_status_t status               = request_wait(put_status_ptr);
         if (status == UCS_OK) {
@@ -856,11 +968,15 @@ protected:
 
     ucs_status_t do_get_and_wait(ucp_ep_h ep, mem_buffer &lbuf, mapped_buffer &rbuf,
                                  ucp_rkey_h rkey, size_t size, bool flush) {
-        ucp_request_param_t param = {};
+        std::vector<ucp_dt_iov_t> iov;
+        ucp_request_param_t param;
+        size_t count;
+        void *ptr;
 
+        rma_local_buffer(lbuf.ptr(), size, iov, ptr, count, param);
         lbuf.memset(0);
-        ucs_status_ptr_t status_ptr       = ucp_get_nbx(ep, lbuf.ptr(), size, uintptr_t(rbuf.ptr()), rkey, &param);
-        ucs_status_ptr_t flush_status_ptr = flush ? ucp_ep_flush_nbx(ep, &param) : NULL;
+        ucs_status_ptr_t status_ptr       = ucp_get_nbx(ep, ptr, count, uintptr_t(rbuf.ptr()), rkey, &param);
+        ucs_status_ptr_t flush_status_ptr = flush ? ucp_ep_flush_nbx(ep, &m_req_empty_param) : NULL;
         ucs_status_t status               = request_wait(status_ptr);
         EXPECT_EQ(UCS_OK, status) << "get operation returned status: " << ucs_status_string(status);
         if (status == UCS_OK) {
@@ -937,7 +1053,8 @@ protected:
         ucp_context_h context = worker->context;
         ucp_rsc_index_t rsc_index;
 
-        m_probe_mock = &mock;
+        m_probe_mock   = &mock;
+        m_probe_worker = worker;
 
         for (rsc_index = 0; rsc_index < context->num_tls; ++rsc_index) {
             if (!UCS_STATIC_BITMAP_GET(context->tl_bitmap, rsc_index)) {
@@ -1001,6 +1118,7 @@ protected:
 
     static uct_completion_t *m_held_probe_comp;
     static ucs::mock        *m_probe_mock;
+    static ucp_worker_h      m_probe_worker;
     static unsigned          m_probe_count;
 
     void run_initiator_failure();
@@ -1018,6 +1136,7 @@ private:
 
 uct_completion_t *test_ucp_fault_tolerance::m_held_probe_comp = NULL;
 ucs::mock *test_ucp_fault_tolerance::m_probe_mock             = NULL;
+ucp_worker_h test_ucp_fault_tolerance::m_probe_worker         = NULL;
 unsigned test_ucp_fault_tolerance::m_probe_count              = 0;
 
 /* Same cases as test_ucp_fault_tolerance with UCX_FAILOVER_MODE=token, but
@@ -1377,6 +1496,85 @@ void test_ucp_fault_tolerance::run_recovery_retries_exhausted_live_lanes()
             << "data did not flow on live lanes after recovery give-up";
 }
 
+class test_ucp_idle_recovery_probe : public test_ucp_fault_tolerance_tf {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_AM, TEST_OP_AM, "am");
+    }
+
+protected:
+    static bool is_data_lane(ucp_ep_h ep, ucp_lane_index_t lane)
+    {
+        const auto &key = ucp_ep_config(ep)->key;
+
+        return ucp_ep_is_lane_p2p(ep, lane) && (lane != key.am_lane) &&
+               (lane != key.wireup_msg_lane);
+    }
+
+    static void recovery_round(ucp_ep_h ep)
+    {
+        UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
+        ucp_ep_recovery_progress(ep);
+        UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(ep->worker);
+    }
+};
+
+UCS_TEST_P(test_ucp_idle_recovery_probe, receiver_probe_in_flight,
+           "MAX_EAGER_LANES=8", "KEEPALIVE_INTERVAL=inf")
+{
+    ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane = UCP_NULL_LANE;
+
+    flush_workers();
+    for (ucp_lane_index_t candidate : get_lanes(TEST_OP_AM)) {
+        if (is_data_lane(sender_ep, candidate) &&
+            is_data_lane(receiver_ep, candidate)) {
+            lane = std::min(lane, candidate);
+        }
+    }
+
+    if (lane == UCP_NULL_LANE) {
+        UCS_TEST_SKIP_R("no point-to-point AM bandwidth lane for failure");
+    }
+
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
+    if (status == UCS_ERR_UNSUPPORTED) {
+        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+    }
+
+    ASSERT_UCS_OK(status);
+
+    const ucp_lane_map_t lane_mask = UCS_BIT(lane);
+    wait_for_cond([sender_ep, lane_mask]() {
+        return ucp_ep_get_failed_lanes(sender_ep) & lane_mask;
+    }, [this]() { sender().progress(); });
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(sender_ep) & lane_mask);
+
+    /* Send one address request, then hold the probe it starts on the receiver.
+     * The fixture cancels the held probe during cleanup. */
+    ucs::mock mock;
+    mock_recovery_probe(receiver_ep->worker, mock, recovery_probe_hold);
+    recovery_round(sender_ep);
+    wait_for_cond([]() { return m_held_probe_comp != nullptr; },
+                  [this]() { progress(); });
+
+    const auto *arg = ucp_ep_recovery_arg(receiver_ep);
+    ASSERT_NE(nullptr, arg);
+    ASSERT_EQ(UCP_EP_RECOVERY_STATE_IDLE, arg->state);
+    ASSERT_EQ(&arg->probe[lane].comp, m_held_probe_comp);
+    ASSERT_NE(0, ucp_ep_get_failed_lanes(receiver_ep) & lane_mask);
+    ASSERT_EQ(0, arg->sent_lanes & lane_mask);
+
+    const uint16_t request_id = receiver_ep->ext->tf_request_id;
+    recovery_round(receiver_ep);
+    EXPECT_EQ(request_id, receiver_ep->ext->tf_request_id)
+            << "the receiver republished a lane with a probe in flight";
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
+
 #define UCP_FT_TEST(_fixture, _name, ...) \
     UCS_TEST_P(_fixture, _name, __VA_ARGS__) \
     { \
@@ -1406,7 +1604,35 @@ UCP_FT_TESTS(test_ucp_fault_tolerance_tf)
 #undef UCP_FT_TESTS
 
 UCP_INSTANTIATE_TEST_CASE(test_ucp_fault_tolerance)
-UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_tf, rcx, "rc_x")
+/* cuda_copy detects device memory. RC performs the transfer. */
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_tf, rcx,
+                              "rc_x,cuda_copy")
+
+/* RMA with an IOV datatype restarts its zero-copy request after a lane
+ * failure */
+class test_ucp_fault_tolerance_iov : public test_ucp_fault_tolerance {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA, TEST_OP_PUT, "put");
+        add_variant_with_value(variants, UCP_FEATURE_RMA, TEST_OP_GET, "get");
+    }
+
+protected:
+    bool rma_iov() const override
+    {
+        return true;
+    }
+};
+
+/* Every RMA lane carries a fragment, so each invalidated lane restarts the
+ * request */
+UCS_TEST_P(test_ucp_fault_tolerance_iov, initiator_failure, "MAX_RMA_LANES=8")
+{
+    run_initiator_failure();
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_iov, rcx, "rc_x")
 
 /* A send on a FAILOVER endpoint is canceled locally when the user closes the
  * endpoint or destroys the worker while the send is still pending or in flight.

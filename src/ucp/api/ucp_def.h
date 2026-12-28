@@ -1,5 +1,5 @@
 /*
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014-2015. ALL RIGHTS RESERVED.
 * Copyright (C) IBM 2015. ALL RIGHTS RESERVED.
 * Copyright (C) Los Alamos National Security, LLC. 2018. ALL RIGHTS RESERVED.
@@ -130,7 +130,10 @@ typedef enum {
      * Guarantees that send requests are always completed (successfully or
      * error) even in case of remote failure, disables protocols and APIs which
      * may cause a hang or undefined behavior in case of peer failure, may
-     * affect performance and memory footprint
+     * affect performance and memory footprint.
+     *
+     * @note The guarantees of this mode do not apply to Device API
+     *       operations.
      */
     UCP_ERR_HANDLING_MODE_PEER,
 
@@ -162,8 +165,8 @@ typedef struct ucp_rkey                  *ucp_rkey_h;
  * @brief Invalid remote address sentinel.
  *
  * This value should be passed as the @a remote_addr parameter of
- * @ref ucp_put_nbx when remote addresses are provided through an SGL
- * descriptor (@ref ucp_dt_remote_sgl_t) instead.
+ * @ref ucp_put_nbx or @ref ucp_get_nbx when remote addresses are provided
+ * through an SGL descriptor (@ref ucp_dt_remote_sgl_t) instead.
  */
 #define UCP_REMOTE_ADDR_INVALID  UINT64_MAX
 
@@ -173,8 +176,8 @@ typedef struct ucp_rkey                  *ucp_rkey_h;
  * @brief Invalid remote key sentinel.
  *
  * This value should be passed as the @a rkey parameter of
- * @ref ucp_put_nbx when remote keys are provided through an SGL
- * descriptor (@ref ucp_dt_remote_sgl_t) instead.
+ * @ref ucp_put_nbx or @ref ucp_get_nbx when remote keys are provided through
+ * an SGL descriptor (@ref ucp_dt_remote_sgl_t) instead.
  */
 #define UCP_RKEY_INVALID         NULL
 

@@ -271,11 +271,10 @@ UCS_PROFILE_FUNC(ucs_status_ptr_t, ucp_atomic_op_nbx,
     }
 
     /* TODO remove once atomic post returning request supported by users */
-    if (!(param->op_attr_mask &
-          (UCP_OP_ATTR_FIELD_REPLY_BUFFER | UCP_OP_ATTR_FLAG_NO_IMM_CMPL))) {
-        if (UCS_PTR_IS_PTR(status_p)) {
-            ucp_request_free(status_p);
-        }
+    if (UCS_PTR_IS_PTR(status_p) &&
+        !(param->op_attr_mask & (UCP_OP_ATTR_FIELD_REPLY_BUFFER |
+                                 UCP_OP_ATTR_FLAG_NO_IMM_CMPL))) {
+        ucp_request_free(status_p);
         status_p = UCS_STATUS_PTR(UCS_OK);
     }
 

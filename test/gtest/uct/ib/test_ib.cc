@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) UT-Battelle, LLC. 2014. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
@@ -45,6 +45,41 @@ void test_uct_ib::cleanup_entities()
     m_entities.remove(m_e2);
     m_e1 = NULL;
     m_e2 = NULL;
+}
+
+void test_uct_ib::get_device_address(entity *e, std::vector<uint8_t> &dev_addr)
+{
+    dev_addr.resize(e->iface_attr().device_addr_len);
+    ASSERT_UCS_OK(uct_iface_get_device_address(
+            e->iface(), (uct_device_addr_t*)&dev_addr[0]));
+}
+
+int test_uct_ib::check_is_reachable(entity *from, entity *to, std::string &info)
+{
+    /* The buffer must stay valid even for a zero-length iface address */
+    std::vector<uint8_t> iface_addr(to->iface_attr().iface_addr_len + 1);
+    std::vector<uint8_t> dev_addr;
+    uct_iface_is_reachable_params_t params;
+    char info_str[256];
+    int reachable;
+
+    get_device_address(to, dev_addr);
+    EXPECT_UCS_OK(uct_iface_get_address(to->iface(),
+                                        (uct_iface_addr_t*)&iface_addr[0]));
+
+    info_str[0]       = '\0';
+    params.field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
+                        UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
+                        UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
+                        UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH;
+    params.device_addr        = (const uct_device_addr_t*)&dev_addr[0];
+    params.iface_addr         = (const uct_iface_addr_t*)&iface_addr[0];
+    params.info_string        = info_str;
+    params.info_string_length = sizeof(info_str);
+
+    reachable = uct_iface_is_reachable_v2(from->iface(), &params);
+    info      = info_str;
+    return reachable;
 }
 
 ucs_status_t test_uct_ib::ib_am_handler(void *arg, void *data,
@@ -137,22 +172,45 @@ protected:
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &get_perf));
         ASSERT_UCS_OK(uct_iface_estimate_perf(m_e1->iface(), &put_perf));
 
-        if (uct_ib_iface_is_multiplane_xdr_bw(iface)) {
-            if (expect_equal_bandwidth) {
-                EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
-                                 get_perf.bandwidth.shared);
-                EXPECT_DOUBLE_EQ(put_perf.path_bandwidth.shared,
-                                 get_perf.path_bandwidth.shared);
-            } else {
-                EXPECT_GT(put_perf.bandwidth.shared,
-                          get_perf.bandwidth.shared);
-                EXPECT_GT(put_perf.path_bandwidth.shared,
-                          get_perf.path_bandwidth.shared);
+        const auto &iface_attr    = m_e1->iface_attr();
+        const auto num_paths      = iface_attr.dev_num_paths;
+        const bool xdr_port       = uct_ib_iface_port_is_xdr(iface);
+        const bool multiplane_xdr = uct_ib_iface_is_multiplane_xdr_bw(iface);
+        const double put_bw       = put_perf.bandwidth.shared;
+        double expected_get_bw    = put_bw;
+
+        if (xdr_port || multiplane_xdr) {
+            const double xdr_read_ratio = 0.4;
+
+            if (!expect_equal_bandwidth) {
+                expected_get_bw = ucs_min(put_bw,
+                                          put_bw * num_paths * xdr_read_ratio);
             }
-        } else {
-            EXPECT_DOUBLE_EQ(put_perf.bandwidth.shared,
-                             get_perf.bandwidth.shared);
+
+            const bool roce_lag = uct_ib_iface_is_roce(iface) &&
+                                  (uct_ib_iface_roce_lag_level(iface) > 1);
+
+            const bool xdr_lag              = roce_lag && multiplane_xdr;
+            const bool xdr_port_without_lag = xdr_port && !roce_lag;
+
+            if (xdr_lag || xdr_port_without_lag) {
+                const double xdr_read_path_limit = 35e9;
+                double path_ratio                = xdr_read_ratio;
+
+                if (xdr_lag) {
+                    path_ratio = ucs_min(path_ratio, 1.0 / num_paths);
+                }
+
+                const double expected_get_path_bw =
+                        ucs_min(iface_attr.bandwidth.shared * path_ratio,
+                                xdr_read_path_limit);
+
+                EXPECT_DOUBLE_EQ(expected_get_path_bw,
+                                 get_perf.path_bandwidth.shared);
+            }
         }
+
+        EXPECT_DOUBLE_EQ(expected_get_bw, get_perf.bandwidth.shared);
     }
 };
 
@@ -337,39 +395,6 @@ protected:
         modify_config("IB_FABRIC_ID", fabric_id2);
         m_e2 = uct_test::create_entity(0);
         m_entities.push_back(m_e2);
-    }
-
-    void get_device_address(entity *e, std::vector<uint8_t> &dev_addr) {
-        dev_addr.resize(e->iface_attr().device_addr_len);
-        ASSERT_UCS_OK(uct_iface_get_device_address(
-                e->iface(), (uct_device_addr_t*)&dev_addr[0]));
-    }
-
-    int check_is_reachable(entity *from, entity *to, std::string &info) {
-        /* The buffer must stay valid even for a zero-length iface address */
-        std::vector<uint8_t> iface_addr(to->iface_attr().iface_addr_len + 1);
-        std::vector<uint8_t> dev_addr;
-        uct_iface_is_reachable_params_t params;
-        char info_str[256];
-        int reachable;
-
-        get_device_address(to, dev_addr);
-        EXPECT_UCS_OK(uct_iface_get_address(to->iface(),
-                                            (uct_iface_addr_t*)&iface_addr[0]));
-
-        info_str[0]       = '\0';
-        params.field_mask = UCT_IFACE_IS_REACHABLE_FIELD_DEVICE_ADDR |
-                            UCT_IFACE_IS_REACHABLE_FIELD_IFACE_ADDR |
-                            UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING |
-                            UCT_IFACE_IS_REACHABLE_FIELD_INFO_STRING_LENGTH;
-        params.device_addr        = (const uct_device_addr_t*)&dev_addr[0];
-        params.iface_addr         = (const uct_iface_addr_t*)&iface_addr[0];
-        params.info_string        = info_str;
-        params.info_string_length = sizeof(info_str);
-
-        reachable = uct_iface_is_reachable_v2(from->iface(), &params);
-        info      = info_str;
-        return reachable;
     }
 
     void check_unreachable(entity *from, entity *to,
@@ -733,7 +758,11 @@ UCS_TEST_P(test_uct_ib_roce, local_subnet_only,
     send_recv_short();
 }
 
-UCS_TEST_P(test_uct_ib_roce, kernel_route, "IB_ROCE_REACHABILITY_MODE=kernel") {
+UCS_TEST_P(test_uct_ib_roce, route, "IB_ROCE_REACHABILITY_MODE=route") {
+    std::string info;
+
+    EXPECT_TRUE(check_is_reachable(m_e1, m_e2, info)) << info;
+    EXPECT_TRUE(check_is_reachable(m_e2, m_e1, info)) << info;
     send_recv_short();
 }
 

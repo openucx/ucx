@@ -110,6 +110,12 @@ static const char *ucp_fence_modes[] = {
     [UCP_FENCE_MODE_LAST]     = NULL
 };
 
+static const char *ucp_am_lane_modes[] = {
+    [UCP_AM_LANE_MODE_AUTO]      = "auto",
+    [UCP_AM_LANE_MODE_DEDICATED] = "dedicated",
+    [UCP_AM_LANE_MODE_LAST]      = NULL
+};
+
 static const char *ucp_failover_modes[] = {
     [UCP_FAILOVER_MODE_AUTO]  = "auto",
     [UCP_FAILOVER_MODE_SW]    = "sw",
@@ -261,6 +267,13 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, multi_path_ratio),
    UCS_CONFIG_TYPE_POS_DOUBLE},
 
+  {"HOST_MEM_DEVICE_LANES", "n",
+   "Guarantee device API lanes over transports which can also access host\n"
+   "memory (e.g. network transports). If disabled, fewer resources are\n"
+   "allocated.",
+   ucs_offsetof(ucp_context_config_t, host_mem_device_lanes),
+   UCS_CONFIG_TYPE_BOOL},
+
   {"MAX_EAGER_LANES", NULL, "",
    ucs_offsetof(ucp_context_config_t, max_eager_lanes), UCS_CONFIG_TYPE_UINT},
 
@@ -281,6 +294,20 @@ static ucs_config_field_t ucp_context_config_table[] = {
   {"MAX_RMA_RAILS", "1,assigned:auto",
    "Maximal number of devices on which a RMA operation may be executed in parallel",
    ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
+
+  {"AM_LANE_MODE", "auto",
+   "Controls whether the active-message lane is separated from high-bandwidth\n"
+   "RMA operations, including large PUT, GET, and rendezvous transfers. A\n"
+   "dedicated lane avoids head-of-line blocking of active messages behind RMA\n"
+   "operations, but may create an additional transport endpoint. Must be set\n"
+   "to the same value on all connected processes, and left to the default when\n"
+   "connecting to UCX versions without this option.\n"
+   " auto      - use a dedicated lane only on transports where transmit\n"
+   "             progress can depend on an unrelated receive completion.\n"
+   " dedicated - always use a dedicated lane when the tag-matching or\n"
+   "             active-message API is requested.",
+   ucs_offsetof(ucp_context_config_t, am_lane_mode),
+   UCS_CONFIG_TYPE_ENUM(ucp_am_lane_modes)},
 
   {"MIN_RNDV_CHUNK_SIZE", "16k",
    "Minimum chunk size to split the message sent with rendezvous protocol on\n"
@@ -517,8 +544,10 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"RECOVERY_RETRIES", "inf",
    "Maximum number of recovery rounds before a partially failed endpoint\n"
-   "is declared fully failed (inf - retry indefinitely, must be greater\n"
-   "than 0). Each round occurs after UCX_KEEPALIVE_INTERVAL.\n"
+   "is declared fully failed (inf - retry indefinitely while an\n"
+   "alternative path for recovery remains, must be greater than 0).\n"
+   "An endpoint with no alternative path for recovery fails immediately.\n"
+   "Each round occurs after UCX_KEEPALIVE_INTERVAL.\n"
    "Applies only to endpoints created with UCP_ERR_HANDLING_MODE_FAILOVER.",
    ucs_offsetof(ucp_context_config_t, recovery_retries),
    UCS_CONFIG_TYPE_UINT},
@@ -1745,7 +1774,7 @@ static ucs_status_t ucp_fill_tl_md(ucp_context_h context,
     }
 
     VALGRIND_MAKE_MEM_UNDEFINED(&tl_md->attr, sizeof(tl_md->attr));
-    tl_md->attr.field_mask = UINT64_MAX;
+    tl_md->attr.field_mask = UCT_MD_ATTR_FIELD_ALL;
     /* Save MD attributes */
     status                 = uct_md_query_v2(tl_md->md, &tl_md->attr);
     if (status != UCS_OK) {
