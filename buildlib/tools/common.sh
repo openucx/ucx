@@ -155,7 +155,7 @@ module_load() {
 	then
 		module load $module
 		# Modules 3.2 returns 0 even when the modulefile fails
-		module list -t 2>&1 | grep -q "^$module\$"
+		module list -t 2>&1 | grep -Fqx "$module"
 		rc=$?
 		set -x
 		return $rc
