@@ -1,12 +1,13 @@
 # Create an empty draft to avoid race condition in distro release
 
 parameters:
-  container:
+  arch:
+  container:  
   demands: []
 
 jobs:
-  - job: DraftRelease
-    displayName: Draft release
+  - job: DraftRelease_${{ parameters.arch }}
+    displayName: Draft release ${{ parameters.arch }}
     container: ${{ parameters.container }}    
     pool:
       name: MLNX

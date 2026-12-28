@@ -141,8 +141,15 @@ stages:
     jobs:
       - template: az-github-draft.yml
         parameters:
+          arch: x86_64
           container: centos7_cuda11_x86_64
           demands: ${{variables.DEMANDS_DOCKER}}
+
+      - template: az-github-draft.yml
+        parameters:
+          arch: aarch64
+          container: centos8_cuda11_aarch64
+          demands: ${{variables.DEMANDS_ARM}}
 
   - stage: Build
     displayName: Build binary packages
