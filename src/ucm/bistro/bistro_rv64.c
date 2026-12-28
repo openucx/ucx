@@ -15,6 +15,7 @@
 #include <ucm/bistro/bistro_int.h>
 #include <ucs/debug/assert.h>
 #include <ucs/sys/math.h>
+#include <ucs/sys/ptr_arith.h>
 #include <ucm/util/sys.h>
 
 #include <assert.h>
@@ -79,32 +80,26 @@ ucs_status_t ucm_bistro_patch(void *func_ptr, void *hook, const char *symbol,
                               void **orig_func_p,
                               ucm_bistro_restore_point_t **rp)
 {
-    ucs_status_t status;
+    ucs_status_t       status;
     ucm_bistro_patch_t patch;
-
-    uint8_t *buf = (uint8_t *)&patch;
-    uint32_t auipc = AUIPC(X31, 0);
-    uint32_t addr_off;
-    uint32_t ld;
-    uint64_t addr = (uintptr_t)hook;
+    uint8_t            *buf = (uint8_t*)&patch;
+    uint32_t           auipc = AUIPC(X31, 0);
+    uint64_t           addr  = (uintptr_t)hook;
+#if defined(__riscv_compressed)
+    uint16_t           jump  = C_JR(X31);
+#else
+    uint32_t           jump  = JALR(X31, X0, 0);
+#endif
+    /* Align the literal at the final code address, not in the local copy. */
+    size_t offset = ucs_align_up_pow2((uintptr_t)func_ptr + 8 + sizeof(jump),
+                                      sizeof(addr)) - (uintptr_t)func_ptr;
+    uint32_t ld   = LD(X31, X31, offset);
 
     memset(buf, 0, sizeof(patch));
-#if defined(__riscv_compressed)
-    uint16_t c_jr = C_JR(X31);
-    addr_off = 10 + ((8 - (((uintptr_t)func_ptr + 10) & 7)) & 7);
-    ld = LD(X31, X31, addr_off);
-    memcpy(buf + 0, &auipc, sizeof(auipc));
+    memcpy(buf, &auipc, sizeof(auipc));
     memcpy(buf + 4, &ld, sizeof(ld));
-    memcpy(buf + 8, &c_jr, sizeof(c_jr));
-#else
-    uint32_t jalr = JALR(X31, X0, 0);
-    addr_off = ((uintptr_t)func_ptr & 4) ? 12 : 16;
-    ld = LD(X31, X31, addr_off);
-    memcpy(buf + 0, &auipc, sizeof(auipc));
-    memcpy(buf + 4, &ld, sizeof(ld));
-    memcpy(buf + 8, &jalr, sizeof(jalr));
-#endif
-    memcpy(buf + addr_off, &addr, sizeof(addr));
+    memcpy(buf + 8, &jump, sizeof(jump));
+    memcpy(buf + offset, &addr, sizeof(addr));
 
     if (orig_func_p != NULL) {
         return UCS_ERR_UNSUPPORTED;
