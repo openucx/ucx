@@ -463,10 +463,18 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
                                                     unsigned cid,
                                                     int64_t margin)
 {
+    uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> completed(
+            qp->sq_completed_index);
     uint16_t wqe_cnt, wqe_idx;
     uint8_t opcode;
     void *wqe_ptr;
     int64_t pi;
+
+    if (margin < static_cast<int64_t>(
+                         completed.load(cuda::std::memory_order_acquire))) {
+        return UCS_OK;
+    }
 
     pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, &opcode);
 
@@ -475,6 +483,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
     }
 
     if (opcode != MLX5_CQE_REQ_ERR) {
+        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
+        completed.fetch_max(static_cast<uint64_t>(pi) + 1,
+                            cuda::std::memory_order_release);
         return UCS_OK;
     }
 

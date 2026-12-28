@@ -25,7 +25,8 @@ typedef struct {
 
     uint32_t                     rx_cq_dbrec[2];
     uint8_t                      *rx_cq_daddr;
-    uint8_t                      pad[120];
+    uint64_t                     sq_completed_index;
+    uint8_t                      pad[112];
 } uct_rc_gdaki_dev_qp_t;
 
 
