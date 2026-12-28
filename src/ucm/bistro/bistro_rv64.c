@@ -65,6 +65,8 @@
 #define LD(_regs, _regd, _imm) \
     (((_imm) << 20) | ((_regs) << 15) | (0b011 << 12) | ((_regd) << 7) | (0x3))
 
+#define C_JR(_regs) ((0b100 << 13) | ((_regs) << 7) | (0b10))
+
 void ucm_bistro_patch_lock(void *dst)
 {
     static const ucm_bistro_lock_t self_jmp = {
@@ -80,13 +82,29 @@ ucs_status_t ucm_bistro_patch(void *func_ptr, void *hook, const char *symbol,
     ucs_status_t status;
     ucm_bistro_patch_t patch;
 
-    patch = (ucm_bistro_patch_t) {
-        .auipc   = AUIPC(X31, 0),
-        .ld      = LD(31, 31, 0x10),
-        .jalr    = JALR(X31, X0, 0),
-        .spare   = 0,
-        .address = (uintptr_t)hook
-    };
+    uint8_t *buf = (uint8_t *)&patch;
+    uint32_t auipc = AUIPC(X31, 0);
+    uint32_t addr_off;
+    uint32_t ld;
+    uint64_t addr = (uintptr_t)hook;
+
+    memset(buf, 0, sizeof(patch));
+#if defined(__riscv_compressed)
+    uint16_t c_jr = C_JR(X31);
+    addr_off = 10 + ((8 - (((uintptr_t)func_ptr + 10) & 7)) & 7);
+    ld = LD(X31, X31, addr_off);
+    memcpy(buf + 0, &auipc, sizeof(auipc));
+    memcpy(buf + 4, &ld, sizeof(ld));
+    memcpy(buf + 8, &c_jr, sizeof(c_jr));
+#else
+    uint32_t jalr = JALR(X31, X0, 0);
+    addr_off = ((uintptr_t)func_ptr & 4) ? 12 : 16;
+    ld = LD(X31, X31, addr_off);
+    memcpy(buf + 0, &auipc, sizeof(auipc));
+    memcpy(buf + 4, &ld, sizeof(ld));
+    memcpy(buf + 8, &jalr, sizeof(jalr));
+#endif
+    memcpy(buf + addr_off, &addr, sizeof(addr));
 
     if (orig_func_p != NULL) {
         return UCS_ERR_UNSUPPORTED;
