@@ -347,6 +347,13 @@ void uct_rc_ep_am_zcopy_completion_handler(uct_rc_iface_send_op_t *op,
     uct_rc_ep_send_op_complete(op);
 }
 
+/* Distinguish inline PUT short from tag eager zcopy during purge. */
+void uct_rc_ep_put_short_completion_handler(uct_rc_iface_send_op_t *op,
+                                            const void *resp)
+{
+    uct_rc_ep_send_op_complete(op);
+}
+
 /* Outstanding purge can tell put sgl zcopy from put zcopy by handler.
  * The operation may not have a user completion (comp == NULL). */
 void uct_rc_ep_put_sgl_zcopy_completion_handler(uct_rc_iface_send_op_t *op,
@@ -385,6 +392,13 @@ void uct_rc_ep_short_dm_desc_handler(uct_rc_iface_send_op_t *op,
                                      const void *UCS_V_UNUSED resp)
 {
     ucs_mpool_put_inline(op);
+}
+
+void uct_rc_ep_put_short_dm_completion_handler(
+        uct_rc_iface_send_op_t *op, const void *UCS_V_UNUSED resp)
+{
+    uct_invoke_completion(op->user_comp, UCS_OK);
+    uct_rc_ep_put_short_dm_release(op);
 }
 
 ucs_status_t uct_rc_ep_pending_add(uct_ep_h tl_ep, uct_pending_req_t *n,
@@ -559,6 +573,7 @@ void uct_rc_txqp_purge_outstanding(uct_rc_iface_t *iface, uct_rc_txqp_t *txqp,
                 /* This must be uct_rc_ep_get_bcopy_handler,
                  * uct_rc_ep_get_bcopy_handler_no_completion,
                  * uct_rc_ep_get_zcopy_completion_handler,
+                 * uct_rc_ep_put_short_completion_handler,
                  * uct_rc_ep_put_zcopy_completion_handler,
                  * uct_rc_ep_put_sgl_zcopy_completion_handler,
                  * uct_rc_ep_get_sgl_zcopy_completion_handler,
@@ -588,6 +603,7 @@ void uct_rc_txqp_purge_outstanding(uct_rc_iface_t *iface, uct_rc_txqp_t *txqp,
 
         if ((op->handler == uct_rc_ep_send_op_completion_handler) ||
             (op->handler == uct_rc_ep_am_zcopy_completion_handler) ||
+            (op->handler == uct_rc_ep_put_short_completion_handler) ||
             (op->handler == uct_rc_ep_put_zcopy_completion_handler) ||
             (op->handler == uct_rc_ep_put_sgl_zcopy_completion_handler) ||
             (op->handler == uct_rc_ep_get_zcopy_completion_handler) ||
@@ -596,6 +612,8 @@ void uct_rc_txqp_purge_outstanding(uct_rc_iface_t *iface, uct_rc_txqp_t *txqp,
             uct_rc_iface_put_send_op(op);
         } else if (op->handler == uct_rc_ep_flush_op_completion_handler) {
             ucs_mpool_put(op);
+        } else if (op->handler == uct_rc_ep_put_short_dm_completion_handler) {
+            uct_rc_ep_put_short_dm_release(op);
         } else if ((op->handler == iface->config.atomic32_ext_handler) ||
                    (op->handler == iface->config.atomic64_ext_handler) ||
                    (op->handler == iface->config.atomic64_handler) ||
