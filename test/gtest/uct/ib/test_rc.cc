@@ -3336,6 +3336,40 @@ UCT_INSTANTIATE_RC_TEST_CASE(test_rc_keepalive)
 class test_rc_mlx5 : public test_rc {
 };
 
+UCS_TEST_P(test_rc_mlx5, ext_init_lifecycle) {
+    struct ext_state {
+        unsigned init = 0;
+        unsigned cleanup = 0;
+    } state;
+    uct_rc_mlx5_ext_ops_t ops = {};
+    std::unique_ptr<entity> e(create_entity(0));
+    auto *iface = ucs_derived_of(e->iface(), uct_rc_mlx5_iface_common_t);
+
+    if (iface->ext_ops != nullptr) {
+        UCS_TEST_SKIP_R("an external provider is already attached");
+    }
+
+    ops.ep_init    = [](uct_ep_h ep, void *arg, void **ctx_p) {
+        auto *state = static_cast<ext_state*>(arg);
+        ++state->init;
+        *ctx_p = state;
+        return UCS_OK;
+    };
+    ops.ep_cleanup = [](void *arg) { ++static_cast<ext_state*>(arg)->cleanup; };
+    iface->ext_ops = &ops;
+    iface->ext_ctx = &state;
+
+    e->create_ep(0);
+    e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    EXPECT_EQ(0u, state.init);
+    ASSERT_UCS_OK(uct_ep_ext_init(e->ep(0)));
+    ASSERT_UCS_OK(uct_ep_ext_init(e->ep(0)));
+    EXPECT_EQ(1u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    e.reset();
+    EXPECT_EQ(1u, state.cleanup);
+}
+
 UCS_TEST_P(test_rc_mlx5, bandwidth_fallback)
 {
     auto *iface = ucs_derived_of(m_e1->iface(),
