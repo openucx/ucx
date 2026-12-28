@@ -44,11 +44,11 @@ env:
   SLURM_PARTITION: gb200nvl72_ci
   SLURM_ACCOUNT: oberon-gb-ci
   SLURM_HEAD_NODE: dlcluster.nvidia.com
-  SLURM_HEAD_USER: svcnbu-swx-hpcx
+  SLURM_HEAD_USER: svc-ucx
   # Checkout and test step timeouts plus slack.
   SLURM_JOB_TIMEOUT: '03:20:00'
   SLURM_IMMEDIATE_TIMEOUT: 3600
-  SSH_CREDENTIALS_ID: 'svcnbu-swx-hpcx_id_rsa_ssh_key'
+  SSH_CREDENTIALS_ID: 'svc-ucx_id_rsa_ssh_key'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   CHECKOUT_TIMEOUT: 10
   TEST_TIMEOUT: 180
