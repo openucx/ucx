@@ -1131,18 +1131,13 @@ typedef int (munmap_f_t)(void *addr, size_t len);
 #if defined(__riscv) && (__riscv_xlen == 64)
 UCS_TEST_SKIP_COND_F(malloc_hook, bistro_rv64_alignment, RUNNING_ON_VALGRIND)
 {
-#ifdef __riscv_compressed
-    const size_t alignment = 2;
-#else
-    const size_t alignment = 4;
-#endif
     const size_t size = ucs_get_page_size();
     void *page        = mmap(NULL, size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     void *hook        = (void*)bistro_hook<0>::munmap;
 
     ASSERT_NE(MAP_FAILED, page);
-    for (size_t i = 0; i < sizeof(uint64_t); i += alignment) {
+    for (size_t i = 0; i < sizeof(uint64_t); i += 2) {
         uint8_t *code = static_cast<uint8_t*>(page) + i;
         uint32_t ld;
         void *target;
@@ -1164,6 +1159,9 @@ UCS_TEST_SKIP_COND_F(malloc_hook, bistro_rv64_alignment, RUNNING_ON_VALGRIND)
         memcpy(&target, code + offset, sizeof(target));
         EXPECT_EQ(hook, target);
     }
+    EXPECT_EQ(UCS_ERR_INVALID_PARAM,
+              ucm_bistro_patch(static_cast<uint8_t*>(page) + 1, hook,
+                               "alignment", NULL, NULL));
     EXPECT_EQ(0, munmap(page, size));
 }
 #endif

@@ -82,28 +82,50 @@ ucs_status_t ucm_bistro_patch(void *func_ptr, void *hook, const char *symbol,
 {
     ucs_status_t       status;
     ucm_bistro_patch_t patch;
-    uint8_t            *buf = (uint8_t*)&patch;
-    uint32_t           auipc = AUIPC(X31, 0);
-    uint64_t           addr  = (uintptr_t)hook;
-#if defined(__riscv_compressed)
-    uint16_t           jump  = C_JR(X31);
-#else
-    uint32_t           jump  = JALR(X31, X0, 0);
-#endif
-    /* Align the literal at the final code address, not in the local copy. */
-    size_t offset = ucs_align_up_pow2((uintptr_t)func_ptr + 8 + sizeof(jump),
-                                      sizeof(addr)) - (uintptr_t)func_ptr;
-    uint32_t ld   = LD(X31, X31, offset);
-
-    memset(buf, 0, sizeof(patch));
-    memcpy(buf, &auipc, sizeof(auipc));
-    memcpy(buf + 4, &ld, sizeof(ld));
-    memcpy(buf + 8, &jump, sizeof(jump));
-    memcpy(buf + offset, &addr, sizeof(addr));
+    uint8_t            *buf      = (uint8_t*)&patch;
+    uint32_t           auipc     = AUIPC(X31, 0);
+    uint64_t           addr      = (uintptr_t)hook;
+    uint32_t           jalr_insn = JALR(X31, X0, 0);
+    uint16_t           c_jr_insn = C_JR(X31);
+    const void         *jump_ptr;
+    size_t             jump_size;
+    size_t             offset;
+    uint32_t           ld;
 
     if (orig_func_p != NULL) {
         return UCS_ERR_UNSUPPORTED;
     }
+
+    if (((uintptr_t)func_ptr & 1) != 0) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    /*
+     * Halfword-aligned targets (2 or 6 mod 8) require RVC on the executing CPU
+     * regardless of how libucm itself was built; use 2-byte c.jr x31 so the
+     * 8-byte-aligned literal always fits within the 24-byte patch.
+     */
+    if (((uintptr_t)func_ptr & 3) != 0) {
+        jump_ptr  = &c_jr_insn;
+        jump_size = sizeof(c_jr_insn);
+    } else {
+        jump_ptr  = &jalr_insn;
+        jump_size = sizeof(jalr_insn);
+    }
+
+    /* Align the literal at the final code address, not in the local copy. */
+    offset = ucs_align_up_pow2((uintptr_t)func_ptr + 8 + jump_size,
+                               sizeof(addr)) - (uintptr_t)func_ptr;
+    if ((offset + sizeof(addr)) > sizeof(patch)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+    ld = LD(X31, X31, offset);
+
+    memset(buf, 0, sizeof(patch));
+    memcpy(buf, &auipc, sizeof(auipc));
+    memcpy(buf + 4, &ld, sizeof(ld));
+    memcpy(buf + 8, jump_ptr, jump_size);
+    memcpy(buf + offset, &addr, sizeof(addr));
 
     status = ucm_bistro_create_restore_point(func_ptr, sizeof(patch), rp);
     if (UCS_STATUS_IS_ERR(status)) {
