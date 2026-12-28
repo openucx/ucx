@@ -1092,18 +1092,18 @@ uct_rc_mlx5_ep_put_sgl_zcopy(uct_ep_h ep, void * const *buffers,
                              const size_t *strides, size_t count,
                              uct_completion_t *comp)
 {
-    ucs_status_t status;
+    UCT_RC_MLX5_BASE_EP_DECL(ep, iface, rc_ep);
 
-    status = uct_ib_mlx5_ext_ep_put_sgl_zcopy(ep, buffers, lengths, memhs,
-                                              remote_addrs, rkeys, counts,
-                                              strides, count, comp);
-    if (status == UCS_ERR_UNSUPPORTED) {
-        status = uct_rc_mlx5_base_ep_put_sgl_zcopy(ep, buffers, lengths, memhs,
-                                                   remote_addrs, rkeys, counts,
-                                                   strides, count, comp);
+    if ((counts != NULL) && (strides != NULL) && (iface->ext_ops != NULL) &&
+        (iface->ext_ops->ep_put_sgl_zcopy != NULL)) {
+        return iface->ext_ops->ep_put_sgl_zcopy(
+                rc_ep->ext_ctx, ep, buffers, lengths, memhs, remote_addrs,
+                rkeys, counts, strides, count, comp);
     }
 
-    return status;
+    return uct_rc_mlx5_base_ep_put_sgl_zcopy(ep, buffers, lengths, memhs,
+                                             remote_addrs, rkeys, counts,
+                                             strides, count, comp);
 }
 
 static ucs_status_t
@@ -1173,28 +1173,29 @@ uct_rc_mlx5_ep_get_sgl_zcopy(uct_ep_h ep, void * const *buffers,
                              const size_t *strides, size_t count,
                              uct_completion_t *comp)
 {
-    ucs_status_t status;
+    UCT_RC_MLX5_BASE_EP_DECL(ep, iface, rc_ep);
 
-    status = uct_ib_mlx5_ext_ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
-                                              remote_addrs, rkeys, counts,
-                                              strides, count, comp);
-    if (status == UCS_ERR_UNSUPPORTED) {
-        status = uct_rc_mlx5_base_ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
-                                                   remote_addrs, rkeys, counts,
-                                                   strides, count, comp);
+    if ((counts != NULL) && (strides != NULL) && (iface->ext_ops != NULL) &&
+        (iface->ext_ops->ep_get_sgl_zcopy != NULL)) {
+        return iface->ext_ops->ep_get_sgl_zcopy(
+                rc_ep->ext_ctx, ep, buffers, lengths, memhs, remote_addrs,
+                rkeys, counts, strides, count, comp);
     }
 
-    return status;
+    return uct_rc_mlx5_base_ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
+                                             remote_addrs, rkeys, counts,
+                                             strides, count, comp);
 }
 
 static ucs_status_t
 uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
                            uct_iface_attr_v2_t *iface_attr)
 {
+    const uct_rc_mlx5_ext_ops_t *ext_ops;
     uct_rc_mlx5_iface_common_t *mlx5_iface;
     uct_ib_mlx5_md_t *md;
-    size_t max_put_sgl, max_get_sgl;
     ucs_status_t status;
+    size_t max_sgl;
 
     uct_iface_query_v2_init(tl_iface, iface_attr);
 
@@ -1243,35 +1244,33 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
         (UCT_IFACE_ATTR_FIELD_CAP_FLAGS |
          UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT |
          UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT)) {
-        mlx5_iface  = ucs_derived_of(tl_iface, uct_rc_mlx5_iface_common_t);
-        max_put_sgl = uct_ib_mlx5_ext_max_put_sgl_zcopy_count();
-        max_get_sgl = uct_ib_mlx5_ext_max_get_sgl_zcopy_count();
-        if (max_put_sgl == 0) {
-            max_put_sgl = uct_rc_mlx5_base_sgl_zcopy_max_count(mlx5_iface);
-        }
+        mlx5_iface = ucs_derived_of(tl_iface, uct_rc_mlx5_iface_common_t);
+        max_sgl    = uct_rc_mlx5_base_sgl_zcopy_max_count(mlx5_iface);
 
-        if (max_get_sgl == 0) {
-            max_get_sgl = uct_rc_mlx5_base_sgl_zcopy_max_count(mlx5_iface);
-        }
-
-        if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_CAP_FLAGS) {
-            if (max_put_sgl > 0) {
-                iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY;
+        if ((iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_CAP_FLAGS) &&
+            (max_sgl > 0)) {
+            ext_ops                = mlx5_iface->ext_ops;
+            iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY |
+                                     UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY;
+            if ((ext_ops != NULL) && (ext_ops->ep_put_sgl_zcopy != NULL)) {
+                iface_attr->cap.flags |=
+                        UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY;
             }
 
-            if (max_get_sgl > 0) {
-                iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY;
+            if ((ext_ops != NULL) && (ext_ops->ep_get_sgl_zcopy != NULL)) {
+                iface_attr->cap.flags |=
+                        UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY;
             }
         }
 
         if (iface_attr->field_mask &
             UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT) {
-            iface_attr->max_put_sgl_zcopy_count = max_put_sgl;
+            iface_attr->max_put_sgl_zcopy_count = max_sgl;
         }
 
         if (iface_attr->field_mask &
             UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT) {
-            iface_attr->max_get_sgl_zcopy_count = max_get_sgl;
+            iface_attr->max_get_sgl_zcopy_count = max_sgl;
         }
     }
 
