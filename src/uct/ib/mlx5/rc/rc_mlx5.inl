@@ -567,6 +567,29 @@ uct_rc_mlx5_base_ep_sgl_zcopy_set_wqe(uct_rc_mlx5_base_ep_t *ep,
     return num_packets;
 }
 
+/* Post the WQEs written from txwq->sw_pi up to pi, the last of which is ctrl
+ * and takes a single BB */
+static UCS_F_ALWAYS_INLINE void
+uct_rc_mlx5_base_ep_sgl_zcopy_post_wqes(uct_rc_mlx5_base_ep_t *ep,
+                                        struct mlx5_wqe_ctrl_seg *ctrl,
+                                        void *curr, uint16_t pi,
+                                        uint32_t num_packets)
+{
+    uct_rc_mlx5_iface_common_t *iface = ucs_derived_of(
+            ep->super.super.super.iface, uct_rc_mlx5_iface_common_t);
+    uct_ib_mlx5_txwq_t *txwq          = &ep->tx.wq;
+    uint16_t res_count                = pi - 1 - txwq->prev_sw_pi;
+
+    txwq->prev_sw_pi += res_count;
+    txwq->sw_pi       = pi;
+    txwq->curr        = curr;
+    txwq->sig_pi      = txwq->prev_sw_pi;
+
+    uct_rc_txqp_posted(&ep->super.txqp, &iface->super, res_count, 1);
+    uct_ib_mlx5_txwq_ring_doorbell(txwq, ctrl, txwq->sw_pi, 1);
+    uct_rc_mlx5_txwq_add_psn(txwq, IBV_QPT_RC, num_packets);
+}
+
 static UCS_F_ALWAYS_INLINE size_t
 uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
                                    void * const *buffers, const size_t *lengths,
@@ -585,7 +608,7 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
     uint32_t num_packets           = 0;
     uct_rc_mlx5_iface_common_t *iface;
     uint8_t fm_ce_se;
-    uint16_t pi, res_count;
+    uint16_t pi;
     uint32_t lkey;
     void *curr;
     size_t i;
@@ -614,18 +637,10 @@ uct_rc_mlx5_base_ep_sgl_zcopy_post(uct_rc_mlx5_base_ep_t *ep,
         total += lengths[i];
     }
 
-    res_count         = pi - 1 - txwq->prev_sw_pi;
-    txwq->prev_sw_pi += res_count;
-    txwq->sw_pi       = pi;
-    txwq->curr        = curr;
-    txwq->sig_pi      = txwq->prev_sw_pi;
+    uct_rc_mlx5_base_ep_sgl_zcopy_post_wqes(ep, ctrl, curr, pi, num_packets);
 
     iface = ucs_derived_of(ep->super.super.super.iface,
                            uct_rc_mlx5_iface_common_t);
-    uct_rc_txqp_posted(&ep->super.txqp, &iface->super, res_count, 1);
-    uct_ib_mlx5_txwq_ring_doorbell(txwq, ctrl, txwq->sw_pi, 1);
-    uct_rc_mlx5_txwq_add_psn(txwq, IBV_QPT_RC, num_packets);
-
     /* Keep the send op on the first WQE of the chain, so a failure reported for
      * any WQE of the chain completes the operation with the error status, like
      * for an operation of a single WQE, but otherwise it is completed by the
