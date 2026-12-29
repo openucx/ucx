@@ -234,10 +234,10 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
 #endif
 
         /* Save last completed WQE. TX QP resources are reserved until purge. */
-        ep->tx.wq.ft_ci            = ep->tx.wq.prev_sw_pi -
-                                     (ep->tx.wq.bb_max -
-                                      uct_rc_txqp_available(&ep->super.txqp));
-        ep->err_handler_inprogress = 1;
+        ep->tx.wq.ft_ci = ep->tx.wq.prev_sw_pi -
+                          (ep->tx.wq.bb_max -
+                           uct_rc_txqp_available(&ep->super.txqp));
+        ep->flags      |= UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS;
 
         ucs_debug("ep %p outstanding WQE range (%u, %u)", ep, ep->tx.wq.ft_ci,
                   ep->tx.wq.sw_pi);
@@ -252,7 +252,7 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
     uct_ib_mlx5_completion_with_err(ib_iface, arg, &ep->tx.wq, log_lvl);
 
 out_update_tx_res:
-    if (!(ep->err_handler_inprogress)) {
+    if (!(ep->flags & UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS)) {
         uct_rc_txqp_purge_outstanding(iface, &ep->super.txqp, ep_status, pi, 0);
         uct_rc_mlx5_ep_update_tx_qp_res(ep, pi);
     }
