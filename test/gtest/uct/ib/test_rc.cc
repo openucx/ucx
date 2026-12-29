@@ -3351,8 +3351,13 @@ UCS_TEST_P(test_rc_mlx5, ext_init_lifecycle) {
 
     ops.ep_init    = [](uct_ep_h ep, void *arg, void **ctx_p) {
         auto *state = static_cast<ext_state*>(arg);
+
         ++state->init;
-        *ctx_p = (state->init == 1) ? nullptr : state;
+        if (state->init == 1) {
+            return UCS_ERR_IO_ERROR;
+        }
+
+        *ctx_p = (state->init == 2) ? nullptr : state;
         return UCS_OK;
     };
     ops.ep_cleanup = [](void *arg) { ++static_cast<ext_state*>(arg)->cleanup; };
@@ -3361,16 +3366,24 @@ UCS_TEST_P(test_rc_mlx5, ext_init_lifecycle) {
 
     e->create_ep(0);
     e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    e->destroy_ep(0);
     EXPECT_EQ(0u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+
+    e->create_ep(0);
+    e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    EXPECT_EQ(UCS_ERR_IO_ERROR, uct_ep_ext_init(e->ep(0)));
+    EXPECT_EQ(1u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
     {
         scoped_log_handler slh(wrap_errors_logger);
         EXPECT_EQ(UCS_ERR_INVALID_PARAM, uct_ep_ext_init(e->ep(0)));
     }
-    EXPECT_EQ(1u, state.init);
+    EXPECT_EQ(2u, state.init);
     EXPECT_EQ(0u, state.cleanup);
     ASSERT_UCS_OK(uct_ep_ext_init(e->ep(0)));
     ASSERT_UCS_OK(uct_ep_ext_init(e->ep(0)));
-    EXPECT_EQ(2u, state.init);
+    EXPECT_EQ(3u, state.init);
     EXPECT_EQ(0u, state.cleanup);
     e.reset();
     EXPECT_EQ(1u, state.cleanup);
