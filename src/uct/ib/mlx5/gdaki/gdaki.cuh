@@ -566,7 +566,8 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
     }
 
     if (opcode != MLX5_CQE_REQ_ERR) {
-        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
+        doca_gpu_dev_verbs_fence_acquire<
+                DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
         completed.fetch_max(static_cast<uint64_t>(pi) + 1,
                             cuda::std::memory_order_release);
         return UCS_OK;
