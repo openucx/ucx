@@ -489,8 +489,6 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
                                                     bool sys_scope)
 {
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> gpu_completed(
-            qp->sq_gpu_completed_index);
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device> sys_completed(
             qp->sq_sys_completed_index);
     uint16_t wqe_cnt, wqe_idx;
@@ -498,10 +496,11 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
     void *wqe_ptr;
     int64_t pi;
 
-    /* A GET must not rely on a completion published after a GPU-scope fence */
-    if (margin < static_cast<int64_t>(
-                         (sys_scope ? sys_completed : gpu_completed)
-                                 .load(cuda::std::memory_order_acquire))) {
+    /* GETs publish their completions through the system-scope watermark, so
+     * waiters can skip the CQE read. PUTs have no watermark: every waiter
+     * reads the CQE and fences at GPU scope. */
+    if (sys_scope && (margin < static_cast<int64_t>(sys_completed.load(
+                                       cuda::std::memory_order_acquire)))) {
         return UCS_OK;
     }
 
@@ -522,8 +521,6 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
                     DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
         }
 
-        gpu_completed.fetch_max(static_cast<uint64_t>(pi) + 1,
-                                cuda::std::memory_order_release);
         return UCS_OK;
     }
 
