@@ -227,7 +227,7 @@ static void ucs_fd_exchange_server_handler(int sock_fd,
 {
     ucs_fd_exchange_server_t *server = arg;
     char cbuf[CMSG_SPACE(sizeof(struct ucred))] UCS_V_ALIGNED(sizeof(size_t));
-    struct sockaddr_un client_addr;
+    struct sockaddr_storage client_addr;
     ucs_fd_exchange_request_t req;
     const struct ucred *cred;
     const char *drop_reason;
@@ -285,15 +285,16 @@ static void ucs_fd_exchange_server_handler(int sock_fd,
             (nrecvd != sizeof(req)) || (msgh.msg_flags & MSG_TRUNC)) {
             ucs_debug("fd exchange %s: unsupported request version %u "
                       "size %zd", server->path, req.version, nrecvd);
-            ucs_fd_exchange_server_reply(server, &client_addr,
+            ucs_fd_exchange_server_reply(server,
+                                         (struct sockaddr_un*)&client_addr,
                                          msgh.msg_namelen,
                                          UCS_FD_EXCHANGE_REPLY_UNSUPPORTED, -1);
             continue;
         }
 
         reply = ucs_fd_exchange_server_dup_fd(server, req.key, &fd);
-        ucs_fd_exchange_server_reply(server, &client_addr, msgh.msg_namelen,
-                                     reply, fd);
+        ucs_fd_exchange_server_reply(server, (struct sockaddr_un*)&client_addr,
+                                     msgh.msg_namelen, reply, fd);
         if (fd >= 0) {
             close(fd);
         }
