@@ -2423,6 +2423,75 @@ protected:
         return 0;
     }
 
+    /* Return the names of the protocols which can be used for a CUDA buffer. A
+     * rendezvous send is listed by the protocol it expects on the receiver. */
+    std::set<std::string>
+    cuda_buffer_protos(ucp_operation_id_t op_id,
+                       ucp_proto_select_t *proto_select,
+                       ucp_worker_cfg_index_t rkey_cfg_index)
+    {
+        const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_CUDA,
+                                            UCS_SYS_DEVICE_ID_UNKNOWN,
+                                            UCS_MEM_FLAG_REGISTRABLE};
+        std::set<std::string> protos;
+        ucp_proto_select_param_t select_param;
+        ucp_proto_select_elem_t *select_elem;
+        ucp_proto_init_elem_t *proto;
+
+        ucp_proto_select_param_init(&select_param, op_id, 0, 0,
+                                    UCP_DATATYPE_CONTIG, &mem_info, 1);
+        select_elem = ucp_proto_select_lookup_slow(sender().worker(),
+                                                   proto_select, 1,
+                                                   ep_config_index(sender()),
+                                                   rkey_cfg_index,
+                                                   &select_param);
+        if (select_elem == nullptr) {
+            ADD_FAILURE() << "protocols were not selected";
+            return protos;
+        }
+
+        ucs_array_for_each(proto, &select_elem->proto_init.protocols) {
+            std::string proto_name = ucp_proto_id_field(proto->proto_id, name);
+            if (proto_name != "am/rndv") {
+                protos.insert(proto_name);
+                continue;
+            }
+
+            auto rpriv = reinterpret_cast<const ucp_proto_rndv_ctrl_priv_t*>(
+                    &ucs_array_elem(&select_elem->proto_init.priv_buf,
+                                    proto->priv_offset));
+            protos.insert(rpriv->remote_proto_config.proto->name);
+        }
+
+        return protos;
+    }
+
+    /* Return the names of the protocols which can receive rendezvous data to a
+     * CUDA buffer, if only the given memory domains can access the remote
+     * buffer of the given memory type. */
+    std::set<std::string> rndv_recv_protos(ucs_memory_type_t remote_mem_type,
+                                           ucp_md_map_t md_map)
+    {
+        ucp_worker_h worker = sender().worker();
+        ucp_worker_cfg_index_t rkey_cfg_index;
+
+        mem_buffer buffer(UCS_KBYTE, remote_mem_type);
+        auto memh         = mem_map(receiver(), buffer);
+        auto rkey_packed  = rkey_pack(receiver(), memh);
+        auto rkey         = rkey_unpack(sender().ep(), rkey_packed);
+        auto *rkey_config = ucp_worker_rkey_config(worker, rkey->cfg_index);
+        auto config_key   = rkey_config->key;
+
+        config_key.md_map &= md_map;
+        EXPECT_UCS_OK(ucp_worker_rkey_config_get(worker, &config_key,
+                                                 rkey_config->lanes_distance,
+                                                 &rkey_cfg_index));
+
+        rkey_config = ucp_worker_rkey_config(worker, rkey_cfg_index);
+        return cuda_buffer_protos(UCP_OP_ID_RNDV_RECV,
+                                  &rkey_config->proto_select, rkey_cfg_index);
+    }
+
 private:
     ucp_ep_config_t *m_ep_config;
     unsigned        m_ep_config_flags;
@@ -2439,6 +2508,47 @@ UCS_TEST_P(test_ucp_proto_mock_cuda_ipc_inter_node, rtr_md_map,
     EXPECT_TRUE(rtr_md_map(UCS_MEM_FLAG_REGISTRABLE |
                            UCS_MEM_FLAG_MEMTYPE_COPY_INTER_NODE) &
                 UCS_BIT(md_index));
+}
+
+/*
+ * On Grace, data from a remote GPU is staged in host memory only if no NIC can
+ * read it directly to the local GPU, or if the local GPU has a direct NIC. The
+ * estimate of the sender still includes staging.
+ */
+UCS_TEST_SKIP_COND_P(test_ucp_proto_mock_cuda_ipc_inter_node,
+                     rndv_recv_host_frag,
+                     ucs_arch_get_cpu_model() != UCS_CPU_MODEL_NVIDIA_GRACE,
+                     "IB_NUM_PATHS?=1", "RNDV_FRAG_MEM_TYPES=host")
+{
+    const ucp_md_index_t md_index = cuda_ipc_md_index();
+
+    ASSERT_NE(UCP_NULL_RESOURCE, md_index) << "no cuda_ipc lane";
+
+    const ucp_md_map_t md_map = ~UCS_BIT(md_index);
+    auto protos               = rndv_recv_protos(UCS_MEMORY_TYPE_CUDA, md_map);
+    if (protos.count("rndv/get/zcopy") == 0) {
+        EXPECT_EQ(1, protos.count("rndv/rtr/mtype"));
+        UCS_TEST_SKIP_R("CUDA memory is not accessible by a NIC");
+    }
+
+    EXPECT_EQ(0, protos.count("rndv/get/mtype"));
+    EXPECT_EQ(0, protos.count("rndv/rtr/mtype"));
+
+    protos = cuda_buffer_protos(UCP_OP_ID_AM_SEND,
+                                &ucp_ep_config(sender().ep())->proto_select,
+                                UCP_WORKER_CFG_INDEX_NULL);
+    EXPECT_EQ(1, protos.count("rndv/get/zcopy"));
+    EXPECT_EQ(1, protos.count("rndv/get/mtype"));
+    EXPECT_EQ(1, protos.count("rndv/rtr/mtype"));
+
+    protos = rndv_recv_protos(UCS_MEMORY_TYPE_CUDA, 0);
+    EXPECT_EQ(0, protos.count("rndv/get/zcopy"));
+    EXPECT_EQ(1, protos.count("rndv/rtr/mtype"));
+
+    protos = rndv_recv_protos(UCS_MEMORY_TYPE_HOST, md_map);
+    EXPECT_EQ(1, protos.count("rndv/get/zcopy"));
+    EXPECT_EQ(1, protos.count("rndv/get/mtype"));
+    EXPECT_EQ(1, protos.count("rndv/rtr/mtype"));
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_mock_cuda_ipc_inter_node,

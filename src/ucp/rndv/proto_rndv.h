@@ -136,6 +136,9 @@ typedef struct {
 /* Return rendezvous threshold for the provided configuration */
 size_t ucp_proto_rndv_thresh(const ucp_proto_init_params_t *init_params);
 
+/* Return whether a receiver should not stage the data in host memory */
+int ucp_proto_rndv_skip_host_frag(const ucp_proto_init_params_t *init_params);
+
 /* rndv_put stages */
 enum {
     /* Initial stage for put zcopy is sending the data */

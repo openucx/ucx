@@ -15,6 +15,8 @@
 #include <ucp/proto/proto_debug.h>
 #include <ucp/proto/proto_common.inl>
 #include <uct/api/v2/uct_v2.h>
+#include <ucs/arch/cpu.h>
+#include <ucs/sys/topo/base/topo.h>
 
 
 void ucp_proto_rndv_mtype_fc_leave(ucp_request_t *req)
@@ -337,6 +339,40 @@ ucp_proto_rndv_rkey_mem_flags_estimate(const ucp_proto_init_params_t *params)
 }
 
 /*
+ * On Grace, a NIC without a direct path to the GPU accesses GPU memory through
+ * the CPU, like host memory. So if the receiver can read the data directly from
+ * the remote GPU to its own GPU, staging in host memory only adds copies.
+ */
+int ucp_proto_rndv_skip_host_frag(const ucp_proto_init_params_t *init_params)
+{
+    const ucp_proto_select_param_t *select_param = init_params->select_param;
+    const ucp_rkey_config_key_t *rkey_config_key = init_params->rkey_config_key;
+    ucp_context_h context                        = init_params->worker->context;
+    ucp_proto_common_init_params_t params        =
+            ucp_proto_common_init_params(init_params);
+    ucp_lane_index_t lane;
+
+    if ((ucs_arch_get_cpu_model() != UCS_CPU_MODEL_NVIDIA_GRACE) ||
+        (context->config.ext.rndv_mode != UCP_RNDV_MODE_AUTO) ||
+        !ucp_proto_init_check_op(init_params, UCS_BIT(UCP_OP_ID_RNDV_RECV)) ||
+        !ucp_ep_config_is_inter_node(init_params->ep_config_key) ||
+        (select_param->mem_type != UCS_MEMORY_TYPE_CUDA) ||
+        (rkey_config_key == NULL) ||
+        (rkey_config_key->flags & UCP_RKEY_CONFIG_FLAG_PROTO_ESTIMATION) ||
+        (rkey_config_key->mem_type != UCS_MEMORY_TYPE_CUDA) ||
+        ucs_topo_device_has_sibling(select_param->sys_dev)) {
+        return 0;
+    }
+
+    params.max_frag_offs = ucs_offsetof(uct_iface_attr_t, cap.get.max_zcopy);
+    params.reg_mem_info  = ucp_proto_common_select_param_mem_info(select_param);
+    return ucp_proto_common_find_lanes(
+                   &params.super, UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS,
+                   UCP_LANE_TYPE_RMA_BW, UCT_IFACE_FLAG_GET_ZCOPY, 0, 1, 0,
+                   ucp_proto_common_filter_min_frag, &lane) > 0;
+}
+
+/*
  * Init protocols that can be used by the remote peer
  * (assuming peer has the same configuration)
  */
@@ -390,9 +426,12 @@ static ucs_status_t ucp_proto_rndv_ctrl_select_remote_proto(
     remote_init_params                 = params->super.super;
     remote_init_params.select_param    = remote_select_param;
     remote_init_params.rkey_config_key = &rkey_config_key;
+    /* If the receiver skips host staging, keep it in the estimate, so that the
+     * size from which the sender uses rendezvous does not change */
     if (ucp_proto_rndv_shm_pipeline_force(&remote_init_params) ||
         ucp_proto_rndv_shm_pipeline_force_rkey_ptr_mtype(
-                &remote_init_params)) {
+                &remote_init_params) ||
+        ucp_proto_rndv_skip_host_frag(&remote_init_params)) {
         rkey_config_key.flags |= UCP_RKEY_CONFIG_FLAG_PROTO_ESTIMATION;
     }
 
