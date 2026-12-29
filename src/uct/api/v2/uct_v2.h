@@ -1468,16 +1468,17 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
 
 /**
  * @ingroup UCT_RESOURCE
- * @brief Notify the transport that endpoint recovery has completed.
+ * @brief Activate an endpoint after connection setup completes.
  *
  * The caller must ensure that both local and remote endpoints are ready for
- * data transfer.
+ * data transfer. This routine allows the transport to start generating endpoint
+ * traffic after initial connection setup or recovery.
  *
- * @param [in] ep Recovered endpoint.
+ * @param [in] ep Endpoint to activate.
  *
  * @return Error code returned by the transport.
  */
-ucs_status_t uct_ep_recovered(uct_ep_h ep);
+ucs_status_t uct_ep_activate(uct_ep_h ep);
 
 
 /**
