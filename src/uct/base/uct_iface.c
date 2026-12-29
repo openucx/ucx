@@ -866,13 +866,13 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr)
     return iface->internal_ops->ep_query(ep, ep_attr);
 }
 
-ucs_status_t uct_ep_ext_init(uct_ep_h ep)
+ucs_status_t uct_ep_activate(uct_ep_h ep)
 {
     const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
 
-    return (iface->internal_ops->ep_ext_init == NULL) ?
+    return (iface->internal_ops->ep_activate == NULL) ?
                    UCS_OK :
-                   iface->internal_ops->ep_ext_init(ep);
+                   iface->internal_ops->ep_activate(ep);
 }
 
 ucs_status_t uct_ep_invalidate(uct_ep_h ep,

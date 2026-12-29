@@ -1295,7 +1295,7 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
             .ep_get_sgl_zcopy       = uct_rc_mlx5_ep_get_sgl_zcopy,
             .ep_outstanding_purge   = uct_rc_mlx5_ep_outstanding_purge,
             .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler,
-            .ep_ext_init            = uct_rc_mlx5_ep_ext_init
+            .ep_activate            = uct_rc_mlx5_ep_activate
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
         .destroy_cq     = uct_rc_mlx5_iface_common_destroy_cq,

@@ -2292,7 +2292,7 @@ int uct_rc_mlx5_base_ep_is_connected(const uct_ep_h tl_ep,
                                   addr_qp);
 }
 
-ucs_status_t uct_rc_mlx5_ep_ext_init(uct_ep_h tl_ep)
+ucs_status_t uct_rc_mlx5_ep_activate(uct_ep_h tl_ep)
 {
     UCT_RC_MLX5_EP_DECL(tl_ep, iface, ep);
     void *ctx = NULL;

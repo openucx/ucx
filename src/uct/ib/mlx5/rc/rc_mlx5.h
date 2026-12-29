@@ -251,7 +251,7 @@ uct_rc_mlx5_ep_connect_qp(uct_rc_mlx5_iface_common_t *iface,
 int uct_rc_mlx5_base_ep_is_connected(
         const uct_ep_h tl_ep, const uct_ep_is_connected_params_t *params);
 
-ucs_status_t uct_rc_mlx5_ep_ext_init(uct_ep_h ep);
+ucs_status_t uct_rc_mlx5_ep_activate(uct_ep_h ep);
 
 
 ucs_status_t
