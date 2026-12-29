@@ -84,6 +84,8 @@ static uct_scopy_iface_ops_t uct_knem_iface_ops = {
         .iface_is_reachable_v2  = uct_knem_iface_is_reachable_v2,
         .ep_is_connected        = uct_base_ep_is_connected,
         .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+        .ep_put_short_v2        = (uct_ep_put_short_v2_func_t)
+                ucs_empty_function_return_unsupported,
         .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
     },
     .ep_tx = uct_knem_ep_tx,
