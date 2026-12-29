@@ -96,6 +96,14 @@ protected:
         return uct_cuda_base_iface_event_fd_arm(&m_iface.super.super, 0);
     }
 
+    /* Complete all work on the stream and return how many wakeups it sent */
+    uint64_t complete_and_count_wakeups()
+    {
+        m_blocked = false;
+        EXPECT_EQ(CUDA_SUCCESS, cuStreamSynchronize(m_q_desc.stream));
+        return count_wakeups();
+    }
+
     uint64_t count_wakeups()
     {
         uint64_t count = 0;
@@ -112,6 +120,21 @@ protected:
     uct_cuda_ctx_rsc_t    m_ctx_rsc = {};
     std::atomic<bool>     m_blocked{false};
 };
+
+UCS_TEST_F(test_cuda_event_arm, single_wakeup_callback)
+{
+    /* The second iteration checks that a new callback is enqueued after the
+     * previous one was called */
+    for (int i = 0; i < 2; ++i) {
+        post_blocked_event();
+        for (int j = 0; j < 100; ++j) {
+            ASSERT_UCS_OK(arm());
+        }
+
+        EXPECT_EQ(1u, complete_and_count_wakeups());
+        EXPECT_EQ(UCS_ERR_BUSY, arm());
+    }
+}
 
 UCS_TEST_F(test_cuda_event_arm, destroy_waits_for_wakeup_callback)
 {

@@ -29,11 +29,15 @@ typedef enum uct_cuda_base_gen {
 
 typedef struct {
     /* Needed to allow queue descriptor to be added to iface queue */
-    ucs_queue_elem_t queue;
+    ucs_queue_elem_t  queue;
     /* Stream on which asynchronous memcpy operations are enqueued */
-    CUstream         stream;
+    CUstream          stream;
     /* Queue of cuda events */
-    ucs_queue_head_t event_queue;
+    ucs_queue_head_t  event_queue;
+    /* Event fd to signal from the wakeup callback */
+    int               eventfd;
+    /* Nonzero while a wakeup callback is enqueued on the stream */
+    volatile uint32_t wakeup_pending;
 } uct_cuda_queue_desc_t;
 
 
