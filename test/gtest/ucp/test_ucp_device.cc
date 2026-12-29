@@ -67,6 +67,8 @@ protected:
 
         void dst_pattern_check(unsigned index, uint64_t seed) const;
 
+        void dst_pattern_fill(unsigned index, uint64_t seed);
+
     private:
         std::vector<std::unique_ptr<mapped_buffer>> m_src, m_dst;
         std::vector<ucs::handle<ucp_rkey_h>> m_rkeys;
@@ -274,6 +276,11 @@ void test_ucp_device::mem_list::dst_pattern_check(unsigned index,
                                                   uint64_t seed) const
 {
     m_dst[index]->pattern_check(seed, m_dst[index]->size());
+}
+
+void test_ucp_device::mem_list::dst_pattern_fill(unsigned index, uint64_t seed)
+{
+    m_dst[index]->pattern_fill(seed, m_dst[index]->size());
 }
 
 ucp_device_local_mem_list_h test_ucp_device::mem_list::local_handle() const
@@ -992,12 +999,21 @@ UCS_TEST_P(test_ucp_device_xfer, put)
 
 UCS_TEST_P(test_ucp_device_xfer, get)
 {
-    static constexpr size_t size = 32 * UCS_KBYTE;
-    mem_list list(*this, size, 6, UCS_MEMORY_TYPE_CUDA,
+    static constexpr size_t size      = 32 * UCS_KBYTE;
+    static constexpr unsigned num_elems = 6;
+    mem_list list(*this, size, num_elems, UCS_MEMORY_TYPE_CUDA,
                   mem_list::MODE_WITH_GAP_ELEMENT);
 
-    // Perform the transfer
+    // Only the remote buffer read by the GET keeps SEED_DST. Any other read
+    // would then leave SEED_SRC in the local destination.
     static constexpr unsigned mem_list_index = 3;
+    for (unsigned i = 0; i < num_elems; ++i) {
+        if (i != mem_list_index) {
+            list.dst_pattern_fill(i, mem_list::SEED_SRC);
+        }
+    }
+
+    // Perform the transfer
     auto params = init_params_put(list, mem_list_index, size,
                                   TEST_UCP_DEVICE_KERNEL_GET);
     params.put.remote_mem_list_index = 4;
@@ -1007,7 +1023,10 @@ UCS_TEST_P(test_ucp_device_xfer, get)
     list.src_pattern_check(mem_list_index - 1, mem_list::SEED_SRC);
     list.src_pattern_check(mem_list_index, mem_list::SEED_DST);
     list.src_pattern_check(mem_list_index + 1, mem_list::SEED_SRC);
-    list.dst_pattern_check(mem_list_index, mem_list::SEED_DST);
+    for (unsigned i = 0; i < num_elems; ++i) {
+        list.dst_pattern_check(i, (i == mem_list_index) ? mem_list::SEED_DST :
+                                                          mem_list::SEED_SRC);
+    }
 }
 
 /* TODO: Enable these tests in CI */
