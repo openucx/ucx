@@ -728,6 +728,7 @@ UCS_CLASS_INIT_FUNC(uct_base_iface_t, uct_iface_ops_t *ops,
     ucs_assert(internal_ops->iface_vfs_refresh != NULL);
     ucs_assert(internal_ops->ep_query != NULL);
     ucs_assert(internal_ops->ep_invalidate != NULL);
+    ucs_assert(internal_ops->ep_put_short_v2 != NULL);
     ucs_assert(internal_ops->ep_outstanding_purge != NULL);
 
     UCS_STATIC_ASSERT(ucs_offsetof(uct_base_iface_t, internal_ops) ==
@@ -1165,20 +1166,14 @@ uct_ep_put_short_v2(uct_ep_h ep, const void *buffer, unsigned length,
                     uint64_t remote_addr, uct_rkey_t rkey,
                     uct_completion_t *comp)
 {
-    const uct_base_iface_t *iface;
-    uct_ep_put_short_v2_func_t put_short;
+    const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
 
     if (comp == NULL) {
         return uct_ep_put_short(ep, buffer, length, remote_addr, rkey);
     }
 
-    iface     = ucs_derived_of(ep->iface, uct_base_iface_t);
-    put_short = iface->internal_ops->ep_put_short_v2;
-    if (ucs_unlikely(put_short == NULL)) {
-        return UCS_ERR_UNSUPPORTED;
-    }
-
-    return put_short(ep, buffer, length, remote_addr, rkey, comp);
+    return iface->internal_ops->ep_put_short_v2(ep, buffer, length, remote_addr,
+                                                 rkey, comp);
 }
 
 ucs_status_t

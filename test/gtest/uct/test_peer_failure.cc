@@ -634,17 +634,18 @@ protected:
 
         if (ctx->operation == UCT_EP_OP_PUT_ZCOPY) {
             validate_rma_iov(info, ctx);
-            ASSERT_NO_FATAL_FAILURE(validate_completion(info, ctx));
-            uct_invoke_completion(info->comp, UCS_ERR_CANCELED);
         } else {
-            EXPECT_FALSE(info->field_mask & UCT_EP_OP_INFO_FIELD_COMP);
-
             EXPECT_TRUE(info->rma.field_mask &
                         UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_DATA);
             ASSERT_EQ(ctx->send_len, info->rma.payload.data.length);
             ASSERT_NE(nullptr, info->rma.payload.data.buffer);
             mem_buffer::pattern_check(info->rma.payload.data.buffer,
                                       info->rma.payload.data.length, SEND_SEED);
+        }
+
+        ASSERT_NO_FATAL_FAILURE(validate_completion(info, ctx));
+        if (ctx->mode != NO_COMP) {
+            uct_invoke_completion(info->comp, UCS_ERR_CANCELED);
         }
 
         ++ctx->num_ops_purged;
@@ -851,6 +852,32 @@ protected:
         EXPECT_EQ(0, ctx.comp.count);
     }
 
+    void test_put_short(size_t size, completion_mode_t mode)
+    {
+        mapped_buffer sendbuf(size, SEND_SEED, *m_sender);
+        mapped_buffer recvbuf(size, RECV_SEED, *m_receiver);
+
+        purge_ctx ctx = {this, UCT_EP_OP_PUT_SHORT,
+                         {completion_cb, 0, UCS_OK}};
+        ctx.remote_addr = recvbuf.addr();
+        ctx.rkey        = recvbuf.rkey();
+        ctx.send_buf    = sendbuf.ptr();
+        ctx.send_len    = size;
+        ctx.mode        = mode;
+
+        send_func_t put_short = [&](uct_ep_h ep, uct_completion_t *comp) {
+            if (mode == NO_COMP) {
+                return uct_ep_put_short(ep, ctx.send_buf, ctx.send_len,
+                                        ctx.remote_addr, ctx.rkey);
+            }
+
+            return uct_ep_put_short_v2(ep, ctx.send_buf, ctx.send_len,
+                                       ctx.remote_addr, ctx.rkey, comp);
+        };
+
+        test_purge_outstanding(put_short, ctx);
+    }
+
     void test_put_bcopy(unsigned flush_flags, bool with_rx_token)
     {
         const uct_iface_attr_t &attr = m_sender->iface_attr();
@@ -863,6 +890,7 @@ protected:
         ctx.rkey        = recvbuf.rkey();
         ctx.send_buf    = sendbuf.ptr();
         ctx.send_len    = size;
+        ctx.mode        = NO_COMP;
 
         send_func_t put_bcopy = [&](uct_ep_h ep, uct_completion_t*) {
             ssize_t ret = uct_ep_put_bcopy(ep, mapped_buffer::pack, &sendbuf,
@@ -885,6 +913,7 @@ protected:
         ctx.rkey        = recvbuf.rkey();
         ctx.send_buf    = sendbuf.ptr();
         ctx.send_len    = size;
+        ctx.mode        = NO_COMP;
 
         ssize_t ret = uct_ep_put_bcopy(m_sender->ep(0), mapped_buffer::pack,
                                        &sendbuf, ctx.remote_addr, ctx.rkey);
@@ -1076,23 +1105,23 @@ UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, am_zcopy,
 UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short,
                      !check_caps(UCT_IFACE_FLAG_PUT_SHORT))
 {
-    const uct_iface_attr_t &attr = m_sender->iface_attr();
-    const size_t size            = ucs::rand() % attr.cap.put.max_short + 1;
-    mapped_buffer sendbuf(size, SEND_SEED, *m_sender);
-    mapped_buffer recvbuf(size, RECV_SEED, *m_receiver);
+    test_put_short(ucs::rand() % m_sender->iface_attr().cap.put.max_short + 1,
+                   NO_COMP);
+}
 
-    purge_ctx ctx   = {this, UCT_EP_OP_PUT_SHORT, {completion_cb, 0, UCS_OK}};
-    ctx.remote_addr = recvbuf.addr();
-    ctx.rkey        = recvbuf.rkey();
-    ctx.send_buf    = sendbuf.ptr();
-    ctx.send_len    = size;
+UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short_v2,
+                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT, 0,
+                                 UCT_IFACE_FLAG_V2_PUT_SHORT_COMP))
+{
+    test_put_short(1, CANCELED);
+}
 
-    send_func_t put_short = [&](uct_ep_h ep, uct_completion_t *comp) {
-        return uct_ep_put_short(ep, ctx.send_buf, ctx.send_len, ctx.remote_addr,
-                                ctx.rkey);
-    };
-
-    test_purge_outstanding(put_short, ctx);
+UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short_v2_max,
+                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT, 0,
+                                 UCT_IFACE_FLAG_V2_PUT_SHORT_COMP),
+                     "RC_MLX5_DM_COUNT?=8")
+{
+    test_put_short(m_sender->iface_attr().cap.put.max_short, CANCELED);
 }
 
 UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_bcopy,
