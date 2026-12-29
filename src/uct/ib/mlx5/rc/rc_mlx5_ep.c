@@ -2305,7 +2305,12 @@ ucs_status_t uct_rc_mlx5_ep_activate(uct_ep_h tl_ep)
         return UCS_OK;
     }
 
-    ucs_assert(ep->super.super.flags & UCT_RC_EP_FLAG_CONNECTED);
+    if (!(ep->super.super.flags & UCT_RC_EP_FLAG_CONNECTED)) {
+        ucs_error("rc mlx5 ep %p: cannot activate an unconnected endpoint",
+                  tl_ep);
+        return UCS_ERR_NOT_CONNECTED;
+    }
+
     status = iface->ext_ops->ep_init(tl_ep, iface->ext_ctx, &ctx);
     if (status != UCS_OK) {
         return status;

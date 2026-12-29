@@ -3365,6 +3365,12 @@ UCS_TEST_P(test_rc_mlx5, ep_activate) {
     iface->ext_ctx = &state;
 
     e->create_ep(0);
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        EXPECT_EQ(UCS_ERR_NOT_CONNECTED, uct_ep_activate(e->ep(0)));
+    }
+    EXPECT_EQ(0u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
     e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
     e->destroy_ep(0);
     EXPECT_EQ(0u, state.init);
