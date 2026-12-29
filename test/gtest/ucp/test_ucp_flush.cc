@@ -231,7 +231,7 @@ protected:
 
         {
             test_flush_worker_cs_guard cs_guard(ep->worker);
-            ucp_ep_pending_rma_reqs_add(&pending_req);
+            ucp_ep_pending_rma_reqs_block_flush(ep, &pending_req);
             while (req->send.state.uct_comp.count > 0) {
                 uct_invoke_completion(test_flush_comp,
                                       UCS_ERR_ENDPOINT_TIMEOUT);
