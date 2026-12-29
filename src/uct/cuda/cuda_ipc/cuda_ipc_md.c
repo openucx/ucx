@@ -88,16 +88,18 @@ static ucs_config_field_t uct_cuda_ipc_md_config_table[] = {
      UCS_CONFIG_TYPE_STRING},
 
     {"CACHE_MAX_REGIONS", "inf",
-     "Maximum number of regions in each per-peer CUDA IPC remote handle cache.\n"
-     "Each remote peer has a separate cache; this limit applies independently\n"
-     "to each one. Regions are evicted in LRU order when this limit is exceeded.",
+     "Maximum number of regions in each CUDA IPC remote handle cache.\n"
+     "A separate cache is kept for each combination of remote process, remote\n"
+     "GPU and local GPU; this limit applies independently to each one. Regions\n"
+     "are evicted in LRU order when this limit is exceeded.",
      ucs_offsetof(uct_cuda_ipc_md_config_t, cache_max_regions),
      UCS_CONFIG_TYPE_ULUNITS},
 
     {"CACHE_MAX_SIZE", "inf",
-     "Maximum total size of regions in each per-peer CUDA IPC remote handle cache.\n"
-     "Each remote peer has a separate cache; this limit applies independently\n"
-     "to each one. Regions are evicted in LRU order when this limit is exceeded.",
+     "Maximum total size of regions in each CUDA IPC remote handle cache.\n"
+     "A separate cache is kept for each combination of remote process, remote\n"
+     "GPU and local GPU; this limit applies independently to each one. Regions\n"
+     "are evicted in LRU order when this limit is exceeded.",
      ucs_offsetof(uct_cuda_ipc_md_config_t, cache_max_size),
      UCS_CONFIG_TYPE_MEMUNITS},
 
@@ -617,7 +619,7 @@ uct_cuda_ipc_nvml_peer_accessible(CUdevice cu_dev, const CUuuid *remote_uuid)
         return UCS_TRY;
     }
 
-    if (memcmp(&local_uuid, remote_uuid, sizeof(local_uuid)) == 0) {
+    if (uct_cuda_ipc_uuid_is_equal(&local_uuid, remote_uuid)) {
         return UCS_YES;
     }
 

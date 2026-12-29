@@ -43,6 +43,7 @@ typedef struct {
     struct ibv_mr              *atomic_mr;
     uint64_t                   *atomic_buff;
     unsigned                   num_channels;
+    unsigned                   rx_qp_len;
     unsigned                   ep_alloc_mode;
     pthread_mutex_t            ep_init_lock;
     ucs_mpool_t                channel_pool;

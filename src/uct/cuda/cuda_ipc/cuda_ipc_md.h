@@ -143,6 +143,23 @@ uct_cuda_ipc_nvml_peer_accessible(CUdevice cu_dev, const CUuuid *remote_uuid);
 
 
 static UCS_F_ALWAYS_INLINE int
+uct_cuda_ipc_uuid_is_equal(const CUuuid *uuid1, const CUuuid *uuid2)
+{
+    return memcmp(uuid1->bytes, uuid2->bytes, sizeof(uuid1->bytes)) == 0;
+}
+
+
+static UCS_F_ALWAYS_INLINE uint64_t
+uct_cuda_ipc_uuid_hash(const CUuuid *uuid)
+{
+    uint64_t value[2];
+
+    memcpy(value, uuid->bytes, sizeof(value));
+    return value[0] ^ value[1];
+}
+
+
+static UCS_F_ALWAYS_INLINE int
 uct_cuda_ipc_uuid_equals(uct_cuda_ipc_uuid_hash_key_t key1,
                          uct_cuda_ipc_uuid_hash_key_t key2)
 {
@@ -188,7 +205,7 @@ typedef struct uct_cuda_ipc_md_config {
     ucs_ternary_auto_value_t enable_mnnvl;
     /** Emulated NVLink domain and host, "<domain>[:<host>]" or "auto" */
     char                     *nvlink_domain;
-    unsigned long            cache_max_regions; /**< Max cached IPC regions per peer */
+    unsigned long            cache_max_regions; /**< Max cached IPC regions per cache */
     size_t                   cache_max_size;    /**< Max total cached IPC mapping size */
     /** Enable remote IPC memory handle mapping cache */
     int                      enable_remote_cache;

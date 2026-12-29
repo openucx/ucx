@@ -34,6 +34,7 @@
 #include <ucp/rma/rma.h>
 
 #include <ucs/datastruct/queue.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/type/init_once.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/debug/log.h>
@@ -330,6 +331,11 @@ void ucp_ep_peer_mem_destroy(ucp_context_h context,
     ucp_md_map_t md_map;
     ucs_status_t UCS_V_UNUSED status;
 
+    if (ppln_data->flags & UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP) {
+        ucs_memtype_map_unregister(ppln_data->local_ptr, ppln_data->size);
+        ppln_data->flags &= ~UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
+    }
+
     md_map = (ppln_data->md_index == UCP_NULL_RESOURCE) ?
              0 : UCS_BIT(ppln_data->md_index);
     status = ucp_mem_rereg_mds(context, 0, NULL, 0, 0, NULL,
@@ -373,7 +379,8 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_ep_peer_mem_destroy(context, data);
     }
 
-    data->size = size;
+    data->size  = size;
+    data->flags = 0;
     ucp_ep_rkey_unpack_internal(ep, rkey_buf, 0, UCS_BIT(rkey_ptr_md_index), 0,
                                 UCS_SYS_DEVICE_ID_UNKNOWN, 0, &data->rkey);
     rkey_index = ucs_bitmap2idx(data->rkey->md_map, rkey_ptr_md_index);
@@ -384,6 +391,14 @@ ucp_ep_peer_mem_get(ucp_context_h context, ucp_ep_h ep, uint64_t address,
         ucp_rkey_destroy(data->rkey);
         data->size = 0; /* Make sure hash element is updated next time */
         return NULL;
+    }
+
+    if ((data->size > 0) && ucs_memtype_map_is_enabled()) {
+        ucs_memtype_map_register(data->local_ptr, data->size,
+                                 UCS_MEMORY_TYPE_HOST,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN,
+                                 UCS_MEM_FLAG_REGISTRABLE);
+        data->flags |= UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP;
     }
 
     /* Register remote memory segment with memtype ep MD. Without
@@ -554,6 +569,9 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucp_ep_refcount_assert(ep, flush, ==, 0);
     ucp_ep_refcount_assert(ep, discard, ==, 0);
     ucp_ep_refcount_assert(ep, probe, ==, 0);
+
+    /* A non-failed endpoint can also have a restart queued for progress. */
+    ucp_proto_request_restart_purge(ep, UCS_ERR_CANCELED);
     ucs_assert(ucs_hlist_is_empty(&ep->ext->proto_reqs));
     ucs_assert(ucs_hlist_is_empty(&ep->ext->pending_rma_reqs));
 
@@ -1489,6 +1507,12 @@ ucp_ep_extract_failed_lanes(ucp_ep_h ep, ucp_lane_map_t lanes, uct_ep_h stub_ep,
          * lanes */
         ucp_ep_set_lane(ep, lane, stub_ep);
     }
+
+    /* Both force close and terminal failure must cancel detached lanes
+     * before discard can synchronously purge requests waiting on them. */
+    if (ep->flags & UCP_EP_FLAG_FAILED) {
+        ucp_ep_tf_cleanup(ep);
+    }
 }
 
 void ucp_ep_unprogress_uct_ep(ucp_ep_h ep, uct_ep_h uct_ep,
@@ -1735,7 +1759,6 @@ ucp_ep_set_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane, ucs_status_t status)
      * cancel it instead of purging outstanding work. */
     ucp_ep_discard_lanes(ucp_ep, UCS_MASK(ucp_ep_num_lanes(ucp_ep)), status,
                          ucp_ep->cfg_index);
-    ucp_ep_tf_cleanup(ucp_ep);
     ucp_stream_ep_cleanup(ucp_ep, status);
 
     if (ucp_ep->flags & UCP_EP_FLAG_USED) {
@@ -1820,6 +1843,11 @@ ucp_ep_reconfig_internal(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
     ucp_worker_iface_t *wiface;
     ucp_worker_cfg_index_t new_cfg_index;
     ucs_status_t status;
+
+    /* A posted operation may need replay after its lane is removed. */
+    if (failed_lanes != 0) {
+        ucp_ep_pending_rma_reqs_block_flush(ep, NULL);
+    }
 
     for (lane = 0; lane < cfg_key.num_lanes; lane++) {
         if (failed_lanes & UCS_BIT(lane)) {
@@ -3962,6 +3990,8 @@ ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
     if (ucp_request_param_flags(param) & UCP_EP_CLOSE_FLAG_FORCE) {
         ucp_ep_close_force(ep);
     } else {
+        /* Drain even a flush that is waiting for its resume callback. */
+        ucp_ep_pending_rma_reqs_block_flush(ep, NULL);
         request = ucp_ep_flush_internal(ep, 0, param, NULL,
                                         ucp_ep_close_flushed_callback, "close",
                                         UCT_FLUSH_FLAG_LOCAL);
@@ -5738,6 +5768,10 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
     ucs_hlist_head_t *proto_reqs = &ucp_ep->ext->proto_reqs;
     ucp_ep_flush_state_t *flush_state;
     ucp_request_t *req;
+
+    if (ucp_ep->flags & UCP_EP_FLAG_FAILED) {
+        ucp_proto_request_restart_purge(ucp_ep, status);
+    }
 
     ucp_proto_rndv_mtype_fc_ep_purge(ucp_ep, status);
 
