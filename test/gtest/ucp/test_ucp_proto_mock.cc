@@ -2472,22 +2472,18 @@ protected:
     std::set<std::string> rndv_recv_protos(ucs_memory_type_t remote_mem_type,
                                            ucp_md_map_t md_map)
     {
-        ucp_worker_h worker = sender().worker();
+        ucp_worker_h worker              = sender().worker();
+        ucp_rkey_config_key_t config_key = {};
         ucp_worker_cfg_index_t rkey_cfg_index;
 
-        mem_buffer buffer(UCS_KBYTE, remote_mem_type);
-        auto memh         = mem_map(receiver(), buffer);
-        auto rkey_packed  = rkey_pack(receiver(), memh);
-        auto rkey         = rkey_unpack(sender().ep(), rkey_packed);
-        auto *rkey_config = ucp_worker_rkey_config(worker, rkey->cfg_index);
-        auto config_key   = rkey_config->key;
-
-        config_key.md_map &= md_map;
-        EXPECT_UCS_OK(ucp_worker_rkey_config_get(worker, &config_key,
-                                                 rkey_config->lanes_distance,
+        config_key.md_map       = m_ep_config->key.reachable_md_map & md_map;
+        config_key.ep_cfg_index = ep_config_index(sender());
+        config_key.sys_dev      = UCS_SYS_DEVICE_ID_UNKNOWN;
+        config_key.mem_type     = remote_mem_type;
+        EXPECT_UCS_OK(ucp_worker_rkey_config_get(worker, &config_key, NULL,
                                                  &rkey_cfg_index));
 
-        rkey_config = ucp_worker_rkey_config(worker, rkey_cfg_index);
+        auto *rkey_config = ucp_worker_rkey_config(worker, rkey_cfg_index);
         return cuda_buffer_protos(UCP_OP_ID_RNDV_RECV,
                                   &rkey_config->proto_select, rkey_cfg_index);
     }
