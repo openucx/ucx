@@ -3336,6 +3336,16 @@ UCT_INSTANTIATE_RC_TEST_CASE(test_rc_keepalive)
 class test_rc_mlx5 : public test_rc {
 };
 
+UCS_TEST_P(test_rc_mlx5, peer_flush_mr)
+{
+    auto *ep   = ucs_derived_of(m_e1->ep(0), uct_rc_mlx5_base_ep_t);
+    auto *peer = ucs_derived_of(m_e2->iface(), uct_rc_iface_t);
+
+    EXPECT_EQ(uct_rc_iface_flush_rkey_enabled(peer),
+              !!(ep->flags & UCT_RC_MLX5_EP_FLAG_PEER_FLUSH_MR_64K));
+    EXPECT_FALSE(ep->flags & UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS);
+}
+
 UCS_TEST_P(test_rc_mlx5, bandwidth_fallback)
 {
     auto *iface = ucs_derived_of(m_e1->iface(),

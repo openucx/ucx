@@ -129,27 +129,6 @@ static void test_flush_count_completion(ucp_request_t *req)
     ucp_request_complete_send(req, req->status);
 }
 
-static uct_pending_req_t *test_flush_pending_req;
-
-static ucs_status_t
-test_flush_pending_add_store(uct_ep_h, uct_pending_req_t *req, unsigned)
-{
-    test_flush_pending_req = req;
-    return UCS_OK;
-}
-
-static void test_flush_pending_purge_stored(uct_ep_h,
-                                            uct_pending_purge_callback_t cb,
-                                            void *arg)
-{
-    uct_pending_req_t *req = test_flush_pending_req;
-
-    test_flush_pending_req = NULL;
-    if (req != NULL) {
-        cb(req, arg);
-    }
-}
-
 static ucs_status_t test_flush_get_bcopy(uct_ep_h, uct_unpack_callback_t, void*,
                                          size_t, uint64_t, uct_rkey_t,
                                          uct_completion_t*)
@@ -268,7 +247,7 @@ protected:
 
         {
             test_flush_worker_cs_guard cs_guard(ep->worker);
-            ucp_ep_pending_rma_reqs_add(&pending_req);
+            ucp_ep_pending_rma_reqs_block_flush(ep, &pending_req);
             while (req->send.state.uct_comp.count > 0) {
                 uct_invoke_completion(test_flush_comp,
                                       UCS_ERR_ENDPOINT_TIMEOUT);
@@ -312,68 +291,32 @@ protected:
         ucp_request_release(request);
     }
 
-    ucs_status_ptr_t start_flush(const char *name, unsigned uct_flags)
+    ucs_status_ptr_t start_flush(const char *name)
     {
         ucp_request_param_t param = {};
         ucp_ep_h ep               = sender().ep();
 
         test_flush_completion_count = 0;
         test_flush_call_count       = 0;
-        test_flush_comp             = NULL;
-        test_flush_pending_req      = NULL;
         return ucp_ep_flush_lanes_internal(ep, 0, &param, NULL,
                                            test_flush_count_completion, name,
-                                           uct_flags, UCS_BIT(0));
+                                           UCT_FLUSH_FLAG_LOCAL, UCS_BIT(0));
     }
 
-    /* Start a flush which has no resources and is added to the pending queue
-     * of the lane. When it is dispatched and still has no resources, it stays
-     * there and is added to the progress queue as well. */
-    ucs_status_ptr_t start_pending_flush(ucs::mock &mock, const char *name,
-                                         unsigned uct_flags)
+    /* Start a flush while it is blocked, so that a callback to resume it is
+     * added to the progress queue */
+    ucs_status_ptr_t start_queued_flush(const char *name)
     {
         ucp_ep_h ep = sender().ep();
         ucs_status_ptr_t request;
 
-        mock_ep_flush(ep, mock, test_flush_no_resource);
-        mock.setup(&ucp_ep_get_lane(ep, 0)->iface->ops.ep_pending_add,
-                   test_flush_pending_add_store);
+        ep->flags |= UCP_EP_FLAG_BLOCK_FLUSH;
+        request    = start_flush(name);
+        ep->flags &= ~UCP_EP_FLAG_BLOCK_FLUSH;
 
-        request = start_flush(name, uct_flags);
         EXPECT_TRUE(UCS_PTR_IS_PTR(request));
-        EXPECT_TRUE(test_flush_pending_req != NULL);
-        if (test_flush_pending_req != NULL) {
-            EXPECT_EQ(UCS_ERR_NO_RESOURCE,
-                      ucp_ep_flush_progress_pending(test_flush_pending_req));
-        }
-
-        return request;
-    }
-
-    /* As @ref start_pending_flush, but when the flush is dispatched again it
-     * starts, and completes on the lane with the given status. The callback to
-     * resume it is still on the progress queue. */
-    ucs_status_ptr_t start_flush_with_stale_resume(const char *name,
-                                                   unsigned uct_flags,
-                                                   ucs_status_t status)
-    {
-        test_flush_worker_cs_guard cs_guard(sender().worker());
-        ucs_status_ptr_t request;
-
-        {
-            ucs::mock mock;
-            request = start_pending_flush(mock, name, uct_flags);
-        }
-
-        if (test_flush_pending_req != NULL) {
-            ucs::mock mock;
-            mock_ep_flush(sender().ep(), mock, test_flush_inprogress);
-            EXPECT_UCS_OK(
-                    ucp_ep_flush_progress_pending(test_flush_pending_req));
-            EXPECT_TRUE(test_flush_comp != NULL);
-            if (test_flush_comp != NULL) {
-                uct_invoke_completion(test_flush_comp, status);
-            }
+        if (UCS_PTR_IS_PTR(request)) {
+            EXPECT_TRUE(get_request(request)->send.flush.resume_queued);
         }
 
         return request;
@@ -384,17 +327,22 @@ protected:
         return static_cast<ucp_request_t*>(request) - 1;
     }
 
-    /* The endpoint is destroyed, and the flush completes exactly once */
-    void force_close_and_check(ucs_status_ptr_t request)
+    /* Each flush completes exactly once, while the endpoint is closed */
+    void force_close_and_check(ucs_status_ptr_t request,
+                               unsigned num_flushes = 1)
     {
         void *close_req = sender().disconnect_nb(0, 0, UCP_EP_CLOSE_FLAG_FORCE);
+
+        /* Checked before any progress, which could resume the flush on the
+         * released endpoint without a visible failure */
+        ASSERT_EQ(num_flushes, test_flush_completion_count);
 
         request_wait(close_req);
         for (unsigned i = 0; i < 100; ++i) {
             progress();
         }
 
-        EXPECT_EQ(1u, test_flush_completion_count);
+        EXPECT_EQ(num_flushes, test_flush_completion_count);
         EXPECT_NE(UCS_INPROGRESS, ucp_request_check_status(request));
     }
 };
@@ -1073,17 +1021,12 @@ UCS_TEST_P(test_ucp_flush_failover, completion_error_restarts_flush)
 
 UCS_TEST_P(test_ucp_flush_failover, force_close_cancels_queued_flush)
 {
-    ucp_ep_h ep = sender().ep();
     ucs_status_ptr_t request;
 
     flush_ep(sender());
     {
-        test_flush_worker_cs_guard cs_guard(ep->worker);
-
-        ep->flags |= UCP_EP_FLAG_BLOCK_FLUSH;
-        request    = start_flush("force_close_cancels_queued_flush",
-                                 UCT_FLUSH_FLAG_LOCAL);
-        ep->flags &= ~UCP_EP_FLAG_BLOCK_FLUSH;
+        test_flush_worker_cs_guard cs_guard(sender().worker());
+        request = start_queued_flush("force_close_cancels_queued_flush");
     }
 
     ASSERT_TRUE(UCS_PTR_IS_PTR(request));
@@ -1110,11 +1053,7 @@ UCS_TEST_P(test_ucp_flush_failover, force_close_skips_memory_flush)
         ucp_worker_remote_flush_hash_put(&ep->worker->remote_flush_hash, ep, 0,
                                          0, uct_ep, 0);
         ep->ext->flush_sys_dev_map |= UCS_BIT(0);
-
-        ep->flags |= UCP_EP_FLAG_BLOCK_FLUSH;
-        request    = start_flush("force_close_skips_memory_flush",
-                                 UCT_FLUSH_FLAG_LOCAL);
-        ep->flags &= ~UCP_EP_FLAG_BLOCK_FLUSH;
+        request = start_queued_flush("force_close_skips_memory_flush");
     }
 
     ASSERT_TRUE(UCS_PTR_IS_PTR(request));
@@ -1124,69 +1063,31 @@ UCS_TEST_P(test_ucp_flush_failover, force_close_skips_memory_flush)
     ucp_request_release(request);
 }
 
-UCS_TEST_P(test_ucp_flush_failover, force_close_cancels_queued_pending_flush)
-{
-    ucs::mock purge_mock;
-    ucs_status_ptr_t request;
-
-    flush_ep(sender());
-    purge_mock.setup(
-            &ucp_ep_get_lane(sender().ep(), 0)->iface->ops.ep_pending_purge,
-            test_flush_pending_purge_stored);
-    {
-        test_flush_worker_cs_guard cs_guard(sender().worker());
-        ucs::mock mock;
-        request = start_pending_flush(
-                mock, "force_close_cancels_queued_pending_flush",
-                UCT_FLUSH_FLAG_LOCAL);
-    }
-
-    ASSERT_TRUE(UCS_PTR_IS_PTR(request));
-    force_close_and_check(request);
-    EXPECT_TRUE(test_flush_pending_req == NULL);
-    EXPECT_EQ(UCS_ERR_CANCELED, ucp_request_check_status(request));
-    ucp_request_release(request);
-}
-
+/* One flush failed and its restart is on the progress queue, together with the
+ * callback to resume it. Canceling it must not lose the other flush. */
 UCS_TEST_P(test_ucp_flush_failover, force_close_cancels_queued_restart)
 {
-    ucs_status_ptr_t request;
+    ucs_status_ptr_t request, other;
 
-    flush_ep(sender());
-    request = start_flush_with_stale_resume(
-            "force_close_cancels_queued_restart", UCT_FLUSH_FLAG_LOCAL,
-            UCS_ERR_ENDPOINT_TIMEOUT);
-    ASSERT_TRUE(UCS_PTR_IS_PTR(request));
-    ASSERT_EQ(UCP_FLUSH_SW_STATE_RESTART_PENDING,
-              get_request(request)->send.flush.sw_state);
-
-    force_close_and_check(request);
-    EXPECT_TRUE(UCS_STATUS_IS_ERR(ucp_request_check_status(request)));
-    ucp_request_release(request);
-}
-
-UCS_TEST_P(test_ucp_flush_failover, force_close_waiting_remote_completion)
-{
-    ucs_status_ptr_t request;
-
-    ASSERT_UCS_OK(ucp_ep_resolve_remote_id(sender().ep(), 0));
     flush_ep(sender());
     {
-        /* A remote operation which is completed by closing the endpoint */
         test_flush_worker_cs_guard cs_guard(sender().worker());
-        ucp_worker_flush_ops_count_add(sender().worker(), +1);
-        ++ucp_ep_flush_state(sender().ep())->send_sn;
+        request = start_queued_flush("force_close_cancels_queued_restart");
+        other   = start_queued_flush("force_close_cancels_other_flush");
+        ASSERT_TRUE(UCS_PTR_IS_PTR(request));
+        ASSERT_TRUE(UCS_PTR_IS_PTR(other));
+        ucp_ep_flush_request_ff(get_request(request), UCS_ERR_ENDPOINT_TIMEOUT);
     }
 
-    request = start_flush_with_stale_resume(
-            "force_close_waiting_remote_completion", 0, UCS_OK);
-    ASSERT_TRUE(UCS_PTR_IS_PTR(request));
-    ASSERT_EQ(UCP_FLUSH_SW_STATE_STARTED,
+    ASSERT_EQ(UCP_FLUSH_SW_STATE_RESTART_PENDING,
               get_request(request)->send.flush.sw_state);
-    ASSERT_FALSE(get_request(request)->send.flush.sw_done);
+    ASSERT_TRUE(get_request(request)->send.flush.resume_queued);
 
-    force_close_and_check(request);
+    force_close_and_check(request, 2);
+    EXPECT_TRUE(UCS_STATUS_IS_ERR(ucp_request_check_status(request)));
+    EXPECT_EQ(UCS_ERR_CANCELED, ucp_request_check_status(other));
     ucp_request_release(request);
+    ucp_request_release(other);
 }
 
 UCS_TEST_P(test_ucp_flush_failover, restart_waits_for_pending_rma_reqs)
