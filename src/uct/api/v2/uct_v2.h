@@ -1472,11 +1472,15 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
  *
  * The caller must ensure that both local and remote endpoints are ready for
  * data transfer. This routine allows the transport to start generating endpoint
- * traffic after initial connection setup or recovery.
+ * traffic after initial connection setup or recovery. Transports that do not
+ * require activation perform no operation and return UCS_OK.
  *
  * @param [in] ep Endpoint to activate.
  *
- * @return Error code returned by the transport.
+ * @return UCS_OK if activation succeeded or is not required. Any other return
+ *         value indicates activation failure and must be handled before
+ *         resuming data transfer on the endpoint.
+ *
  */
 ucs_status_t uct_ep_activate(uct_ep_h ep);
 
