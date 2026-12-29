@@ -608,12 +608,9 @@ typedef struct ucp_ep_ext {
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
-    /* Put and get requests which were added to a lane pending queue, and the
-     * flush requests submitted after them which wait for their completion, in
-     * the order they were added. Such a request may still send fragments on
-     * lanes which a later flush has already flushed, also after a restart
-     * selects a multi-lane protocol. The last put or get request before a
-     * waiting flush resumes it, and an endpoint purge completes it */
+    /* Pending PUT/GET, posted failover RMA, deferred restarts and flushes
+     * in submission order. Removing the last preceding request resumes a
+     * waiting flush. Endpoint purge completes it on failure. */
     ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
     ucs_time_t                    ka_last_round; /* Time of last KA round done */
@@ -1014,6 +1011,8 @@ void ucp_ep_flush_mem_completion(uct_completion_t *self);
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
 
 void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
+
+void ucp_ep_pending_rma_reqs_block_flush(ucp_ep_h ep, ucp_request_t *req);
 
 void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
 
