@@ -92,6 +92,14 @@ UCS_F_DEVICE ucs_status_t uct_ib_d2p_post_desc(uct_ib_d2p_gpu_ep_t *ep,
             uct_dev_bcast<level>(static_cast<int>(status), lane_id));
 }
 
+template<>
+ucs_status_t uct_ib_d2p_post_desc<UCS_DEVICE_LEVEL_GRID>(
+        uct_ib_d2p_gpu_ep_t*, unsigned, uint8_t, uint32_t, uint32_t, uint64_t,
+        uint32_t, uint64_t, uint64_t, uint16_t, uct_device_completion_t*)
+{
+    return UCS_ERR_UNSUPPORTED;
+}
+
 template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_ib_d2p_ep_put(
         uct_device_ep_h tl_ep, const uct_device_mem_elem_t *src_uct_elem,
