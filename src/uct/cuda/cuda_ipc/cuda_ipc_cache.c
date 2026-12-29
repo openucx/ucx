@@ -715,7 +715,7 @@ uct_cuda_ipc_posix_fd_import(const uct_cuda_ipc_extended_rkey_t *ext_key,
                 (int)key->pid, sock_path, ucs_status_string(status));
     }
 
-    return status;
+    return (status == UCS_ERR_NO_RESOURCE) ? UCS_ERR_IO_ERROR : status;
 }
 
 /* Map the handle with the descriptor which uct_cuda_ipc_map_memhandle took
