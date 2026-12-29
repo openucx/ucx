@@ -528,6 +528,7 @@ static uct_rc_iface_ops_t uct_rc_gdaki_internal_ops = {
                                      uct_ib_iface_is_reachable_v2,
                              .ep_is_connected  = uct_rc_gdaki_ep_is_connected,
                              .ep_get_device_ep = uct_rc_gdaki_ep_get_device_ep,
+                             .ep_activate          = (uct_ep_activate_func_t)ucs_empty_function_return_success,
                              .ep_outstanding_purge =
                                      (uct_ep_outstanding_purge_func_t)
                                              ucs_empty_function_return_unsupported},
