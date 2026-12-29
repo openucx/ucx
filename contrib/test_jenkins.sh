@@ -296,7 +296,16 @@ run_client_server_app() {
 	then
 		kill -9 ${server_pid} || true # ignore failure
 	fi
-	wait_app ${server_pid} "${test_exe} server" || true
+
+	server_rc=0
+	wait_app ${server_pid} "${test_exe} server" || server_rc=$?
+
+	# A server killed by the test itself also exits with 137
+	if [ $kill_server -eq 0 ] && [ $error_emulation -eq 0 ] &&
+	   { [ ${server_rc} -eq 124 ] || [ ${server_rc} -eq 137 ]; }
+	then
+		log_warning "${test_exe} server did not exit within the timeout"
+	fi
 }
 
 run_hello() {
@@ -965,9 +974,8 @@ run_device_perftest_at() {
 #
 # Build UCX at a specific commit into a given install prefix, used to
 # produce the "before" binaries for perf regression compare. Built in devel
-# mode to match the head leg's devel build (line ~1335); --enable-gtest is
-# omitted on purpose - it adds the gtest suite but does not change the
-# ucx_perftest / libucp / libuct codegen, so the comparison stays fair.
+# mode to match the head leg's devel build; gtest is disabled because it is
+# never run here and does not change the ucx_perftest / libucp / libuct codegen.
 #
 build_ucx_at_commit() {
 	local sha=$1
@@ -982,7 +990,7 @@ build_ucx_at_commit() {
 		WORKSPACE="${base_src}"
 		ucx_inst="${inst}"
 		prepare
-		build devel --without-valgrind
+		build devel --disable-gtest --without-valgrind
 	) || rc=1
 
 	(cd "${WORKSPACE}" && git worktree remove --force "${base_src}") || true
