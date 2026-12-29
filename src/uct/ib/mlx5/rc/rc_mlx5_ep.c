@@ -2688,7 +2688,21 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_ep_t, const uct_ep_params_t *params)
     }
 
     self->mp.free = 1;
+    if ((iface->ext_ops != NULL) && (iface->ext_ops->ep_init != NULL)) {
+        status = iface->ext_ops->ep_init(
+                &self->super.super.super.super, iface->ext_ctx,
+                &self->super.ext_ctx);
+        if (status != UCS_OK) {
+            self->super.ext_ctx = NULL;
+            goto err_ext_ep_init;
+        }
+    }
+
     return UCS_OK;
+
+err_ext_ep_init:
+    uct_rc_mlx5_ep_t_cleanup(self);
+    return status;
 
 err_destroy_tm_qp:
     uct_ib_mlx5_destroy_qp(md, &self->tm_qp);
