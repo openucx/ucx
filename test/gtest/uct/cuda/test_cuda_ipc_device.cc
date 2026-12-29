@@ -213,7 +213,7 @@ UCS_TEST_P(test_cuda_ipc_rma, get_device_ep)
 {
     uct_device_ep_h device_ep;
 
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &device_ep));
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_cuda_ipc_rma, cuda_ipc)
@@ -256,7 +256,7 @@ UCS_TEST_P(test_cuda_ipc_rma_device, put_device)
                                          sizeof(uct_device_mem_elem_t)));
 
     uct_device_ep_h device_ep;
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &device_ep));
     ASSERT_UCS_OK(cuda_uct::launch_uct_put(device_ep, src_elem, mem_elem,
                                            sendbuf.ptr(),
                                            (uintptr_t)recvbuf.ptr(), length,
@@ -287,7 +287,7 @@ UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
     }
 
     mapped_buffer signal(sizeof(uint64_t), 0, *m_receiver, 0, UCS_MEMORY_TYPE_CUDA);
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &device_ep));
 
     uct_device_mem_elem_t mem_elem_host;
     void *release_handle;

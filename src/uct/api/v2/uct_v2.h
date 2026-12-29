@@ -785,6 +785,20 @@ typedef struct uct_ep_is_connected_params {
 
 /**
  * @ingroup UCT_RESOURCE
+ * @brief Parameters passed to @ref uct_ep_get_device_ep.
+ */
+typedef struct uct_ep_get_device_ep_params {
+    /**
+     * Mask of valid fields in this structure. Must currently be equal to zero.
+     * Fields not specified in this mask will be ignored. Provides ABI
+     * compatibility with respect to adding new fields.
+     */
+    uint64_t field_mask;
+} uct_ep_get_device_ep_params_t;
+
+
+/**
+ * @ingroup UCT_RESOURCE
  * @brief Parameters for connecting a UCT endpoint by @ref
  * uct_ep_connect_to_ep_v2.
  */
@@ -1581,12 +1595,16 @@ int uct_ep_is_connected(uct_ep_h ep,
  * @brief Return the device endpoint associated with the given endpoint.
  *
  * @param [in]  ep          Endpoint to create a device endpoint from.
+ * @param [in]  params      Device endpoint parameters, see
+ *                          @ref uct_ep_get_device_ep_params_t.
  * @param [out] device_ep_p Filled with the handle to the device endpoint.
  *
  * @return UCS_OK           Device endpoint obtained successfully.
  *         Other            Error codes as defined by @ref ucs_status_t.
  */
-ucs_status_t uct_ep_get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p);
+ucs_status_t uct_ep_get_device_ep(uct_ep_h ep,
+                                  const uct_ep_get_device_ep_params_t *params,
+                                  uct_device_ep_h *device_ep_p);
 
 
 /**

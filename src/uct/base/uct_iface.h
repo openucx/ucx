@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Advanced Micro Devices, Inc. 2024. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -308,7 +308,8 @@ typedef int (*uct_ep_is_connected_func_t)(
 
 /* Obtain a device endpoint */
 typedef ucs_status_t (*uct_ep_get_device_ep_func_t)(
-        uct_ep_h ep, uct_device_ep_h *device_ep_p);
+        uct_ep_h ep, const uct_ep_get_device_ep_params_t *params,
+        uct_device_ep_h *device_ep_p);
 
 
 /* Scatter-gather list (SGL) zcopy put to multiple remote addr/rkey pairs. */

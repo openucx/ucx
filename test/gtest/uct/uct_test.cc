@@ -658,6 +658,14 @@ bool uct_test::has_transport(const std::string& tl_name) const {
     return (GetParam()->tl_name == tl_name);
 }
 
+ucs_status_t uct_test::get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p)
+{
+    uct_ep_get_device_ep_params_t params;
+
+    params.field_mask = 0;
+    return uct_ep_get_device_ep(ep, &params, device_ep_p);
+}
+
 bool uct_test::has_ud() const {
     return (has_transport("ud_verbs") || has_transport("ud_mlx5"));
 }

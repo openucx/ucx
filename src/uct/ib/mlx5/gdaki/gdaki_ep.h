@@ -56,6 +56,8 @@ unsigned uct_rc_gdaki_ep_err_progress(void *arg);
 
 
 ucs_status_t
-uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p);
+uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p);
 
 #endif /* UCT_GDAKI_EP_H */

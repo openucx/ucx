@@ -29,6 +29,8 @@ ucs_status_t uct_rocm_ipc_ep_get_zcopy(uct_ep_h tl_ep,  const uct_iov_t *iov, si
                                        uint64_t remote_addr, uct_rkey_t rkey,
                                        uct_completion_t *comp);
 ucs_status_t
-uct_rocm_ipc_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p);
+uct_rocm_ipc_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p);
 
 #endif

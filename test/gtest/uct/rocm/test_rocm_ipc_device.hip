@@ -194,7 +194,7 @@ UCS_TEST_P(test_rocm_ipc_rma, get_device_ep)
 {
     uct_device_ep_h device_ep;
 
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &device_ep));
 }
 
 /* Host-initiated put/get zcopy (including VMM-backed buffers) is covered by the
@@ -243,7 +243,7 @@ UCS_TEST_P(test_rocm_ipc_rma_device, device_put)
                                     hipMemcpyHostToDevice));
 
     uct_device_ep_h device_ep;
-    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(get_device_ep(m_sender->ep(0), &device_ep));
     ASSERT_UCS_OK(rocm_uct::launch_uct_put(device_ep, src_elem->tl, mem_elem,
                                            sendbuf.ptr(),
                                            (uintptr_t)recvbuf.ptr(), length,

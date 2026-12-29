@@ -481,8 +481,10 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_ep_get_sgl_zcopy,
 }
 #endif /* CUDA_VERSION >= 13000 */
 
-ucs_status_t uct_cuda_ipc_ep_get_device_ep(uct_ep_h tl_ep,
-                                           uct_device_ep_h *device_ep_p)
+ucs_status_t
+uct_cuda_ipc_ep_get_device_ep(uct_ep_h tl_ep,
+                              const uct_ep_get_device_ep_params_t *params,
+                              uct_device_ep_h *device_ep_p)
 {
     uct_cuda_ipc_ep_t *ep = ucs_derived_of(tl_ep, uct_cuda_ipc_ep_t);
     uct_device_ep_t device_ep;
