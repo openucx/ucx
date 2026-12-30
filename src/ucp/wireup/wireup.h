@@ -159,11 +159,13 @@ typedef struct ucp_wireup_msg_lanes_info_t {
     /* Lanes the sender asked about. Empty in a REQUEST, which answers nothing.
      * When the token trailer is present, these are also the RX-token lanes. */
     ucp_lane_map_t         requested_lane_map;
-    /* Lanes whose addresses are carried here. When the token trailer is
-     * present, these are also the TX-token lanes. */
-    ucp_lane_map_t         provided_lane_map;
-    /* Optional @ref ucp_wireup_msg_lanes_state_t in REPLY/ACK, followed by
-     * @ref ucp_wireup_msg_tokens_info_t (only towards peers of release version
+    union {
+        /* REQUEST/REPLY lanes whose addresses and TX tokens are carried. */
+        ucp_lane_map_t provided_lane_map;
+        /* ACK reports locally connected lanes, without TX tokens. */
+        ucp_lane_map_t connected_lane_map;
+    };
+    /* @ref ucp_wireup_msg_tokens_info_t (only towards peers of release version
      * UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN and above), then packed addresses
      * follow */
 } UCS_S_PACKED ucp_wireup_msg_lanes_info_t;
@@ -179,20 +181,14 @@ typedef struct ucp_wireup_msg_tokens_info_t {
      * against the tokens once they are carried. Starts from 1, so that 0 tells
      * the receiver the message came without a trailer at all. */
     uint32_t request_id;
-    /* uint8_t tx_lengths[popcount(provided_lane_map)] followed by the TX
+    /* REPLY adds a ucp_lane_map_t of locally connected lanes here, independently
+     * of the addresses and TX tokens in provided_lane_map.
+     * uint8_t tx_lengths[popcount(provided_lane_map)] followed by the TX
      * tokens, then uint8_t rx_lengths[popcount(requested_lane_map)] followed by
      * the RX tokens, then the packed addresses. A zero length means that lane
      * has no token. TX tokens belong to provided lanes and RX tokens to
-     * requested lanes. */
+     * requested lanes. ACK omits the TX lengths and tokens. */
 } UCS_S_PACKED ucp_wireup_msg_tokens_info_t;
-
-
-/* Present only in LANES_ADDR_REPLY/ACK for peers supporting recovery
- * readiness, before the token trailer. The request id in that trailer
- * identifies the address exchange whose endpoints are ready. */
-typedef struct {
-    ucp_lane_map_t ready_lane_map;
-} UCS_S_PACKED ucp_wireup_msg_lanes_state_t;
 
 
 typedef struct {
@@ -276,9 +272,6 @@ void ucp_wireup_replay_pending_requests(ucp_ep_h ucp_ep,
 void ucp_wireup_update_flags(ucp_ep_h ep, ucp_lane_map_t lanes,
                              uint32_t new_flags);
 
-/* Advance recovery lanes after local and peer readiness changes. */
-void ucp_wireup_recovery_progress(ucp_ep_h ep);
-
 void ucp_wireup_remote_connected(ucp_ep_h ep);
 
 unsigned ucp_ep_init_flags(const ucp_worker_h worker,
@@ -322,6 +315,8 @@ typedef struct ucp_wireup_lane_token {
  * exchange and is echoed by the peer. @a rx_tokens supplies the RX section,
  * indexed by lane; NULL sends an empty one. The TX section is the snapshotted
  * token of each provided lane that was published for @a request_id.
+ * For ACK, @a provided_lane_map reports connected lanes and carries no
+ * lane addresses or TX tokens.
  */
 void ucp_wireup_send_lanes_addr_msg(
         ucp_ep_h ep, uint8_t msg_type, ucp_lane_map_t requested_lane_map,

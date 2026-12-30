@@ -512,11 +512,8 @@ typedef struct ucp_ep_recovery_probe {
     uct_completion_t  comp;
     ucp_ep_h          ep;
     ucp_lane_index_t  lane;
-    void              *peer_addr;
     uint32_t          request_id;
     uint32_t          peer_request_id;
-    uint8_t           ready_sent;
-    uint8_t           remote_ready;
 } ucp_ep_recovery_probe_t;
 
 
@@ -565,7 +562,6 @@ typedef struct ucp_ep_recovery_arg {
     /* The next idle round republishes lanes already sent. A new failure
      * clears this and publishes only lanes that have not been sent. */
     uint8_t                 resend;
-    uint8_t                 connect_scheduled;
     /* Highest peer LANES_ADDR request id accepted while this object is
      * alive. 0 means none. Moved into the ext slot when the object is freed. */
     uint16_t                seen_peer_id;
@@ -1309,17 +1305,17 @@ void ucp_ep_recovery_on_reply_received(ucp_ep_h ep);
  */
 int ucp_ep_recovery_progress(ucp_ep_h ep);
 
+void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane);
+
 
 /**
  * Rebuild UCT endpoints for the given set of currently-failed lanes using the
- * peer addresses in @a remote_address, unpacked from @a address of
- * @a address_length bytes. A p2p lane keeps a copy to retry auxiliary probes.
+ * peer addresses in @a remote_address.
  * Returns the bitmap of lanes connected.
  */
 ucp_lane_map_t
 ucp_ep_recovery_rebuild_lanes(ucp_ep_h ep, ucp_lane_map_t lanes_to_rebuild,
-                              const ucp_unpacked_address_t *remote_address,
-                              const void *address, size_t address_length);
+                              const ucp_unpacked_address_t *remote_address);
 
 
 /**
