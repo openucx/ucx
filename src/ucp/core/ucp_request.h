@@ -415,6 +415,9 @@ struct ucp_request {
                     /* Wait for the pending RMA requests of the endpoint, also
                      * when a lane failure restarts the flush */
                     uint8_t            wait_rma_reqs:1;
+                    /* A callback to resume the flush is on the progress
+                     * queue */
+                    uint8_t            resume_queued:1;
                     /* Snapshot used to detect same-index lane replacement */
                     uint32_t           lane_generation;
                     /* 'cmpl_sn' is valid only while this request is linked in

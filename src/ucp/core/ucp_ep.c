@@ -3960,6 +3960,11 @@ void ucp_ep_close_force(ucp_ep_h ep)
      * and not restarted on a failover endpoint */
     ucp_ep_discard_lanes(ep, UCS_MASK(ucp_ep_num_lanes(ep)), UCS_ERR_CANCELED,
                          ep->cfg_index);
+
+    /* The progress queue must not resume or restart a flush on a destroyed
+     * endpoint. The lanes are discarded first, so the endpoint is already
+     * failed when the canceled requests are completed. */
+    ucp_ep_flush_queued_reqs_purge(ep, UCS_ERR_CANCELED);
     ucp_ep_disconnected(ep, 1);
 }
 
