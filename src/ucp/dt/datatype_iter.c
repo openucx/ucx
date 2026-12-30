@@ -333,9 +333,8 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
     }
 
     if (ENABLE_PARAMS_CHECK && (count > 0)) {
-        status = ucp_dt_sgl_check_matching_lengths(local->lengths,
-                                                   blocks.counts,
-                                                   remote->lengths, count);
+        status = ucp_dt_sgl_check_lengths(local->lengths, &blocks,
+                                          remote->lengths, count);
         if (status != UCS_OK) {
             return status;
         }

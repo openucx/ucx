@@ -3260,6 +3260,15 @@ UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_remote_length_mismatch,
                                  1);
 }
 
+UCS_TEST_SKIP_COND_P(test_ucp_rma_sgl, strided_overlapping_blocks,
+                     !ENABLE_PARAMS_CHECK) {
+    sgl_ctx ctx;
+    init_sgl_ctx(ctx, {64}, {4}, {128});
+    ctx.strides[0] = 32;
+    expect_sgl_invalid_param_ctx(ctx, LOCAL_MASK_STRIDED, REMOTE_MASK_DEFAULT,
+                                 1);
+}
+
 UCS_TEST_P(test_ucp_rma_sgl, remote_counts_strides_unsupported) {
     static const uint64_t fields[] = {UCP_DT_REMOTE_SGL_FIELD_COUNTS,
                                       UCP_DT_REMOTE_SGL_FIELD_STRIDES,
