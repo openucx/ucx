@@ -56,6 +56,9 @@ protected:
         return sizeof(uct_cuda_ipc_md_device_mem_element_t);
     }
 
+    void check_atomic_add(ucs_device_level_t level, dim3 block,
+                          unsigned num_blocks, uint64_t inc_value);
+
     entity * m_sender;
     entity * m_receiver;
 
@@ -270,13 +273,8 @@ UCS_TEST_P(test_cuda_ipc_rma_device, put_device)
 
 UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
 {
-    size_t             inc_value     = get_offset();
-    size_t             mem_elem_size = get_mem_elem_size();
-    ucs_device_level_t device_level  = get_device_level();
-    unsigned           num_threads   = get_num_threads();
-    unsigned           num_blocks    = get_num_blocks();
-    uct_device_ep_h device_ep;
-    uct_device_mem_elem_t *mem_elem;
+    ucs_device_level_t device_level = get_device_level();
+    unsigned num_threads            = get_num_threads();
 
     if (device_level == UCS_DEVICE_LEVEL_GRID) {
         GTEST_SKIP() << "Grid level is not supported";
@@ -286,7 +284,26 @@ UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
         GTEST_SKIP() << "Warp level is not supported for less than 32 threads";
     }
 
-    mapped_buffer signal(sizeof(uint64_t), 0, *m_receiver, 0, UCS_MEMORY_TYPE_CUDA);
+    check_atomic_add(device_level, num_threads, get_num_blocks(), get_offset());
+}
+
+UCS_TEST_P(test_cuda_ipc_rma, atomic_add_multidim_block)
+{
+    check_atomic_add(UCS_DEVICE_LEVEL_BLOCK, dim3(32, 2), 1, 7);
+    check_atomic_add(UCS_DEVICE_LEVEL_BLOCK, dim3(16, 2, 2), 1, 7);
+}
+
+void test_cuda_ipc_rma::check_atomic_add(ucs_device_level_t level,
+                                         dim3 block, unsigned num_blocks,
+                                         uint64_t inc_value)
+{
+    size_t mem_elem_size = get_mem_elem_size();
+    uct_device_ep_h device_ep;
+    uct_device_mem_elem_t *mem_elem;
+    uint64_t value;
+    mapped_buffer signal(sizeof(value), 0, *m_receiver, 0,
+                         UCS_MEMORY_TYPE_CUDA);
+
     ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
 
     uct_device_mem_elem_t mem_elem_host;
@@ -297,13 +314,12 @@ UCS_TEST_P(test_cuda_ipc_rma_device, atomic_add_device)
     ASSERT_EQ(CUDA_SUCCESS, cuMemcpyHtoD((CUdeviceptr)mem_elem, &mem_elem_host,
                                          mem_elem_size));
 
-    cuda_uct::launch_uct_atomic(device_ep, mem_elem, (uint64_t)signal.ptr(),
-                                inc_value, device_level, num_threads,
-                                num_blocks);
-    uint64_t signal_val = inc_value;
-    ASSERT_EQ(mem_buffer::compare(&signal_val, signal.ptr(), sizeof(signal_val),
-                                  UCS_MEMORY_TYPE_CUDA),
-              1);
+    EXPECT_UCS_OK(cuda_uct::launch_uct_atomic(device_ep, mem_elem,
+                                              (uint64_t)signal.ptr(), inc_value,
+                                              level, block, num_blocks));
+    mem_buffer::copy_from(&value, signal.ptr(), sizeof(value),
+                          UCS_MEMORY_TYPE_CUDA);
+    EXPECT_EQ(inc_value, value) << block.x << "x" << block.y << "x" << block.z;
     cuMemFree((CUdeviceptr)mem_elem);
     uct_md_mem_elem_release(m_sender->md(), release_handle);
 }

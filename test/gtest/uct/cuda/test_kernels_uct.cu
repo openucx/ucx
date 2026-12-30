@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -173,16 +173,20 @@ uct_atomic_kernel(uct_device_ep_h ep, const uct_device_mem_elem_t *mem_elem,
     uct_device_completion_t comp;
 
     if (is_op_enabled(level)) {
-        *status_p = uct_device_ep_atomic_add<level>(ep, mem_elem, add, rva, 0,
-                                                    UCT_DEVICE_FLAG_NODELAY,
-                                                    &comp);
+        ucs_status_t status = uct_device_ep_atomic_add<level>(
+                ep, mem_elem, add, rva, 0, UCT_DEVICE_FLAG_NODELAY, &comp);
+        if ((level == UCS_DEVICE_LEVEL_THREAD) ||
+            ((level == UCS_DEVICE_LEVEL_WARP) && (threadIdx.x % 32 == 0)) ||
+            ((threadIdx.x == 0) && (threadIdx.y == 0) && (threadIdx.z == 0))) {
+            *status_p = status;
+        }
     }
 }
 
 ucs_status_t launch_uct_atomic(uct_device_ep_h device_ep,
                                const uct_device_mem_elem_t *mem_elem,
                                uint64_t rva, uint64_t add,
-                               ucs_device_level_t level, unsigned num_threads,
+                               ucs_device_level_t level, dim3 block,
                                unsigned num_blocks)
 {
     device_result_ptr<ucs_status_t> status = UCS_ERR_NOT_IMPLEMENTED;
@@ -190,19 +194,19 @@ ucs_status_t launch_uct_atomic(uct_device_ep_h device_ep,
 
     switch (level) {
         case UCS_DEVICE_LEVEL_THREAD:
-            uct_atomic_kernel<UCS_DEVICE_LEVEL_THREAD><<<num_blocks, num_threads>>>(
+            uct_atomic_kernel<UCS_DEVICE_LEVEL_THREAD><<<num_blocks, block>>>(
                 device_ep, mem_elem, rva, add, status.device_ptr());
             break;
         case UCS_DEVICE_LEVEL_WARP:
-            uct_atomic_kernel<UCS_DEVICE_LEVEL_WARP><<<num_blocks, num_threads>>>(
+            uct_atomic_kernel<UCS_DEVICE_LEVEL_WARP><<<num_blocks, block>>>(
                 device_ep, mem_elem, rva, add, status.device_ptr());
             break;
         case UCS_DEVICE_LEVEL_BLOCK:
-            uct_atomic_kernel<UCS_DEVICE_LEVEL_BLOCK><<<num_blocks, num_threads>>>(
+            uct_atomic_kernel<UCS_DEVICE_LEVEL_BLOCK><<<num_blocks, block>>>(
                 device_ep, mem_elem, rva, add, status.device_ptr());
             break;
         case UCS_DEVICE_LEVEL_GRID:
-            uct_atomic_kernel<UCS_DEVICE_LEVEL_GRID><<<num_blocks, num_threads>>>(
+            uct_atomic_kernel<UCS_DEVICE_LEVEL_GRID><<<num_blocks, block>>>(
                 device_ep, mem_elem, rva, add, status.device_ptr());
             break;
         default:

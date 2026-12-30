@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -10,6 +10,7 @@
 #include <uct/api/device/uct_device_types.h>
 #include <uct/api/uct.h>
 #include <ucs/sys/device_code.h>
+#include <vector_types.h>
 
 namespace cuda_uct {
 
@@ -24,7 +25,7 @@ launch_uct_put(uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_elem,
 ucs_status_t launch_uct_atomic(uct_device_ep_h device_ep,
                                const uct_device_mem_elem_t *mem_elem,
                                uint64_t rva, uint64_t add,
-                               ucs_device_level_t level, unsigned num_threads,
+                               ucs_device_level_t level, dim3 block,
                                unsigned num_blocks);
 
 ucs_status_t launch_uct_flush(uct_device_ep_h device_ep,
