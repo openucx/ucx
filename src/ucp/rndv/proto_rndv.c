@@ -458,7 +458,8 @@ ucp_proto_rndv_ctrl_perf(const ucp_proto_common_init_params_t *init_params,
                            UCT_PERF_ATTR_FIELD_SEND_POST_OVERHEAD |
                            UCT_PERF_ATTR_FIELD_RECV_OVERHEAD |
                            UCT_PERF_ATTR_FIELD_LATENCY;
-    perf_attr.operation  = UCT_EP_OP_AM_BCOPY;
+    perf_attr.operation  = (init_params->send_op == UCT_EP_OP_AM_RNDV_RTR) ?
+                           UCT_EP_OP_AM_RNDV_RTR : UCT_EP_OP_AM_BCOPY;
 
     rsc_index = init_params->super.ep_config_key->lanes[lane].rsc_index;
     wiface    = ucp_worker_iface(worker, rsc_index);

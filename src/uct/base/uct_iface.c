@@ -41,6 +41,7 @@ const char *uct_ep_operation_names[] = {
     [UCT_EP_OP_ATOMIC_FETCH]  = "atomic_fetch",
     [UCT_EP_OP_PUT_SGL_ZCOPY] = "put_sgl_zcopy",
     [UCT_EP_OP_GET_SGL_ZCOPY] = "get_sgl_zcopy",
+    [UCT_EP_OP_AM_RNDV_RTR]   = "am_rndv_rtr",
     [UCT_EP_OP_LAST]          = NULL
 };
 
