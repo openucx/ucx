@@ -319,6 +319,12 @@ int uct_iface_is_reachable_params_valid(
         params->info_string[0] = '\0';
     }
 
+    if ((params->field_mask & UCT_IFACE_IS_REACHABLE_FIELD_AFFINITY) &&
+        (params->affinity == NULL)) {
+        ucs_error("uct_iface_is_reachable: null affinity passed");
+        return 0;
+    }
+
     return 1;
 }
 

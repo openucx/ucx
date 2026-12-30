@@ -393,7 +393,9 @@ enum {
     /* The token trailer of the LANES_ADDR messages */
     UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN         = 24,
     /* The slow BW lanes are skipped during the pairwise selection */
-    UCP_MIN_DST_VERSION_WIREUP_SKIP_SLOW_LANES    = 24
+    UCP_MIN_DST_VERSION_WIREUP_SKIP_SLOW_LANES    = 24,
+    /* Lanes of equal score are selected by the transport affinity */
+    UCP_MIN_DST_VERSION_WIREUP_AFFINITY           = 25
 };
 
 

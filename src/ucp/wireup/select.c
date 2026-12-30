@@ -376,6 +376,95 @@ ucp_wireup_init_select_info(double score, double tiebreak, double bandwidth,
     select_info->priority   = priority;
 }
 
+/* The peer with the smaller UUID compares its local index first */
+static int
+ucp_wireup_select_is_local(const ucp_wireup_select_params_t *select_params)
+{
+    return select_params->ep->worker->uuid < select_params->address->uuid;
+}
+
+/*
+ * Compare the resource and address indexes of two candidates in ascending
+ * order. The peer with the smaller worker UUID compares the local resource
+ * first and the other peer compares the remote address first, so both peers
+ * order the pairs of devices the same way.
+ */
+static int
+ucp_wireup_select_info_index_cmp(const ucp_wireup_select_info_t *info1,
+                                 const ucp_wireup_select_info_t *info2,
+                                 int is_local)
+{
+    int key_cmp1 = info1->addr_index - info2->addr_index;
+    int key_cmp2 = info1->rsc_index - info2->rsc_index;
+
+    if (is_local) {
+        ucs_swap(&key_cmp1, &key_cmp2);
+    }
+
+    return (key_cmp1 != 0) ? key_cmp1 : key_cmp2;
+}
+
+/*
+ * Break the tie between candidates of equal score by the smaller resource and
+ * address indexes, so that both peers select the same pair of devices.
+ */
+static int ucp_wireup_select_info_tiebreak_cmp(
+        const ucp_wireup_select_params_t *select_params,
+        const ucp_wireup_select_info_t *info1,
+        const ucp_wireup_select_info_t *info2)
+{
+    /* Older peers select the first candidate in the device order */
+    if (select_params->address->dst_version <
+        UCP_MIN_DST_VERSION_WIREUP_AFFINITY) {
+        return 0;
+    }
+
+    return (-1) * ucp_wireup_select_info_index_cmp(
+            info1, info2, ucp_wireup_select_is_local(select_params));
+}
+
+/* Compare candidates by the primary score and priority, then break the tie */
+static int
+ucp_wireup_select_info_score_cmp(const ucp_wireup_select_params_t *select_params,
+                                 const ucp_wireup_select_info_t *info1,
+                                 const ucp_wireup_select_info_t *info2)
+{
+    int prio_cmp = ucp_score_prio_cmp(info1->score, info1->priority,
+                                      info2->score, info2->priority);
+
+    if (prio_cmp != 0) {
+        return prio_cmp;
+    }
+
+    return ucp_wireup_select_info_tiebreak_cmp(select_params, info1, info2);
+}
+
+/* Compare candidates by the criteria tiebreak and priority, then break the
+ * tie */
+static int ucp_wireup_select_info_tiebreak_score_cmp(
+        const ucp_wireup_select_params_t *select_params,
+        const ucp_wireup_select_info_t *info1,
+        const ucp_wireup_select_info_t *info2)
+{
+    int prio_cmp = ucp_score_prio_cmp(info1->tiebreak, info1->priority,
+                                      info2->tiebreak, info2->priority);
+
+    if (prio_cmp != 0) {
+        return prio_cmp;
+    }
+
+    return ucp_wireup_select_info_tiebreak_cmp(select_params, info1, info2);
+}
+
+/* Whether the primary score of a candidate is within the tiebreak window */
+static int
+ucp_wireup_select_info_is_score_close(const ucp_wireup_select_info_t *info,
+                                      double ref_score, double score_tolerance)
+{
+    return (ucs_fp_compare(info->score, ref_score) == 0) ||
+           (fabs(info->score - ref_score) <= (score_tolerance * ref_score));
+}
+
 /*
  * Select by tiebreak only among candidates whose score is close to the best
  * primary score. Keep the reference score fixed so later updates to *sinfo
@@ -383,6 +472,7 @@ ucp_wireup_init_select_info(double score, double tiebreak, double bandwidth,
  * order.
  */
 static void ucp_wireup_select_transport_tiebreak(
+        const ucp_wireup_select_params_t *select_params,
         const ucp_proto_select_info_array_t *candidates_array,
         double score_tolerance, ucp_wireup_select_info_t *sinfo)
 {
@@ -391,15 +481,14 @@ static void ucp_wireup_select_transport_tiebreak(
     const ucp_wireup_select_info_t *candidate;
 
     ucs_array_for_each(candidate, candidates_array) {
-        if ((ucs_fp_compare(candidate->score, ref_score) != 0) &&
-            (fabs(candidate->score - ref_score) >
-             (score_tolerance * ref_score))) {
+        if (!ucp_wireup_select_info_is_score_close(candidate, ref_score,
+                                                   score_tolerance)) {
             continue;
         }
 
         if (!found ||
-            (ucp_score_prio_cmp(candidate->tiebreak, candidate->priority,
-                                sinfo->tiebreak, sinfo->priority) > 0)) {
+            (ucp_wireup_select_info_tiebreak_score_cmp(select_params,
+                                                       candidate, sinfo) > 0)) {
             *sinfo = *candidate;
             found  = 1;
         }
@@ -409,6 +498,55 @@ static void ucp_wireup_select_transport_tiebreak(
                 "rsc_index=%d priority=%u", sinfo->score, sinfo->tiebreak,
                 sinfo->addr_index, sinfo->path_index, sinfo->rsc_index,
                 sinfo->priority);
+}
+
+/*
+ * Among the candidates which tie with the selected one and use its transport,
+ * select the closest to the peer, then by the smaller indexes. The affinity is
+ * comparable only within a transport, so the transport is selected first, and
+ * the affinity never favors a transport.
+ */
+static void ucp_wireup_select_transport_affinity(
+        const ucp_wireup_select_params_t *select_params,
+        const ucp_proto_select_info_array_t *candidates_array, int has_tiebreak,
+        double ref_score, double score_tolerance, ucp_wireup_select_info_t *sinfo)
+{
+    ucp_context_h context                   =
+            select_params->ep->worker->context;
+    const ucp_wireup_select_info_t selected = *sinfo;
+    const uint16_t tl_name_csum             =
+            context->tl_rscs[selected.rsc_index].tl_name_csum;
+    const ucp_wireup_select_info_t *candidate;
+    int is_tied;
+
+    ucs_array_for_each(candidate, candidates_array) {
+        if (context->tl_rscs[candidate->rsc_index].tl_name_csum !=
+            tl_name_csum) {
+            continue;
+        }
+
+        if (has_tiebreak) {
+            is_tied = ucp_wireup_select_info_is_score_close(candidate,
+                                                            ref_score,
+                                                            score_tolerance) &&
+                      (ucp_score_prio_cmp(candidate->tiebreak,
+                                          candidate->priority,
+                                          selected.tiebreak,
+                                          selected.priority) == 0);
+        } else {
+            is_tied = (ucp_score_prio_cmp(candidate->score,
+                                          candidate->priority, selected.score,
+                                          selected.priority) == 0);
+        }
+
+        if (is_tied &&
+            ((candidate->affinity > sinfo->affinity) ||
+             ((candidate->affinity == sinfo->affinity) &&
+              (ucp_wireup_select_info_tiebreak_cmp(select_params, candidate,
+                                                   sinfo) > 0)))) {
+            *sinfo = *candidate;
+        }
+    }
 }
 
 static size_t
@@ -473,11 +611,15 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
     ucp_context_h context                          = worker->context;
     const int has_tiebreak                         =
             (criteria->calc_tiebreak != NULL);
+    const int use_affinity                         =
+            (address->dst_version >= UCP_MIN_DST_VERSION_WIREUP_AFFINITY);
+    unsigned affinity                              = 0;
     ucp_proto_select_info_array_t candidates_array =
             UCS_ARRAY_DYNAMIC_INITIALIZER;
     ucp_wireup_select_info_t candidate_info        = {0};
     ucp_wireup_select_info_t sinfo                 = {0};
     int found                                      = 0;
+    int has_affinity                               = 0;
     ucp_wireup_select_flags_t local_iface_flags    =
             criteria->local_iface_flags;
     ucp_wireup_select_info_t *candidate_slot;
@@ -500,9 +642,8 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
     const uct_component_attr_t *cmpt_attr;
     ucs_status_t status;
     int is_reachable;
-    double score, tiebreak, lane_bw;
+    double score, tiebreak, lane_bw, ref_score;
     uint8_t priority;
-    int score_cmp;
     ucp_md_index_t md_index;
 
     p            = tls_info;
@@ -694,7 +835,8 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
             ae = &address->address_list[addr_index];
             if (!ucp_wireup_is_reachable(ep, select_params->ep_init_flags,
                                          rsc_index, ae, uct_info,
-                                         sizeof(uct_info))) {
+                                         sizeof(uct_info),
+                                         use_affinity ? &affinity : NULL)) {
                 /* Must be reachable device address, on same transport */
                 continue;
             }
@@ -707,9 +849,6 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
                                                      criteria->tiebreak_arg) :
                              UCP_WIREUP_NO_SCORE_TIEBREAK;
             priority     = iface_attr->priority + ae->iface_attr.priority;
-            score_cmp    = found ?
-                           ucp_score_prio_cmp(score, priority, sinfo.score,
-                                              sinfo.priority) : 1;
             is_reachable = 1;
 
             lane_bw = ucp_wireup_iface_score_bandwidth(wiface, address, ae);
@@ -724,22 +863,29 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
             }
 
             ucs_trace(UCT_TL_RESOURCE_DESC_FMT
-                      "->addr[%u] : %s score %.2f tiebreak %.2f priority %d",
+                      "->addr[%u] : %s score %.2f tiebreak %.2f priority %d"
+                      " affinity %u",
                       UCT_TL_RESOURCE_DESC_ARG(resource), addr_index,
-                      criteria->title, score, tiebreak, priority);
+                      criteria->title, score, tiebreak, priority, affinity);
 
             ucp_wireup_init_select_info(score, tiebreak, lane_bw, addr_index,
                                         rsc_index, priority, &candidate_info);
-            if (has_tiebreak) {
-                /* Save every reachable candidate so the tiebreak pass can
-                 * compare them after the best primary score is known. */
+            candidate_info.affinity = affinity;
+            has_affinity           |= (affinity != 0);
+            /* Save the candidates which the tiebreak and affinity passes may
+             * select after the best score is known. A candidate without
+             * affinity never wins the affinity pass. */
+            if (has_tiebreak || (affinity != 0)) {
                 candidate_slot  = ucs_array_append(&candidates_array,
                                                    status = UCS_ERR_NO_MEMORY;
                                                    goto out_cleanup);
                 *candidate_slot = candidate_info;
             }
 
-            if (!found || (score_cmp > 0)) {
+            if (!found ||
+                (ucp_wireup_select_info_score_cmp(select_params,
+                                                  &candidate_info, &sinfo) >
+                 0)) {
                 sinfo = candidate_info;
                 found = 1;
             }
@@ -769,20 +915,28 @@ out:
         goto out_cleanup;
     }
 
+    ref_score = sinfo.score;
     if (has_tiebreak) {
-        ucp_wireup_select_transport_tiebreak(
-                &candidates_array, criteria->score_tolerance, &sinfo);
+        ucp_wireup_select_transport_tiebreak(select_params, &candidates_array,
+                                             criteria->score_tolerance, &sinfo);
+    }
+
+    if (has_affinity) {
+        ucp_wireup_select_transport_affinity(select_params, &candidates_array,
+                                             has_tiebreak, ref_score,
+                                             criteria->score_tolerance, &sinfo);
     }
 
     ucs_trace("ep %p: selected for %s: " UCT_TL_RESOURCE_DESC_FMT " md[%d]"
-              " -> '%s' address[%d],md[%d] score %.2f tiebreak %.2f",
+              " -> '%s' address[%d],md[%d] score %.2f tiebreak %.2f"
+              " affinity %u",
               ep, criteria->title,
               UCT_TL_RESOURCE_DESC_ARG(
                       &context->tl_rscs[sinfo.rsc_index].tl_rsc),
               context->tl_rscs[sinfo.rsc_index].md_index, ucp_ep_peer_name(ep),
               sinfo.addr_index,
               address->address_list[sinfo.addr_index].md_index, sinfo.score,
-              sinfo.tiebreak);
+              sinfo.tiebreak, sinfo.affinity);
 
     *select_info = sinfo;
     status       = UCS_OK;
@@ -1728,27 +1882,24 @@ ucp_proto_select_info_score_compare(const void *e1, const void *e2,
 {
     const ucp_wireup_select_info_t *info1 = e1;
     const ucp_wireup_select_info_t *info2 = e2;
-    int score_cmp, key_cmp1, key_cmp2;
+    int score_cmp, index_cmp;
 
     score_cmp = ucs_fp_compare(info1->score, info2->score);
     if (score_cmp != 0) {
         return -score_cmp;
     }
 
-    if (*(int*)is_local) {
-        key_cmp1 = info1->rsc_index - info2->rsc_index;
-        key_cmp2 = info1->addr_index - info2->addr_index;
-    } else {
-        key_cmp1 = info1->addr_index - info2->addr_index;
-        key_cmp2 = info1->rsc_index - info2->rsc_index;
+    /* Both peers get the same affinity for a pair of devices, so the pairs
+     * closer to each other, e.g. on the same rail, come first on both sides.
+     * Older peers report no affinity, and keep the order of the indexes. */
+    if (info1->affinity != info2->affinity) {
+        return (info1->affinity > info2->affinity) ? -1 : 1;
     }
 
-    if (key_cmp1 != 0) {
-        return key_cmp1;
-    }
-
-    if (key_cmp2 != 0) {
-        return key_cmp2;
+    index_cmp = ucp_wireup_select_info_index_cmp(info1, info2,
+                                                 *(int*)is_local);
+    if (index_cmp != 0) {
+        return index_cmp;
     }
 
     /* TODO: support multi-path for a2a lanes */
@@ -1766,7 +1917,7 @@ ucp_wireup_add_fast_lanes_a2a(const ucp_wireup_select_params_t *select_params,
     ucp_worker_h worker    = select_params->ep->worker;
     ucp_context_h context  = worker->context;
     const double max_ratio = 1. / context->config.ext.multi_lane_max_ratio;
-    int is_local           = worker->uuid < select_params->address->uuid;
+    int is_local           = ucp_wireup_select_is_local(select_params);
     ucs_status_t status;
     const ucp_wireup_select_info_t *sinfo;
 
@@ -1776,8 +1927,10 @@ ucp_wireup_add_fast_lanes_a2a(const ucp_wireup_select_params_t *select_params,
 
     /*
      * Ensure deterministic and symmetric lane lists on both sides:
-     * - Local side: sort by score, then rsc_index.   local[i] = md[X] -> md[Y]
-     * - Remote side: sort by score, then addr_index. remote[i] = md[Y] -> md[X]
+     * - Local side: sort by score, affinity, then rsc_index.
+     *   local[i] = md[X] -> md[Y]
+     * - Remote side: sort by score, affinity, then addr_index.
+     *   remote[i] = md[Y] -> md[X]
      *
      * The asymmetry in sorting reflects the direction of the connection
      * and guarantees that local[i] matches remote[i].

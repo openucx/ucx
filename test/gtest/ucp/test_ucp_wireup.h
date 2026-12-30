@@ -90,12 +90,16 @@ private:
 
 
 /* Select the lanes to the remote address like ucp_wireup_try_select_lanes(),
- * without connecting */
+ * without connecting, and optionally return the remote address index of each
+ * lane */
 static inline void select_lanes(ucp_test_base::entity &e,
                                 const ucp_unpacked_address_t &remote_address,
-                                ucp_ep_config_key_t &key)
+                                ucp_ep_config_key_t &key,
+                                const ucp_tl_bitmap_t &tl_bitmap =
+                                        ucp_tl_bitmap_max,
+                                unsigned *addr_indices = NULL)
 {
-    unsigned addr_indices[UCP_MAX_LANES];
+    unsigned lane_addr_indices[UCP_MAX_LANES];
     ucs_status_t status;
     ucp_ep_h ep;
 
@@ -105,8 +109,10 @@ static inline void select_lanes(ucp_test_base::entity &e,
     ucs::scoped_async_lock lock(e.worker()->async);
     ASSERT_UCS_OK(ucp_ep_create_base(e.worker(), UCP_EP_INIT_FLAG_INTERNAL,
                                      "select-lanes", "select-lanes", &ep));
-    status = ucp_wireup_select_lanes(ep, 0, ucp_tl_bitmap_max, &remote_address,
-                                     addr_indices, &key, 1);
+    status = ucp_wireup_select_lanes(ep, 0, tl_bitmap, &remote_address,
+                                     (addr_indices != NULL) ?
+                                             addr_indices : lane_addr_indices,
+                                     &key, 1);
     ucp_ep_delete(ep);
     ASSERT_UCS_OK(status);
 }
