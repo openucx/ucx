@@ -377,6 +377,9 @@ void uct_cuda_base_stream_destroy(const uct_cuda_ctx_rsc_t *ctx_rsc,
         return;
     }
 
+    /* cuStreamDestroy() does not wait for wakeup callbacks, which access the
+     * interface and its event fd */
+    (void)UCT_CUDADRV_FUNC_LOG_WARN(cuStreamSynchronize(*stream));
     (void)UCT_CUDADRV_FUNC_LOG_WARN(cuStreamDestroy(*stream));
 }
 
