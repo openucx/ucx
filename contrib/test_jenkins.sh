@@ -673,6 +673,15 @@ run_ucx_perftest() {
 			"$ucx_perftest" -t ucp_put_lat -a -m host -l
 		expect_failure "option requires an argument" \
 			"$ucx_perftest" -t tag_lat -l -e
+		expect_failure "invalid request flag 'bad'" \
+			"$ucx_perftest" -t tag_bw -l -J multi_send,bad
+		expect_failure "multi_send and fast_cmpl are mutually exclusive" \
+			"$ucx_perftest" -t tag_bw -l -J multi_send,fast_cmpl
+		expect_failure "request flags (-J) are not supported in offloaded mode" \
+			"$ucx_perftest" -t ucp_am_bw -l -J none -g 127.0.0.1
+		"$ucx_perftest" -t tag_bw -l -n 100 -w 1 -J none
+		"$ucx_perftest" -t ucp_am_bw -l -n 100 -w 1 -J multi_send,no_imm_cmpl
+		"$ucx_perftest" -t tag_lat -l -n 100 -w 1 -J fast_cmpl,no_imm_cmpl
 
 		# A failed test fails the batch, also when later tests pass
 		printf '%s\n' "bad_dev -d no_such_dev" "good_dev -d lo" \
@@ -989,6 +998,9 @@ run_ucx_perftest_cuda_device() {
 	ucx_inst_ptest=$ucx_inst/share/ucx/perftest
 	ucx_perftest="$ucx_inst/bin/ucx_perftest"
 	ucp_test_args="-b $ucx_inst_ptest/test_types_ucp_device_cuda"
+
+	expect_failure "request flags (-J) are not supported with device API" \
+		"$ucx_perftest" -t ucp_put_lat -a -m cuda -l -J none
 
 	# TODO: Run on all GPUs & NICs combinations
 	ucp_client_args="-a $(hostname)"

@@ -338,6 +338,10 @@ typedef struct ucx_perf_params {
                                                  UCP_PERF_BUFFER_COUNT_AUTO -
                                                  derived from the message size */
         ucp_err_handling_mode_t err_mode;    /* UCP endpoint error handling mode */
+        int                     op_attr_set;     /* Whether op_attr_flags replace
+                                                    the default request flags */
+        uint32_t                op_attr_flags;   /* UCP_OP_ATTR_FLAG_* of the
+                                                    requests, if op_attr_set */
         int                     is_daemon_mode;  /* Whether DPU offloading daemon
                                                     is configured */
         struct sockaddr_storage dmn_local_addr;  /* IP and port of local daemon,
@@ -374,6 +378,13 @@ void ucx_perf_global_init();
  */
 ucs_status_t ucx_perf_run(const ucx_perf_params_t *params,
                           ucx_perf_result_t *result);
+
+
+/**
+ * Get the UCP_OP_ATTR_FLAG_* of the requests of a UCP test: the requested ones
+ * if set, otherwise the default ones of the test type.
+ */
+uint32_t ucx_perf_ucp_op_attr_flags(const ucx_perf_params_t *params);
 
 
 END_C_DECLS

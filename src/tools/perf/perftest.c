@@ -207,6 +207,8 @@ ucs_status_t init_test_params(perftest_params_t *params)
     params->super.ucp.am_hdr_size     = 0;
     params->super.ucp.buffer_count    = 1;
     params->super.ucp.err_mode        = UCP_ERR_HANDLING_MODE_NONE;
+    params->super.ucp.op_attr_set     = 0;
+    params->super.ucp.op_attr_flags   = 0;
     params->super.device_channel_mode = UCX_PERF_CHANNEL_MODE_SINGLE;
     params->super.channel_rand_seed   = ucs_generate_uuid((uintptr_t)params);
     params->super.device_thread_count = 1;
