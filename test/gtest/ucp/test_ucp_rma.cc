@@ -1506,6 +1506,75 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_restart, shm, "shm")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rma_restart, tcp, "tcp")
 
 
+class test_ucp_get_bcopy_abort : public test_ucp_rma {
+public:
+    static void get_test_variants(variant_vec_t &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA,
+                               UCP_ERR_HANDLING_MODE_PEER, "peer");
+        add_variant_with_value(variants, UCP_FEATURE_RMA,
+                               UCP_ERR_HANDLING_MODE_FAILOVER, "failover");
+    }
+
+    ucp_ep_params_t get_ep_params() override
+    {
+        auto params            = test_ucp_rma::get_ep_params();
+        params.field_mask     |= UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE |
+                                 UCP_EP_PARAM_FIELD_ERR_HANDLER;
+        params.err_mode        = static_cast<ucp_err_handling_mode_t>(
+                get_variant_value());
+        params.err_handler.cb  = err_handler_cb;
+        params.err_handler.arg = &sender();
+        return params;
+    }
+};
+
+UCS_TEST_SKIP_COND_P(test_ucp_get_bcopy_abort, pending, !is_proto_enabled(),
+                     "PROTOS=get/bcopy,reconfig,repost", "RC_TX_QUEUE_LEN?=32")
+{
+    /* Force a GET larger than the send queue so it has both pending and
+     * outstanding fragments. */
+    const size_t size = 2 * UCS_MBYTE;
+    mapped_buffer src(size, receiver());
+    mem_buffer dst(size, UCS_MEMORY_TYPE_HOST);
+    auto rkey = src.rkey(sender());
+    ucp_request_param_t param = {};
+
+    mem_buffer::pattern_fill(src.ptr(), size, ucs::rand());
+    dst.memset(0);
+    flush_workers();
+
+    auto request = ucp_get_nbx(sender().ep(), dst.ptr(), size,
+                               (uintptr_t)src.ptr(), rkey, &param);
+    ASSERT_TRUE(UCS_PTR_IS_PTR(request));
+    auto *req = static_cast<ucp_request_t*>(request) - 1;
+    ASSERT_STREQ("get/bcopy", req->send.proto_config->proto->name);
+    ASSERT_LT(req->send.state.dt_iter.offset, size);
+    ASSERT_GT(req->send.state.uct_comp.count, 1u);
+
+    /* Purge the actual pending lane before progressing any read replies. */
+    UCS_ASYNC_BLOCK(&sender().worker()->async);
+    uct_ep_pending_purge(ucp_ep_get_lane(sender().ep(), req->send.lane),
+                         ucp_ep_err_pending_purge,
+                         UCS_STATUS_PTR(UCS_ERR_CANCELED));
+    UCS_ASYNC_UNBLOCK(&sender().worker()->async);
+    EXPECT_FALSE(ucp_request_is_completed(request));
+    EXPECT_EQ(UCS_ERR_CANCELED, req->send.state.uct_comp.status);
+
+    flush_workers();
+    if (get_variant_value() == UCP_ERR_HANDLING_MODE_FAILOVER) {
+        ASSERT_UCS_OK(request_wait(request));
+        EXPECT_TRUE(mem_buffer::compare(src.ptr(), dst.ptr(), size,
+                                        UCS_MEMORY_TYPE_HOST));
+    } else {
+        EXPECT_EQ(UCS_ERR_CANCELED, ucp_request_check_status(request));
+        ucp_request_release(request);
+    }
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_get_bcopy_abort, rcx, "rc_x")
+
+
 class test_ucp_rma_reg : public test_ucp_rma {
 public:
     static void get_test_variants(std::vector<ucp_test_variant>& variants) {
