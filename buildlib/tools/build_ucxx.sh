@@ -112,10 +112,13 @@ EOF
   chmod +x "$HOME/.local/bin/rapids-download-from-github"
 fi
 
-# Point the download helper at the staged libucxx wheelhouse so the
-# wheel_ucxx build resolves it.
+# Point the download helper at the newest libucxx wheel: a stage rerun leaves
+# several in the artifact, and the names sort by build time.
 if [ -n "${WHEEL_INPUT_DIR:-}" ]; then
-  printf '#!/bin/bash\necho "%s"\n' "$WHEEL_INPUT_DIR" \
+  libucxx_wheelhouse=$(mktemp -d)
+  cp "$(printf '%s\n' "$WHEEL_INPUT_DIR"/*.whl | LC_ALL=C sort | tail -n 1)" \
+    "$libucxx_wheelhouse"/
+  printf '#!/bin/bash\necho "%s"\n' "$libucxx_wheelhouse" \
     > "$HOME/.local/bin/rapids-download-from-github"
   chmod +x "$HOME/.local/bin/rapids-download-from-github"
 fi
