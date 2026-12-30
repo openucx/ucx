@@ -22,17 +22,15 @@ protected:
     void init() override
     {
         CUdevice device;
-        int num_devices;
 
         ucs::test::init();
         m_iface.eventfd = UCS_ASYNC_EVENTFD_INVALID_FD;
 
-        ASSERT_EQ(CUDA_SUCCESS, cuInit(0));
-        ASSERT_EQ(CUDA_SUCCESS, cuDeviceGetCount(&num_devices));
-        if (num_devices == 0) {
-            UCS_TEST_SKIP_R("no cuda devices available");
+        if (!mem_buffer::is_mem_type_supported(UCS_MEMORY_TYPE_CUDA)) {
+            UCS_TEST_SKIP_R("cuda is not supported");
         }
 
+        ASSERT_EQ(CUDA_SUCCESS, cuInit(0));
         ASSERT_EQ(CUDA_SUCCESS, cuDeviceGet(&device, 0));
         ASSERT_EQ(CUDA_SUCCESS, cuDevicePrimaryCtxRetain(&m_ctx, device));
         ASSERT_EQ(CUDA_SUCCESS, cuCtxPushCurrent(m_ctx));
