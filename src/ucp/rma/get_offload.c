@@ -63,6 +63,8 @@ static ucs_status_t ucp_proto_get_offload_bcopy_progress(uct_pending_req_t *self
 
     if (!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
         ucp_proto_multi_request_init(req);
+        ucp_proto_completion_init(&req->send.state.uct_comp,
+                                  ucp_proto_get_offload_bcopy_completion);
 
         status = ucp_proto_multi_rma_init_func(req);
         if (status != UCS_OK) {
@@ -70,8 +72,6 @@ static ucs_status_t ucp_proto_get_offload_bcopy_progress(uct_pending_req_t *self
             return UCS_OK;
         }
 
-        ucp_proto_completion_init(&req->send.state.uct_comp,
-                                  ucp_proto_get_offload_bcopy_completion);
         req->flags |= UCP_REQUEST_FLAG_PROTO_INITIALIZED;
     }
 
@@ -152,7 +152,9 @@ ucp_proto_t ucp_get_offload_bcopy_proto = {
     .probe    = ucp_proto_get_offload_bcopy_probe,
     .query    = ucp_proto_multi_query,
     .progress = {ucp_proto_get_offload_bcopy_progress},
-    .abort    = ucp_proto_request_bcopy_abort,
+    /* A pending GET may still have reads in flight. Drain them before
+     * completing or restarting the request. */
+    .abort    = ucp_proto_request_zcopy_abort,
     .reset    = ucp_proto_get_offload_bcopy_reset
 };
 
