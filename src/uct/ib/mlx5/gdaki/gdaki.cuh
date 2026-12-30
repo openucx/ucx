@@ -285,7 +285,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
             if (comp != nullptr) {
                 comp->wqe_idx    = wqe_base;
                 comp->channel_id = cid;
-                comp->is_read    = (opcode == MLX5_OPCODE_RDMA_READ);
+                comp->sys_scope  = (opcode == MLX5_OPCODE_RDMA_READ);
             }
         }
 
@@ -483,11 +483,12 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_ep_progress(uct_device_ep_h tl_ep)
 {
 }
 
-UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
-                                                    unsigned cid,
-                                                    int64_t margin,
-                                                    bool sys_scope)
+UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(
+        uct_rc_gdaki_dev_ep_t *ep, const uct_rc_gda_completion_t &comp)
 {
+    unsigned cid              = comp.channel_id;
+    int64_t margin            = static_cast<int64_t>(comp.wqe_idx);
+    uint8_t sys_scope         = comp.sys_scope;
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device> sys_completed(
             qp->sq_sys_completed_index);
@@ -535,11 +536,9 @@ template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_check_completion(
         uct_device_ep_h tl_ep, uct_device_completion_t *tl_comp)
 {
-    auto ep   = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
-    auto comp = &tl_comp->rc_gda;
+    auto ep = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
 
-    return uct_rc_mlx5_gda_check_cqe(ep, comp->channel_id, comp->wqe_idx,
-                                     comp->is_read);
+    return uct_rc_mlx5_gda_check_cqe(ep, tl_comp->rc_gda);
 }
 
 template<ucs_device_level_t level>
@@ -578,8 +577,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
                            flags | UCT_DEVICE_FLAG_NODELAY);
 
         /* The flushed operations may include GETs */
+        uct_rc_gda_completion_t comp = {wqe_base, cid, 1};
         do {
-            status = uct_rc_mlx5_gda_check_cqe(ep, cid, wqe_base, true);
+            status = uct_rc_mlx5_gda_check_cqe(ep, comp);
         } while (status == UCS_INPROGRESS);
     }
 
