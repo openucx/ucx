@@ -1,5 +1,5 @@
 /*
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Huawei Technologies Co., Ltd. 2020. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -75,7 +75,7 @@ static inline int
 ucs_recursive_spin_is_owner(const ucs_recursive_spinlock_t *lock,
                             pthread_t self)
 {
-    return lock->owner == self;
+    return __atomic_load_n(&lock->owner, __ATOMIC_RELAXED) == self;
 }
 
 static inline void ucs_spin_lock(ucs_spinlock_t *lock)
@@ -93,7 +93,7 @@ static inline void ucs_recursive_spin_lock(ucs_recursive_spinlock_t *lock)
     }
 
     ucs_spin_lock(&lock->super);
-    lock->owner = self;
+    __atomic_store_n(&lock->owner, self, __ATOMIC_RELAXED);
     ++lock->count;
 }
 
@@ -119,7 +119,7 @@ static inline int ucs_recursive_spin_trylock(ucs_recursive_spinlock_t *lock)
         return 0;
     }
 
-    lock->owner = self;
+    __atomic_store_n(&lock->owner, self, __ATOMIC_RELAXED);
     ++lock->count;
     return 1;
 }
@@ -133,7 +133,8 @@ static inline void ucs_recursive_spin_unlock(ucs_recursive_spinlock_t *lock)
 {
     --lock->count;
     if (lock->count == 0) {
-        lock->owner = UCS_ASYNC_PTHREAD_ID_NULL;
+        __atomic_store_n(&lock->owner, UCS_ASYNC_PTHREAD_ID_NULL,
+                         __ATOMIC_RELAXED);
         ucs_spin_unlock(&lock->super);
     }
 }
