@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -135,6 +135,9 @@ typedef struct {
 
 /* Return rendezvous threshold for the provided configuration */
 size_t ucp_proto_rndv_thresh(const ucp_proto_init_params_t *init_params);
+
+/* Return whether a receiver should not stage the data in host memory */
+int ucp_proto_rndv_skip_host_frag(const ucp_proto_init_params_t *init_params);
 
 /* rndv_put stages */
 enum {

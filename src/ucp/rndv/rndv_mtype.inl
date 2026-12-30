@@ -38,6 +38,11 @@ ucp_proto_rndv_mtype_init(const ucp_proto_init_params_t *init_params,
         return UCS_ERR_UNSUPPORTED;
     }
 
+    if ((frag_mem_type == UCS_MEMORY_TYPE_HOST) &&
+        ucp_proto_rndv_skip_host_frag(init_params)) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
     *mdesc_md_map_p = context->reg_md_map[frag_mem_type];
     *frag_size_p    = context->config.ext.rndv_frag_size[frag_mem_type];
 
