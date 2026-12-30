@@ -1,0 +1,86 @@
+#
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
+#
+# See file LICENSE for terms.
+#
+# Maintainer: UCX Team <ucx-group@elist.ornl.gov>
+# Build: "abuild -r" in this directory of an unpacked release tarball
+pkgname=ucx
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="Communication library implementing high-performance messaging"
+url="https://www.openucx.org"
+arch="aarch64 x86_64"
+license="BSD-3-Clause"
+makedepends="linux-headers rdma-core-dev"
+subpackages="
+	$pkgname-static
+	$pkgname-dev
+	$pkgname-doc
+	$pkgname-cma:_module
+	$pkgname-ib:_module
+	$pkgname-ib-mlx5:_module
+	$pkgname-rdmacm:_module
+	"
+# Out-of-tree build of the source tree this recipe is in
+builddir="$srcdir/build"
+
+prepare() {
+	mkdir -p "$builddir"
+	default_prepare
+}
+
+build() {
+	"$startdir"/../contrib/configure-release \
+		--build="$CBUILD" \
+		--host="$CHOST" \
+		--prefix=/usr \
+		--sysconfdir=/etc \
+		--without-go \
+		--without-java \
+		--without-bfd \
+		--enable-cma \
+		--with-verbs \
+		--with-mlx5 \
+		--with-rdmacm \
+		--without-cuda \
+		--without-gdrcopy \
+		--without-gda \
+		--without-efa \
+		--without-knem \
+		--without-rocm \
+		--without-xpmem \
+		--without-fuse3 \
+		--without-ugni \
+		--without-mad \
+		--without-ze
+	make V=1
+}
+
+check() {
+	./src/tools/info/ucx_info -v
+}
+
+package() {
+	make DESTDIR="$pkgdir" install
+	rm -f "$pkgdir"/usr/lib/libucs_signal.a
+	rm -f "$pkgdir"/usr/lib/ucx/lib*.so
+}
+
+# Module .pc files are for static linking only and require rdma-core
+static() {
+	default_static
+	amove usr/lib/pkgconfig/ucx-cma.pc
+	amove usr/lib/pkgconfig/ucx-ib.pc
+	amove usr/lib/pkgconfig/ucx-ib-mlx5.pc
+	amove usr/lib/pkgconfig/ucx-rdmacm.pc
+}
+
+# Transport modules, loaded at runtime from /usr/lib/ucx
+_module() {
+	local name="${subpkgname#"$pkgname"-}"
+
+	pkgdesc="UCX $name transport"
+	depends="$pkgname=$pkgver-r$pkgrel"
+	amove usr/lib/ucx/libuct_"$(echo "$name" | tr - _)".so.*
+}

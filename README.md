@@ -89,6 +89,12 @@ $ contrib/buildrpm.sh -s -b
 $ dpkg-buildpackage -us -uc
 ```
 
+### Build APK package
+```bash
+$ tar xzf ucx-*.tar.gz
+$ cd ucx-*/alpine && abuild -r
+```
+
 ### Build Doxygen documentation
 ```bash
 $ make docs

@@ -50,6 +50,7 @@ subtree guide when one exists for local ownership, commands, and pitfalls:
 
 Other top-level areas:
 
+- `alpine`: Alpine packaging recipe (`APKBUILD`).
 - `bindings`: Go and Java bindings over UCX APIs.
 - `buildlib`: build, packaging, and CI helper scripts.
 - `config`: autotools helpers and m4 feature checks.
