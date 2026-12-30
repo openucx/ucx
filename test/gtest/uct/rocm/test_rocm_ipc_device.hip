@@ -1,5 +1,6 @@
 /**
  * Copyright (c) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -195,6 +196,37 @@ UCS_TEST_P(test_rocm_ipc_rma, get_device_ep)
     uct_device_ep_h device_ep;
 
     ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+}
+
+UCS_TEST_P(test_rocm_ipc_rma, atomic_add_multidim_block)
+{
+    constexpr uint64_t add = 7;
+    mapped_buffer signal(sizeof(add), *m_receiver, 0, UCS_MEMORY_TYPE_ROCM);
+    uct_device_ep_h device_ep;
+    uct_device_mem_elem_t host_elem = {};
+    mem_buffer elem(sizeof(host_elem), UCS_MEMORY_TYPE_ROCM);
+    auto dev_elem = static_cast<uct_device_mem_elem_t*>(elem.ptr());
+    ucs::handle<void*, uct_md_h> mapping;
+    void *release_handle;
+    uint64_t value;
+
+    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(uct_md_mem_elem_pack(m_sender->md(), nullptr, signal.rkey(),
+                                       &host_elem, &release_handle));
+    mapping.reset(release_handle, [](void *h, uct_md_h md) {
+        uct_md_mem_elem_release(md, h);
+    }, m_sender->md());
+    mem_buffer::copy_to(dev_elem, &host_elem, sizeof(host_elem),
+                        UCS_MEMORY_TYPE_ROCM);
+
+    for (dim3 block : {dim3(32, 2), dim3(16, 2, 2)}) {
+        signal.memset(0);
+        ASSERT_UCS_OK(rocm_uct::launch_uct_atomic_add_block(
+                device_ep, dev_elem, signal.addr(), add, block));
+        mem_buffer::copy_from(&value, signal.ptr(), sizeof(value),
+                              UCS_MEMORY_TYPE_ROCM);
+        EXPECT_EQ(add, value) << block.x << "x" << block.y << "x" << block.z;
+    }
 }
 
 /* Host-initiated put/get zcopy (including VMM-backed buffers) is covered by the

@@ -216,6 +216,62 @@ UCS_TEST_P(test_cuda_ipc_rma, get_device_ep)
     ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
 }
 
+UCS_TEST_P(test_cuda_ipc_rma, put_block)
+{
+    struct put_case {
+        dim3   block;
+        size_t src_offset;
+        size_t dst_offset;
+        size_t length;
+    };
+    /* A warp copies 4096 bytes with int4 or 2048 bytes with int2. */
+    const put_case cases[] = {
+        {dim3(16),       16, 16, 4096},
+        {dim3(16),       24, 16, 2048},
+        {dim3(48),       16, 16, 8193},
+        {dim3(64),       16, 24, 4097},
+        {dim3(32, 2),    16, 17, 4095},
+        {dim3(16, 2, 2), 16, 16, 4127},
+        {dim3(16, 2, 2), 24, 24, 2057}
+    };
+    constexpr size_t size = 8192 + 64;
+    mapped_buffer sendbuf(size, SEED1, *m_sender, 0, UCS_MEMORY_TYPE_CUDA);
+    mapped_buffer recvbuf(size, *m_receiver, 0, UCS_MEMORY_TYPE_CUDA);
+    uct_device_ep_h device_ep;
+    uct_device_mem_elem_t host_elem = {};
+    mem_buffer elem(sizeof(host_elem), UCS_MEMORY_TYPE_CUDA);
+    auto dev_elem = static_cast<uct_device_mem_elem_t*>(elem.ptr());
+    void *release_handle;
+    std::vector<uint8_t> expected(size);
+
+    ASSERT_UCS_OK(uct_ep_get_device_ep(m_sender->ep(0), &device_ep));
+    ASSERT_UCS_OK(uct_md_mem_elem_pack(m_sender->md(), sendbuf.memh(),
+                                       recvbuf.rkey(), &host_elem,
+                                       &release_handle));
+    ucs::handle<void*, uct_md_h> mapping;
+    mapping.reset(release_handle, [](void *h, uct_md_h md) {
+        uct_md_mem_elem_release(md, h);
+    }, m_sender->md());
+    mem_buffer::copy_to(dev_elem, &host_elem, sizeof(host_elem),
+                        UCS_MEMORY_TYPE_CUDA);
+
+    for (const auto &test : cases) {
+        const void *src = UCS_PTR_BYTE_OFFSET(sendbuf.ptr(), test.src_offset);
+        SCOPED_TRACE(test.length);
+        recvbuf.memset(0xa5);
+        std::fill(expected.begin(), expected.end(), 0xa5);
+        mem_buffer::copy_from(expected.data() + test.dst_offset, src,
+                              test.length, UCS_MEMORY_TYPE_CUDA);
+        ASSERT_UCS_OK(cuda_uct::launch_uct_put(
+                device_ep, dev_elem, dev_elem, src,
+                recvbuf.addr() + test.dst_offset, test.length,
+                UCS_DEVICE_LEVEL_BLOCK, test.block, 1));
+        EXPECT_TRUE(mem_buffer::compare(expected.data(), recvbuf.ptr(), size,
+                                        UCS_MEMORY_TYPE_CUDA));
+        sendbuf.pattern_check(SEED1);
+    }
+}
+
 _UCT_INSTANTIATE_TEST_CASE(test_cuda_ipc_rma, cuda_ipc)
 
 UCS_TEST_P(test_cuda_ipc_rma_device, put_device)

@@ -1,5 +1,6 @@
 /**
  * Copyright (c) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -34,6 +35,11 @@ ucs_status_t launch_uct_put(uct_device_ep_h device_ep,
                             const void *va, uint64_t rva, size_t length,
                             ucs_device_level_t level, unsigned num_threads,
                             unsigned num_blocks);
+
+ucs_status_t
+launch_uct_atomic_add_block(uct_device_ep_h device_ep,
+                            const uct_device_mem_elem_t *mem_elem,
+                            uint64_t rva, uint64_t add, dim3 block);
 
 } // namespace rocm_uct
 

@@ -1,5 +1,6 @@
 /**
  * Copyright (c) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -75,6 +76,11 @@ template<typename T> class device_result_ptr {
 
  static void synchronize()
  {
+     hipError_t st = hipGetLastError();
+     if (st != hipSuccess) {
+         throw std::runtime_error(hipGetErrorString(st));
+     }
+
      if (hipDeviceSynchronize() != hipSuccess) {
          throw std::runtime_error("hipDeviceSynchronize() failure");
      }
@@ -132,7 +138,6 @@ ucs_status_t launch_uct_put(uct_device_ep_h device_ep,
                             unsigned num_blocks)
 {
     device_result_ptr<ucs_status_t> status = UCS_ERR_NOT_IMPLEMENTED;
-    hipError_t st;
 
     switch (level) {
     case UCS_DEVICE_LEVEL_THREAD:
@@ -163,11 +168,32 @@ ucs_status_t launch_uct_put(uct_device_ep_h device_ep,
         throw std::runtime_error("Unsupported level");
     }
 
-    st = hipGetLastError();
-    if (st != hipSuccess) {
-        throw std::runtime_error(hipGetErrorString(st));
-    }
+    synchronize();
+    return *status;
+}
 
+static __global__ void
+test_atomic_add_block_kernel(uct_device_ep_h ep,
+                             const uct_device_mem_elem_t *mem_elem,
+                             uint64_t rva, uint64_t add, ucs_status_t *status_p)
+{
+    ucs_status_t status = uct_device_ep_atomic_add<UCS_DEVICE_LEVEL_BLOCK>(
+            ep, mem_elem, add, rva, 0, UCT_DEVICE_FLAG_NODELAY, nullptr);
+
+    if ((threadIdx.x == 0) && (threadIdx.y == 0) && (threadIdx.z == 0)) {
+        *status_p = status;
+    }
+}
+
+ucs_status_t
+launch_uct_atomic_add_block(uct_device_ep_h device_ep,
+                            const uct_device_mem_elem_t *mem_elem,
+                            uint64_t rva, uint64_t add, dim3 block)
+{
+    device_result_ptr<ucs_status_t> status = UCS_ERR_NOT_IMPLEMENTED;
+
+    hipLaunchKernelGGL(test_atomic_add_block_kernel, dim3(1), block, 0, 0,
+                       device_ep, mem_elem, rva, add, status.device_ptr());
     synchronize();
     return *status;
 }

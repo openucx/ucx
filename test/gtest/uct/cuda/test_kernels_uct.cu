@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -118,7 +118,14 @@ uct_put_kernel(uct_device_ep_h ep, const uct_device_mem_elem_t *src_elem,
             uct_device_ep_progress<level>(ep);
             status = uct_device_ep_check_completion<level>(ep, &comp);
         }
-        *status_p = status;
+        const bool block_leader = (threadIdx.x == 0) && (threadIdx.y == 0) &&
+                                  (threadIdx.z == 0);
+        if ((level == UCS_DEVICE_LEVEL_THREAD) ||
+            ((level == UCS_DEVICE_LEVEL_WARP) && (threadIdx.x % 32 == 0)) ||
+            (block_leader && ((level != UCS_DEVICE_LEVEL_GRID) ||
+                              (blockIdx.x == 0)))) {
+            *status_p = status;
+        }
     }
 }
 
@@ -126,7 +133,7 @@ ucs_status_t
 launch_uct_put(uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_elem,
                const uct_device_mem_elem_t *mem_elem, const void *va,
                uint64_t rva, size_t length, ucs_device_level_t level,
-               unsigned num_threads, unsigned num_blocks)
+               dim3 block, unsigned num_blocks)
 {
     device_result_ptr<ucs_status_t> status = UCS_ERR_NOT_IMPLEMENTED;
     cudaError_t st;
@@ -134,23 +141,23 @@ launch_uct_put(uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_elem,
     switch (level) {
     case UCS_DEVICE_LEVEL_THREAD:
         uct_put_kernel<UCS_DEVICE_LEVEL_THREAD>
-                <<<num_blocks, num_threads>>>(device_ep, src_elem, mem_elem, va,
-                                              rva, length, status.device_ptr());
+                <<<num_blocks, block>>>(device_ep, src_elem, mem_elem, va,
+                                        rva, length, status.device_ptr());
         break;
     case UCS_DEVICE_LEVEL_WARP:
         uct_put_kernel<UCS_DEVICE_LEVEL_WARP>
-                <<<num_blocks, num_threads>>>(device_ep, src_elem, mem_elem, va,
-                                              rva, length, status.device_ptr());
+                <<<num_blocks, block>>>(device_ep, src_elem, mem_elem, va,
+                                        rva, length, status.device_ptr());
         break;
     case UCS_DEVICE_LEVEL_BLOCK:
         uct_put_kernel<UCS_DEVICE_LEVEL_BLOCK>
-                <<<num_blocks, num_threads>>>(device_ep, src_elem, mem_elem, va,
-                                              rva, length, status.device_ptr());
+                <<<num_blocks, block>>>(device_ep, src_elem, mem_elem, va,
+                                        rva, length, status.device_ptr());
         break;
     case UCS_DEVICE_LEVEL_GRID:
         uct_put_kernel<UCS_DEVICE_LEVEL_GRID>
-                <<<num_blocks, num_threads>>>(device_ep, src_elem, mem_elem, va,
-                                              rva, length, status.device_ptr());
+                <<<num_blocks, block>>>(device_ep, src_elem, mem_elem, va,
+                                        rva, length, status.device_ptr());
         break;
     default:
         throw std::runtime_error("Unsupported level");
