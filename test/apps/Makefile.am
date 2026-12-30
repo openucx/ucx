@@ -130,7 +130,8 @@ test_cuda_get_symbol_address_SOURCES  =
 test_cuda_get_symbol_address_LDFLAGS  = $(CUDA_LDFLAGS)
 test_cuda_get_symbol_address_LDADD    = $(CUDART_LIBS) custom-test_cuda_get_symbol_address.o \
                                         $(top_builddir)/src/ucp/libucp.la \
-                                        $(top_builddir)/src/ucm/libucm.la
+                                        $(top_builddir)/src/ucm/libucm.la \
+                                        -lstdc++
 
 endif
 
