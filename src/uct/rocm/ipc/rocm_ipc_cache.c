@@ -28,6 +28,7 @@
 #include <uct/rocm/base/rocm_base.h>
 
 #include <stdbool.h>
+#include <unistd.h>
 
 
 typedef struct uct_rocm_ipc_cache_hash_key {
@@ -181,17 +182,6 @@ static void uct_rocm_ipc_export_install_handler(void)
     }
 }
 
-void uct_rocm_ipc_export_init(void)
-{
-    if (!uct_rocm_ipc_signal_invalidate_enabled()) {
-        return;
-    }
-
-    UCS_INIT_ONCE(&uct_rocm_ipc_export_handler_once) {
-        uct_rocm_ipc_export_install_handler();
-    }
-}
-
 ucs_status_t uct_rocm_ipc_export_add(uintptr_t address, size_t length,
                                      hsa_amd_ipc_signal_t *ipc_signal_p)
 {
@@ -200,9 +190,15 @@ ucs_status_t uct_rocm_ipc_export_add(uintptr_t address, size_t length,
     khiter_t iter;
     int ret;
 
-    if (!uct_rocm_ipc_signal_invalidate_enabled()) {
+    if (!uct_rocm_ipc_component.signal_invalidate) {
         memset(ipc_signal_p, 0, sizeof(*ipc_signal_p));
         return UCS_OK;
+    }
+
+    /* The setting can be enabled by an interface which is opened after the
+     * memory domain, so the free handler is installed on first export. */
+    UCS_INIT_ONCE(&uct_rocm_ipc_export_handler_once) {
+        uct_rocm_ipc_export_install_handler();
     }
 
     uct_rocm_ipc_export_reap();
@@ -347,6 +343,31 @@ static int uct_rocm_ipc_dup_peer_fd(const uct_rocm_ipc_key_t *key)
     return local_fd;
 }
 
+ucs_status_t uct_rocm_ipc_key_check_access(const uct_rocm_ipc_key_t *key)
+{
+    int local_fd;
+
+    if (!key->is_vmm) {
+        /* A pool memory IPC handle can be checked only by attaching it */
+        return UCS_OK;
+    }
+
+    /* A newer peer can send a VMM key to a build which cannot import it */
+    if (!uct_rocm_base_vmm_is_supported()) {
+        ucs_debug("cannot import vmm buffer %p: no VMM support",
+                  (void*)key->address);
+        return UCS_ERR_UNREACHABLE;
+    }
+
+    local_fd = uct_rocm_ipc_dup_peer_fd(key);
+    if (local_fd < 0) {
+        return UCS_ERR_UNREACHABLE;
+    }
+
+    close(local_fd);
+    return UCS_OK;
+}
+
 /* Import a cross-process VMM handle into the local address space: duplicate the
  * sender's dmabuf fd via pidfd, then map it through the base layer. */
 static void *uct_rocm_ipc_vmm_map(const uct_rocm_ipc_key_t *key)
@@ -382,6 +403,48 @@ static void uct_rocm_ipc_detach_mapping(const uct_rocm_ipc_key_t *key,
     }
 }
 
+/* Map the memory of @a key into the local address space and grant all GPU
+ * agents access to it. */
+static ucs_status_t
+uct_rocm_ipc_attach_mapping(const uct_rocm_ipc_key_t *key, void **mapped_addr_p)
+{
+    hsa_agent_t *gpu_agents;
+    hsa_status_t hsa_status;
+    void *mapped_addr;
+    int num_gpu;
+
+    if (key->is_vmm) {
+        /* The VMM import grants access to all GPU agents. */
+        mapped_addr = uct_rocm_ipc_vmm_map(key);
+        if (mapped_addr == NULL) {
+            return UCS_ERR_INVALID_ADDR;
+        }
+    } else {
+        hsa_status = hsa_amd_ipc_memory_attach(&key->ipc, key->length, 0, NULL,
+                                               &mapped_addr);
+        if (ucs_unlikely(hsa_status != HSA_STATUS_SUCCESS)) {
+            ucs_error("failed to open ipc mem handle. addr:%p len:%lu "
+                      "hsa_status:%d", (void*)key->address, key->length,
+                      hsa_status);
+            return UCS_ERR_INVALID_ADDR;
+        }
+
+        num_gpu    = uct_rocm_base_get_gpu_agents(&gpu_agents);
+        hsa_status = hsa_amd_agents_allow_access(num_gpu, gpu_agents, NULL,
+                                                 mapped_addr);
+        if (ucs_unlikely(hsa_status != HSA_STATUS_SUCCESS)) {
+            ucs_error("failed to grant agent access for ipc mem handle. "
+                      "addr:%p len:%lu hsa_status:%d", (void*)key->address,
+                      key->length, hsa_status);
+            uct_rocm_ipc_detach_mapping(key, mapped_addr);
+            return UCS_ERR_IO_ERROR;
+        }
+    }
+
+    *mapped_addr_p = mapped_addr;
+    return UCS_OK;
+}
+
 static UCS_F_ALWAYS_INLINE int
 uct_rocm_ipc_key_equal(const uct_rocm_ipc_key_t *key1,
                        const uct_rocm_ipc_key_t *key2)
@@ -404,8 +467,8 @@ uct_rocm_ipc_cache_region_unref(uct_rocm_ipc_cache_region_t *region)
     }
 }
 
-/* Caller holds the remote-cache write lock. The claim winner detaches an
- * unpinned mapping immediately so the exporter's hipFree can finish. It
+/* Caller holds the remote-cache write lock. The claim winner detaches the
+ * mapping immediately so the exporter's hipFree can finish. It
  * destroys the IPC signal only when no handler has taken ownership of it. */
 static int
 uct_rocm_ipc_cache_region_drop_locked(uct_rocm_ipc_cache_region_t *region,
@@ -418,12 +481,8 @@ uct_rocm_ipc_cache_region_drop_locked(uct_rocm_ipc_cache_region_t *region,
         return 0;
     }
 
-    /* A pinned mapping is detached by the last unpin. */
-    mapped_addr = NULL;
-    if (region->pin_count == 0) {
-        mapped_addr         = region->mapped_addr;
-        region->mapped_addr = NULL;
-    }
+    mapped_addr         = region->mapped_addr;
+    region->mapped_addr = NULL;
 
     /* A registered handler owns the signal and destroys it when it runs. */
     if (!region->handler_armed) {
@@ -441,9 +500,7 @@ uct_rocm_ipc_cache_region_drop_locked(uct_rocm_ipc_cache_region_t *region,
         region->in_pgtable = 0;
     }
 
-    if (mapped_addr != NULL) {
-        uct_rocm_ipc_detach_mapping(&region->key, mapped_addr);
-    }
+    uct_rocm_ipc_detach_mapping(&region->key, mapped_addr);
 
     ucs_trace("rocm ipc cache drop addr:%p mapped:%p",
               (void*)region->key.address, mapped_addr);
@@ -636,7 +693,7 @@ uct_rocm_ipc_cache_map_region(uct_rocm_ipc_cache_t *cache,
         uct_rocm_ipc_cache_region_stale_drop_locked(region, deferred);
     }
 
-    if (uct_rocm_ipc_signal_invalidate_enabled() &&
+    if (uct_rocm_ipc_component.signal_invalidate &&
         !uct_rocm_ipc_signal_is_empty(&key->ipc_signal)) {
         /* Acquire the signal reference before mapping memory. Once the
          * mapping exists, the exporter may be blocked in hipFree and may
@@ -664,22 +721,9 @@ uct_rocm_ipc_cache_map_region(uct_rocm_ipc_cache_t *cache,
         }
     }
 
-    if (key->is_vmm) {
-        mapped_addr = uct_rocm_ipc_vmm_map(key);
-        if (mapped_addr == NULL) {
-            status = UCS_ERR_INVALID_ADDR;
-            goto err_destroy_signal;
-        }
-    } else {
-        hsa_status = hsa_amd_ipc_memory_attach(&key->ipc, key->length, 0, NULL,
-                                               &mapped_addr);
-        if (ucs_unlikely(hsa_status != HSA_STATUS_SUCCESS)) {
-            ucs_error("%s: failed to open ipc mem handle. addr:%p len:%lu "
-                      "hsa_status:%d", cache->name, (void*)key->address,
-                      key->length, hsa_status);
-            status = UCS_ERR_INVALID_ADDR;
-            goto err_destroy_signal;
-        }
+    status = uct_rocm_ipc_attach_mapping(key, &mapped_addr);
+    if (status != UCS_OK) {
+        goto err_destroy_signal;
     }
 
     ret = ucs_posix_memalign((void**)&region,
@@ -706,7 +750,6 @@ uct_rocm_ipc_cache_map_region(uct_rocm_ipc_cache_t *cache,
     region->deactivate            = 0;
     region->handler_done          = 0;
     region->handler_armed         = 0;
-    region->pin_count             = 0;
     region->in_pgtable            = 0;
 
     status = UCS_PROFILE_CALL(ucs_pgtable_insert, &cache->pgtable,
@@ -893,13 +936,11 @@ out_unref:
 }
 
 ucs_status_t
-uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
-                                 uct_rocm_ipc_cache_region_t **region_p)
+uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr)
 {
     uct_rocm_ipc_cache_hash_key_t hash_key = {key->pid, key->pid_ns,
                                               key->dev_num};
     uct_rocm_ipc_cache_region_t *watch_region = NULL;
-    uct_rocm_ipc_cache_region_t *pinned       = NULL;
     uct_rocm_ipc_cache_region_t *region;
     uct_rocm_ipc_cache_t *cache;
     ucs_list_link_t deferred;
@@ -919,11 +960,6 @@ uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
             /* Keep the region alive until its IPC signal is armed. */
             ucs_atomic_add32(&watch_region->refcount, 1);
         }
-        if (region_p != NULL) {
-            ++region->pin_count;
-            ucs_atomic_add32(&region->refcount, 1);
-            pinned = region;
-        }
     }
     ucs_rw_spinlock_write_unlock(&uct_rocm_ipc_remote_cache.lock);
 
@@ -932,31 +968,40 @@ uct_rocm_ipc_cache_map_memhandle(uct_rocm_ipc_key_t *key, void **mapped_addr,
         status = uct_rocm_ipc_cache_region_watch(watch_region);
     }
     if (status != UCS_OK) {
-        if (pinned != NULL) {
-            uct_rocm_ipc_cache_unpin(pinned);
-        }
         return status;
     }
 
     *mapped_addr = mapped;
-    if (region_p != NULL) {
-        *region_p = pinned;
-    }
     return UCS_OK;
 }
 
-void uct_rocm_ipc_cache_unpin(uct_rocm_ipc_cache_region_t *region)
+ucs_status_t uct_rocm_ipc_mapping_create(const uct_rocm_ipc_key_t *key,
+                                         uct_rocm_ipc_mapping_t **mapping_p)
 {
-    ucs_rw_spinlock_write_lock(&uct_rocm_ipc_remote_cache.lock);
-    ucs_assert(region->pin_count > 0);
-    if ((--region->pin_count == 0) &&
-        (ucs_atomic_cswap32(&region->deactivate, 0, 0) != 0)) {
-        uct_rocm_ipc_detach_mapping(&region->key, region->mapped_addr);
-        region->mapped_addr = NULL;
-    }
-    ucs_rw_spinlock_write_unlock(&uct_rocm_ipc_remote_cache.lock);
+    uct_rocm_ipc_mapping_t *mapping;
+    ucs_status_t status;
 
-    uct_rocm_ipc_cache_region_unref(region);
+    mapping = ucs_malloc(sizeof(*mapping), "uct_rocm_ipc_mapping_t");
+    if (mapping == NULL) {
+        ucs_error("failed to allocate uct_rocm_ipc_mapping_t");
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    status = uct_rocm_ipc_attach_mapping(key, &mapping->mapped_addr);
+    if (status != UCS_OK) {
+        ucs_free(mapping);
+        return status;
+    }
+
+    mapping->key = *key;
+    *mapping_p   = mapping;
+    return UCS_OK;
+}
+
+void uct_rocm_ipc_mapping_destroy(uct_rocm_ipc_mapping_t *mapping)
+{
+    uct_rocm_ipc_detach_mapping(&mapping->key, mapping->mapped_addr);
+    ucs_free(mapping);
 }
 
 void uct_rocm_ipc_destroy_cache(uct_rocm_ipc_cache_t *cache)

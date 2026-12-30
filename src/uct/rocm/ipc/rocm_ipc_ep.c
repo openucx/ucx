@@ -43,6 +43,35 @@ UCS_CLASS_DEFINE_DELETE_FUNC(uct_rocm_ipc_ep_t, uct_ep_t);
     ucs_trace_data(_fmt " to %"PRIx64"(%+ld)", ## __VA_ARGS__, (_remote_addr), \
                    (_rkey))
 
+/* Grant all GPU agents access to the local buffer, so that the copy engine of
+ * a different agent than its owner can use it. @a base_addr is the allocation
+ * base of @a local_addr as reported by uct_rocm_base_get_ptr_info. */
+static ucs_status_t
+uct_rocm_ipc_ep_local_buf_allow_access(void *local_addr, size_t size,
+                                       void *base_addr,
+                                       hsa_amd_pointer_type_t mem_type)
+{
+    hsa_agent_t *gpu_agents;
+    hsa_status_t status;
+    int num_gpu;
+
+    if (uct_rocm_base_is_vmem_type(mem_type) &&
+        uct_rocm_base_vmm_range_overlaps(local_addr, size)) {
+        /* VMM needs vmem_set_access; grant once per mapping on first use. */
+        return uct_rocm_base_vmm_ensure_access(local_addr);
+    }
+
+    num_gpu = uct_rocm_base_get_gpu_agents(&gpu_agents);
+    status  = UCS_PROFILE_CALL_ALWAYS(hsa_amd_agents_allow_access, num_gpu,
+                                      gpu_agents, NULL, base_addr);
+    return (status == HSA_STATUS_SUCCESS) ? UCS_OK : UCS_ERR_IO_ERROR;
+}
+
+static void uct_rocm_ipc_ep_copy_unmap(void *arg)
+{
+    uct_rocm_ipc_mapping_destroy(arg);
+}
+
 ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
                                    uint64_t remote_addr,
                                    const uct_iov_t *iov,
@@ -57,14 +86,13 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
     ucs_status_t ret = UCS_OK;
     void *base_addr, *local_addr = iov->buffer;
     uct_rocm_ipc_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_rocm_ipc_iface_t);
-    void *remote_base_addr, *remote_copy_addr, *detach_addr;
+    uct_rocm_ipc_mapping_t *copy_mapping = NULL;
+    void *remote_base_addr, *remote_copy_addr;
     void *dst_addr, *src_addr;
     uct_rocm_base_signal_desc_t *rocm_ipc_signal;
     void *tmp_base_ptr;
     size_t tmp_base_size;
-    hsa_agent_t *gpu_agents;
     hsa_amd_pointer_type_t mem_type, local_mem_type;
-    int num_gpu;
 
     /* no data to deliver */
     if (!size)
@@ -85,30 +113,25 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
         return UCS_ERR_INVALID_ADDR;
     }
 
-    if (key->is_vmm) {
-        /* Mapped and pinned at rkey unpack; reuse it instead of a cache lookup. */
-        remote_base_addr = ucs_derived_of(key, uct_rocm_ipc_unpacked_rkey_t)
-                                   ->mapped_addr;
-        detach_addr      = NULL;
-    } else if (iface->config.enable_ipc_handle_cache) {
-        ret = uct_rocm_ipc_cache_map_memhandle(key, &remote_base_addr, NULL);
-        if (ucs_unlikely(ret != UCS_OK)) {
-            ucs_error("fail to attach ipc mem %p %d\n", (void*)key->address,
-                      ret);
-            return ret;
-        }
-        /* The cache owns the mapping; do not detach it on completion. */
-        detach_addr = NULL;
+    /* All GPU agents are granted access to the remote buffer when it is
+     * mapped; the local buffer is granted below. */
+    if (iface->config.enable_ipc_handle_cache) {
+        /* Cached mapping, created on the first use of the rkey. */
+        ret = uct_rocm_ipc_rkey_get_mapped_addr(
+                ucs_derived_of(key, uct_rocm_ipc_unpacked_rkey_t),
+                &remote_base_addr);
     } else {
-        status = hsa_amd_ipc_memory_attach(&key->ipc, key->length, 0, NULL,
-                                           &remote_base_addr);
-        if (ucs_unlikely(status != HSA_STATUS_SUCCESS)) {
-            ucs_error("failed to open ipc mem handle. addr:%p len:%lu",
-                      (void*)key->address, key->length);
-            return UCS_ERR_INVALID_ADDR;
+        /* Private mapping for this copy, which bypasses the cache and is
+         * detached by the signal handler when the copy completes. */
+        ret = uct_rocm_ipc_mapping_create(key, &copy_mapping);
+        if (ret == UCS_OK) {
+            remote_base_addr = copy_mapping->mapped_addr;
         }
-        /* Attached directly; detach it when the copy completes. */
-        detach_addr = remote_base_addr;
+    }
+    if (ucs_unlikely(ret != UCS_OK)) {
+        ucs_error("fail to attach ipc mem %p: %s", (void*)key->address,
+                  ucs_status_string(ret));
+        return ret;
     }
 
     remote_copy_addr = UCS_PTR_BYTE_OFFSET(remote_base_addr,
@@ -122,7 +145,8 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
         (mem_type == HSA_EXT_POINTER_TYPE_UNKNOWN)) {
         ucs_error("remote addr %p %lu is not ROCM memory status=%d mem_type %d",
                   remote_copy_addr, size, status, mem_type);
-        return UCS_ERR_INVALID_ADDR;
+        ret = UCS_ERR_INVALID_ADDR;
+        goto err_unmap;
     }
 
     if (remote_agent.handle == 0) {
@@ -131,22 +155,15 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
         remote_agent = local_agent;
     } else {
         /* Grant remote_agent's copy engine access to the local buffer. */
-        if (uct_rocm_base_is_vmem_type(local_mem_type) &&
-            uct_rocm_base_vmm_range_overlaps(local_addr, size)) {
-            /* VMM needs vmem_set_access; grant once per mapping on first use. */
-            status = (uct_rocm_base_vmm_ensure_access(local_addr) == UCS_OK) ?
-                     HSA_STATUS_SUCCESS : HSA_STATUS_ERROR;
-        } else {
-            num_gpu = uct_rocm_base_get_gpu_agents(&gpu_agents);
-            status  = UCS_PROFILE_CALL_ALWAYS(hsa_amd_agents_allow_access,
-                                              num_gpu, gpu_agents, NULL,
-                                              base_addr);
-        }
-        if (status != HSA_STATUS_SUCCESS) {
+        ret = uct_rocm_ipc_ep_local_buf_allow_access(local_addr, size,
+                                                     base_addr,
+                                                     local_mem_type);
+        if (ret != UCS_OK) {
             ucs_error("failed to enable direct access for mem addr %p agent "
-                      "%lu\n",
-                      (void*)remote_addr, remote_agent.handle);
-            return UCS_ERR_INVALID_ADDR;
+                      "%lu",
+                      local_addr, remote_agent.handle);
+            ret = UCS_ERR_INVALID_ADDR;
+            goto err_unmap;
         }
     }
     if (is_put) {
@@ -165,7 +182,8 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
     if (rocm_ipc_signal == NULL) {
         ucs_error("increase the maximum number of signal pool elements with "
                   "UCX_ROCM_IPC_SIGPOOL_MAX_ELEMS");
-        return UCS_ERR_IO_ERROR;
+        ret = UCS_ERR_IO_ERROR;
+        goto err_unmap;
     }
 
     hsa_signal_store_screlease(rocm_ipc_signal->signal, 1);
@@ -177,17 +195,26 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
     if (status != HSA_STATUS_SUCCESS) {
         ucs_error("copy error");
         ucs_mpool_put(rocm_ipc_signal);
-        return UCS_ERR_IO_ERROR;
+        ret = UCS_ERR_IO_ERROR;
+        goto err_unmap;
     }
 
-    rocm_ipc_signal->comp        = comp;
-    rocm_ipc_signal->mapped_addr = detach_addr;
+    rocm_ipc_signal->comp      = comp;
+    rocm_ipc_signal->unmap     = (copy_mapping != NULL) ?
+                                 uct_rocm_ipc_ep_copy_unmap : NULL;
+    rocm_ipc_signal->unmap_arg = copy_mapping;
     ucs_queue_push(&iface->signal_queue, &rocm_ipc_signal->queue);
 
     ucs_trace("rocm async copy issued :%p remote:%p, local:%p  len:%ld",
               rocm_ipc_signal, (void *)remote_addr, local_addr, size);
 
     return UCS_INPROGRESS;
+
+err_unmap:
+    if (copy_mapping != NULL) {
+        uct_rocm_ipc_mapping_destroy(copy_mapping);
+    }
+    return ret;
 }
 
 ucs_status_t uct_rocm_ipc_ep_put_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, size_t iovcnt,

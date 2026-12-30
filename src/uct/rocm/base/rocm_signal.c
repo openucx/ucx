@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Advanced Micro Devices, Inc. 2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2023-2026. ALL RIGHTS RESERVED.
  */
 
 #ifdef HAVE_CONFIG_H
@@ -46,7 +46,6 @@ unsigned uct_rocm_base_progress(ucs_queue_head_t *signal_queue)
     unsigned count                    = 0;
     uct_rocm_base_signal_desc_t *rocm_signal;
     hsa_signal_value_t signal_value;
-    hsa_status_t status;
     ucs_status_t completion_status;
 
     ucs_queue_for_each_extract(rocm_signal, signal_queue, queue,
@@ -65,12 +64,10 @@ unsigned uct_rocm_base_progress(ucs_queue_head_t *signal_queue)
             uct_invoke_completion(rocm_signal->comp, completion_status);
         }
 
-        if (rocm_signal->mapped_addr != NULL) {
-            status = hsa_amd_ipc_memory_detach(rocm_signal->mapped_addr);
-            if (status != HSA_STATUS_SUCCESS) {
-                ucs_warn("failed to detach ipc memory region");
-            }
-            rocm_signal->mapped_addr = NULL;
+        if (rocm_signal->unmap != NULL) {
+            rocm_signal->unmap(rocm_signal->unmap_arg);
+            rocm_signal->unmap     = NULL;
+            rocm_signal->unmap_arg = NULL;
         }
 
         ucs_trace_poll("rocm signal done :%p status:%s", rocm_signal,
