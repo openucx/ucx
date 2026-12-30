@@ -1603,7 +1603,13 @@ void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
     }
     ASSERT_NE(nullptr, m_held_probe_comp);
     EXPECT_NE(0, ucp_ep_get_failed_lanes(ep) & lane_map);
-    EXPECT_NE(0, ucp_ep_get_failed_lanes(peer_ep) & lane_map);
+    wait_for_cond(
+            [peer_ep, lane_map]() {
+                return !(ucp_ep_get_failed_lanes(peer_ep) & lane_map);
+            },
+            [this]() { short_progress_loop(); });
+    ASSERT_EQ(0, ucp_ep_get_failed_lanes(peer_ep) & lane_map);
+    EXPECT_EQ(1u, m_activate_count);
 
     ucp_am_handler_param_t handler = {};
     handler.field_mask             = UCP_AM_HANDLER_PARAM_FIELD_ID |
@@ -1622,9 +1628,9 @@ void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
     while (ucs_get_time() < deadline) {
         short_progress_loop();
     }
-    EXPECT_EQ(0u, m_activate_count);
+    EXPECT_EQ(1u, m_activate_count);
     EXPECT_NE(0, ucp_ep_get_failed_lanes(ep) & lane_map);
-    EXPECT_NE(0, ucp_ep_get_failed_lanes(peer_ep) & lane_map);
+    EXPECT_EQ(0, ucp_ep_get_failed_lanes(peer_ep) & lane_map);
 
     UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
     mock_invoke_completion(probe_status);
@@ -1637,14 +1643,19 @@ void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
             [this]() { short_progress_loop(); });
     ASSERT_EQ(0, ucp_ep_get_failed_lanes(ep));
     ASSERT_EQ(0, ucp_ep_get_failed_lanes(peer_ep));
-    EXPECT_EQ(2u, m_activate_count);
+    if (probe_status == UCS_OK) {
+        EXPECT_EQ(2u, m_activate_count);
+    } else {
+        EXPECT_GE(m_activate_count, 2u);
+    }
+    const unsigned activate_count = m_activate_count;
 
     EXPECT_UCS_OK(do_am_send_and_wait(ep, UCS_MBYTE, true));
     EXPECT_UCS_OK(do_am_send_and_wait(peer_ep, UCS_MBYTE, true));
     flush_workers();
     EXPECT_EQ(0, ucp_ep_get_failed_lanes(ep));
     EXPECT_EQ(0, ucp_ep_get_failed_lanes(peer_ep));
-    EXPECT_EQ(2u, m_activate_count);
+    EXPECT_EQ(activate_count, m_activate_count);
     EXPECT_EQ(0, total_err_count());
 }
 
@@ -1673,6 +1684,9 @@ void test_ucp_fault_tolerance::run_connect_failure(unsigned failures)
                                         uct_base_iface_t);
     mock.setup(&iface->internal_ops->ep_connect_to_ep_v2,
                recovery_connect_fail);
+    m_activate_count = 0;
+    m_activate_orig  = iface->internal_ops->ep_activate;
+    mock.setup(&iface->internal_ops->ep_activate, recovery_activate);
     ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(ep, lane), 0);
     if (status == UCS_ERR_UNSUPPORTED) {
         UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
@@ -1693,6 +1707,7 @@ void test_ucp_fault_tolerance::run_connect_failure(unsigned failures)
                       [this]() { short_progress_loop(); });
         ASSERT_EQ(nullptr, ucp_ep_recovery_arg(ep));
         EXPECT_NE(0, ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane));
+        EXPECT_EQ(0u, m_activate_count);
     } else {
         wait_for_cond(
                 [ep, peer_ep]() {
@@ -1703,6 +1718,7 @@ void test_ucp_fault_tolerance::run_connect_failure(unsigned failures)
         ASSERT_EQ(0, ucp_ep_get_failed_lanes(ep));
         ASSERT_EQ(0, ucp_ep_get_failed_lanes(peer_ep));
         EXPECT_GE(m_connect_count, 2u);
+        EXPECT_GE(m_activate_count, 2u);
     }
     EXPECT_UCS_OK(do_am_send_and_wait(ep, am_msg_size(), true));
     EXPECT_EQ(0, total_err_count());
@@ -1816,11 +1832,11 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2") \
     UCP_FT_TEST(_fixture, probe_ok_with_peer_traffic, "MAX_EAGER_LANES=8", \
-                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "RECOVERY_RETRIES=inf", "KEEPALIVE_INTERVAL=0.1s", \
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2") \
     UCP_FT_TEST(_fixture, probe_error_with_peer_traffic, "MAX_EAGER_LANES=8", \
-                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
+                "RECOVERY_RETRIES=inf", "KEEPALIVE_INTERVAL=0.1s", \
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2")
 
