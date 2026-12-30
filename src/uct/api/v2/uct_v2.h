@@ -1471,6 +1471,22 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
 
 /**
  * @ingroup UCT_RESOURCE
+ * @brief Activate an endpoint.
+ *
+ * The caller must ensure that both local and remote endpoints are ready for
+ * data transfer after initial connection setup or recovery.
+ *
+ * @param [in] ep Endpoint to activate.
+ *
+ * @return UCS_OK if activation succeeded or is not required. Any other return
+ *         value indicates activation failure and must be handled before
+ *         resuming data transfer on the endpoint.
+ */
+ucs_status_t uct_ep_activate(uct_ep_h ep);
+
+
+/**
+ * @ingroup UCT_RESOURCE
  * @brief Register a callback for endpoint-specific events.
  *
  * This routine sets the endpoint-specific event handler on @a iface.
