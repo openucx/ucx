@@ -403,8 +403,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_read_notif(uct_device_ep_h tl_ep,
                              0x00ffffffu;
     const uint32_t value   = doca_gpu_dev_verbs_bswap32(
             doca_gpu_dev_verbs_load_relaxed_sys_global(&cqe->imm_inval_pkey));
-    if ((opcode != DOCA_GPUNETIO_IB_MLX5_CQE_RESP_WR_IMM) ||
-        (cqe_qpn != qp->sq_num)) {
+    if ((opcode != MLX5_CQE_RESP_WR_IMM) || (cqe_qpn != qp->sq_num)) {
         // Includes request/response error CQEs and unexpected operations.
         return UCS_ERR_IO_ERROR;
     }
