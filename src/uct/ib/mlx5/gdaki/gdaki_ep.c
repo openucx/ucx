@@ -698,7 +698,7 @@ uct_rc_gdaki_ep_get_device_ep(uct_ep_h tl_ep, uct_device_ep_h *device_ep_p)
         dev_ep->atomic_va    = iface->atomic_buff;
         dev_ep->atomic_lkey  = htonl(iface->atomic_mr->lkey);
         dev_ep->sq_wqe_num   = sq_wqe_num;
-        dev_ep->sq_fc_mask   = (dev_ep->sq_wqe_num >> 1) - 1;
+        dev_ep->sq_fc_mask   = iface->sq_fc_mask;
         dev_ep->channel_mask = iface->num_channels - 1;
         dev_ep->rq_wqe_num   = rq_wqe_num;
         dev_ep->wq_stride    = sq_wqe_num * MLX5_SEND_WQE_BB + rq_bytes;

@@ -45,6 +45,7 @@ typedef struct {
     unsigned                   num_channels;
     unsigned                   rx_qp_len;
     unsigned                   ep_alloc_mode;
+    uint16_t                   sq_fc_mask;
     pthread_mutex_t            ep_init_lock;
     ucs_mpool_t                channel_pool;
     uct_rc_gdaki_devx_uar_t    *uar_wrap;

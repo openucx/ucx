@@ -44,15 +44,6 @@ static constexpr doca_gpu_dev_verbs_sync_scope uct_rc_gdaki_sync_scope =
                 DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA :
                 DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU;
 
-#ifndef UCT_RC_GDAKI_RESERVE_TICKET_FIRST
-#define UCT_RC_GDAKI_RESERVE_TICKET_FIRST 0
-#endif
-
-#if UCT_RC_GDAKI_RESERVE_TICKET_FIRST
-static_assert(uct_rc_gdaki_thread_scope == cuda::thread_scope_block,
-              "GDAKI ticket-first reservation requires CTA resource sharing");
-#endif
-
 #ifndef UCT_RC_GDA_USE_LDG
 #define UCT_RC_GDA_USE_LDG 0
 #endif
@@ -145,37 +136,11 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
             qp->sq_rsvd_index);
     cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> limit_ref(
             qp->sq_rsvd_limit);
-#if !UCT_RC_GDAKI_RESERVE_TICKET_FIRST
-    uint64_t reserved            = rsvd_ref.load(cuda::memory_order_relaxed);
-    const uint64_t initial_limit = uct_rc_mlx5_load_const(&ep->sq_wqe_num);
-
-    /* Initial SQ credits are guaranteed without a CQ poll. */
-    if ((count <= initial_limit) && (reserved <= initial_limit - count)) {
-        const uint64_t base = reserved;
-        if (rsvd_ref.compare_exchange_strong(reserved, base + count,
-                                             cuda::memory_order_relaxed)) {
-            return base;
-        }
-    }
-
-    uint64_t limit = limit_ref.load(cuda::memory_order_relaxed);
-
-    /* Bound new reservations so the producer at the tail can roll back. */
-    if (reserved + count > limit) {
-        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid);
-        if (rsvd_ref.load(cuda::memory_order_relaxed) + count > limit) {
-            return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
-        }
-    }
-
-#endif
 
     const uint64_t wqe_base = rsvd_ref.fetch_add(count,
                                                  cuda::memory_order_relaxed);
     const uint64_t wqe_end  = wqe_base + count;
-#if UCT_RC_GDAKI_RESERVE_TICKET_FIRST
-    uint64_t limit = limit_ref.load(cuda::memory_order_relaxed);
-#endif
+    uint64_t limit          = limit_ref.load(cuda::memory_order_relaxed);
     while (wqe_end > limit) {
         limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid);
         if (wqe_end <= limit) {
@@ -187,9 +152,7 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
                                              cuda::memory_order_relaxed)) {
             return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
         }
-#if UCT_RC_GDAKI_RESERVE_TICKET_FIRST
         limit = limit_ref.load(cuda::memory_order_relaxed);
-#endif
     }
 
     return wqe_base;
@@ -622,7 +585,11 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1,
+        auto *qp              = uct_rc_mlx5_gda_get_qp(ep, cid);
+        const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+        auto *db_ptr = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+                reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
+        uct_rc_mlx5_gda_db(ep, qp, qpn_ds, db_ptr, wqe_base, 1,
                            flags | UCT_DEVICE_FLAG_NODELAY);
 
         do {

@@ -70,6 +70,12 @@ ucs_config_field_t uct_rc_gdaki_iface_config_table[] = {
      ucs_offsetof(uct_rc_gdaki_iface_config_t, mlx5),
      UCS_CONFIG_TYPE_TABLE(uct_rc_mlx5_common_config_table)},
 
+    {"TX_CQ_MODERATION", "auto",
+     "Interval in send WQEs between periodic completion requests. Must be a\n"
+     "power of two no greater than the SQ depth. Auto uses half the SQ depth.",
+     ucs_offsetof(uct_rc_gdaki_iface_config_t, tx_cq_moderation),
+     UCS_CONFIG_TYPE_ULUNITS},
+
     {"NUM_CHANNELS", "1",
      "Number of channels. \nRounded up to the next power-of-2 value.\n"
      "Maximum value is 256.",
