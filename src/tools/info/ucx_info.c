@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -12,6 +12,7 @@
 
 #include <ucs/config/parser.h>
 #include <ucs/config/global_opts.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucm/api/ucm.h>
 #include <getopt.h>
@@ -302,6 +303,10 @@ int main(int argc, char **argv)
         print_type_info(tl_name);
     }
 
+    /* The devices discovered while querying the memory domains are released
+     * with the last memory domain, so keep them until the topology is printed */
+    ucs_process_state_hold();
+
     if ((print_opts & (PRINT_DEVICES | PRINT_SYS_TOPO)) ||
         (print_flags & UCS_CONFIG_PRINT_CONFIG)) {
         /* if UCS_CONFIG_PRINT_CONFIG is ON, trigger loading UCT modules by
@@ -313,6 +318,8 @@ int main(int argc, char **argv)
     if (print_opts & (PRINT_SYS_INFO | PRINT_MEMCPY_BW | PRINT_SYS_TOPO)) {
         print_sys_info(print_opts);
     }
+
+    ucs_process_state_release();
 
     if (print_flags & UCS_CONFIG_PRINT_CONFIG) {
         ucs_config_parser_print_all_opts(stdout, UCS_DEFAULT_ENV_PREFIX,

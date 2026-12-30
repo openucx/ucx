@@ -99,7 +99,6 @@ void UCS_F_CTOR ucs_init()
     ucs_log_early_init(); /* Must be called before all others */
     ucs_global_opts_init();
     ucs_init_ucm_opts();
-    ucs_memtype_cache_global_init();
     ucs_cpu_init();
     ucs_log_init();
     ucs_init_cpu_clocks_per_sec();
@@ -119,15 +118,21 @@ void UCS_F_CTOR ucs_init()
     ucs_async_global_init();
     ucs_numa_init();
     ucs_topo_init();
+    ucs_memtype_cache_global_init(); /* Released before the topology */
     ucs_rand_seed_init();
     ucs_debug("%s loaded at 0x%lx", ucs_sys_get_lib_path(),
               ucs_sys_get_lib_base_addr());
     ucs_debug("cmd line: %s", ucs_get_process_cmdline());
+    /* Before the modules, so their threads, e.g. VFS, are stopped before the
+     * identity caches are cleared */
+    ucs_sys_process_state_init();
     ucs_modules_load();
 }
 
 static void UCS_F_DTOR ucs_cleanup(void)
 {
+    ucs_sys_process_state_cleanup();
+    ucs_memtype_cache_cleanup();
     ucs_topo_cleanup();
     ucs_numa_cleanup();
     ucs_async_global_cleanup();
@@ -138,7 +143,7 @@ static void UCS_F_DTOR ucs_cleanup(void)
 #ifdef ENABLE_STATS
     ucs_stats_cleanup();
 #endif
-    ucs_memtype_cache_cleanup();
+    ucs_cleanup_cpu_clocks_per_sec();
     ucs_cleanup_ucm_opts();
     ucs_global_opts_cleanup();
     ucs_log_cleanup();

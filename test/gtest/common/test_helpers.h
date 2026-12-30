@@ -16,6 +16,7 @@
 #include <ucs/config/types.h>
 #include <ucs/sys/preprocessor.h>
 #include <ucs/sys/checker.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sock.h>
 #include <ucs/time/time.h>
@@ -1033,6 +1034,21 @@ public:
 
 private:
     pthread_mutex_t &m_mutex;
+};
+
+
+/**
+ * Register a process state handler until the end of the scope, so that a
+ * failed assertion does not leave a dangling handler
+ */
+class scoped_process_state_handler {
+public:
+    scoped_process_state_handler(void (*init)(void), void (*cleanup)(void));
+
+    ~scoped_process_state_handler();
+
+private:
+    ucs_process_state_handler_t m_handler;
 };
 
 

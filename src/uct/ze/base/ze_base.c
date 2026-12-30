@@ -10,6 +10,7 @@
 #include "ze_base.h"
 
 #include <ucs/sys/module.h>
+#include <ucs/sys/process_state.h>
 #include <ucs/sys/string.h>
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
@@ -362,6 +363,27 @@ ze_result_t uct_ze_base_init(void)
     return uct_ze_base.init_status;
 }
 
+/* The devices are added again to the topology, which is released with the
+ * process state */
+static void uct_ze_base_release(void)
+{
+    UCS_CLEANUP_ONCE(&uct_ze_base.init_once) {
+        uct_ze_base.init_status = ZE_RESULT_ERROR_UNINITIALIZED;
+    }
+}
+
+static ucs_process_state_handler_t uct_ze_base_process_state_handler = {
+    .cleanup = uct_ze_base_release
+};
+
+UCS_STATIC_INIT {
+    ucs_process_state_register(&uct_ze_base_process_state_handler);
+}
+
+UCS_STATIC_CLEANUP {
+    ucs_process_state_unregister(&uct_ze_base_process_state_handler);
+}
+
 const uct_ze_subdevice_t *uct_ze_base_get_subdevice_by_global_id(int global_id)
 {
     if (uct_ze_base_init() != ZE_RESULT_SUCCESS) {
@@ -568,8 +590,16 @@ uct_ze_base_query_md_resources(uct_component_h component,
                                uct_md_resource_desc_t **resources_p,
                                unsigned *num_resources_p)
 {
-    if ((uct_ze_base_init() != ZE_RESULT_SUCCESS) ||
-        (ze_num_subdevices == 0)) {
+    int num_subdevices;
+
+    /* Querying the resources of a component does not require a memory
+     * domain, so the last release could reset the initialization meanwhile */
+    ucs_process_state_hold();
+    num_subdevices = (uct_ze_base_init() == ZE_RESULT_SUCCESS) ?
+                     ze_num_subdevices : 0;
+    ucs_process_state_release();
+
+    if (num_subdevices == 0) {
         ucs_debug("ze initialization failed or no sub-devices, "
                   "returning empty resources");
         return uct_md_query_empty_md_resource(resources_p, num_resources_p);

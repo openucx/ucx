@@ -45,6 +45,7 @@ typedef uint32_t             ucs_short_time_t;
 
 
 void ucs_init_cpu_clocks_per_sec();
+void ucs_cleanup_cpu_clocks_per_sec();
 double ucs_get_cpu_clocks_per_sec();
 
 
