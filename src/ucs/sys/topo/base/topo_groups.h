@@ -144,6 +144,17 @@ void ucs_topo_release_group(ucs_topo_group_t *group);
 
 
 /**
+ * Get the number of PCI functions of all NICs in a topology group. Each system
+ * device of a NIC element is one PCI function of the NIC.
+ *
+ * @param [in] group  Topology group.
+ *
+ * @return Number of PCI functions of the group's NICs.
+ */
+size_t ucs_topo_group_num_nic_functions(const ucs_topo_group_t *group);
+
+
+/**
  * Build system topology groups (internal function).
  *
  * @param [in]  devices            Array of registered system devices.
