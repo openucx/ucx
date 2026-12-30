@@ -46,7 +46,8 @@ ucp_proto_rndv_mtype_init(const ucp_proto_init_params_t *init_params,
 
 /**
  * Reschedule a pending throttled request after a fragment is released back to
- * the mpool, from the first @a num_queues queues.  Dequeue priority:
+ * the mpool, or a copy to a fragment completes if the copies are limited, from
+ * the first @a num_queues queues.  Dequeue priority:
  * PUT/GET > RTR.
  *
  * Priority rationale:
@@ -95,6 +96,19 @@ ucp_proto_rndv_mtype_frag_has_reserve(ucp_context_h context)
 
     /* A reserved pool exists whenever the quota is limited */
     return (max_mem != UCS_MEMUNITS_INF) && (max_mem != UCS_MEMUNITS_AUTO);
+}
+
+/* Throttle a request until ucp_proto_rndv_mtype_fc_reschedule_pending() */
+static UCS_F_ALWAYS_INLINE void
+ucp_proto_rndv_mtype_fc_enqueue(ucp_request_t *req, unsigned fc_op)
+{
+    ucp_worker_h worker = req->send.ep->worker;
+
+    UCP_WORKER_STAT_RNDV(worker, MTYPE_FC_THROTTLED, 1);
+    ucs_assert(req->send.rndv.fc_state == UCP_REQUEST_RNDV_MTYPE_FC_NONE);
+    req->send.rndv.fc_state = UCP_REQUEST_RNDV_MTYPE_FC_QUEUED;
+    ucs_queue_push(&worker->rndv_mtype_fc.pending_q[fc_op],
+                   &req->send.rndv.fc.queue_elem);
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t
@@ -159,11 +173,7 @@ ucp_proto_rndv_mtype_request_init(ucp_request_t *req,
                   (fc_op == UCP_WORKER_RNDV_FC_OP_RTR) ? "rtr" : "put/get",
                   ucs_memory_type_names[frag_mem_type],
                   frag_sys_dev);
-    UCP_WORKER_STAT_RNDV(worker, MTYPE_FC_THROTTLED, 1);
-    ucs_assert(req->send.rndv.fc_state == UCP_REQUEST_RNDV_MTYPE_FC_NONE);
-    req->send.rndv.fc_state = UCP_REQUEST_RNDV_MTYPE_FC_QUEUED;
-    ucs_queue_push(&worker->rndv_mtype_fc.pending_q[fc_op],
-                   &req->send.rndv.fc.queue_elem);
+    ucp_proto_rndv_mtype_fc_enqueue(req, fc_op);
 
     return UCS_ERR_NO_RESOURCE;
 }
@@ -350,7 +360,12 @@ ucp_proto_rndv_mtype_mdesc_release(ucp_request_t *req)
 
     ucs_mpool_put_inline(mdesc);
     req->send.rndv.mdesc = NULL;
-    ucp_proto_rndv_mtype_fc_reschedule_pending(worker, num_queues);
+
+    /* Without a quota, the queued requests do not wait for a fragment but for a
+     * copy to complete, see ucp_proto_rndv_put_mtype_copy_progress() */
+    if (ucp_proto_rndv_mtype_frag_has_reserve(worker->context)) {
+        ucp_proto_rndv_mtype_fc_reschedule_pending(worker, num_queues);
+    }
 }
 
 static UCS_F_ALWAYS_INLINE ucs_status_t

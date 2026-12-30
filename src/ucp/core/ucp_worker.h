@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -361,6 +361,12 @@ enum {
 };
 
 
+/* The send pipelines of a worker wait if this number of copies to cuda
+ * fragments is in progress. The copies have to keep the GPU busy until the next
+ * progress: 64 copies of 4 MB take about 0.5 ms on GB200. */
+#define UCP_WORKER_RNDV_PPLN_MAX_COPIES 64
+
+
 /**
  * UCP worker (thread context).
  */
@@ -467,6 +473,8 @@ typedef struct ucp_worker {
         /* Pending queues indexed by UCP_WORKER_RNDV_FC_OP_*,
          * ordered by descending priority (GET/PUT = 0, RTR = 1) */
         ucs_queue_head_t             pending_q[UCP_WORKER_RNDV_FC_OP_LAST];
+        /* Number of copies to cuda fragments in progress in send pipelines */
+        unsigned                     ppln_copies;
     } rndv_mtype_fc;
 
     struct {
