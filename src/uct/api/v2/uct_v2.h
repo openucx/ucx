@@ -439,7 +439,10 @@ typedef enum {
     UCT_EP_CONNECT_TO_EP_PARAM_FIELD_DEVICE_ADDR_LENGTH = UCS_BIT(0),
 
     /** Endpoint address length */
-    UCT_EP_CONNECT_TO_EP_PARAM_FIELD_EP_ADDR_LENGTH     = UCS_BIT(1)
+    UCT_EP_CONNECT_TO_EP_PARAM_FIELD_EP_ADDR_LENGTH     = UCS_BIT(1),
+
+    /** The peer has enabled device notification reception. */
+    UCT_EP_CONNECT_TO_EP_FLAG_REMOTE_RX_NOTIF           = UCS_BIT(2)
 } uct_ep_connect_to_ep_param_field_t;
 
 
@@ -1467,6 +1470,22 @@ ucs_status_t uct_md_mem_attach(uct_md_h md, const void *mkey_buffer,
  * @return Error code returned by the transport.
  */
 ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Activate an endpoint.
+ *
+ * The caller must ensure that both local and remote endpoints are ready for
+ * data transfer after initial connection setup or recovery.
+ *
+ * @param [in] ep Endpoint to activate.
+ *
+ * @return UCS_OK if activation succeeded or is not required. Any other return
+ *         value indicates activation failure and must be handled before
+ *         resuming data transfer on the endpoint.
+ */
+ucs_status_t uct_ep_activate(uct_ep_h ep);
 
 
 /**

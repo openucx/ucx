@@ -883,6 +883,7 @@ static uct_ud_iface_ops_t uct_ud_mlx5_iface_ops = {
             .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
             .ep_put_short_v2        = (uct_ep_put_short_v2_func_t)
                     ucs_empty_function_return_unsupported,
+            .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
             .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
         },
         .create_cq      = uct_ud_mlx5_create_cq,
@@ -1014,7 +1015,7 @@ static UCS_CLASS_INIT_FUNC(uct_ud_mlx5_iface_t, uct_md_h tl_md,
         return status;
     }
 
-    sq_length = ucs_roundup_pow2(tx_queue_len * md->dv_tx_wqe_ratio.ud);
+    sq_length = ucs_roundup_pow2_or0(tx_queue_len * md->dv_tx_wqe_ratio.ud);
 
     init_attr.flags                 = UCT_IB_CQ_IGNORE_OVERRUN;
     init_attr.cq_len[UCT_IB_DIR_TX] = sq_length;

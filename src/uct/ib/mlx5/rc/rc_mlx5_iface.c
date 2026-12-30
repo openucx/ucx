@@ -234,10 +234,10 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
 #endif
 
         /* Save last completed WQE. TX QP resources are reserved until purge. */
-        ep->tx.wq.ft_ci            = ep->tx.wq.prev_sw_pi -
-                                     (ep->tx.wq.bb_max -
-                                      uct_rc_txqp_available(&ep->super.txqp));
-        ep->err_handler_inprogress = 1;
+        ep->tx.wq.ft_ci = ep->tx.wq.prev_sw_pi -
+                          (ep->tx.wq.bb_max -
+                           uct_rc_txqp_available(&ep->super.txqp));
+        ep->flags      |= UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS;
 
         ucs_debug("ep %p outstanding WQE range (%u, %u)", ep, ep->tx.wq.ft_ci,
                   ep->tx.wq.sw_pi);
@@ -252,7 +252,7 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
     uct_ib_mlx5_completion_with_err(ib_iface, arg, &ep->tx.wq, log_lvl);
 
 out_update_tx_res:
-    if (!(ep->err_handler_inprogress)) {
+    if (!(ep->flags & UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS)) {
         uct_rc_txqp_purge_outstanding(iface, &ep->super.txqp, ep_status, pi, 0);
         uct_rc_mlx5_ep_update_tx_qp_res(ep, pi);
     }
@@ -1033,6 +1033,7 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_iface_t,
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
                                               md->ddp_support_dv.rc,
                                               &config->rc_mlx5_common,
                                               "rc_mlx5");
@@ -1284,20 +1285,21 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
 static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .super = {
         .super = {
-            .iface_query_v2         = uct_rc_mlx5_iface_query_v2,
-            .iface_estimate_perf    = uct_rc_iface_estimate_perf,
-            .iface_vfs_refresh      = uct_rc_iface_vfs_refresh,
-            .ep_query               = uct_rc_mlx5_base_ep_query,
-            .ep_invalidate          = uct_rc_mlx5_base_ep_invalidate,
-            .ep_connect_to_ep_v2    = uct_rc_mlx5_ep_connect_to_ep_v2,
-            .iface_is_reachable_v2  = uct_rc_mlx5_iface_is_reachable_v2,
-            .ep_is_connected        = uct_rc_mlx5_base_ep_is_connected,
-            .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
-            .ep_put_sgl_zcopy       = uct_rc_mlx5_ep_put_sgl_zcopy,
-            .ep_get_sgl_zcopy       = uct_rc_mlx5_ep_get_sgl_zcopy,
-            .ep_outstanding_purge   = uct_rc_mlx5_ep_outstanding_purge,
-            .ep_put_short_v2        = uct_rc_mlx5_base_ep_put_short_v2,
-            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler
+            .iface_query_v2             = uct_rc_mlx5_iface_query_v2,
+            .iface_estimate_perf        = uct_rc_iface_estimate_perf,
+            .iface_vfs_refresh          = uct_rc_iface_vfs_refresh,
+            .ep_query                   = uct_rc_mlx5_base_ep_query,
+            .ep_invalidate              = uct_rc_mlx5_base_ep_invalidate,
+            .ep_connect_to_ep_v2        = uct_rc_mlx5_ep_connect_to_ep_v2,
+            .iface_is_reachable_v2      = uct_rc_mlx5_iface_is_reachable_v2,
+            .ep_is_connected            = uct_rc_mlx5_base_ep_is_connected,
+            .ep_get_device_ep           = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+            .ep_put_sgl_zcopy           = uct_rc_mlx5_ep_put_sgl_zcopy,
+            .ep_get_sgl_zcopy           = uct_rc_mlx5_ep_get_sgl_zcopy,
+            .ep_outstanding_purge       = uct_rc_mlx5_ep_outstanding_purge,
+            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler,
+            .ep_put_short_v2            = uct_rc_mlx5_base_ep_put_short_v2,
+            .ep_activate                = uct_rc_mlx5_ep_activate
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
         .destroy_cq     = uct_rc_mlx5_iface_common_destroy_cq,

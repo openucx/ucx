@@ -343,6 +343,10 @@ typedef ucs_status_t (*uct_iface_set_ep_event_func_t)(
         uct_iface_h iface, const uct_iface_set_ep_event_params_t *params);
 
 
+/* Activate an endpoint after the upper-layer handshake. */
+typedef ucs_status_t (*uct_ep_activate_func_t)(uct_ep_h ep);
+
+
 /* Internal operations, not exposed by the external API */
 typedef struct uct_iface_internal_ops {
     uct_iface_query_v2_func_t        iface_query_v2;
@@ -359,6 +363,7 @@ typedef struct uct_iface_internal_ops {
     uct_ep_outstanding_purge_func_t  ep_outstanding_purge;
     uct_iface_set_ep_event_func_t    iface_set_ep_event_handler;
     uct_ep_put_short_v2_func_t       ep_put_short_v2;
+    uct_ep_activate_func_t           ep_activate;
 } uct_iface_internal_ops_t;
 
 
