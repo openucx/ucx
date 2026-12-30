@@ -15,7 +15,7 @@ def githubHelper = null
 def pipelineOverviewUrl = ""
 
 if (params.githubData) {
-  withCredentials([usernamePassword(credentialsId: 'github-token', passwordVariable: 'GIT_PASSWORD', usernameVariable: 'GIT_USERNAME')]) {
+  withCredentials([usernamePassword(credentialsId: 'svc-ucx-github-token', passwordVariable: 'GIT_PASSWORD', usernameVariable: 'GIT_USERNAME')]) {
     githubHelper = GithubHelper.getInstance("${GIT_PASSWORD}", params.githubData)
   }
 

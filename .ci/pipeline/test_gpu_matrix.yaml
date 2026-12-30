@@ -22,7 +22,7 @@ kubernetes:
   privileged: true
 
 credentials:
-  - {credentialsId: 'svcnbu-swx-hpcx-scctl', usernameVariable: 'SERVICE_USER_USERNAME', passwordVariable: 'SERVICE_USER_PASSWORD'}
+  - {credentialsId: 'svc-ucx-scctl', usernameVariable: 'SERVICE_USER_USERNAME', passwordVariable: 'SERVICE_USER_PASSWORD'}
   - {credentialsId: 'ucx_harbor_credentials', usernameVariable: 'REPO_USER', passwordVariable: 'REPO_PASS'}
 
 
@@ -70,7 +70,7 @@ taskName: '${arch}/${name}/w${worker}'
 steps:
   - name: Allocate Environment
     containerSelector: "{name: 'build_helper_ucx'}"
-    credentialsId: "svcnbu-swx-hpcx-scctl"
+    credentialsId: "svc-ucx-scctl"
     parallel: false
     run: |
       .ci/scripts/run_slurm_allocation.sh \
@@ -113,7 +113,7 @@ steps:
 pipeline_stop:
   containerSelector:
     - "{name: 'build_helper_ucx'}"
-  credentialsId: "svcnbu-swx-hpcx-scctl"
+  credentialsId: "svc-ucx-scctl"
   parallel: false
   run: |
     set -x

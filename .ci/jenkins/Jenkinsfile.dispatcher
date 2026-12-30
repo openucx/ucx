@@ -9,7 +9,7 @@
 import ipp.blossom.*
 
 def githubHelper = null
-withCredentials([usernamePassword(credentialsId: 'github-token', passwordVariable: 'GIT_PASSWORD', usernameVariable: 'GIT_USERNAME')]) {
+withCredentials([usernamePassword(credentialsId: 'svc-ucx-github-token', passwordVariable: 'GIT_PASSWORD', usernameVariable: 'GIT_USERNAME')]) {
   githubHelper = GithubHelper.getInstance("${GIT_PASSWORD}", VARIABLE_FROM_POST)
 }
 
