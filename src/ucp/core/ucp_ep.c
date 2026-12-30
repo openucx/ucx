@@ -290,6 +290,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
     memset(&ep->ext->ep_match, 0, sizeof(ep->ext->ep_match));
 
     ucs_hlist_head_init(&ep->ext->proto_reqs);
+    ucs_hlist_head_init(&ep->ext->pending_rma_reqs);
 
     memset(ep->uct_eps, 0, sizeof(ep->uct_eps));
 #if ENABLE_DEBUG_DATA
@@ -534,7 +535,8 @@ static int ucp_ep_remove_filter(const ucs_callbackq_elem_t *elem, void *arg)
         ucp_ep_set_failed_remove_filter(elem, arg) ||
         ucp_ep_wireup_eps_progress_filter(elem, arg) ||
         ucp_proto_rndv_mtype_fc_reschedule_filter(elem, arg) ||
-        ucp_ep_tf_purge_remove_filter(elem, arg)) {
+        ucp_ep_tf_purge_remove_filter(elem, arg) ||
+        ucp_ep_pending_rma_reqs_resume_filter(elem, arg)) {
         return 1;
     }
 
@@ -552,6 +554,7 @@ void ucp_ep_destroy_base(ucp_ep_h ep)
     ucp_ep_refcount_assert(ep, discard, ==, 0);
     ucp_ep_refcount_assert(ep, probe, ==, 0);
     ucs_assert(ucs_hlist_is_empty(&ep->ext->proto_reqs));
+    ucs_assert(ucs_hlist_is_empty(&ep->ext->pending_rma_reqs));
 
     if (!(ep->flags & UCP_EP_FLAG_INTERNAL)) {
         ucs_assert(worker->num_all_eps > 0);
@@ -2542,6 +2545,13 @@ static ucp_lane_map_t ucp_ep_tf_held_lanes(ucp_ep_h ep)
     return held;
 }
 
+/* Caller fails the endpoint. One status and message for every such path. */
+static ucs_status_t ucp_ep_report_no_alternative_path(ucp_ep_h ep)
+{
+    ucs_error("ep %p: no alternative path for recovery", ep);
+    return UCS_ERR_ENDPOINT_TIMEOUT;
+}
+
 int ucp_ep_recovery_progress(ucp_ep_h ep)
 {
     ucp_worker_h worker = ep->worker;
@@ -2567,9 +2577,19 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
         goto done;
     }
 
+    failed = ucp_ep_get_failed_lanes(ep);
+    if ((failed != 0) && (ucp_ep_get_live_lanes(ep) == 0)) {
+        /* Includes UCX_RECOVERY_RETRIES=inf. Keepalive can observe this
+         * before the deferred failure runs. set_lanes_failed() cannot run
+         * under the async lock held by this progress call. */
+        status = ucp_ep_report_no_alternative_path(ep);
+        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+        ret = 1;
+        goto done;
+    }
+
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
 
-    failed = ucp_ep_get_failed_lanes(ep);
     if (failed == 0) {
         /* A peer request moves the transport endpoint to error and waits
          * for that completion before this lane is failed. Recovery stays
@@ -2731,19 +2751,16 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     goto done;
 
 exhausted:
-    if (ucp_ep_get_live_lanes(ep) == 0) {
-        ucs_error("ep %p: recovery retries exhausted", ep);
-        ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_ENDPOINT_TIMEOUT);
-        ret = 1;
-    } else {
-        ucs_diag("ep %p: recovery retries exhausted, giving up on "
-                 "failed lanes 0x%" PRIx64,
-                 ep, (uint64_t)failed);
-        ucp_ep_discard_lanes(ep, failed, UCS_ERR_ENDPOINT_TIMEOUT,
-                             ep->cfg_index);
-        ucp_ep_recovery_arg_free(ep);
-        ret = 1;
-    }
+    /* A fully failed endpoint is rejected above, before a retry is
+     * counted. */
+    ucs_assertv(ucp_ep_get_live_lanes(ep) != 0, "ep %p", ep);
+    ucs_diag("ep %p: recovery retries exhausted, giving up on "
+             "failed lanes 0x%" PRIx64,
+             ep, (uint64_t)failed);
+    ucp_ep_discard_lanes(ep, failed, UCS_ERR_ENDPOINT_TIMEOUT,
+                         ep->cfg_index);
+    ucp_ep_recovery_arg_free(ep);
+    ret = 1;
 
 done:
     UCS_ASYNC_UNBLOCK(&worker->async);
@@ -3533,6 +3550,15 @@ ucp_ep_failover_reconfig(ucp_ep_h ucp_ep, ucp_lane_map_t failed_lanes,
         /* No AM lane (or other reconfig failure): fail the whole EP so all
          * lanes are discarded and flush can complete. Do not arm recovery. */
         return status;
+    }
+
+    if (ucp_ep_get_live_lanes(ucp_ep) == 0) {
+        /* Reconfig moved cfg_index and left the old configuration
+         * referenced. Discard would set UCP_EP_FLAG_FAILED and skip the
+         * user error callback. */
+        ucp_ep_config_reactivate_worker_ifaces(ucp_ep->worker, old_cfg_index,
+                                               ucp_ep->cfg_index);
+        return ucp_ep_report_no_alternative_path(ucp_ep);
     }
 
     ucp_ep_discard_lanes(ucp_ep, failed_lanes, discard_status, old_cfg_index);
@@ -5670,6 +5696,8 @@ void ucp_ep_reqs_purge(ucp_ep_h ucp_ep, ucs_status_t status)
             ucp_ep_rma_remote_request_completed(ucp_ep);
         }
     }
+
+    ucp_ep_pending_rma_reqs_purge(ucp_ep, status);
 }
 
 static ucs_status_t ucp_ep_query_transport(ucp_ep_h ep, ucp_ep_attr_t *attr)

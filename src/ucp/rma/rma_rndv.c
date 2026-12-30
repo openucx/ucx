@@ -208,7 +208,8 @@ ucp_rma_rndv_send_ats_err(ucp_ep_h ep, ucs_ptr_map_key_t remote_req_id,
         return;
     }
 
-    ucp_proto_request_send_init(req, ep, 0);
+    req->send.ep = ep;
+    req->flags   = 0;
     ucp_rndv_req_send_ack(req, 0, remote_req_id, status, UCP_AM_ID_RNDV_ATS,
                           "send_ats_err");
 }

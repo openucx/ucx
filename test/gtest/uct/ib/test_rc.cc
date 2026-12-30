@@ -127,6 +127,15 @@ UCS_TEST_P(test_rc, flush_fc, "FLUSH_MODE?=fc") {
     } while (status != UCS_OK);
 }
 
+UCS_TEST_P(test_rc, flush_cancel_idle)
+{
+    flush();
+    EXPECT_FALSE(rc_ep(m_e1)->flags & UCT_RC_EP_FLAG_FLUSH_CANCEL);
+    ASSERT_UCS_OK(uct_ep_flush(m_e1->ep(0), UCT_FLUSH_FLAG_CANCEL, NULL));
+    EXPECT_TRUE(rc_ep(m_e1)->flags & UCT_RC_EP_FLAG_FLUSH_CANCEL);
+    ASSERT_UCS_OK(uct_ep_flush(m_e1->ep(0), UCT_FLUSH_FLAG_CANCEL, NULL));
+}
+
 UCS_TEST_P(test_rc, fence_am_short_consumed, "RC_FENCE=weak")
 {
     uct_ib_fence_info_t *fence_info;

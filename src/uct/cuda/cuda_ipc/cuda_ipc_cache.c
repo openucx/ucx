@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2018-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -626,8 +627,8 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
                                      ucs_log_level_t log_level)
 {
     uct_cuda_ipc_rkey_t *key = &ext_key->super;
-    int pidfd, local_fd;
     ucs_status_t status;
+    int local_fd;
 
     if (key->ph.handle.posix_fd.system_id != ucs_get_system_id()) {
         ucs_debug("posix_fd import: different machine "
@@ -645,18 +646,10 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
         return UCS_ERR_UNREACHABLE;
     }
 
-    pidfd = syscall(SYS_pidfd_open, (int)key->pid, 0);
-    if (pidfd < 0) {
-        ucs_log(log_level, "pidfd_open(%d) failed: %m", (int)key->pid);
-        return UCS_ERR_IO_ERROR;
-    }
-
-    local_fd = syscall(SYS_pidfd_getfd, pidfd, key->ph.handle.posix_fd.fd, 0);
-    if (local_fd < 0) {
-        ucs_log(log_level, "pidfd_getfd(pidfd=%d, pid=%d, fd=%d) failed: %m",
-                pidfd, (int)key->pid, key->ph.handle.posix_fd.fd);
-        status = UCS_ERR_IO_ERROR;
-        goto close_pidfd;
+    status = ucs_sys_pidfd_getfd(key->pid, key->ph.handle.posix_fd.fd,
+                                 log_level, &local_fd);
+    if (status != UCS_OK) {
+        return status;
     }
 
     status = uct_cuda_ipc_open_memhandle_vmm(
@@ -665,8 +658,6 @@ uct_cuda_ipc_open_memhandle_posix_fd(uct_cuda_ipc_extended_rkey_t *ext_key,
     close(local_fd);
     ucs_trace("posix_fd import from pid=%d: %s", (int)key->pid,
               ucs_status_string(status));
-close_pidfd:
-    close(pidfd);
     return status;
 }
 #endif /* HAVE_DECL_SYS_PIDFD_GETFD */
