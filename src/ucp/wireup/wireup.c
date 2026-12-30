@@ -1438,6 +1438,7 @@ static void ucp_wireup_lanes_addr_request_reply(
 {
     ucp_lane_map_t peer_unaware, to_rebuild, rebuilt, provided;
     ucp_lane_index_t lane;
+    ucp_ep_recovery_arg_t *arg;
     ucp_ep_recovery_probe_t *probe;
     ucs_status_t status;
 
@@ -1467,17 +1468,23 @@ static void ucp_wireup_lanes_addr_request_reply(
                                                address, address_length);
 
     provided = rebuilt;
-    ucs_for_each_bit(lane, to_rebuild) {
-        if (!ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
-            continue;
+    arg      = ucp_ep_recovery_arg(ep);
+    if (arg != NULL) {
+        ucs_for_each_bit(lane, to_rebuild) {
+            if (!ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
+                continue;
+            }
+
+            probe = &arg->probe[lane];
+            if (probe->peer_request_id != reply->request_id) {
+                probe->peer_request_id = reply->request_id;
+                probe->remote_ready    = 0;
+            }
+
+            probe->ready_sent = 0;
         }
-        probe = &ucp_ep_recovery_arg(ep)->probe[lane];
-        if (probe->peer_request_id != reply->request_id) {
-            probe->peer_request_id = reply->request_id;
-            probe->remote_ready    = 0;
-        }
-        probe->ready_sent = 0;
     }
+
     ucs_debug("ep %p: LANES_ADDR_REQ requested=0x%" PRIx64
               " provided=0x%" PRIx64 " to_rebuild=0x%" PRIx64
               " rebuilt=0x%" PRIx64,
@@ -1935,6 +1942,7 @@ static UCS_F_NOINLINE void ucp_wireup_process_lanes_addr_reply(
     ucp_wireup_lane_token_t rx_tokens[UCP_MAX_LANES];
     ucp_lane_map_t rebuilt, acked;
     ucp_lane_index_t lane;
+    ucp_ep_recovery_arg_t *arg;
 
     ucp_ep_update_remote_id(ep, msg->src_ep_id);
 
@@ -1943,9 +1951,13 @@ static UCS_F_NOINLINE void ucp_wireup_process_lanes_addr_reply(
                                                     ucp_ep_get_failed_lanes(ep),
                                             remote_address, address,
                                             address_length);
-    ucs_for_each_bit(lane, rebuilt) {
-        ucp_ep_recovery_arg(ep)->probe[lane].ready_sent = 0;
+    arg     = ucp_ep_recovery_arg(ep);
+    if (arg != NULL) {
+        ucs_for_each_bit(lane, rebuilt) {
+            arg->probe[lane].ready_sent = 0;
+        }
     }
+
     ucp_ep_recovery_on_reply_received(ep);
 
     ucs_debug("ep %p: LANES_ADDR_REP requested=0x%" PRIx64
