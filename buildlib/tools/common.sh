@@ -296,6 +296,13 @@ get_ib_bf_devices() {
 # Check host state
 #
 check_machine() {
+	if compgen -G '/sys/class/infiniband/*' >/dev/null && \
+	   ! command -v ibv_devinfo >/dev/null 2>&1
+	then
+		echo "ibv_devinfo is required to check the RDMA port state"
+		exit 1
+	fi
+
 	# Check IB devices on state INIT
 	init_dev=$(get_ib_devices PORT_INIT)
 	if [ -n "${init_dev}" ]

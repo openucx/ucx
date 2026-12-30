@@ -1,6 +1,6 @@
 #!/bin/bash -eExl
 #
-# Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See file LICENSE for terms.
 #
@@ -51,7 +51,7 @@ build_static() {
 		# allow server to start
 		sleep 10
 		UCX_TLS=$tls ./ucp_hello_world_static ${server_port_arg} -n localhost
-		wait ${pid} || true
+		wait ${PID}
 	done
 
 	export LD_LIBRARY_PATH=$SAVE_LD_LIBRARY_PATH

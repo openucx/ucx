@@ -47,6 +47,7 @@ jobs:
         retryCountOnTaskFailure: 5
 
       - bash: |
+          set -eE
           source ./buildlib/az-helpers.sh
           set -x
           git log -1 HEAD
@@ -56,14 +57,17 @@ jobs:
           git-clang-format --diff ${BASE_SOURCEVERSION} ${BUILD_SOURCEVERSION} > format.patch
           echo "Generated patch file:"
           cat format.patch
-          if [ "`cat format.patch`" = "no modified files to format" ]; then
-              exit
-          fi
+          case "$(cat format.patch)" in
+              "no modified files to format"|"clang-format did not modify any files")
+                  exit 0
+                  ;;
+          esac
           git apply format.patch
           if ! git diff --quiet --exit-code
           then
               url="https://github.com/openucx/ucx/wiki/Code-style-checking"
-              azure_complete_with_issues "Code is not formatted according to the code style, see $url for more info."
+              azure_log_issue "Code is not formatted according to the code style, see $url for more info."
+              exit 1
           fi
         condition: eq(variables['Build.Reason'], 'PullRequest')
 

@@ -143,7 +143,7 @@ build_release_pkg() {
 			exit 1
 		fi
 		echo "==== Test install RPM (dry-run) ===="
-		if rpm -q rpm >/dev/null 2>&1; then
+		if rpm -qa >/dev/null 2>&1; then
 			rpm -Uvh --test ${PWD}/rpm-dist/*/*.rpm
 		else
 			azure_log_warning "Skip RPM install test: rpm db not readable as non-root"
@@ -507,16 +507,26 @@ build_musa() {
 #
 # Build with clang compiler
 #
-build_clang() {
-	if which clang > /dev/null 2>&1
+build_clang() (
+	if ! command -v clang >/dev/null 2>&1
 	then
-		echo "==== Build with clang compiler ===="
-		${WORKSPACE}/contrib/configure-devel --prefix=$ucx_inst CC=clang CXX=clang++
-		$MAKEP
-		$MAKEP install
-	else
-		echo "==== Not building with clang compiler ===="
+		az_module_load dev/clang-latest
 	fi
+	clang --version
+	echo "==== Build with clang compiler ===="
+	${WORKSPACE}/contrib/configure-devel --prefix=$ucx_inst CC=clang CXX=clang++
+	$MAKEP
+	$MAKEP install
+)
+
+#
+# Build with the current GCC compiler
+#
+build_gcc_config() {
+	echo "==== Build with GCC compiler ($(gcc --version | head -1)) ===="
+	${WORKSPACE}/contrib/configure-devel "$@" --prefix=$ucx_inst
+	$MAKEP
+	$MAKEP install
 }
 
 #
@@ -538,10 +548,7 @@ build_gcc() {
 	then
 		if az_module_load $GCC_MODULE
 		then
-			echo "==== Build with GCC compiler ($(gcc --version|head -1)) ===="
-			${WORKSPACE}/contrib/configure-devel "$@" --prefix=$ucx_inst
-			$MAKEP
-			$MAKEP install
+			build_gcc_config "$@"
 			az_module_unload $GCC_MODULE
 		fi
 	else
@@ -550,7 +557,7 @@ build_gcc() {
 }
 
 build_no_devx() {
-	build_gcc --with-devx=no
+	build_gcc_config --with-devx=no
 }
 
 build_no_gga() {
@@ -561,11 +568,11 @@ build_no_gga() {
 }
 
 build_no_openmp() {
-	build_gcc --disable-openmp
+	build_gcc_config --disable-openmp
 }
 
 build_gcc_debug_opt_with_dndebug() {
-	build_gcc CFLAGS="-Og -DNDEBUG" CXXFLAGS="-Og -DNDEBUG"
+	build_gcc_config CFLAGS="-Og -DNDEBUG" CXXFLAGS="-Og -DNDEBUG"
 }
 
 #
@@ -587,6 +594,11 @@ build_armclang() {
 		${WORKSPACE}/contrib/configure-devel --prefix=$ucx_inst CC=armclang CXX=armclang++
 		$MAKEP
 		$MAKEP install
+	else
+		rm -f ${armclang_test_file} ${armclang_test_file}.out
+		az_module_unload $ARM_MODULE
+		azure_log_error "armclang compiler is unavailable or unusable"
+		return 1
 	fi
 
 	rm -rf ${armclang_test_file} ${armclang_test_file}.out

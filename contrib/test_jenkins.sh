@@ -214,7 +214,7 @@ run_loopback_app() {
 	taskset -c $affinity ${test_exe} ${test_args} &
 	pid=$!
 
-	wait_app ${pid} "${test_exe} loopback" || true
+	wait_app ${pid} "${test_exe} loopback"
 }
 
 expect_failure() {
@@ -272,7 +272,12 @@ run_client_server_app() {
 	then
 		kill -9 ${server_pid} || true # ignore failure
 	fi
-	wait_app ${server_pid} "${test_exe} server" || true
+	if [ $kill_server -eq 1 ] || [ $error_emulation -eq 1 ]
+	then
+		wait_app ${server_pid} "${test_exe} server" || true
+	else
+		wait_app ${server_pid} "${test_exe} server"
+	fi
 }
 
 run_hello() {
@@ -1209,7 +1214,8 @@ test_ucs_dlopen() {
 	$APP_TIMEOUT ./test/apps/test_dlopen_cfg_print
 }
 
-test_ucp_dlopen() {
+test_ucp_dlopen() (
+	set -o pipefail
 	# Make sure UCP library, when opened with dlopen(), loads CMA module
 	LIB_CMA=`find ${ucx_inst} -name libuct_cma.so.0`
 	if [ -n "$LIB_CMA" ]
@@ -1235,7 +1241,7 @@ test_ucp_dlopen() {
 		echo "IB module was loaded even though it was disabled"
 		exit 1
 	fi
-}
+)
 
 test_ucm_hooks() {
     total=30
@@ -1335,10 +1341,7 @@ test_env_var_aliases() {
 
 test_malloc_hook() {
 	echo "==== Running malloc hooks test ===="
-	if [ -x ./test/apps/test_tcmalloc ]
-	then
-		$APP_TIMEOUT ./test/apps/test_tcmalloc
-	fi
+	$APP_TIMEOUT ./test/apps/test_tcmalloc
 }
 
 test_no_cuda_context() {
@@ -1611,7 +1614,7 @@ run_ucx_tl_check() {
 # Run release mode tests
 #
 run_release_mode_tests() {
-	build release --enable-gtest
+	build release --enable-gtest --enable-test-apps
 	test_profiling
 	test_ucs_load
 	test_ucp_dlopen
