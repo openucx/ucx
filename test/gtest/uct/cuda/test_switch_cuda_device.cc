@@ -409,6 +409,16 @@ protected:
         }
     }
 
+    /* Every chunk is GPUDirect RDMA capable, but the driver pins only within a
+     * single allocation */
+    void test_gdr_vmm_multi_handle_not_gdr_capable()
+    {
+        cuda_gdr_vmm_mem_buffer buffer(4 * UCS_MBYTE, UCS_MEMORY_TYPE_CUDA, 2);
+
+        query_gdr_capable(buffer.ptr(), buffer.chunk_size(), 1);
+        query_gdr_capable(buffer.ptr(), buffer.size(), 0);
+    }
+
     template<class T> void test_registrable_iff_exportable()
     {
         constexpr size_t size = 4 * UCS_MBYTE;
@@ -701,6 +711,42 @@ UCS_TEST_P(test_mem_alloc_device, gdr_vmm_mem_gdr_capable)
     cuda_gdr_vmm_mem_buffer buffer(size, UCS_MEMORY_TYPE_CUDA);
 
     query_gdr_capable(buffer.ptr(), size, 1);
+}
+
+UCS_TEST_P(test_mem_alloc_device, gdr_vmm_multi_handle_not_gdr_capable)
+{
+    test_gdr_vmm_multi_handle_not_gdr_capable();
+}
+
+/* Unlike pinning, a dmabuf can span several allocations, so the NIC can still
+ * register such a range */
+UCS_TEST_P(test_mem_alloc_device,
+           gdr_vmm_multi_handle_registrable_iff_exportable,
+           "CUDA_COPY_DMABUF=try")
+{
+    cuda_gdr_vmm_mem_buffer buffer(4 * UCS_MBYTE, UCS_MEMORY_TYPE_CUDA, 2);
+
+    check_registrable_iff_exportable(buffer.ptr(), buffer.size());
+}
+
+/* Spanning several allocations is detected even when the registration is not
+ * extended to the whole allocation */
+UCS_TEST_P(test_mem_alloc_device,
+           gdr_vmm_multi_handle_not_gdr_capable_no_whole_alloc,
+           "CUDA_COPY_REG_WHOLE_ALLOC=off")
+{
+    test_gdr_vmm_multi_handle_not_gdr_capable();
+}
+
+/* Without dmabuf the NIC pins the range, which fails across allocations */
+UCS_TEST_P(test_mem_alloc_device,
+           gdr_vmm_multi_handle_not_registrable_without_dmabuf,
+           "CUDA_COPY_DMABUF=no")
+{
+    cuda_gdr_vmm_mem_buffer buffer(4 * UCS_MBYTE, UCS_MEMORY_TYPE_CUDA, 2);
+
+    query_registrable_gdr_capable(buffer.ptr(), buffer.chunk_size(), 1, 1);
+    query_registrable_gdr_capable(buffer.ptr(), buffer.size(), 0, 0);
 }
 
 /* gdr_copy only registers CUDA device memory, so managed memory is never

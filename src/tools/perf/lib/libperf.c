@@ -1118,7 +1118,7 @@ static void ucp_perf_test_destroy_eps(ucx_perf_context_t *perf)
     ucp_perf_release_requests_in_progress(perf, reqs, num_in_prog);
 }
 
-static ucs_status_t
+ucs_status_t
 ucx_perf_test_exchange_status(ucx_perf_context_t *perf, ucs_status_t status)
 {
     unsigned group_size  = rte_call(perf, group_size);

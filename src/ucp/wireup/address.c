@@ -127,10 +127,11 @@ typedef struct {
     float            bandwidth;
     float            lat_ovh;
     uint32_t         prio_cap_flags; /* 8 lsb : prio
-                                      * 22 msb:
+                                      * 21 bits:
                                       *        - iface flags
                                       *        - iface event flags
-                                      * 2 hsb :
+                                      * 3 hsb :
+                                      *        - IMM RX enabled
                                       *        - amo32
                                       *        - amo64 */
 } UCS_S_PACKED ucp_address_packed_iface_attr_t;
@@ -175,6 +176,7 @@ typedef struct {
 UCS_ARRAY_DECLARE_TYPE(ucp_address_remote_device_array_t, unsigned,
                        ucp_address_remote_device_t);
 
+#define UCP_ADDRESS_V1_FLAG_IMM_RX_ENABLED UCS_BIT(29) /* Accepts WRITE_IMM */
 #define UCP_ADDRESS_V1_FLAG_ATOMIC32  UCS_BIT(30) /* 32bit atomic operations */
 #define UCP_ADDRESS_V1_FLAG_ATOMIC64  UCS_BIT(31) /* 64bit atomic operations */
 
@@ -721,6 +723,10 @@ static uint64_t ucp_address_flags_from_iface_flags(uint64_t iface_cap_flags,
         iface_flags |= UCP_ADDR_IFACE_FLAG_EVENT_RECV;
     }
 
+    if (iface_cap_flags & UCT_IFACE_FLAG_DEVICE_RX_NOTIF) {
+        iface_flags |= UCP_ADDR_IFACE_FLAG_IMM_RX_ENABLED;
+    }
+
     return iface_flags;
 }
 
@@ -744,6 +750,10 @@ ucp_address_pack_iface_attr_v1(const ucp_worker_iface_t *wiface, void *ptr,
             iface_attr->cap.event_flags, UCP_ADDRESS_IFACE_EVENT_FLAGS,
             8 + ucs_popcount(UCP_ADDRESS_IFACE_FLAGS));
 
+    if (iface_attr->cap.flags & UCT_IFACE_FLAG_DEVICE_RX_NOTIF) {
+        packed->prio_cap_flags |= UCP_ADDRESS_V1_FLAG_IMM_RX_ENABLED;
+    }
+
     if (atomic_flags & UCP_ADDR_IFACE_FLAG_ATOMIC32) {
         packed->prio_cap_flags |= UCP_ADDRESS_V1_FLAG_ATOMIC32;
     }
@@ -753,7 +763,7 @@ ucp_address_pack_iface_attr_v1(const ucp_worker_iface_t *wiface, void *ptr,
     }
 
     ucs_assert_always((ucs_popcount(UCP_ADDRESS_IFACE_FLAGS) +
-                ucs_popcount(UCP_ADDRESS_IFACE_EVENT_FLAGS)) <= 22);
+                ucs_popcount(UCP_ADDRESS_IFACE_EVENT_FLAGS)) <= 21);
 
     return sizeof(*packed);
 }
@@ -889,6 +899,10 @@ ucp_address_unpack_iface_attr_v1(ucp_worker_t *worker,
                                   8 + ucs_popcount(UCP_ADDRESS_IFACE_FLAGS));
     iface_attr->flags       = ucp_address_flags_from_iface_flags(iface_flags,
                                                                  event_flags);
+
+    if (packed->prio_cap_flags & UCP_ADDRESS_V1_FLAG_IMM_RX_ENABLED) {
+        iface_attr->flags |= UCP_ADDR_IFACE_FLAG_IMM_RX_ENABLED;
+    }
 
     if (packed->prio_cap_flags & UCP_ADDRESS_V1_FLAG_ATOMIC32) {
         iface_attr->flags  |= UCP_ADDR_IFACE_FLAG_ATOMIC32;

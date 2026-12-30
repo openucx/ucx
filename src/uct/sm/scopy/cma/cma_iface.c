@@ -61,9 +61,15 @@ static int
 uct_cma_iface_is_reachable_v2(const uct_iface_h tl_iface,
                               const uct_iface_is_reachable_params_t *params)
 {
-    struct iovec iov = {
+    char probe_buffer[sizeof(void*)];
+
+    const struct iovec local_iov  = {
+        .iov_base = probe_buffer,
+        .iov_len  = sizeof(probe_buffer),
+    };
+    const struct iovec remote_iov = {
         .iov_base = NULL,
-        .iov_len  = sizeof(iov),
+        .iov_len  = sizeof(probe_buffer),
     };
     ucs_cma_iface_ext_device_addr_t *iface_addr;
     ucs_sys_ns_t remote_pid_ns;
@@ -105,7 +111,7 @@ uct_cma_iface_is_reachable_v2(const uct_iface_h tl_iface,
      * permissions are enforced before the remote address sanity checks.
      */
     peer_pid = iface_addr->super.id & ~UCT_CMA_IFACE_ADDR_FLAG_PID_NS;
-    if ((process_vm_readv(peer_pid, &iov, 1, &iov, 1, 0) == -1) &&
+    if ((process_vm_readv(peer_pid, &local_iov, 1, &remote_iov, 1, 0) == -1) &&
         (errno == EPERM)) {
         uct_iface_fill_info_str_buf(params, "cannot access remote memory");
         return 0;
@@ -151,6 +157,7 @@ static uct_scopy_iface_ops_t uct_cma_iface_ops = {
         .iface_is_reachable_v2  = uct_cma_iface_is_reachable_v2,
         .ep_is_connected        = uct_cma_ep_is_connected,
         .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+        .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
         .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
     },
     .ep_tx = uct_cma_ep_tx,

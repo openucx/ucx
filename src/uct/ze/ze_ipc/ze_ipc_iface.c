@@ -522,6 +522,7 @@ static uct_iface_internal_ops_t uct_ze_ipc_iface_internal_ops = {
             ucs_empty_function_return_unsupported,
     .iface_is_reachable_v2 = uct_ze_ipc_iface_is_reachable_v2,
     .ep_is_connected       = uct_ze_ipc_ep_is_connected,
+    .ep_activate           = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge  = (uct_ep_outstanding_purge_func_t)
             ucs_empty_function_return_unsupported
 };

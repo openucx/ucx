@@ -177,7 +177,7 @@ enum {
                 (_ep)->fc.fc_wnd = INT16_MAX; \
             } \
         } \
-        (_am_id) |= uct_rc_fc_get_fc_hdr((_ep)->flags); /* take grant bit */ \
+        (_am_id) |= (_ep)->flags & UCT_RC_EP_FLAG_FC_GRANT; \
     }
 
 #define UCT_RC_UPDATE_FC(_ep, _fc_hdr) \
@@ -191,7 +191,7 @@ enum {
             UCS_STATS_UPDATE_COUNTER((_ep)->fc.stats, UCT_RC_FC_STAT_TX_HARD_REQ, 1); \
         } \
         \
-        (_ep)->flags &= ~UCT_RC_EP_FC_MASK; \
+        (_ep)->flags &= ~UCT_RC_EP_FLAG_FC_GRANT; \
         \
         UCT_RC_UPDATE_FC_WND(&(_ep)->fc) \
     }

@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -1389,6 +1389,12 @@ enum {
 enum {
     UCT_IB_MLX5_QPC_SQ_DBR_VALID  = 0x0,
     UCT_IB_MLX5_QPC_SQ_NO_DBR_INT = 0x2
+};
+
+enum {
+    UCT_IB_MLX5_QPC_RQ_TYPE_REGULAR = 0x0,
+    UCT_IB_MLX5_QPC_RQ_TYPE_SRQ     = 0x1,
+    UCT_IB_MLX5_QPC_RQ_TYPE_NONE    = 0x3
 };
 
 struct uct_ib_mlx5_qpc_bits {

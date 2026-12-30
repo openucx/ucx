@@ -21,6 +21,8 @@ export UCXX_PACKAGE_VERSION
 
 # populates `RATTLER_CHANNELS` array and `RATTLER_ARGS` array
 source rapids-rattler-channel-string
+# UCX CI serves the RAPIDS channel from its image.
+RATTLER_CHANNELS=("${RATTLER_CHANNELS[@]/#rapidsai-nightly/${UCXX_RAPIDS_CHANNEL:-rapidsai-nightly}}")
 
 # --no-build-id allows for caching with `sccache`
 # more info is available at

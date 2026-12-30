@@ -520,12 +520,12 @@ uct_cuda_ipc_estimate_perf(uct_iface_h tl_iface, uct_perf_attr_t *perf_attr)
          *          bandwidth for PCIe connected IPC-accessible devices)
          */
 
-        perf_attr->bandwidth.shared = uct_cuda_ipc_iface_get_bw();
+        perf_attr->bandwidth.shared = iface->config.bandwidth;
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH) {
         perf_attr->path_bandwidth.dedicated = 0;
-        perf_attr->path_bandwidth.shared    = uct_cuda_ipc_iface_get_bw();
+        perf_attr->path_bandwidth.shared    = iface->config.bandwidth;
     }
 
     if (perf_attr->field_mask & UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD) {
@@ -604,6 +604,7 @@ static uct_iface_internal_ops_t uct_cuda_ipc_iface_internal_ops = {
     .ep_put_sgl_zcopy       = (uct_ep_put_sgl_zcopy_func_t)ucs_empty_function_return_unsupported,
     .ep_get_sgl_zcopy       = (uct_ep_get_sgl_zcopy_func_t)ucs_empty_function_return_unsupported,
 #endif
+    .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
 };
 

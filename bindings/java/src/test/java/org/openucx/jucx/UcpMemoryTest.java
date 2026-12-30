@@ -1,5 +1,5 @@
 /*
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 package org.openucx.jucx;
@@ -31,9 +31,7 @@ public class UcpMemoryTest extends UcxTest {
         Path tempFile = Files.createTempFile("jucx", "test");
         // 1. Create FileChannel to file in tmp directory.
         FileChannel fileChannel = FileChannel.open(tempFile, CREATE, WRITE, READ, DELETE_ON_CLOSE);
-        MappedByteBuffer buf = fileChannel.map(FileChannel.MapMode.READ_WRITE, 0, MEM_SIZE);
-        buf.asCharBuffer().put(RANDOM_TEXT);
-        buf.force();
+        MappedByteBuffer buf = fileChannel.map(FileChannel.MapMode.PRIVATE, 0, MEM_SIZE);
         // 2. Register mmap buffer with ODP
         UcpMemory mmapedMemory = context.memoryMap(new UcpMemMapParams()
             .setAddress(UcxUtils.getAddress(buf)).setLength(MEM_SIZE).nonBlocking());
@@ -51,6 +49,21 @@ public class UcpMemoryTest extends UcxTest {
         mmapedMemory.deregister();
         fileChannel.close();
         context.close();
+    }
+
+    @Test
+    public void testMmapInvalidParams() {
+        UcpContext context = new UcpContext(new UcpParams().requestTagFeature());
+
+        try {
+            context.memoryMap(new UcpMemMapParams());
+            fail("memoryMap without length did not throw");
+        } catch (UcxException exception) {
+            assertEquals(exception.getStatus(),
+                         UcsConstants.STATUS.UCS_ERR_INVALID_PARAM);
+        } finally {
+            context.close();
+        }
     }
 
     @Test

@@ -81,15 +81,23 @@ typedef struct uct_rc_mlx5_ext_ops {
     /**
      * @brief Initialize provider state on an existing RC endpoint.
      *
+     * Called by uct_ep_activate() after the upper layer confirms both
+     * endpoints are ready for data transfer.
+     *
      * @param [in]  ep        Existing RC endpoint.
      * @param [in]  iface_ctx Provider context from iface_init.
-     * @param [out] ep_ctx_p  Provider context, published only on success.
+     * @param [out] ep_ctx_p  Non-NULL provider context required on success,
+     *                       published only on success.
      * @return UCS_OK on success, or an error if initialization failed.
      */
     ucs_status_t (*ep_init)(uct_ep_h ep, void *iface_ctx, void **ep_ctx_p);
 
     /**
      * @brief Release provider endpoint state.
+     *
+     * Called when the endpoint is destroyed, while its QP still exists. If
+     * the provider implements ep_qp_cleanup, the context must remain valid
+     * until that hook is called.
      *
      * @param [in] ep_ctx Provider context from ep_init.
      */
@@ -106,6 +114,19 @@ typedef struct uct_rc_mlx5_ext_ops {
      * @return UCS_OK if the requested bandwidth was filled.
      */
     ucs_status_t (*ep_query)(void *ep_ctx, uct_ep_attr_t *ep_attr);
+
+    /**
+     * @brief Release provider endpoint state after the QP is destroyed.
+     *
+     * This optional hook is called once for every provider context returned
+     * from ep_init, after ep_cleanup and before iface_cleanup. The QP is
+     * destroyed asynchronously, so the endpoint no longer exists and must not
+     * be accessed. Release here the resources which outstanding send requests
+     * of the QP may still use, and the provider context itself.
+     *
+     * @param [in] ep_ctx Provider context from ep_init.
+     */
+    void (*ep_qp_cleanup)(void *ep_ctx);
 } uct_rc_mlx5_ext_ops_t;
 
 

@@ -245,7 +245,8 @@ ucs_status_t ucs_netlink_kernel_route_matches(int if_index,
 /**
  * Check whether an address is assigned to a network interface of the host, in
  * any routing domain. Unlike local routes, addresses are not affected by policy
- * routing tables. The addresses are read once and cached at the first call.
+ * routing tables. The addresses are cached, and read again when they are older
+ * than UCX_NETLINK_ROUTE_CACHE_TTL.
  *
  * @param [in]  sa               Pointer to the address.
  *

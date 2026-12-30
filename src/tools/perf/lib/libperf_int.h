@@ -278,6 +278,8 @@ void ucx_perf_calc_result(ucx_perf_context_t *perf, ucx_perf_result_t *result);
 void uct_perf_barrier(ucx_perf_context_t *perf);
 void ucp_perf_thread_barrier(ucx_perf_context_t *perf);
 void ucp_perf_barrier(ucx_perf_context_t *perf);
+ucs_status_t
+ucx_perf_test_exchange_status(ucx_perf_context_t *perf, ucs_status_t status);
 
 ucs_status_t ucp_perf_test_alloc_mem(ucx_perf_context_t *perf);
 void ucp_perf_test_free_mem(ucx_perf_context_t *perf);

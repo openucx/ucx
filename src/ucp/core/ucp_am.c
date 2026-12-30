@@ -615,8 +615,7 @@ static UCS_F_ALWAYS_INLINE void ucp_am_zcopy_complete_common(ucp_request_t *req)
 {
     ucs_assert(req->send.state.uct_comp.count == 0);
 
-    ucs_mpool_put_inline(req->send.msg_proto.am.header.reg_desc);
-    req->send.msg_proto.am.header.reg_desc = NULL;
+    ucp_am_zcopy_release_header(req);
     ucp_request_send_buffer_dereg(req); /* TODO register+lane change */
 }
 
@@ -1950,8 +1949,7 @@ ucs_status_t ucp_am_proto_request_zcopy_reset(ucp_request_t *request)
         request->flags |= UCP_REQUEST_FLAG_USER_HEADER_COPIED;
     }
 
-    ucs_mpool_put_inline(request->send.msg_proto.am.header.reg_desc);
-    request->send.msg_proto.am.header.reg_desc = NULL;
+    ucp_am_zcopy_release_header(request);
     /* reg_desc was released; next progress must repack user header */
     request->send.msg_proto.am.internal_flags &=
             ~UCP_REQUEST_AM_FLAG_HEADER_PACKED;

@@ -24,18 +24,27 @@
 #include <ucs/sys/uid.h>
 #include <ucs/type/rwlock.h>
 #include <uct/cuda/base/cuda_ctx.inl>
+
 typedef struct uct_cuda_ipc_cache_hash_key {
     pid_t        pid;
     ucs_sys_ns_t pid_ns;
     CUdevice     cu_device;
+    /* Exporter GPU, as pid + pid_ns are unique only per host */
+    CUuuid       uuid;
 } uct_cuda_ipc_cache_hash_key_t;
+
+#define UCT_CUDA_IPC_CACHE_KEY_FMT "%d:%u:%d:%" PRIx64
+#define UCT_CUDA_IPC_CACHE_KEY_ARG(_key) \
+    (_key)->pid, (_key)->pid_ns, (_key)->cu_device, \
+    uct_cuda_ipc_uuid_hash(&(_key)->uuid)
 
 static UCS_F_ALWAYS_INLINE int
 uct_cuda_ipc_cache_hash_equal(uct_cuda_ipc_cache_hash_key_t key1,
                               uct_cuda_ipc_cache_hash_key_t key2)
 {
     return (key1.pid == key2.pid) && (key1.cu_device == key2.cu_device) &&
-           (key1.pid_ns == key2.pid_ns);
+           (key1.pid_ns == key2.pid_ns) &&
+           uct_cuda_ipc_uuid_is_equal(&key1.uuid, &key2.uuid);
 }
 
 static UCS_F_ALWAYS_INLINE khint32_t
@@ -43,7 +52,8 @@ uct_cuda_ipc_cache_hash_func(uct_cuda_ipc_cache_hash_key_t key)
 {
     uint64_t value = key.pid ^ ((uint64_t)key.pid_ns << 32) ^
                      ((uint32_t)key.cu_device << 24);
-    return kh_int64_hash_func(value);
+
+    return kh_int64_hash_func(value ^ uct_cuda_ipc_uuid_hash(&key.uuid));
 }
 
 KHASH_INIT(cuda_ipc_rem_cache, uct_cuda_ipc_cache_hash_key_t,
@@ -55,7 +65,7 @@ KHASH_INIT(cuda_ipc_rem_cache, uct_cuda_ipc_cache_hash_key_t,
  *
  * The cache limits (max_regions, max_size) are configured via MD config
  * (uct_cuda_ipc_md_config_t), which is transient and not accessible after
- * md_open returns. Per-peer caches are created on-demand in
+ * md_open returns. Remote caches are created on-demand in
  * uct_cuda_ipc_get_remote_cache(), which has no access to the MD. Therefore
  * the limits are stored here as globals and read directly by the eviction loop.
  * Each md_open tightens the limits to min(current, configured), so the most
@@ -475,6 +485,7 @@ static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
         goto err;
     }
 
+    /* Some drivers require the pointer import to precede cuMemPoolSetAccess */
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemPoolImportPointer(&dptr, *mpool,
                 (CUmemPoolPtrExportData*)&key->ph.ptr));
     if (status != UCS_OK) {
@@ -493,9 +504,9 @@ static ucs_status_t cuda_ipc_rem_mpool_cache_create(uct_cuda_ipc_rkey_t *key,
     return UCS_OK;
 
 err_free_ptr:
-    cuMemFree(dptr);
+    UCT_CUDADRV_FUNC_LOG_WARN(cuMemFree(dptr));
 err_free_mpool:
-    cuMemPoolDestroy(*mpool);
+    UCT_CUDADRV_FUNC_LOG_WARN(cuMemPoolDestroy(*mpool));
 err:
     return status;
 }
@@ -533,24 +544,25 @@ uct_cuda_ipc_open_memhandle_mempool(uct_cuda_ipc_rkey_t *key, CUdevice cu_dev,
             /* Remove stale key from the hash if failed to construct new value.
              * Otherwise next lookup will return NULL value. */
             kh_del(cuda_ipc_rem_mpool_cache, hash, khiter);
-            goto err;
+            goto out;
         }
 
         kh_val(hash, khiter) = mpool;
         key->ph.pool         = mpool;
+        goto out;
     } else if (khret == UCS_KH_PUT_KEY_PRESENT) {
         key->ph.pool = kh_val(hash, khiter);
     } else {
         ucs_error("unable to use cuda_ipc remote_cache hash: %d", khret);
         status = UCS_ERR_NO_RESOURCE;
-        goto err;
+        goto out;
     }
 
 out_import_pointer:
     status = UCT_CUDADRV_FUNC(cuMemPoolImportPointer(mapped_addr, key->ph.pool,
             (CUmemPoolPtrExportData*)&key->ph.ptr), log_level);
 
-err:
+out:
     pthread_rwlock_unlock(&uct_cuda_ipc_rem_mpool_cache.lock);
     return status;
 }
@@ -765,14 +777,16 @@ uct_cuda_ipc_remote_cache_put(uct_cuda_ipc_cache_hash_key_t key,
         return UCS_ERR_NO_MEMORY;
     }
 
-    ucs_assertv_always(ret != UCS_KH_PUT_KEY_PRESENT, "key %d:%u:%d is present",
-                       key.pid, key.pid_ns, key.cu_device);
+    ucs_assertv_always(ret != UCS_KH_PUT_KEY_PRESENT,
+                       "key " UCT_CUDA_IPC_CACHE_KEY_FMT " is present",
+                       UCT_CUDA_IPC_CACHE_KEY_ARG(&key));
     ucs_assertv_always((ret == UCS_KH_PUT_BUCKET_EMPTY) ||
                                (ret == UCS_KH_PUT_BUCKET_CLEAR),
                        "invalid return value: %d", ret);
 
-    ucs_snprintf_safe(target_name, sizeof(target_name), "dest:%d:%u:%d",
-                      key.pid, key.pid_ns, key.cu_device);
+    ucs_snprintf_safe(target_name, sizeof(target_name),
+                      "dest:" UCT_CUDA_IPC_CACHE_KEY_FMT,
+                      UCT_CUDA_IPC_CACHE_KEY_ARG(&key));
     status = uct_cuda_ipc_create_cache(&cache, target_name);
     if (status != UCS_OK) {
         kh_del(cuda_ipc_rem_cache, &uct_cuda_ipc_remote_cache.hash, it);
@@ -856,7 +870,7 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
                                   CUdevice cu_dev, int cache_enabled)
 {
     const uct_cuda_ipc_cache_hash_key_t key = {mapping->pid, mapping->pid_ns,
-                                               cu_dev};
+                                               cu_dev, mapping->uuid};
     uct_cuda_ipc_cache_t *cache;
 
     /* checking if the mapped address is the same as the d_bptr
@@ -870,8 +884,8 @@ void uct_cuda_ipc_unmap_memhandle(const uct_cuda_ipc_mapping_t *mapping,
     ucs_rw_spinlock_read_lock(&uct_cuda_ipc_remote_cache.lock);
     cache = uct_cuda_ipc_remote_cache_get(key);
     if (cache == NULL) {
-        ucs_debug("no remote cache found for key: %d:%u:%d", mapping->pid,
-                  mapping->pid_ns, cu_dev);
+        ucs_debug("no remote cache found for key: " UCT_CUDA_IPC_CACHE_KEY_FMT,
+                  UCT_CUDA_IPC_CACHE_KEY_ARG(&key));
         goto out;
     }
 
@@ -896,7 +910,7 @@ void uct_cuda_ipc_unmap_unused_view(const uct_cuda_ipc_extended_rkey_t *ext_key,
 {
     const uct_cuda_ipc_rkey_t *key               = &ext_key->super;
     const uct_cuda_ipc_cache_hash_key_t hash_key = {key->pid, ext_key->pid_ns,
-                                                    cu_dev};
+                                                    cu_dev, key->uuid};
     uct_cuda_ipc_cache_view_t *view, *tmp;
     ucs_list_link_t view_list;
     uct_cuda_ipc_cache_t *cache;
@@ -1157,7 +1171,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_map_memhandle,
 {
     uct_cuda_ipc_rkey_t *key                     = &ext_key->super;
     const uct_cuda_ipc_cache_hash_key_t hash_key = {key->pid, ext_key->pid_ns,
-                                                    cu_dev};
+                                                    cu_dev, key->uuid};
     uct_cuda_ipc_cache_t *cache;
     ucs_status_t status;
     CUuuid uuid;
@@ -1170,7 +1184,7 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_map_memhandle,
             return status;
         }
 
-        if (memcmp(uuid.bytes, key->uuid.bytes, sizeof(uuid.bytes)) == 0) {
+        if (uct_cuda_ipc_uuid_is_equal(&uuid, &key->uuid)) {
             /* TODO: added for test purpose to enable cuda_ipc tests in gtest
              * mapped addrr is set to be same as d_bptr avoiding any calls to
              * uct_cuda_ipc_open_memhandle which would fail with invalid

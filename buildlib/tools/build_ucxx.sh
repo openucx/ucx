@@ -80,7 +80,10 @@ export RAPIDS_DEPENDENCIES=${RAPIDS_DEPENDENCIES:-latest}
 mkdir -p "$RAPIDS_BLD_OUTPUT_DIR"
 
 case "$phase" in
-  conda_*) export RAPIDS_CONDA_BLD_OUTPUT_DIR="$RAPIDS_BLD_OUTPUT_DIR" ;;
+  conda_*)
+    # set by the CI image: the channel that holds the RAPIDS build tools
+    : "${UCXX_RAPIDS_CHANNEL:?UCXX_RAPIDS_CHANNEL required}"
+    export RAPIDS_CONDA_BLD_OUTPUT_DIR="$RAPIDS_BLD_OUTPUT_DIR" ;;
   wheel_*) export RAPIDS_WHEEL_BLD_OUTPUT_DIR="$RAPIDS_BLD_OUTPUT_DIR" ;;
   docs)
     : "${CPP_CHANNEL_DIR:?CPP_CHANNEL_DIR required for docs phase}"

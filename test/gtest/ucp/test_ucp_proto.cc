@@ -24,6 +24,9 @@ extern "C" {
 #include <ucs/datastruct/linear_func.h>
 #include <ucp/proto/proto_select.inl>
 #include <ucp/core/ucp_worker.inl>
+#include <ucp/core/ucp_ep.inl>
+#include <uct/base/uct_iface.h>
+#include <uct/base/uct_md.h>
 #include <uct/api/v2/uct_v2.h>
 }
 
@@ -304,6 +307,38 @@ protected:
 
         return threshold_protocol_info(threshold, msg_length);
     }
+
+    ucp_md_map_t init_dummy_host_memh_iter(ucp_mem_dummy_handle_t *handle,
+                                           ucp_datatype_iter_t *dt_iter,
+                                           ucp_proto_select_key_t *base,
+                                           uint32_t op_flags = 0)
+    {
+        const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
+                                            UCS_SYS_DEVICE_ID_UNKNOWN,
+                                            UCS_MEM_FLAG_REGISTRABLE};
+        ucp_md_map_t full_md_map;
+
+        *handle                = {};
+        *dt_iter               = {};
+        *base                  = {};
+        handle->memh.context   = context();
+        handle->memh.mem_type  = UCS_MEMORY_TYPE_HOST;
+        handle->memh.mem_flags = mem_info.flags;
+        full_md_map            = ucp_memh_missing_md_map(
+                context(), &handle->memh,
+                context()->reg_md_map[UCS_MEMORY_TYPE_HOST]);
+        if (full_md_map == 0) {
+            return 0;
+        }
+
+        ucp_proto_select_param_init(&base->param, UCP_OP_ID_RNDV_RECV, op_flags,
+                                    0, UCP_DATATYPE_CONTIG, &mem_info, 1);
+        dt_iter->dt_class         = UCP_DATATYPE_CONTIG;
+        dt_iter->mem_info         = mem_info;
+        dt_iter->type.contig.memh = &handle->memh;
+        ucp_memh_set_md_map(context(), &handle->memh, full_md_map);
+        return full_md_map;
+    }
 };
 
 class test_ucp_proto_rndv_force_cuda : public test_ucp_proto {
@@ -318,7 +353,7 @@ protected:
     }
 
     const ucp_proto_config_t *select_rma_rndv_remote_proto_config(
-            ucp_operation_id_t op_id)
+            ucp_operation_id_t op_id, bool registered = false)
     {
         ucp_worker_cfg_index_t ep_cfg_index = sender().ep()->cfg_index;
         ucp_rkey_config_key_t rkey_config_key = create_rkey_config_key(0);
@@ -347,6 +382,9 @@ protected:
                 &ucp_worker_rkey_config(worker(), rkey_cfg_index)->proto_select;
         ucp_proto_select_param_init(&select_param, op_id, 0, 0,
                                     UCP_DATATYPE_CONTIG, &mem_info, 1);
+        if (registered) {
+            select_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
+        }
         select_elem = ucp_proto_select_lookup_slow(
                 worker(), proto_select, 0, ep_cfg_index, rkey_cfg_index,
                 &select_param);
@@ -379,6 +417,8 @@ protected:
         ASSERT_NE(nullptr, remote_proto_config);
         EXPECT_EQ(UCP_OP_ID_RNDV_RECV | expected_flags,
                   remote_proto_config->select_param.op_id_flags);
+        EXPECT_FALSE(ucp_proto_select_param_is_registered(
+                             &remote_proto_config->select_param));
 
         EXPECT_EQ(0, count_rkey_configs_with_flag(
                              worker(), UCP_RKEY_CONFIG_FLAG_PROTO_ESTIMATION));
@@ -548,6 +588,148 @@ UCS_TEST_P(test_ucp_proto, rkey_config_stable_after_growth)
 
     ASSERT_NE(old_buffer, ucs_array_begin(&worker()->rkey_config));
     EXPECT_EQ(first_config, ucp_worker_rkey_config(worker(), first_index));
+}
+
+UCS_TEST_P(test_ucp_proto, registration_select_key, "RCACHE_ENABLE=n")
+{
+    const uint32_t op_flags = UCP_OP_ATTR_FLAG_FAST_CMPL |
+                              UCP_OP_ATTR_FLAG_MULTI_SEND;
+    ucp_proto_select_key_t base, registered, partial;
+    ucp_mem_dummy_handle_t handle;
+    ucp_datatype_iter_t dt_iter;
+    ucp_md_map_t full_md_map;
+
+    ASSERT_EQ(nullptr, context()->rcache);
+
+    full_md_map = init_dummy_host_memh_iter(&handle, &dt_iter, &base, op_flags);
+    if (full_md_map == 0) {
+        UCS_TEST_SKIP_R("No registrable host memory domain");
+    }
+
+    registered = base;
+    partial    = base;
+    ucp_proto_select_param_set_registered(&registered.param, context(),
+                                          &dt_iter);
+
+    ucp_memh_set_md_map(context(), &handle.memh,
+                        full_md_map & ~UCS_BIT(ucs_ffs64(full_md_map)));
+    ucp_proto_select_param_set_registered(&partial.param, context(), &dt_iter);
+
+    EXPECT_NE(base.u64, registered.u64);
+    EXPECT_EQ(base.u64, partial.u64);
+    EXPECT_FALSE(ucp_proto_select_param_is_registered(&base.param));
+    EXPECT_TRUE(ucp_proto_select_param_is_registered(&registered.param));
+    EXPECT_FALSE(ucp_proto_select_param_is_registered(&partial.param));
+    EXPECT_EQ(op_flags, ucp_proto_select_op_attr_unpack(base.param.op_attr));
+    EXPECT_EQ(op_flags,
+              ucp_proto_select_op_attr_unpack(registered.param.op_attr));
+}
+
+UCS_TEST_P(test_ucp_proto, registration_select_key_with_rcache,
+           "RCACHE_ENABLE=y")
+{
+    ucp_proto_select_key_t base, with_memh;
+    ucp_mem_dummy_handle_t handle;
+    ucp_datatype_iter_t dt_iter;
+
+    if (context()->rcache == nullptr) {
+        UCS_TEST_SKIP_R("Registration cache is unavailable");
+    }
+
+    if (init_dummy_host_memh_iter(&handle, &dt_iter, &base) == 0) {
+        UCS_TEST_SKIP_R("No registrable host memory domain");
+    }
+
+    with_memh = base;
+    ucp_proto_select_param_set_registered(&with_memh.param, context(),
+                                          &dt_iter);
+
+    EXPECT_EQ(base.u64, with_memh.u64);
+    EXPECT_FALSE(ucp_proto_select_param_is_registered(&with_memh.param));
+}
+
+UCS_TEST_P(test_ucp_proto, zero_length_memh_select_key, "RCACHE_ENABLE=n")
+{
+    const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
+                                        UCS_SYS_DEVICE_ID_UNKNOWN,
+                                        UCS_MEM_FLAG_REGISTRABLE};
+    ucp_proto_select_key_t key       = {};
+    ucp_datatype_iter_t dt_iter      = {};
+    ucp_mem_h memh                   = sender().mem_map(nullptr, 0);
+
+    ASSERT_EQ(nullptr, context()->rcache);
+    ASSERT_TRUE(ucp_memh_is_zero_length(memh));
+    EXPECT_EQ(nullptr, memh->context);
+
+    ucp_proto_select_param_init(&key.param, UCP_OP_ID_RNDV_RECV, 0, 0,
+                                UCP_DATATYPE_CONTIG, &mem_info, 1);
+    dt_iter.dt_class         = UCP_DATATYPE_CONTIG;
+    dt_iter.type.contig.memh = memh;
+    ucp_proto_select_param_set_registered(&key.param, context(), &dt_iter);
+    EXPECT_FALSE(ucp_proto_select_param_is_registered(&key.param));
+
+    sender().mem_unmap(memh);
+}
+
+UCS_TEST_P(test_ucp_proto, registered_memory_model_cost, "RCACHE_ENABLE=n")
+{
+    ucp_proto_common_init_params_t params = {};
+    ucp_proto_select_param_t select_param;
+    const ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_HOST,
+                                        UCS_SYS_DEVICE_ID_UNKNOWN,
+                                        UCS_MEM_FLAG_REGISTRABLE};
+    ucp_md_index_t md_index;
+
+    ASSERT_EQ(nullptr, context()->rcache);
+    for (md_index = 0; md_index < context()->num_mds; ++md_index) {
+        if (!ucs_linear_func_is_zero(context()->tl_mds[md_index].attr.reg_cost,
+                                     UCP_PROTO_PERF_EPSILON)) {
+            break;
+        }
+    }
+    if (md_index == context()->num_mds) {
+        UCS_TEST_SKIP_R("No memory domain has registration cost");
+    }
+
+    ucp_proto_select_param_init(&select_param, UCP_OP_ID_RNDV_RECV, 0, 0,
+                                UCP_DATATYPE_CONTIG, &mem_info, 1);
+    params.super.worker       = worker();
+    params.super.select_param = &select_param;
+
+    auto check_cost = [&](uint8_t attr, uint64_t init_flags,
+                          ucp_proto_perf_factor_id_t factor, bool expect_cost) {
+        ucp_proto_perf_t *raw_perf;
+
+        select_param.op_attr = attr;
+        params.flags         = init_flags;
+        ASSERT_UCS_OK(ucp_proto_perf_create("memreg test", &raw_perf));
+        std::unique_ptr<ucp_proto_perf_t, decltype(&ucp_proto_perf_destroy)>
+                perf(raw_perf, &ucp_proto_perf_destroy);
+        ASSERT_UCS_OK(ucp_proto_init_add_memreg_time(
+                &params, UCS_BIT(md_index), factor, "memory registration",
+                1, UCS_KBYTE, perf.get()));
+        if (!expect_cost) {
+            EXPECT_TRUE(ucp_proto_perf_is_empty(perf.get()));
+            return;
+        }
+
+        const auto *segment = ucp_proto_perf_find_segment_lb(perf.get(), 1);
+        ASSERT_NE(nullptr, segment);
+        EXPECT_FALSE(ucs_linear_func_is_zero(
+                ucp_proto_perf_segment_func(segment, factor),
+                UCP_PROTO_PERF_EPSILON));
+    };
+
+    check_cost(0, 0, UCP_PROTO_PERF_FACTOR_LOCAL_CPU, true);
+    check_cost(UCP_PROTO_SELECT_OP_ATTR_REGISTERED, 0,
+               UCP_PROTO_PERF_FACTOR_LOCAL_CPU, false);
+    check_cost(0, UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER,
+               UCP_PROTO_PERF_FACTOR_LOCAL_CPU, false);
+    check_cost(0, 0, UCP_PROTO_PERF_FACTOR_REMOTE_CPU, true);
+    check_cost(UCP_PROTO_SELECT_OP_ATTR_REGISTERED, 0,
+               UCP_PROTO_PERF_FACTOR_REMOTE_CPU, true);
+    check_cost(0, UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER,
+               UCP_PROTO_PERF_FACTOR_REMOTE_CPU, true);
 }
 
 UCS_TEST_P(test_ucp_proto, dump_protocols) {
@@ -788,6 +970,17 @@ UCS_TEST_P(test_ucp_proto_rma_rndv,
     check_rma_rndv_remote_proto_config(UCP_OP_ID_GET, 0);
 }
 
+UCS_TEST_P(test_ucp_proto_rma_rndv, rma_get_registered_remote_model)
+{
+    require_cuda_rndv_support();
+
+    const ucp_proto_config_t *remote_proto_config =
+            select_rma_rndv_remote_proto_config(UCP_OP_ID_GET, true);
+    ASSERT_NE(nullptr, remote_proto_config);
+    EXPECT_TRUE(ucp_proto_select_param_is_registered(
+                        &remote_proto_config->select_param));
+}
+
 UCS_TEST_P(test_ucp_proto_rma_rndv,
            rma_force_remote_model_remains_untagged,
            "RNDV_PIPELINE_SHM_CUDA_STAGING_FORCE=y")
@@ -829,7 +1022,9 @@ UCS_TEST_P(test_ucp_proto_am_rndv,
 UCS_TEST_P(test_ucp_proto_am_rndv,
            am_explicit_scheme_disables_force_provenance,
            "RNDV_PIPELINE_SHM_CUDA_STAGING_FORCE=y",
-           "RNDV_SCHEME=get_zcopy")
+           "RNDV_SCHEME=get_zcopy",
+           /* Keep the zero-copy lanes when the NIC is far from the GPU */
+           "MULTI_LANE_MAX_RATIO=inf")
 {
     require_cuda_rndv_support();
 
@@ -859,6 +1054,495 @@ UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_rndv_force_cuda, shm_ib,
                                         "shm,ib")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_rma_rndv, ib, "ib")
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_proto_am_rndv, shm_ib, "shm,ib")
+
+
+class test_ucp_proto_cuda_async_short : public test_ucp_proto {
+protected:
+    class scoped_md_copy_attrs {
+    public:
+        scoped_md_copy_attrs(uct_md_attr_v2_t *md_attr, uint64_t mem_types) :
+            m_md_attr(md_attr),
+            m_orig_mem_types(md_attr->stream_ordered_mem_types),
+            m_orig_required_flags(md_attr->required_mem_flags)
+        {
+            m_md_attr->stream_ordered_mem_types = mem_types;
+        }
+
+        ~scoped_md_copy_attrs()
+        {
+            m_md_attr->stream_ordered_mem_types = m_orig_mem_types;
+            m_md_attr->required_mem_flags       = m_orig_required_flags;
+        }
+
+        void set_required_flags(uint8_t flags)
+        {
+            m_md_attr->required_mem_flags = flags;
+        }
+
+    private:
+        uct_md_attr_v2_t *m_md_attr;
+        uint64_t m_orig_mem_types;
+        uint8_t m_orig_required_flags;
+    };
+
+    class scoped_short_copy_counter {
+    public:
+        scoped_short_copy_counter(uct_iface_h iface) :
+            m_iface(iface), m_count(0)
+        {
+            if (m_active != nullptr) {
+                UCS_TEST_ABORT("A short-copy counter is already active");
+            }
+            m_mock.setup(&m_iface->ops.ep_get_short, get_short);
+            m_mock.setup(&m_iface->ops.ep_put_short, put_short);
+            m_active = this;
+        }
+
+        ~scoped_short_copy_counter()
+        {
+            m_active = nullptr;
+        }
+
+        unsigned count() const
+        {
+            return m_count;
+        }
+
+    private:
+        static ucs_status_t get_short(uct_ep_h ep, void *buffer,
+                                      unsigned length, uint64_t remote_addr,
+                                      uct_rkey_t rkey)
+        {
+            ++m_active->m_count;
+            return m_active->m_mock.orig_func(
+                    &m_active->m_iface->ops.ep_get_short, ep, buffer, length,
+                    remote_addr, rkey);
+        }
+
+        static ucs_status_t put_short(uct_ep_h ep, const void *buffer,
+                                      unsigned length, uint64_t remote_addr,
+                                      uct_rkey_t rkey)
+        {
+            ++m_active->m_count;
+            return m_active->m_mock.orig_func(
+                    &m_active->m_iface->ops.ep_put_short, ep, buffer, length,
+                    remote_addr, rkey);
+        }
+
+        uct_iface_h m_iface;
+        unsigned m_count;
+        ucs::mock m_mock;
+        static scoped_short_copy_counter *m_active;
+    };
+
+    class scoped_copy_perf_counter {
+    public:
+        scoped_copy_perf_counter(uct_iface_h cuda_iface,
+                                 uct_iface_h managed_iface) :
+            m_ifaces{ucs_derived_of(cuda_iface, uct_base_iface_t),
+                     ucs_derived_of(managed_iface, uct_base_iface_t)},
+            m_counts{0, 0}
+        {
+            if ((m_active != nullptr) || (m_ifaces[0] == m_ifaces[1])) {
+                UCS_TEST_ABORT("Copy performance counter requires distinct "
+                               "interfaces and no active counter");
+            }
+
+            for (unsigned i = 0; i < 2; ++i) {
+                m_orig_ops[i] = m_ifaces[i]->internal_ops;
+                m_ops[i]      = *m_orig_ops[i];
+                m_mock.setup(&m_ops[i].iface_estimate_perf, estimate_perf);
+            }
+
+            m_active = this;
+            for (unsigned i = 0; i < 2; ++i) {
+                m_ifaces[i]->internal_ops = &m_ops[i];
+            }
+        }
+
+        ~scoped_copy_perf_counter()
+        {
+            for (unsigned i = 0; i < 2; ++i) {
+                m_ifaces[i]->internal_ops = m_orig_ops[i];
+            }
+            m_active = nullptr;
+        }
+
+        unsigned cuda_count() const
+        {
+            return m_counts[0];
+        }
+        unsigned managed_count() const
+        {
+            return m_counts[1];
+        }
+
+    private:
+        static ucs_status_t
+        estimate_perf(uct_iface_h iface, uct_perf_attr_t *perf_attr)
+        {
+            unsigned i = (iface == &m_active->m_ifaces[0]->super) ? 0 : 1;
+
+            ucs_assert(iface == &m_active->m_ifaces[i]->super);
+            ++m_active->m_counts[i];
+            return m_active->m_mock.orig_func(
+                    &m_active->m_ops[i].iface_estimate_perf, iface, perf_attr);
+        }
+
+        uct_base_iface_t *m_ifaces[2];
+        uct_iface_internal_ops_t *m_orig_ops[2];
+        uct_iface_internal_ops_t m_ops[2];
+        unsigned m_counts[2];
+        ucs::mock m_mock;
+        static scoped_copy_perf_counter *m_active;
+    };
+
+
+    void get_mem_type_eps(ucp_ep_h &cuda_ep, ucp_ep_h &managed_ep,
+                          ucp_lane_index_t &cuda_lane,
+                          ucp_lane_index_t &managed_lane)
+    {
+        cuda_ep    = worker()->mem_type_ep[UCS_MEMORY_TYPE_CUDA];
+        managed_ep = worker()->mem_type_ep[UCS_MEMORY_TYPE_CUDA_MANAGED];
+        if ((cuda_ep == nullptr) || (managed_ep == nullptr)) {
+            UCS_TEST_SKIP_R("CUDA memory-type endpoints are unavailable");
+        }
+
+        cuda_lane    = ucp_ep_config(cuda_ep)->key.rma_lanes[0];
+        managed_lane = ucp_ep_config(managed_ep)->key.rma_lanes[0];
+    }
+
+    void get_short_copy_eps(ucp_ep_h &cuda_ep, ucp_ep_h &managed_ep,
+                            ucp_lane_index_t &cuda_lane,
+                            ucp_lane_index_t &managed_lane)
+    {
+        get_mem_type_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+        if (ucp_ep_md_index(cuda_ep, cuda_lane) ==
+            ucp_ep_md_index(managed_ep, managed_lane)) {
+            UCS_TEST_SKIP_R("CUDA endpoint did not select a distinct GDR MD");
+        }
+    }
+
+    void test_unknown_short_copy(ucp_ep_h ep, ucp_lane_index_t gdr_lane,
+                                 uint8_t mem_flags)
+    {
+        if (!mem_buffer::cuda_mem_is_gdr_capable()) {
+            UCS_TEST_SKIP_R("CUDA allocation does not support GDR pinning");
+        }
+
+        ucs_memtype_cache_global_create();
+        if (ucs_memtype_cache_global_instance == nullptr) {
+            UCS_TEST_SKIP_R("Event-driven memory type cache is unavailable");
+        }
+
+        size_t length    = 1024;
+        size_t alignment = ucs_max(length,
+                                   ucp_ep_md_attr(ep, gdr_lane)->reg_alignment);
+        mem_buffer allocation(2 * alignment, UCS_MEMORY_TYPE_CUDA);
+        void *address = ucs_align_up_pow2_ptr(allocation.ptr(), alignment);
+        std::vector<char> source(length), result(length);
+        mem_buffer::pattern_fill(source.data(), length, 0x12345);
+        mem_buffer::copy_to(address, source.data(), length,
+                            UCS_MEMORY_TYPE_CUDA);
+
+        /* Exercise routing with ordinary CUDA memory and injected metadata. */
+        ucs_memtype_cache_update(address, length, UCS_MEMORY_TYPE_CUDA_MANAGED,
+                                 UCS_SYS_DEVICE_ID_UNKNOWN, mem_flags);
+        ucs::handle<void*> remove_cache(
+                address,
+                [](void *p, void *size) {
+                    ucs_memtype_cache_remove(p, *static_cast<size_t*>(size));
+                },
+                &length);
+        ucp_memory_info_t detected;
+        ucp_memory_detect(context(), address, length, &detected);
+        ASSERT_EQ(mem_flags, detected.flags);
+
+        scoped_short_copy_counter counter(ucp_ep_get_lane(ep, gdr_lane)->iface);
+        ucp_mem_type_pack(worker(), result.data(), address, length,
+                          UCS_MEMORY_TYPE_CUDA_MANAGED, nullptr);
+        EXPECT_EQ(1u, counter.count());
+        EXPECT_EQ(0, std::memcmp(source.data(), result.data(), length));
+
+        mem_buffer::memset(address, length, 0, UCS_MEMORY_TYPE_CUDA);
+        ucp_mem_type_unpack(worker(), address, source.data(), length,
+                            UCS_MEMORY_TYPE_CUDA_MANAGED, nullptr);
+        EXPECT_EQ(2u, counter.count());
+        EXPECT_TRUE(mem_buffer::compare(source.data(), address, length,
+                                        UCS_MEMORY_TYPE_CUDA));
+    }
+
+    void test_async_short_copy(ucs_memory_type_t type, bool enabled)
+    {
+        if (!mem_buffer::is_async_supported(UCS_MEMORY_TYPE_CUDA)) {
+            UCS_TEST_SKIP_R("CUDA async allocation is unavailable");
+        }
+
+        ucp_ep_h cuda_ep, managed_ep;
+        ucp_lane_index_t cuda_lane, managed_lane;
+
+        get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+        const auto *gdr_attr = ucp_ep_md_attr(cuda_ep, cuda_lane);
+        if (enabled && !(gdr_attr->stream_ordered_mem_types & UCS_BIT(type))) {
+            UCS_TEST_SKIP_R("Async GDRCopy is unavailable");
+        }
+
+        constexpr size_t length = 1024;
+        scoped_async_cuda_buffer buffer(length);
+        ucp_memory_info_t mem_info;
+
+        ucp_memory_detect(context(), buffer.ptr(), length, &mem_info);
+        ASSERT_EQ(type, mem_info.type);
+        ASSERT_TRUE(mem_info.flags & UCS_MEM_FLAG_STREAM_ORDERED);
+        if (type == UCS_MEMORY_TYPE_CUDA_MANAGED) {
+            EXPECT_FALSE(mem_info.flags &
+                         (UCS_MEM_FLAG_REGISTRABLE | UCS_MEM_FLAG_GDR_CAPABLE));
+        }
+
+        std::vector<char> source(length), result(length);
+        mem_buffer::pattern_fill(source.data(), length, 0x12345);
+
+        scoped_short_copy_counter counter(
+                ucp_ep_get_lane(cuda_ep, cuda_lane)->iface);
+        ucp_mem_type_unpack(worker(), buffer.ptr(), source.data(), length, type,
+                            &mem_info);
+        EXPECT_EQ(enabled ? 1u : 0u, counter.count());
+        EXPECT_TRUE(mem_buffer::compare(source.data(), buffer.ptr(), length,
+                                        UCS_MEMORY_TYPE_CUDA));
+
+        ucp_mem_type_pack(worker(), result.data(), buffer.ptr(), length, type,
+                          nullptr);
+        EXPECT_EQ(enabled ? 2u : 0u, counter.count());
+        EXPECT_EQ(0, std::memcmp(source.data(), result.data(), length));
+    }
+
+    void test_short_copy_perf(const ucp_memory_info_t &remote_mem_info,
+                              unsigned expected_cuda_count,
+                              unsigned expected_managed_count)
+    {
+        ucp_ep_h cuda_ep, managed_ep;
+        ucp_lane_index_t cuda_lane, managed_lane;
+        ucp_proto_perf_t *perf;
+        ucp_memory_info_t host_mem_info = {UCS_MEMORY_TYPE_HOST,
+                                           UCS_SYS_DEVICE_ID_UNKNOWN, 0};
+
+        get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+        scoped_copy_perf_counter counter(
+                ucp_ep_get_lane(cuda_ep, cuda_lane)->iface,
+                ucp_ep_get_lane(managed_ep, managed_lane)->iface);
+
+        ASSERT_UCS_OK(ucp_proto_perf_create("short copy", &perf));
+        ASSERT_UCS_OK(ucp_proto_init_add_buffer_copy_time(
+                worker(), "remote copy", &host_mem_info, &remote_mem_info,
+                UCT_EP_OP_PUT_SHORT, 0, 1024, 0, perf));
+        ucp_proto_perf_destroy(perf);
+
+        EXPECT_EQ(expected_cuda_count, counter.cuda_count());
+        EXPECT_EQ(expected_managed_count, counter.managed_count());
+    }
+};
+
+test_ucp_proto_cuda_async_short::scoped_short_copy_counter
+        *test_ucp_proto_cuda_async_short::scoped_short_copy_counter::m_active =
+                nullptr;
+
+test_ucp_proto_cuda_async_short::scoped_copy_perf_counter
+        *test_ucp_proto_cuda_async_short::scoped_copy_perf_counter::m_active =
+                nullptr;
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_route) {
+    ucp_ep_h cuda_ep, managed_ep;
+    ucp_lane_index_t cuda_lane, managed_lane, lane;
+    ucp_memory_info_t mem_info = {UCS_MEMORY_TYPE_CUDA_MANAGED,
+                                  UCS_SYS_DEVICE_ID_UNKNOWN,
+                                  UCS_MEM_FLAG_STREAM_ORDERED};
+    get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+    auto *attr = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
+    scoped_md_copy_attrs attrs(attr, 0);
+
+    auto select = [&](uct_ep_operation_t op) {
+        return ucp_worker_stream_ordered_ep_for_short(worker(), &mem_info, op,
+                                                      &lane);
+    };
+    auto probe  = [&](uct_ep_operation_t op) {
+        return ucp_worker_probe_stream_ordered_short(
+                worker(), static_cast<ucs_memory_type_t>(mem_info.type), op,
+                &lane);
+    };
+
+    const uint64_t unsupported_types[] = {0, UCS_BIT(UCS_MEMORY_TYPE_ROCM),
+                                          UCS_BIT(UCS_MEMORY_TYPE_CUDA)};
+    for (auto mem_types : unsupported_types) {
+        attr->stream_ordered_mem_types = mem_types;
+        for (auto op : {UCT_EP_OP_GET_SHORT, UCT_EP_OP_PUT_SHORT}) {
+            EXPECT_EQ(nullptr, select(op));
+            EXPECT_EQ(nullptr, probe(op));
+        }
+    }
+    attr->stream_ordered_mem_types = UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
+    for (auto op : {UCT_EP_OP_GET_SHORT, UCT_EP_OP_PUT_SHORT}) {
+        EXPECT_EQ(cuda_ep, select(op));
+        EXPECT_EQ(cuda_lane, lane);
+    }
+    attrs.set_required_flags(UCS_MEM_FLAG_GDR_CAPABLE |
+                             UCS_MEM_FLAG_REGISTRABLE);
+    for (auto op : {UCT_EP_OP_GET_SHORT, UCT_EP_OP_PUT_SHORT}) {
+        EXPECT_EQ(cuda_ep, probe(op));
+        EXPECT_EQ(cuda_lane, lane);
+    }
+    EXPECT_EQ(nullptr, select(UCT_EP_OP_GET_SHORT));
+    mem_info.flags |= UCS_MEM_FLAG_REGISTRABLE;
+    EXPECT_EQ(cuda_ep, select(UCT_EP_OP_GET_SHORT));
+    mem_info.flags = 0;
+    EXPECT_EQ(nullptr, select(UCT_EP_OP_GET_SHORT));
+    mem_info.flags = UCS_MEM_FLAG_STREAM_ORDERED;
+    mem_info.type  = UCS_MEMORY_TYPE_HOST;
+    EXPECT_EQ(nullptr, select(UCT_EP_OP_GET_SHORT));
+    mem_info.type                   = UCS_MEMORY_TYPE_CUDA;
+    attr->stream_ordered_mem_types |= UCS_BIT(UCS_MEMORY_TYPE_CUDA);
+    EXPECT_EQ(nullptr, select(UCT_EP_OP_GET_ZCOPY));
+    attrs.set_required_flags(UCS_MEM_FLAG_GDR_CAPABLE);
+    auto *iface_attr = ucp_ep_get_iface_attr(cuda_ep, cuda_lane);
+    auto orig_caps   = iface_attr->cap.flags;
+    ucs::handle<uct_iface_attr_t*> restore(
+            iface_attr,
+            [](uct_iface_attr_t *p, void *saved) {
+                p->cap.flags = *static_cast<uint64_t*>(saved);
+            },
+            &orig_caps);
+    iface_attr->cap.flags &= ~UCT_IFACE_FLAG_GET_SHORT;
+    EXPECT_EQ(nullptr, select(UCT_EP_OP_GET_SHORT));
+    EXPECT_EQ(cuda_ep, select(UCT_EP_OP_PUT_SHORT));
+    EXPECT_EQ(nullptr, probe(UCT_EP_OP_GET_SHORT));
+    EXPECT_EQ(cuda_ep, probe(UCT_EP_OP_PUT_SHORT));
+    EXPECT_EQ(nullptr, probe(UCT_EP_OP_GET_ZCOPY));
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_short_unaligned_registration,
+           "GDR_COPY_RCACHE?=no") {
+    ucp_ep_h cuda_ep, managed_ep;
+    ucp_lane_index_t cuda_lane, managed_lane;
+    get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+    if (!mem_buffer::cuda_mem_is_gdr_capable()) {
+        UCS_TEST_SKIP_R("CUDA allocation does not support GDR pinning");
+    }
+
+    size_t length    = 1024;
+    size_t alignment = ucp_ep_md_attr(cuda_ep, cuda_lane)->reg_alignment;
+    ASSERT_GT(alignment, 1u);
+    mem_buffer allocation(2 * alignment, UCS_MEMORY_TYPE_CUDA);
+    void *address = UCS_PTR_BYTE_OFFSET(ucs_align_up_pow2_ptr(allocation.ptr(),
+                                                              alignment),
+                                        1);
+    std::vector<char> source(length), result(length);
+    mem_buffer::pattern_fill(source.data(), length, 0x12345);
+    mem_buffer::copy_to(address, source.data(), length, UCS_MEMORY_TYPE_CUDA);
+
+    scoped_short_copy_counter counter(
+            ucp_ep_get_lane(cuda_ep, cuda_lane)->iface);
+    ucp_mem_type_pack(worker(), result.data(), address, length,
+                      UCS_MEMORY_TYPE_CUDA, nullptr);
+    EXPECT_EQ(1u, counter.count());
+    EXPECT_EQ(0, std::memcmp(source.data(), result.data(), length));
+
+    mem_buffer::memset(address, length, 0, UCS_MEMORY_TYPE_CUDA);
+    ucp_mem_type_unpack(worker(), address, source.data(), length,
+                        UCS_MEMORY_TYPE_CUDA, nullptr);
+    EXPECT_EQ(2u, counter.count());
+    EXPECT_TRUE(mem_buffer::compare(source.data(), address, length,
+                                    UCS_MEMORY_TYPE_CUDA));
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_probe_required_flags,
+           "MEMTYPE_CACHE=y") {
+    ucp_ep_h cuda_ep, managed_ep;
+    ucp_lane_index_t cuda_lane, managed_lane;
+    get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+    auto *attr = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
+    scoped_md_copy_attrs attrs(attr, UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
+    attrs.set_required_flags(UCS_MEM_FLAG_GDR_CAPABLE |
+                             UCS_MEM_FLAG_REGISTRABLE);
+    test_unknown_short_copy(cuda_ep, cuda_lane,
+                            UCS_MEM_FLAG_STREAM_ORDERED |
+                                    UCS_MEM_FLAG_REGISTRABLE);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_probe_reselect,
+           "MEMTYPE_CACHE=y") {
+    ucp_ep_h cuda_ep, managed_ep;
+    ucp_lane_index_t cuda_lane, managed_lane;
+    get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+    auto *key    = &ucp_ep_config(cuda_ep)->key;
+    auto copy_md = ucp_ep_md_index(managed_ep, managed_lane);
+    auto *gdr_md = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
+    auto *copy_md_attr = &context()->tl_mds[copy_md].attr;
+    scoped_md_copy_attrs gdr_attrs(gdr_md,
+                                   UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
+    scoped_md_copy_attrs copy_attrs(copy_md_attr,
+                                    UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
+    copy_attrs.set_required_flags(UCS_MEM_FLAG_REGISTRABLE);
+    unsigned i;
+    for (i = 0; key->rma_lanes[i] != UCP_NULL_LANE; ++i) {
+        if (ucp_ep_md_index(cuda_ep, key->rma_lanes[i]) == copy_md) {
+            break;
+        }
+    }
+    ASSERT_NE(UCP_NULL_LANE, key->rma_lanes[i]);
+    std::vector<ucp_lane_index_t> orig_lanes(
+            key->rma_lanes,
+            key->rma_lanes + ucs_static_array_size(key->rma_lanes));
+    ucs::handle<ucp_ep_config_key_t*> restore_lanes(
+            key,
+            [](ucp_ep_config_key_t *p, void *saved) {
+                auto &lanes = *static_cast<std::vector<ucp_lane_index_t>*>(
+                        saved);
+                std::memcpy(p->rma_lanes, lanes.data(),
+                            lanes.size() * sizeof(lanes[0]));
+            },
+            &orig_lanes);
+    std::swap(key->rma_lanes[0], key->rma_lanes[i]);
+    test_unknown_short_copy(cuda_ep, cuda_lane, UCS_MEM_FLAG_STREAM_ORDERED);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_perf) {
+    ucp_ep_h cuda_ep, managed_ep;
+    ucp_lane_index_t cuda_lane, managed_lane;
+    get_short_copy_eps(cuda_ep, managed_ep, cuda_lane, managed_lane);
+    auto *attr = &context()->tl_mds[ucp_ep_md_index(cuda_ep, cuda_lane)].attr;
+    scoped_md_copy_attrs attrs(attr, UCS_BIT(UCS_MEMORY_TYPE_CUDA));
+    ucp_memory_info_t info = {UCS_MEMORY_TYPE_CUDA, UCS_SYS_DEVICE_ID_UNKNOWN,
+                              0};
+    // Retain the baseline first-lane estimate, even without GDR_CAPABLE.
+    test_short_copy_perf(info, 1, 0);
+    info.type  = UCS_MEMORY_TYPE_CUDA_MANAGED;
+    info.flags = UCS_MEM_FLAG_STREAM_ORDERED;
+    test_short_copy_perf(info, 0, 1);
+    attr->stream_ordered_mem_types |= UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
+    test_short_copy_perf(info, 1, 0);
+    info.flags = 0;
+    test_short_copy_perf(info, 0, 1);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_copy,
+           "CUDA_COPY_ASYNC_MEM_TYPE?=cuda-managed",
+           "GDR_COPY_CUDA_ASYNC?=yes") {
+    test_async_short_copy(UCS_MEMORY_TYPE_CUDA_MANAGED, true);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_copy_explicit_cuda,
+           "CUDA_COPY_ASYNC_MEM_TYPE?=cuda", "GDR_COPY_RCACHE?=no",
+           "GDR_COPY_CUDA_ASYNC?=yes") {
+    test_async_short_copy(UCS_MEMORY_TYPE_CUDA, true);
+}
+
+UCS_TEST_P(test_ucp_proto_cuda_async_short, cuda_async_short_copy_disabled,
+           "CUDA_COPY_ASYNC_MEM_TYPE?=cuda-managed",
+           "GDR_COPY_CUDA_ASYNC?=no") {
+    test_async_short_copy(UCS_MEMORY_TYPE_CUDA_MANAGED, false);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_proto_cuda_async_short, tcp_gdr_short,
+                              "tcp,cuda_copy,gdr_copy")
 
 class test_ucp_proto_cuda_async_non_reg : public test_ucp_proto {
 protected:

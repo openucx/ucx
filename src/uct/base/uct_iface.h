@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Advanced Micro Devices, Inc. 2024. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -337,6 +337,10 @@ typedef ucs_status_t (*uct_iface_set_ep_event_func_t)(
         uct_iface_h iface, const uct_iface_set_ep_event_params_t *params);
 
 
+/* Activate an endpoint after the upper-layer handshake. */
+typedef ucs_status_t (*uct_ep_activate_func_t)(uct_ep_h ep);
+
+
 /* Internal operations, not exposed by the external API */
 typedef struct uct_iface_internal_ops {
     uct_iface_query_v2_func_t        iface_query_v2;
@@ -352,6 +356,7 @@ typedef struct uct_iface_internal_ops {
     uct_ep_get_sgl_zcopy_func_t      ep_get_sgl_zcopy;
     uct_ep_outstanding_purge_func_t  ep_outstanding_purge;
     uct_iface_set_ep_event_func_t    iface_set_ep_event_handler;
+    uct_ep_activate_func_t           ep_activate;
 } uct_iface_internal_ops_t;
 
 
@@ -1118,6 +1123,8 @@ static UCS_F_ALWAYS_INLINE int uct_ep_op_is_zcopy(uct_ep_operation_t op)
 {
     return UCS_BIT(op) & (UCS_BIT(UCT_EP_OP_AM_ZCOPY) |
                           UCS_BIT(UCT_EP_OP_PUT_ZCOPY) |
+                          UCS_BIT(UCT_EP_OP_PUT_SGL_ZCOPY) |
+                          UCS_BIT(UCT_EP_OP_GET_SGL_ZCOPY) |
                           UCS_BIT(UCT_EP_OP_GET_ZCOPY) |
                           UCS_BIT(UCT_EP_OP_ATOMIC_FETCH) |
                           UCS_BIT(UCT_EP_OP_EAGER_ZCOPY));
@@ -1127,14 +1134,16 @@ static UCS_F_ALWAYS_INLINE int uct_ep_op_is_get(uct_ep_operation_t op)
 {
     return UCS_BIT(op) & (UCS_BIT(UCT_EP_OP_GET_SHORT) |
                           UCS_BIT(UCT_EP_OP_GET_BCOPY) |
-                          UCS_BIT(UCT_EP_OP_GET_ZCOPY));
+                          UCS_BIT(UCT_EP_OP_GET_ZCOPY) |
+                          UCS_BIT(UCT_EP_OP_GET_SGL_ZCOPY));
 }
 
 static UCS_F_ALWAYS_INLINE int uct_ep_op_is_put(uct_ep_operation_t op)
 {
     return UCS_BIT(op) & (UCS_BIT(UCT_EP_OP_PUT_SHORT) |
                           UCS_BIT(UCT_EP_OP_PUT_BCOPY) |
-                          UCS_BIT(UCT_EP_OP_PUT_ZCOPY));
+                          UCS_BIT(UCT_EP_OP_PUT_ZCOPY) |
+                          UCS_BIT(UCT_EP_OP_PUT_SGL_ZCOPY));
 }
 
 static UCS_F_ALWAYS_INLINE int uct_ep_op_is_fetch(uct_ep_operation_t op)
@@ -1142,6 +1151,7 @@ static UCS_F_ALWAYS_INLINE int uct_ep_op_is_fetch(uct_ep_operation_t op)
     return UCS_BIT(op) & (UCS_BIT(UCT_EP_OP_GET_SHORT) |
                           UCS_BIT(UCT_EP_OP_GET_BCOPY) |
                           UCS_BIT(UCT_EP_OP_GET_ZCOPY) |
+                          UCS_BIT(UCT_EP_OP_GET_SGL_ZCOPY) |
                           UCS_BIT(UCT_EP_OP_ATOMIC_FETCH));
 }
 

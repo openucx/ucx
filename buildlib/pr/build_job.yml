@@ -89,6 +89,9 @@ jobs:
             CONTAINER: ubuntu2404_ze
             build_mode: ze
             require_ze: yes
+          musa_amd64:
+            CONTAINER: musa_amd64
+            build_mode: musa
       # ICC/PGI matrix
       ${{ if contains(parameters.name, 'icc_pgi') }}:
         matrix:

@@ -216,10 +216,11 @@ public:
 /* Device memory allocated as GPUDirect RDMA capable */
 class cuda_gdr_vmm_mem_buffer : public cuda_vmm_mem_buffer {
 public:
-    cuda_gdr_vmm_mem_buffer(size_t size, ucs_memory_type_t mem_type)
+    cuda_gdr_vmm_mem_buffer(size_t size, ucs_memory_type_t mem_type,
+                            size_t num_chunks = 1)
     {
-        skip_unless_ok(
-                alloc(size, 0, CU_MEM_LOCATION_TYPE_DEVICE, 1, 0, true));
+        skip_unless_ok(alloc(size, 0, CU_MEM_LOCATION_TYPE_DEVICE, num_chunks,
+                             0, true));
     }
 };
 
@@ -331,6 +332,17 @@ public:
               CU_MEM_LOCATION_TYPE_DEVICE);
     }
 };
+
+#if HAVE_CUDA_FABRIC
+/* Device memory from a stream-ordered pool exportable by fabric handle */
+class cuda_fabric_mem_pool_buffer : public cuda_mem_pool_buffer {
+public:
+    cuda_fabric_mem_pool_buffer(size_t size)
+    {
+        alloc(size, CU_MEM_HANDLE_TYPE_FABRIC, CU_MEM_LOCATION_TYPE_DEVICE);
+    }
+};
+#endif
 
 #if HAVE_DECL_CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
 /* Device memory from a pool localized to a GPU locality domain */

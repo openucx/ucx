@@ -107,7 +107,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
    ucs_offsetof(uct_ib_iface_config_t, seg_size), UCS_CONFIG_TYPE_MEMUNITS},
 
   {"TX_QUEUE_LEN", "256",
-   "Length of send queue in the QP.",
+   "Length of send queue in the QP. Must be greater than 0.",
    ucs_offsetof(uct_ib_iface_config_t, tx.queue_len), UCS_CONFIG_TYPE_UINT},
 
   {"TX_MAX_BATCH", "16",
@@ -140,7 +140,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
       "in RC/DC and could cause deadlock or performance degradation."),
 
   {"RX_QUEUE_LEN", "4096",
-   "Length of receive queue in the QPs.",
+   "Length of receive queue in the QPs. Must be greater than 0.",
    ucs_offsetof(uct_ib_iface_config_t, rx.queue_len), UCS_CONFIG_TYPE_UINT},
 
   {"RX_MAX_BATCH", "16",
@@ -219,7 +219,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
    "It must not be used together with UCX_IB_GID_INDEX.",
    ucs_offsetof(uct_ib_iface_config_t, rocev2_subnet_filter), UCS_CONFIG_TYPE_ALLOW_LIST},
 
-  {"ROCE_REACHABILITY_MODE", "route",
+  {"ROCE_REACHABILITY_MODE", "kernel",
    "The mode used for performing the reachability check\n"
    " - route        - all routable addresses are assumed as reachable\n"
    " - local_subnet - only addresses within the interface's subnet are assumed as reachable.\n"
@@ -1908,6 +1908,13 @@ UCS_CLASS_INIT_FUNC(uct_ib_iface_t, uct_iface_ops_t *tl_ops,
 
     if (!(params->open_mode & UCT_IFACE_OPEN_MODE_DEVICE)) {
         return UCS_ERR_UNSUPPORTED;
+    }
+
+    if ((config->tx.queue_len == 0) || (config->rx.queue_len == 0)) {
+        ucs_error("%s: TX_QUEUE_LEN %u and RX_QUEUE_LEN %u must be greater "
+                  "than 0", params->mode.device.dev_name, config->tx.queue_len,
+                  config->rx.queue_len);
+        return UCS_ERR_INVALID_PARAM;
     }
 
     if (params->field_mask & UCT_IFACE_PARAM_FIELD_CPU_MASK) {

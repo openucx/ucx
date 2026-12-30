@@ -1,6 +1,7 @@
 #!/bin/bash -eExl
 #
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (C) MThreads 2026. ALL RIGHTS RESERVED.
 #
 # See file LICENSE for terms.
 #
@@ -29,7 +30,7 @@ require_real_ze=${require_real_ze:-}
 [ "${require_real_ze}" = "\$(require_real_ze)" ] && require_real_ze=
 
 case "${build_mode}" in
-long|short|sanity|compilers|soname_suffix|ze)
+long|short|sanity|compilers|soname_suffix|ze|musa)
 	;;
 *)
 	azure_log_error "Unsupported build mode: ${build_mode}"
@@ -462,6 +463,47 @@ build_ze() {
 	make_clean distclean
 }
 
+build_musa() {
+	local preload="LD_PRELOAD=${ucx_build_dir}/libmusamock.so"
+	local info
+
+	echo "==== Build with MUSA ===="
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst \
+		--with-musa=/usr/local/musa
+	$MAKEP install
+
+	# The CI runner has no MUSA device.
+	info=$("${ucx_inst}/bin/ucx_info" -d)
+	if grep -Fq 'CreatePlatform failed!' <<< "${info}"; then
+		azure_log_error "Unexpected MUSA initialization error without a device"
+		exit 1
+	fi
+	if grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD found without a MUSA device"
+		exit 1
+	fi
+
+	# The mock library reports one MUSA device.
+	$MAKE -f "${WORKSPACE}/contrib/musamock/Makefile"
+	info=$(env "${preload}" "${ucx_inst}/bin/ucx_info" -d)
+	if ! grep -q musa_cpy <<< "${info}"; then
+		azure_log_error "musa_cpy MD not found with the MUSA mock"
+		exit 1
+	fi
+	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
+		UCX_HANDLE_ERRORS=bt GTEST_FILTER='musa_cpy/test_md.*'
+	make_clean distclean
+
+	echo "==== Build without MUSA ===="
+	"${WORKSPACE}/contrib/configure-devel" --prefix=$ucx_inst --without-musa
+	$MAKEP -C src/uct/musa
+	if [ -e src/uct/musa/libuct_musa.la ]; then
+		azure_log_error "libuct_musa.la is built with --without-musa"
+		exit 1
+	fi
+	make_clean distclean
+}
+
 #
 # Build with clang compiler
 #
@@ -684,6 +726,9 @@ base_tests=('build_docs' \
 case "${build_mode}" in
 sanity)
 	tests=('build_sanity')
+	;;
+musa)
+	tests=('build_musa')
 	;;
 short)
 	tests=("${base_tests[@]}")

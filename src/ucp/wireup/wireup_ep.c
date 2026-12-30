@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -739,7 +739,7 @@ ucp_wireup_ep_connect_to_ep_v2(uct_ep_h tl_ep,
                                const ucp_address_entry_t *address_entry,
                                const ucp_address_entry_ep_addr_t *ep_entry)
 {
-    const uct_ep_connect_to_ep_params_t param = {
+    uct_ep_connect_to_ep_params_t param = {
         .field_mask = UCT_EP_CONNECT_TO_EP_PARAM_FIELD_DEVICE_ADDR_LENGTH |
                       UCT_EP_CONNECT_TO_EP_PARAM_FIELD_EP_ADDR_LENGTH,
         .device_addr_length = address_entry->dev_addr_len,
@@ -747,6 +747,10 @@ ucp_wireup_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     };
     ucp_wireup_ep_t *wireup_ep                = ucp_wireup_ep(tl_ep);
     ucs_status_t status;
+
+    if (address_entry->iface_attr.flags & UCP_ADDR_IFACE_FLAG_IMM_RX_ENABLED) {
+        param.field_mask |= UCT_EP_CONNECT_TO_EP_FLAG_REMOTE_RX_NOTIF;
+    }
 
     if (wireup_ep == NULL) {
         return uct_ep_connect_to_ep_v2(tl_ep, address_entry->dev_addr,

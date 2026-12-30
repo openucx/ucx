@@ -346,6 +346,12 @@ typedef struct ucp_rndv_zcopy {
 } ucp_ep_rndv_zcopy_config_t;
 
 
+enum {
+    /* The mapped remote memory range was added to the explicit memtype map */
+    UCP_EP_PEER_MEM_FLAG_MEMTYPE_MAP = UCS_BIT(0)
+};
+
+
 /*
  * Element in ep peer memory hash. The element represents remote peer shared
  * memory segment. Having it hashed helps to avoid expensive rkey unpacking
@@ -361,6 +367,8 @@ typedef struct {
     size_t           size;
     /* MD index corresponding to memtype ep */
     ucp_md_index_t   md_index;
+    /* Peer memory flags */
+    uint8_t          flags;
     /* Memory handle holding registration of the remote buffer on memtype
      * ep MD */
     uct_mem_h        uct_memh;
@@ -600,12 +608,9 @@ typedef struct ucp_ep_ext {
                                                     used by 2-stage ppln rndv proto */
     /* List of requests which are waiting for remote completion */
     ucs_hlist_head_t              proto_reqs;
-    /* Put and get requests which were added to a lane pending queue, and the
-     * flush requests submitted after them which wait for their completion, in
-     * the order they were added. Such a request may still send fragments on
-     * lanes which a later flush has already flushed, also after a restart
-     * selects a multi-lane protocol. The last put or get request before a
-     * waiting flush resumes it, and an endpoint purge completes it */
+    /* Pending PUT/GET, posted failover RMA, deferred restarts and flushes
+     * in submission order. Removing the last preceding request resumes a
+     * waiting flush. Endpoint purge completes it on failure. */
     ucs_hlist_head_t              pending_rma_reqs;
 #if UCS_ENABLE_ASSERT
     ucs_time_t                    ka_last_round; /* Time of last KA round done */
@@ -947,6 +952,24 @@ size_t ucp_ep_config_get_zcopy_auto_thresh(size_t iovcnt,
 
 ucs_status_t ucp_worker_mem_type_eps_create(ucp_worker_h worker);
 
+/**
+ * Find the first stream-ordered short-copy candidate for @a mem_type and
+ * @a operation. The caller must validate the buffer flags before using it.
+ */
+ucp_ep_h ucp_worker_probe_stream_ordered_short(ucp_worker_h worker,
+                                               ucs_memory_type_t mem_type,
+                                               uct_ep_operation_t operation,
+                                               ucp_lane_index_t *lane_p);
+
+/**
+ * Select a stream-ordered short-copy lane for the given buffer and operation.
+ */
+ucp_ep_h
+ucp_worker_stream_ordered_ep_for_short(ucp_worker_h worker,
+                                       const ucp_memory_info_t *mem_info,
+                                       uct_ep_operation_t operation,
+                                       ucp_lane_index_t *lane_p);
+
 void ucp_worker_mem_type_eps_destroy(ucp_worker_h worker);
 
 void ucp_worker_mem_type_eps_print_info(ucp_worker_h worker,
@@ -988,6 +1011,8 @@ void ucp_ep_flush_mem_completion(uct_completion_t *self);
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
 
 void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
+
+void ucp_ep_pending_rma_reqs_block_flush(ucp_ep_h ep, ucp_request_t *req);
 
 void ucp_ep_pending_rma_reqs_remove(ucp_request_t *req);
 
