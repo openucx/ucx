@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Intel Corporation, 2023-2024. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2023-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -188,6 +188,7 @@ static ucs_status_t uct_ze_ipc_open_memhandle(uct_ze_ipc_key_t *key,
                                               void **mapped_addr, int *dup_fd)
 {
     ze_ipc_mem_handle_t local_handle;
+    ucs_status_t status;
     int remote_fd, fd;
     ze_result_t ret;
 
@@ -203,11 +204,10 @@ static ucs_status_t uct_ze_ipc_open_memhandle(uct_ze_ipc_key_t *key,
             return UCS_ERR_INVALID_PARAM;
         }
 
-        *dup_fd = uct_ze_ipc_dup_fd_from_pid(key->pid, remote_fd);
-        if (*dup_fd < 0) {
-            ucs_error("failed to duplicate fd %d from pid %d", remote_fd,
-                      key->pid);
-            return UCS_ERR_IO_ERROR;
+        status = ucs_sys_pidfd_getfd(key->pid, remote_fd, UCS_LOG_LEVEL_ERROR,
+                                     dup_fd);
+        if (status != UCS_OK) {
+            return status;
         }
 
         /* zeMemOpenIpcHandle takes a handle whose fd equals the exporter's

@@ -1,6 +1,7 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
 * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
+* Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -73,14 +74,36 @@ void uct_p2p_rma_test::test_xfer(send_func_t send, size_t length,
     ucs_memory_type_t src_mem_type = UCS_MEMORY_TYPE_HOST;
 
     if (has_transport("cuda_ipc") || has_transport("rocm_copy") ||
-        has_transport("ze_copy")) {
+        has_transport("rocm_ipc") || has_transport("ze_copy")) {
         src_mem_type = mem_type;
     }
 
-    mapped_buffer sendbuf(length, SEED1, sender(), 1, src_mem_type);
-    mapped_buffer recvbuf(length, SEED2, receiver(), 3, mem_type);
+    mapped_buffer sendbuf(length, SEED1, sender(), 1, src_mem_type,
+                          UCT_MD_MEM_ACCESS_ALL, 0, m_alloc_mode);
+    mapped_buffer recvbuf(length, SEED2, receiver(), 3, mem_type,
+                          UCT_MD_MEM_ACCESS_ALL, 0, m_alloc_mode);
     blocking_send(send, sender_ep(), sendbuf, recvbuf, true);
     check_buf(sendbuf, recvbuf, flags);
+}
+
+void uct_p2p_rma_test::test_xfer_multi_vmm(send_func_t send, size_t min_length,
+                                           size_t max_length, unsigned flags)
+{
+    bool tested = false;
+
+    m_alloc_mode = mem_buffer::alloc_mode::VMM;
+    for (auto mem_type : mem_buffer::supported_mem_types()) {
+        if (mem_buffer::is_vmm_supported(mem_type) &&
+            is_md_mem_type_supported(mem_type, flags)) {
+            test_xfer_multi_mem_type(send, min_length, max_length, flags,
+                                     mem_type);
+            tested = true;
+        }
+    }
+
+    if (!tested) {
+        UCS_TEST_SKIP_R("no VMM memory type supported");
+    }
 }
 
 void uct_p2p_rma_test::check_buf(mapped_buffer &sendbuf, mapped_buffer &recvbuf,
@@ -141,7 +164,40 @@ UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_zcopy,
                     TEST_UCT_FLAG_RECV_ZCOPY);
 }
 
+UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, put_short_vmm,
+                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT)) {
+    test_xfer_multi_vmm(
+            static_cast<send_func_t>(&uct_p2p_rma_test::put_short), 0ul,
+            sender().iface_attr().cap.put.max_short, TEST_UCT_FLAG_SEND_ZCOPY);
+}
+
+UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_short_vmm,
+                     !check_caps(UCT_IFACE_FLAG_GET_SHORT)) {
+    test_xfer_multi_vmm(
+            static_cast<send_func_t>(&uct_p2p_rma_test::get_short), 0ul,
+            sender().iface_attr().cap.get.max_short, TEST_UCT_FLAG_RECV_ZCOPY);
+}
+
+UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, put_zcopy_vmm,
+                     !check_caps(UCT_IFACE_FLAG_PUT_ZCOPY)) {
+    test_xfer_multi_vmm(
+            static_cast<send_func_t>(&uct_p2p_rma_test::put_zcopy),
+            sender().iface_attr().cap.put.min_zcopy,
+            sender().iface_attr().cap.put.max_zcopy, TEST_UCT_FLAG_SEND_ZCOPY);
+}
+
+UCS_TEST_SKIP_COND_P(uct_p2p_rma_test, get_zcopy_vmm,
+                     !check_caps(UCT_IFACE_FLAG_GET_ZCOPY)) {
+    test_xfer_multi_vmm(
+            static_cast<send_func_t>(&uct_p2p_rma_test::get_zcopy),
+            ucs_max(1ull, sender().iface_attr().cap.get.min_zcopy),
+            sender().iface_attr().cap.get.max_zcopy, TEST_UCT_FLAG_RECV_ZCOPY);
+}
+
 UCT_INSTANTIATE_TEST_CASE(uct_p2p_rma_test)
+/* rocm_ipc is not in UCT_TEST_TLS (the list is at the UCS_PP_FOREACH limit), so
+ * instantiate it here to cover its put/get zcopy (incl. the VMM variants). */
+_UCT_INSTANTIATE_TEST_CASE(uct_p2p_rma_test, rocm_ipc)
 
 class test_p2p_rma_madvise : private ucs::clear_dontcopy_regions,
                              public uct_p2p_rma_test

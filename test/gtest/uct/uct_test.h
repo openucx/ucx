@@ -3,7 +3,7 @@
 *
 * Copyright (C) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
 * Copyright (C) ARM Ltd. 2017.  ALL RIGHTS RESERVED
-* Copyright (C) Advanced Micro Devices, Inc. 2016 - 2017. ALL RIGHTS RESERVED.
+* Copyright (C) Advanced Micro Devices, Inc. 2016 - 2026. ALL RIGHTS RESERVED.
 * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
@@ -144,8 +144,7 @@ protected:
 
         void mem_alloc(size_t length, unsigned mem_flags,
                        uct_allocated_memory_t *mem,
-                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
-                       unsigned num_retries = 0) const;
+                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST) const;
 
         void mem_free(const uct_allocated_memory_t *mem) const;
 
@@ -256,13 +255,17 @@ protected:
         mapped_buffer(size_t size, const entity &entity, size_t offset = 0,
                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
                       unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL,
-                      unsigned num_retries = 0);
+                      unsigned num_retries = 0,
+                      mem_buffer::alloc_mode alloc_mode =
+                              mem_buffer::alloc_mode::DEFAULT);
 
         mapped_buffer(size_t size, uint64_t seed, const entity &entity,
                       size_t offset = 0,
                       ucs_memory_type_t mem_type = UCS_MEMORY_TYPE_HOST,
                       unsigned mem_flags = UCT_MD_MEM_ACCESS_ALL,
-                      unsigned num_retries = 0);
+                      unsigned num_retries = 0,
+                      mem_buffer::alloc_mode alloc_mode =
+                              mem_buffer::alloc_mode::DEFAULT);
 
         virtual ~mapped_buffer();
 
