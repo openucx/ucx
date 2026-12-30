@@ -3764,7 +3764,11 @@ ucs_status_t ucp_worker_arm(ucp_worker_h worker)
         if (status != UCS_OK) {
             return status;
         }
+    }
 
+    UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(worker);
+
+    if (worker->keepalive.timerfd >= 0) {
         /* Make sure not missing keepalive rounds after a long time without
          * calling UCP worker progress.
          */
@@ -3774,8 +3778,6 @@ ucs_status_t ucp_worker_arm(ucp_worker_h worker)
                 ucs_align_up_pow2(worker->keepalive.iter_count,
                                   UCP_WORKER_PROGRESS_TIMER_SKIP_COUNT);
     }
-
-    UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(worker);
 
     /* Go over arm_list of active interfaces which support events and arm them */
     ucs_list_for_each(wiface, &worker->arm_ifaces, arm_list) {
