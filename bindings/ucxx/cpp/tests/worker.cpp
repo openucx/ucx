@@ -890,7 +890,10 @@ TEST_P(WorkerGenericCallbackTest, RegisterGenericCancel)
     std::thread([this, &threadStarted, &terminateThread, &m, &conditionVariable]() {
       auto threadCallback = [&threadStarted, &terminateThread, &m, &conditionVariable]() {
         // Allow main thread to test for generic callback cancelation.
-        threadStarted = true;
+        {
+          std::lock_guard l(m);
+          threadStarted = true;
+        }
         conditionVariable.notify_one();
 
         {
@@ -927,7 +930,10 @@ TEST_P(WorkerGenericCallbackTest, RegisterGenericCancel)
   ASSERT_FALSE(done);
 
   // Unblock thread to terminate.
-  terminateThread = true;
+  {
+    std::lock_guard l(m);
+    terminateThread = true;
+  }
   conditionVariable.notify_one();
   thread.join();
 
@@ -981,7 +987,10 @@ TEST_P(WorkerGenericCallbackSingleTest, RegisterGenericPreUncancelable)
   });
 
   // Unblock thread to terminate.
-  terminateThread = true;
+  {
+    std::lock_guard l(m);
+    terminateThread = true;
+  }
   conditionVariable.notify_one();
   thread.join();
 
