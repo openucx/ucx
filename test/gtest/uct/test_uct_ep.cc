@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2016. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -197,6 +197,14 @@ UCS_TEST_SKIP_COND_P(test_uct_ep, disconnect_after_send,
         disconnect();
         short_progress_loop();
     }
+}
+
+UCS_TEST_P(test_uct_ep, activate)
+{
+    create_sender();
+    connect();
+    ASSERT_UCS_OK(uct_ep_activate(m_sender->ep(0)));
+    ASSERT_UCS_OK(uct_ep_activate(m_sender->ep(0)));
 }
 
 UCS_TEST_P(test_uct_ep, is_connected)

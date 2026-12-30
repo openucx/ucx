@@ -314,6 +314,7 @@ static uct_iface_internal_ops_t uct_rocm_copy_iface_internal_ops = {
     .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
     .ep_put_short_v2        = (uct_ep_put_short_v2_func_t)
             ucs_empty_function_return_unsupported,
+    .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
 };
 

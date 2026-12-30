@@ -31,9 +31,7 @@ public class UcpMemoryTest extends UcxTest {
         Path tempFile = Files.createTempFile("jucx", "test");
         // 1. Create FileChannel to file in tmp directory.
         FileChannel fileChannel = FileChannel.open(tempFile, CREATE, WRITE, READ, DELETE_ON_CLOSE);
-        MappedByteBuffer buf = fileChannel.map(FileChannel.MapMode.READ_WRITE, 0, MEM_SIZE);
-        buf.asCharBuffer().put(RANDOM_TEXT);
-        buf.force();
+        MappedByteBuffer buf = fileChannel.map(FileChannel.MapMode.PRIVATE, 0, MEM_SIZE);
         // 2. Register mmap buffer with ODP
         UcpMemory mmapedMemory = context.memoryMap(new UcpMemMapParams()
             .setAddress(UcxUtils.getAddress(buf)).setLength(MEM_SIZE).nonBlocking());

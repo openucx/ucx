@@ -8,6 +8,7 @@
 #include <ucp/ucp_test.h>
 
 #include <ucp/api/device/ucp_device_types.h>
+#include <uct/ib/mlx5/gdaki/gdaki_dev.h>
 extern "C" {
 #include <ucp/core/ucp_ep.inl>
 #include <ucp/wireup/wireup_ep.h>
@@ -36,7 +37,8 @@ protected:
         enum mem_list_mode_t {
             MODE_DATA_ONLY,
             MODE_COUNTER_ONLY,
-            MODE_WITH_GAP_ELEMENT
+            MODE_WITH_GAP_ELEMENT,
+            MODE_RECEIVER_TO_SENDER
         };
 
         mem_list(test_ucp_device &test, size_t size, unsigned count,
@@ -110,13 +112,16 @@ test_ucp_device::mem_list::mem_list(test_ucp_device &test, size_t size,
     bool has_counter  = (mode == MODE_COUNTER_ONLY);
     size_t gap_count  = (mode == MODE_WITH_GAP_ELEMENT) ? 1 : 0;
     size_t data_count = (has_counter) ? count - 1 : count;
+    bool reverse      = (mode == MODE_RECEIVER_TO_SENDER);
+    auto &sender      = reverse ? test.receiver() : test.sender();
+    auto &receiver    = reverse ? test.sender() : test.receiver();
     ucs_status_t status;
 
     // Prepare src and dst buffers
     for (auto i = 0; i < data_count; ++i) {
-        m_src.emplace_back(new mapped_buffer(size, test.sender(), 0, mem_type));
-        m_dst.emplace_back(new mapped_buffer(size, test.receiver(), 0, mem_type));
-        m_rkeys.push_back(m_dst.back()->rkey(test.sender()));
+        m_src.emplace_back(new mapped_buffer(size, sender, 0, mem_type));
+        m_dst.emplace_back(new mapped_buffer(size, receiver, 0, mem_type));
+        m_rkeys.push_back(m_dst.back()->rkey(sender));
         m_src.back()->pattern_fill(SEED_SRC, size);
         m_dst.back()->pattern_fill(SEED_DST, size);
     }
@@ -148,7 +153,7 @@ test_ucp_device::mem_list::mem_list(test_ucp_device &test, size_t size,
         params.element_size = sizeof(local_elems[0]);
         params.num_elements = data_count;
         params.elements     = local_elems.data();
-        params.worker       = test.sender().worker();
+        params.worker       = sender.worker();
         // Create memory list (with retry on connection)
         status = ucp_device_local_mem_list_create(&params, &m_local_mem_list_h);
 
@@ -167,7 +172,7 @@ test_ucp_device::mem_list::mem_list(test_ucp_device &test, size_t size,
         remote_elems[i].field_mask  = UCP_DEVICE_MEM_LIST_ELEM_FIELD_EP |
                                       UCP_DEVICE_MEM_LIST_ELEM_FIELD_REMOTE_ADDR |
                                       UCP_DEVICE_MEM_LIST_ELEM_FIELD_RKEY;
-        remote_elems[i].ep          = test.sender().ep();
+        remote_elems[i].ep          = sender.ep();
         remote_elems[i].remote_addr = reinterpret_cast<uint64_t>(
                 m_dst[data_index]->ptr());
         remote_elems[i].rkey        = m_rkeys[data_index];
@@ -514,6 +519,27 @@ protected:
         return params;
     }
 
+    test_ucp_device_kernel_params_t
+    init_notif_params(const mem_list &tx, const mem_list &rx, unsigned first,
+                      unsigned count)
+    {
+        const auto *dst = reinterpret_cast<const uint64_t*>(tx.dst_ptr(0));
+
+        auto params            = init_params();
+        params.operation       = TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF;
+        params.num_channels    = 1;
+        params.local_mem_list  = tx.local_handle();
+        params.remote_mem_list = tx.remote_handle();
+        params.notif.recv_list = rx.remote_handle();
+        params.notif.src       = static_cast<const uint64_t*>(tx.src_ptr(0));
+        params.notif.dst       = dst;
+        params.notif.base      = 0xa1b2c300u;
+        params.notif.first     = first;
+        params.notif.end       = first + count;
+        params.notif.read_end  = params.notif.end;
+        return params;
+    }
+
     virtual unsigned get_num_threads() const
     {
         switch (get_device_level()) {
@@ -556,7 +582,204 @@ UCS_TEST_P(test_ucp_device_kernel, local_counter)
     launch_kernel(params);
 }
 
+UCS_TEST_SKIP_COND_P(test_ucp_device_kernel, put_with_notif,
+                     get_device_level() != UCS_DEVICE_LEVEL_THREAD,
+                     "RC_GDA_MAX_NOTIF_PER_CHANNEL?=32") {
+    constexpr unsigned half_depth = 32;
+    constexpr unsigned count      = 3 * half_depth;
+    mem_list tx(*this, count * sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+
+    for (unsigned first = 0; first < count; first += half_depth) {
+        launch_kernel(init_notif_params(tx, rx, first, half_depth));
+    }
+}
+
 UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_kernel, rc_gda,
+                                        "rc,rc_gda")
+
+
+class test_ucp_device_peer_notif : public test_ucp_device_kernel {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        for (auto version : {UCP_OBJECT_VERSION_V1, UCP_OBJECT_VERSION_V2}) {
+            add_variant_values(variants, test_ucp_device::get_test_variants,
+                               UCS_DEVICE_LEVEL_THREAD, "thread");
+            add_variant_value(variants.back().values, version,
+                              (version == UCP_OBJECT_VERSION_V1) ? "v1" : "v2");
+        }
+    }
+
+protected:
+    void init() override
+    {
+        const bool v2 = get_variant_value(1) == UCP_OBJECT_VERSION_V2;
+
+        /* Create each worker with its own receive configuration below. */
+        test_base::init();
+        modify_config("ADDRESS_VERSION", v2 ? "v2" : "v1");
+        modify_config("IB_GDA_MAX_SYS_LATENCY", "1us", SETENV_IF_NOT_EXIST);
+        modify_config("RC_GDA_NUM_PRE_ALLOC_EPS", "1", SETENV_IF_NOT_EXIST);
+    }
+
+    void connect_peers(bool sender_rx, bool receiver_rx)
+    {
+        for (bool enabled : {sender_rx, receiver_rx}) {
+            ucs::scoped_setenv limit("UCX_RC_GDA_MAX_NOTIF_PER_CHANNEL",
+                                     enabled ? "32" : "0");
+            create_entity();
+        }
+
+        sender().connect(&receiver(), get_ep_params());
+        receiver().connect(&sender(), get_ep_params());
+    }
+
+    void check_rejected(const mem_list &tx)
+    {
+        auto params            = init_params();
+        params.operation       = TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF;
+        params.num_channels    = 1;
+        params.local_mem_list  = tx.local_handle();
+        params.remote_mem_list = tx.remote_handle();
+        params.notif.recv_list = nullptr;
+        ASSERT_EQ(UCS_ERR_UNSUPPORTED,
+                  launch_test_ucp_device_kernel(params).status);
+        tx.dst_pattern_check(0, mem_list::SEED_DST);
+
+        /* The same endpoint must still accept an ordinary put. */
+        params.operation                 = TEST_UCP_DEVICE_KERNEL_PUT;
+        params.put.mem_list_index        = 0;
+        params.put.remote_mem_list_index = 0;
+        params.put.length                = sizeof(uint64_t);
+        launch_kernel(params);
+        tx.dst_pattern_check(0, mem_list::SEED_SRC);
+    }
+};
+
+UCS_TEST_P(test_ucp_device_peer_notif, asymmetric, "UNIFIED_MODE=n")
+{
+    connect_peers(true, false);
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+
+    check_rejected(tx);
+    /* A peer with RX disabled can still send to one with RX enabled. */
+    launch_kernel(init_notif_params(rx, tx, 0, 1));
+}
+
+UCS_TEST_P(test_ucp_device_peer_notif, unified_disabled, "UNIFIED_MODE=y")
+{
+    connect_peers(false, false);
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    check_rejected(tx);
+}
+
+UCS_TEST_P(test_ucp_device_peer_notif, unified_enabled, "UNIFIED_MODE=y")
+{
+    connect_peers(true, true);
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+    launch_kernel(init_notif_params(tx, rx, 0, 1));
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_peer_notif, rc_gda,
+                                        "rc,rc_gda")
+
+
+class test_ucp_device_pool_with_notif : public test_ucp_device_kernel {
+protected:
+    ucp_ep_params_t get_ep_params() override
+    {
+        auto params        = test_ucp_device_kernel::get_ep_params();
+        params.field_mask |= UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
+        params.err_mode    = UCP_ERR_HANDLING_MODE_PEER;
+        return params;
+    }
+
+    static uct_rc_gdaki_dev_qp_t receiver_qp(const mem_list &rx)
+    {
+        /* Channel zero uses the first device lane of the reverse list. */
+        const auto *elem = rx.remote_handle()->mem_elements;
+        const auto *lane = static_cast<const uct_device_remote_tl_elem_t*>(
+                UCS_PTR_BYTE_OFFSET(elem, sizeof(*elem)));
+        const uct_rc_gdaki_dev_ep_t *ep;
+        uct_rc_gdaki_dev_qp_t qp;
+
+        mem_buffer::copy_from(&ep, &lane->ep, sizeof(ep), UCS_MEMORY_TYPE_CUDA);
+        mem_buffer::copy_from(&qp, &ep->qps[0], sizeof(qp),
+                              UCS_MEMORY_TYPE_CUDA);
+        return qp;
+    }
+};
+
+UCS_TEST_SKIP_COND_P(test_ucp_device_pool_with_notif, reuse_after_partial_read,
+                     get_device_level() != UCS_DEVICE_LEVEL_THREAD,
+                     "RC_GDA_EP_ALLOC_MODE?=pool",
+                     "RC_GDA_NUM_PRE_ALLOC_EPS?=1",
+                     "RC_GDA_MAX_NOTIF_PER_CHANNEL?=32") {
+    constexpr unsigned count = 5;
+    uct_rc_gdaki_dev_qp_t old_qp;
+    {
+        mem_list tx(*this, count * sizeof(uint64_t), 1);
+        mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                    mem_list::MODE_RECEIVER_TO_SENDER);
+        old_qp = receiver_qp(rx);
+
+        /* Complete all five writes while leaving three notifications unread. */
+        auto params           = init_notif_params(tx, rx, 0, count);
+        params.notif.read_end = 2;
+        params.with_no_delay  = true;
+        params.use_flush      = true;
+        launch_kernel(params);
+        tx.dst_pattern_check(0, mem_list::SEED_SRC);
+    }
+
+    /* Force destruction while keeping the workers and their pools alive. */
+    for (auto peer : {&sender(), &receiver()}) {
+        ASSERT_UCS_OK(request_wait(
+                ep_close_nbx(peer->revoke_ep(), UCP_EP_CLOSE_FLAG_FORCE)));
+    }
+    flush_workers();
+    sender().connect(&receiver(), get_ep_params());
+    receiver().connect(&sender(), get_ep_params());
+
+    mem_list tx(*this, sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+    const auto new_qp = receiver_qp(rx);
+    ASSERT_EQ(old_qp.sq_num, new_qp.sq_num);
+    ASSERT_EQ(old_qp.rx_cq_daddr, new_qp.rx_cq_daddr);
+
+    /* Index zero must be empty before the new endpoint sends its own value. */
+    auto params       = init_notif_params(tx, rx, 0, 1);
+    params.notif.base = 0x12345678u;
+    launch_kernel(params);
+}
+
+UCS_TEST_SKIP_COND_P(test_ucp_device_pool_with_notif, rx_cq_alignment,
+                     get_device_level() != UCS_DEVICE_LEVEL_THREAD,
+                     "RC_GDA_EP_ALLOC_MODE?=pool",
+                     "RC_GDA_NUM_PRE_ALLOC_EPS?=1",
+                     "RC_GDA_NUM_CHANNELS?=1",
+                     "RC_GDA_MAX_NOTIF_PER_CHANNEL?=64") {
+    /* With one channel, the 2 KiB RQ used to shift the 8 KiB RX CQ by 2 KiB.
+     * Read through the last page and wrap around to the first entry. */
+    constexpr unsigned batch_size = 64;
+    constexpr unsigned count      = 3 * batch_size;
+    mem_list tx(*this, count * sizeof(uint64_t), 1);
+    mem_list rx(*this, sizeof(uint64_t), 1, UCS_MEMORY_TYPE_CUDA,
+                mem_list::MODE_RECEIVER_TO_SENDER);
+
+    for (unsigned first = 0; first < count; first += batch_size) {
+        launch_kernel(init_notif_params(tx, rx, first, batch_size));
+    }
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS_GPU_AWARE(test_ucp_device_pool_with_notif, rc_gda,
                                         "rc,rc_gda")
 
 

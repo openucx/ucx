@@ -509,6 +509,42 @@ UCS_TEST_P(test_uct_ib_fabric_id, out_of_range_id_is_rejected)
 UCT_INSTANTIATE_IB_TEST_CASE(test_uct_ib_fabric_id);
 
 
+class test_uct_ib_queue_len : public test_uct_ib {
+public:
+    /* Every test opens the interface by itself */
+    void init() {
+        uct_test::init();
+    }
+
+protected:
+    void test_zero_is_rejected(const std::string &name) {
+        entity *e = uct_test::create_entity(0);
+        uct_iface_h iface;
+        ucs_status_t status;
+
+        m_entities.push_back(e);
+
+        modify_config(name, "0");
+        scoped_log_handler wrap_err(wrap_errors_logger);
+        status = uct_iface_open(e->md(), e->worker(), &e->iface_params(),
+                                m_iface_config, &iface);
+        EXPECT_EQ(UCS_ERR_INVALID_PARAM, status);
+    }
+};
+
+UCS_TEST_P(test_uct_ib_queue_len, zero_tx_queue_len_is_rejected)
+{
+    test_zero_is_rejected("IB_TX_QUEUE_LEN");
+}
+
+UCS_TEST_P(test_uct_ib_queue_len, zero_rx_queue_len_is_rejected)
+{
+    test_zero_is_rejected("IB_RX_QUEUE_LEN");
+}
+
+UCT_INSTANTIATE_IB_TEST_CASE(test_uct_ib_queue_len);
+
+
 class test_uct_ib_ah_cache : public test_uct_ib {
 public:
     /* Single unconnected entity: some transports (e.g. ud_verbs, srd) keep

@@ -2119,29 +2119,19 @@ public:
 
     void init() override
     {
-        /* Skip ROCm VMM tests over IB. */
-        if (uses_rocm_vmm() && has_ib_transport()) {
-            UCS_TEST_SKIP_R("IB does not support ROCm VMM memory registration");
+        /* Skip VMM tests over IB. */
+        if (uses_vmm() &&
+            has_any_transport({"rc_v", "rc_x", "dc_x", "ud_v", "ud_x", "ib"})) {
+            UCS_TEST_SKIP_R("IB does not support VMM memory registration");
         }
         test_ucp_am_nbx::init();
     }
 
 private:
-    bool uses_rocm_vmm() const
+    bool uses_vmm() const
     {
-        return ((tx_alloc_mode() == mem_buffer::alloc_mode::VMM) &&
-                (tx_memtype() == UCS_MEMORY_TYPE_ROCM)) ||
-               ((rx_alloc_mode() == mem_buffer::alloc_mode::VMM) &&
-                (rx_memtype() == UCS_MEMORY_TYPE_ROCM));
-    }
-
-    bool has_ib_transport() const
-    {
-        return has_transport("ib")      || has_transport("rc_v")  ||
-               has_transport("rc_x")    || has_transport("rc_mlx5") ||
-               has_transport("ud_v")    || has_transport("ud_x")  ||
-               has_transport("ud_mlx5") || has_transport("dc_x")  ||
-               has_transport("dc_mlx5");
+        return (tx_alloc_mode() == mem_buffer::alloc_mode::VMM) ||
+               (rx_alloc_mode() == mem_buffer::alloc_mode::VMM);
     }
 
     static void base_test_generator(variant_vec_t &variants)

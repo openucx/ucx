@@ -730,6 +730,7 @@ UCS_CLASS_INIT_FUNC(uct_base_iface_t, uct_iface_ops_t *ops,
     ucs_assert(internal_ops->ep_invalidate != NULL);
     ucs_assert(internal_ops->ep_put_short_v2 != NULL);
     ucs_assert(internal_ops->ep_outstanding_purge != NULL);
+    ucs_assert(internal_ops->ep_activate != NULL);
 
     UCS_STATIC_ASSERT(ucs_offsetof(uct_base_iface_t, internal_ops) ==
                       sizeof(uct_iface_t));
@@ -865,6 +866,13 @@ ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr)
     const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
 
     return iface->internal_ops->ep_query(ep, ep_attr);
+}
+
+ucs_status_t uct_ep_activate(uct_ep_h ep)
+{
+    const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+    return iface->internal_ops->ep_activate(ep);
 }
 
 ucs_status_t uct_ep_invalidate(uct_ep_h ep,
@@ -1237,6 +1245,7 @@ static uct_iface_internal_ops_t uct_stub_internal_ops = {
     .ep_get_device_ep      = (uct_ep_get_device_ep_func_t)uct_stub_ep_return_status,
     .ep_put_sgl_zcopy      = (uct_ep_put_sgl_zcopy_func_t)uct_stub_ep_return_status,
     .ep_get_sgl_zcopy      = (uct_ep_get_sgl_zcopy_func_t)uct_stub_ep_return_status,
+    .ep_activate           = (uct_ep_activate_func_t)uct_stub_ep_return_status,
     .ep_outstanding_purge  = (uct_ep_outstanding_purge_func_t)uct_stub_ep_return_status,
     .ep_put_short_v2       =
             (uct_ep_put_short_v2_func_t)uct_stub_ep_return_status,

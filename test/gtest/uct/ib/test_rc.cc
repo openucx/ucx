@@ -3377,6 +3377,76 @@ UCT_INSTANTIATE_RC_TEST_CASE(test_rc_keepalive)
 class test_rc_mlx5 : public test_rc {
 };
 
+UCS_TEST_P(test_rc_mlx5, ep_activate) {
+    struct ext_state {
+        unsigned init = 0;
+        unsigned cleanup = 0;
+    } state;
+    uct_rc_mlx5_ext_ops_t ops = {};
+    std::unique_ptr<entity> e(create_entity(0));
+    auto *iface = ucs_derived_of(e->iface(), uct_rc_mlx5_iface_common_t);
+
+    if (iface->ext_ops != nullptr) {
+        UCS_TEST_SKIP_R("an external provider is already attached");
+    }
+
+    ops.ep_init    = [](uct_ep_h ep, void *arg, void **ctx_p) {
+        auto *state = static_cast<ext_state*>(arg);
+
+        ++state->init;
+        if (state->init == 1) {
+            return UCS_ERR_IO_ERROR;
+        }
+
+        *ctx_p = (state->init == 2) ? nullptr : state;
+        return UCS_OK;
+    };
+    ops.ep_cleanup = [](void *arg) { ++static_cast<ext_state*>(arg)->cleanup; };
+    e->create_ep(0);
+    iface->ext_ops = &ops;
+    iface->ext_ctx = &state;
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        EXPECT_EQ(UCS_ERR_NOT_CONNECTED, uct_ep_activate(e->ep(0)));
+    }
+    EXPECT_EQ(0u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    e->destroy_ep(0);
+    EXPECT_EQ(0u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+
+    iface->ext_ops = nullptr;
+    e->create_ep(0);
+    iface->ext_ops = &ops;
+    e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    EXPECT_EQ(UCS_ERR_IO_ERROR, uct_ep_activate(e->ep(0)));
+    EXPECT_EQ(1u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        EXPECT_EQ(UCS_ERR_INVALID_PARAM, uct_ep_activate(e->ep(0)));
+    }
+    EXPECT_EQ(2u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    ASSERT_UCS_OK(uct_ep_activate(e->ep(0)));
+    ASSERT_UCS_OK(uct_ep_activate(e->ep(0)));
+    EXPECT_EQ(3u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    e.reset();
+    EXPECT_EQ(1u, state.cleanup);
+}
+
+UCS_TEST_P(test_rc_mlx5, peer_flush_mr)
+{
+    auto *ep   = ucs_derived_of(m_e1->ep(0), uct_rc_mlx5_base_ep_t);
+    auto *peer = ucs_derived_of(m_e2->iface(), uct_rc_iface_t);
+
+    EXPECT_EQ(uct_rc_iface_flush_rkey_enabled(peer),
+              !!(ep->flags & UCT_RC_MLX5_EP_FLAG_PEER_FLUSH_MR_64K));
+    EXPECT_FALSE(ep->flags & UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS);
+}
+
 UCS_TEST_P(test_rc_mlx5, bandwidth_fallback)
 {
     auto *iface = ucs_derived_of(m_e1->iface(),

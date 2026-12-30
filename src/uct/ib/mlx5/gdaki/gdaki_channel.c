@@ -19,6 +19,18 @@
 #include <uct/ib/base/ib_verbs.h>
 #include <uct/ib/mlx5/ib_mlx5.h>
 
+size_t uct_rc_gdaki_rx_cq_size(const uct_rc_gdaki_iface_t *iface)
+{
+    return uct_ib_mlx5_devx_rq_length(iface->rx_qp_len) *
+           sizeof(struct mlx5_cqe64);
+}
+
+size_t uct_rc_gdaki_align_if_rx(size_t value, size_t rx_cq_len)
+{
+    return (rx_cq_len != 0) ? ucs_align_up_pow2(value, ucs_get_page_size()) :
+                              value;
+}
+
 static ucs_status_t uct_rc_gdaki_alloc(size_t size, size_t align,
                                        size_t *granularity_p,
                                        uct_cuda_mem_t *cuda_mem, void **buf_p)
@@ -95,10 +107,12 @@ uct_rc_gdaki_umem_reg(const uct_ib_md_t *md, struct ibv_context *ibv_context,
 
 ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                     uint64_t pgsz_bitmap, size_t mem_size,
+                                    size_t dev_ep_size, size_t rx_cq_offset,
                                     uct_rc_gdaki_channel_block_mem_t *mem)
 {
     uct_ib_md_t *md = ucs_derived_of(iface->super.super.super.super.md,
                                      uct_ib_md_t);
+    size_t num_elems = mem_size / dev_ep_size;
     ucs_status_t status;
 
     status = UCT_CUDADRV_FUNC_LOG_ERR(cuCtxPushCurrent(iface->cuda.ctx));
@@ -111,6 +125,26 @@ ucs_status_t uct_rc_gdaki_init_umem(uct_rc_gdaki_iface_t *iface,
                                 &mem->gpu_mem);
     if (status != UCS_OK) {
         goto out_ctx;
+    }
+
+    if (iface->rx_qp_len != 0) {
+        /* Initialize doorbell records before creating CQs and QPs. */
+        status = UCT_CUDADRV_FUNC_LOG_ERR(
+                cuMemsetD2D8((CUdeviceptr)mem->gpu_mem, dev_ep_size, 0,
+                             UCT_GDAKI_DEV_EP_SIZE +
+                                     iface->num_channels *
+                                             UCT_GDAKI_DEV_QP_SIZE,
+                             num_elems));
+        if (status == UCS_OK) {
+            /* Mark the fresh RX CQ entries as hardware-owned. */
+            status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemsetD2D8(
+                    (CUdeviceptr)mem->gpu_mem + rx_cq_offset, dev_ep_size, 0xff,
+                    iface->num_channels * uct_rc_gdaki_rx_cq_size(iface),
+                    num_elems));
+        }
+        if (status != UCS_OK) {
+            goto err_umem;
+        }
     }
 
     mem->umem = uct_rc_gdaki_umem_reg(md, md->dev.ibv_context, mem->gpu_mem,
@@ -188,6 +222,9 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
             channel = &channel_block->channels[channel_index];
             uct_ib_mlx5_devx_destroy_qp_common(&channel->qp.super);
             uct_ib_mlx5_qp_mmio_cleanup(&channel->qp.super, channel->qp.reg);
+            if (iface->rx_qp_len != 0) {
+                uct_ib_mlx5_devx_destroy_cq_common(&channel->rx_cq);
+            }
             uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
             uct_ib_mlx5_devx_destroy_cq_common(&channel->cq);
             uct_ib_mlx5_put_dbrec(channel->cq.devx.dbrec);
@@ -195,15 +232,74 @@ void uct_rc_gdaki_chunk_channels_destroy(uct_rc_gdaki_iface_t *iface,
     }
 }
 
+static ucs_status_t
+uct_rc_gdaki_init_rqs(uct_rc_gdaki_iface_t *iface, void *gpu_mem,
+                      size_t dev_ep_size, unsigned num_elems,
+                      size_t ep_wq_offset, const uct_ib_mlx5_qp_attr_t *qp_attr)
+{
+    const unsigned depth        = qp_attr->max_rx;
+    const uint32_t invalid_lkey = htonl(MLX5_INVALID_LKEY);
+    struct mlx5_wqe_data_seg *wqes;
+    uct_rc_gdaki_dev_ep_t *dev_ep;
+    CUdeviceptr wq_base;
+    unsigned i, ep_index;
+    ucs_status_t status;
+
+    /* WRITE_WITH_IMM only consumes a receive for the notification. The
+     * zero-SGE WQEs stay valid across QP resets. */
+    wqes = ucs_calloc(depth, sizeof(*wqes), "gdaki rq");
+    if (wqes == NULL) {
+        return UCS_ERR_NO_MEMORY;
+    }
+    for (i = 0; i < depth; ++i) {
+        wqes[i].lkey = invalid_lkey;
+    }
+
+    status = UCT_CUDADRV_FUNC_LOG_ERR(cuCtxPushCurrent(iface->cuda.ctx));
+    if (status != UCS_OK) {
+        goto out_free;
+    }
+
+    for (ep_index = 0; ep_index < num_elems; ++ep_index) {
+        dev_ep  = UCS_PTR_BYTE_OFFSET(gpu_mem, ep_index * dev_ep_size);
+        wq_base = (CUdeviceptr)dev_ep + ep_wq_offset;
+        for (i = 0; i < iface->num_channels; ++i) {
+            status = UCT_CUDADRV_FUNC_LOG_ERR(
+                    cuMemcpyHtoD(wq_base + i * qp_attr->len, wqes,
+                                 depth * sizeof(*wqes)));
+            if (status != UCS_OK) {
+                goto out_ctx;
+            }
+        }
+
+        /* Publish all receive doorbells while the QPs are still in INIT. */
+        status = UCT_CUDADRV_FUNC_LOG_ERR(cuMemsetD2D32(
+                (CUdeviceptr)&dev_ep->qps[0].qp_dbrec[MLX5_RCV_DBR],
+                sizeof(dev_ep->qps[0]), htonl(depth), 1, iface->num_channels));
+        if (status != UCS_OK) {
+            goto out_ctx;
+        }
+    }
+    status = UCT_CUDADRV_FUNC_LOG_ERR(cuStreamSynchronize(NULL));
+
+out_ctx:
+    (void)UCT_CUDADRV_FUNC_LOG_WARN(cuCtxPopCurrent(NULL));
+out_free:
+    ucs_free(wqes);
+    return status;
+}
+
 ucs_status_t
 uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                                 uct_rc_gdaki_channel_block_mem_t *mem,
                                 size_t dev_ep_size, ucs_mpool_t *mp,
-                                void *elems, unsigned num_elems)
+                                void *elems, unsigned num_elems,
+                                size_t ep_rx_cq_offset)
 {
     uct_ib_mlx5_md_t *md = uct_ib_mlx5_iface_md(&iface->super.super.super);
     uct_ib_iface_init_attr_t init_attr = {};
     uct_ib_mlx5_cq_attr_t cq_attr      = {};
+    uct_ib_mlx5_cq_attr_t rx_cq_attr   = {};
     uct_ib_mlx5_qp_attr_t qp_attr      = {};
     uct_ib_mlx5_dbrec_t dbrec;
     size_t ep_offset, ep_qp_offset, ep_wq_offset;
@@ -215,8 +311,17 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
     init_attr.cq_len[UCT_IB_DIR_TX] = 1;
     uct_ib_mlx5_cq_calc_sizes(&iface->super.super.super, UCT_IB_DIR_TX,
                               &init_attr, 0, &cq_attr);
+    if (iface->rx_qp_len != 0) {
+        init_attr.cq_len[UCT_IB_DIR_RX] = iface->rx_qp_len;
+        uct_ib_mlx5_cq_calc_sizes(&iface->super.super.super, UCT_IB_DIR_RX,
+                                  &init_attr, 0, &rx_cq_attr);
+        /* The device receiver parses ordinary 64-byte, uncompressed CQEs. */
+        rx_cq_attr.cqe_size = sizeof(struct mlx5_cqe64);
+        rx_cq_attr.umem_len = uct_rc_gdaki_rx_cq_size(iface);
+    }
     uct_rc_iface_fill_attr(&iface->super.super, &qp_attr.super,
-                           iface->super.super.config.tx_qp_len, 0, NULL);
+                           iface->super.super.config.tx_qp_len,
+                           iface->rx_qp_len, NULL);
 
     cq_attr.flags        |= UCT_IB_MLX5_CQ_IGNORE_OVERRUN;
     qp_attr.mmio_mode     = UCT_IB_MLX5_MMIO_MODE_DB;
@@ -269,21 +374,54 @@ uct_rc_gdaki_init_channel_chunk(uct_rc_gdaki_iface_t *iface,
                 goto err_destroy_cq;
             }
 
+            if (qp_attr.max_rx != 0) {
+                channel->rx_cq.devx.mem.mem = mem->umem;
+                rx_cq_attr.umem_offset      = ep_offset + ep_rx_cq_offset +
+                                              channel_index * rx_cq_attr.umem_len;
+                channel->rx_cq.devx.cq_buf  = UCS_PTR_BYTE_OFFSET(
+                        mem->gpu_mem, rx_cq_attr.umem_offset);
+                dbrec.offset = ep_offset + ep_qp_offset + ch_cq_offset +
+                               ucs_offsetof(uct_rc_gdaki_dev_qp_t, rx_cq_dbrec);
+                channel->rx_cq.devx.dbrec = &dbrec;
+                status                    = uct_ib_mlx5_devx_create_cq_common(
+                        &iface->super.super.super, UCT_IB_DIR_RX, &rx_cq_attr,
+                        &channel->rx_cq, 0, 0);
+                if (status != UCS_OK) {
+                    goto err_remove_cq;
+                }
+            }
+
             qp_attr.umem_offset = ep_offset + ep_wq_offset + ch_wq_offset;
             dbrec.offset        = cq_attr.umem_offset +
                                   ucs_offsetof(uct_rc_gdaki_dev_qp_t, qp_dbrec);
             channel->qp.super.devx.dbrec = &dbrec;
             status                       = uct_ib_mlx5_devx_create_qp_common(
-                    &iface->super.super.super, &channel->cq, &channel->cq,
+                    &iface->super.super.super, &channel->cq,
+                    (qp_attr.max_rx != 0) ? &channel->rx_cq : &channel->cq,
                     &channel->qp.super, &channel->qp, &qp_attr);
             if (status != UCS_OK) {
-                goto err_remove_cq;
+                goto err_destroy_rx_cq;
             }
+        }
+    }
+
+    if (qp_attr.max_rx != 0) {
+        status = uct_rc_gdaki_init_rqs(iface, mem->gpu_mem, dev_ep_size,
+                                       num_elems, ep_wq_offset, &qp_attr);
+        if (status != UCS_OK) {
+            uct_rc_gdaki_chunk_channels_destroy(iface, mp, elems, num_elems,
+                                                num_elems,
+                                                iface->num_channels - 1);
+            return status;
         }
     }
 
     return UCS_OK;
 
+err_destroy_rx_cq:
+    if (qp_attr.max_rx != 0) {
+        uct_ib_mlx5_devx_destroy_cq_common(&channel->rx_cq);
+    }
 err_remove_cq:
     uct_rc_gdaki_iface_remove_cq(iface, &channel->cq);
 err_destroy_cq:
