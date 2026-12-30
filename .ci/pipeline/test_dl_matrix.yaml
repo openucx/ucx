@@ -26,6 +26,7 @@ kubernetes:
 
 credentials:
   - {credentialsId: 'ucx_harbor_credentials', usernameVariable: 'REPO_USER', passwordVariable: 'REPO_PASS'}
+  - {credentialsId: 'svc-ucx-github-read-only-token', usernameVariable: 'UCX_GITHUB_USER', passwordVariable: 'UCX_GITHUB_TOKEN'}
 
 env:
   DOCKER_IMAGE: "${registry_host}#${registry_path}/aarch64/dl-base:${CI_IMAGE_TAG}"
@@ -52,17 +53,21 @@ env:
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   CHECKOUT_TIMEOUT: 10
   TEST_TIMEOUT: 180
-  CI_IMAGE_TAG: "20260906-1"
+  CI_IMAGE_TAG: "20261206-1"
 
 pvc_volumes:
   - {claimName: nbu-swx-ucx-pvc, mountPath: /mnt/pvc, readOnly: false}
 
+# on_image_build writes the git config that the Dockerfile mounts as a secret.
 runs_on_dockers:
   - {
      file: '.ci/dockerfiles/Dockerfile.dl-base',
      name: 'dl-base',
      arch: "aarch64",
-     tag: "${CI_IMAGE_TAG}"
+     tag: "${CI_IMAGE_TAG}",
+     credentialsId: 'svc-ucx-github-read-only-token',
+     on_image_build: '.ci/scripts/github_gitconfig.sh /tmp/ghconfig',
+     build_args: '--secret id=ghconfig,src=/tmp/ghconfig'
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',

@@ -11,7 +11,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # configure finds gdrcopy under /usr/local on its own.
-RUN git clone --depth 1 --branch v${GDRCOPY_VERSION} https://github.com/NVIDIA/gdrcopy.git /tmp/gdrcopy && \
+# CI passes a github.com credential as the optional "ghconfig" build secret.
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig \
+    git clone --depth 1 --branch v${GDRCOPY_VERSION} https://github.com/NVIDIA/gdrcopy.git /tmp/gdrcopy && \
     make -C /tmp/gdrcopy prefix=/usr/local CUDA=/usr/local/cuda lib lib_install && \
     ldconfig && \
     rm -rf /tmp/gdrcopy
