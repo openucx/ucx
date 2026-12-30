@@ -9,10 +9,13 @@
 #include <functional>
 #include <pthread.h>
 #include <thread>
+#include <unistd.h>
 
 extern "C" {
 #include <uct/api/uct.h>
+#include <uct/ze/base/ze_base.h>
 #include <uct/ze/copy/ze_copy_md.h>
+#include <uct/ze/ze_ipc/ze_ipc_md.h>
 #include <ucs/memory/memtype_cache.h>
 }
 
@@ -112,6 +115,49 @@ protected:
         }
 
         pthread_barrier_destroy(&barrier);
+    }
+
+    static void open_ze_ipc_md(ucs::handle<uct_md_h> &md)
+    {
+        uct_md_config_t *config;
+        uct_md_h ipc_md;
+        ucs_status_t status;
+
+        ASSERT_UCS_OK(
+                uct_md_config_read(&uct_ze_ipc_component, NULL, NULL, &config));
+        status = uct_md_open(&uct_ze_ipc_component, "ze_ipc", config, &ipc_md);
+        uct_config_release(config);
+        ASSERT_UCS_OK(status);
+        md.reset(ipc_md, uct_md_close);
+    }
+
+    /* Register memory with ze_ipc many times, and check that every key has a
+       valid DMA-BUF. ASSERT_UCS_OK throws, so it cannot be used in a thread. */
+    static void
+    check_ze_ipc_reg(uct_md_h ipc_md, void *address, size_t length, int count)
+    {
+        for (int i = 0; i < count; ++i) {
+            uct_mem_h memh;
+
+            ASSERT_EQ(UCS_OK, reg_status(ipc_md, address, length, &memh));
+            auto *key = static_cast<uct_ze_ipc_key_t*>(memh);
+            EXPECT_GE(lseek(uct_ze_base_get_ipc_handle_fd(&key->ipc_handle), 0,
+                            SEEK_END),
+                      (off_t)length);
+            mem_dereg(ipc_md, memh);
+        }
+    }
+
+    void check_dmabuf_supported() const
+    {
+        if (!dmabuf_supported()) {
+            UCS_TEST_SKIP_R("ze_copy does not support DMA-BUF export");
+        }
+    }
+
+    bool dmabuf_supported() const
+    {
+        return md_attr().dmabuf_mem_types & UCS_BIT(UCS_MEMORY_TYPE_ZE_DEVICE);
     }
 
     static constexpr size_t CHUNK = 64 * UCS_KBYTE;
@@ -499,6 +545,43 @@ UCS_TEST_P(test_ze_copy_md, host_import_required, "ZE_COPY_HOST_IMPORT=try") {
     ASSERT_UCS_OK(status);
     EXPECT_TRUE(ucs_derived_of(md_y, uct_ze_copy_md_t)->host_import);
     uct_md_close(md_y);
+}
+
+/*
+ * A DMA-BUF export must not get an fd which a ze_ipc registration of the same
+ * memory is closing. The driver keeps the fd after an export, so every export
+ * needs new memory. This is a regular allocation, because freeing it closes
+ * the fd.
+ */
+UCS_TEST_P(test_ze_copy_md, dmabuf_export_mt, "ZE_COPY_DMABUF=try") {
+    check_dmabuf_supported();
+
+    ucs::handle<uct_md_h> ipc_md;
+
+    ASSERT_NO_FATAL_FAILURE(open_ze_ipc_md(ipc_md));
+
+    for (int i = 0; i < 50; ++i) {
+        size_t length = 4 * UCS_MBYTE;
+        void *address;
+        uct_mem_h memh;
+
+        ASSERT_NO_FATAL_FAILURE(alloc_device(md(), &length, &address, &memh));
+        run_in_two_threads([&](int index) {
+            if (index == 0) {
+                check_ze_ipc_reg(ipc_md, address, length, 10);
+                return;
+            }
+
+            uct_md_mem_attr_v2_t mem_attr = {};
+
+            mem_attr.field_mask = UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD;
+            ASSERT_EQ(UCS_OK,
+                      uct_md_mem_query_v2(md(), address, length, &mem_attr));
+            EXPECT_GE(lseek(mem_attr.dmabuf_fd, 0, SEEK_END), (off_t)length);
+            close(mem_attr.dmabuf_fd);
+        });
+        EXPECT_UCS_OK(md()->ops->mem_free(md(), memh));
+    }
 }
 
 _UCT_MD_INSTANTIATE_TEST_CASE(test_ze_copy_md, ze_cpy)

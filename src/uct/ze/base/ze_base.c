@@ -15,6 +15,11 @@
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/sys/math.h>
 
+#include <fcntl.h>
+#include <pthread.h>
+#include <string.h>
+#include <unistd.h>
+
 
 #define UCT_ZE_MAX_DEVICES 32 /* Max root devices (GPUs) */
 
@@ -27,12 +32,14 @@ typedef struct {
     int                num_subdevices; /* Total sub-devices across all devices */
     ucs_init_once_t    init_once;
     ze_result_t        init_status; /* Store init result for later calls */
+    pthread_mutex_t    ipc_lock; /* Serializes use of driver fds */
 } uct_ze_base_state_t;
 
 
 static uct_ze_base_state_t uct_ze_base = {
     .init_once   = UCS_INIT_ONCE_INITIALIZER,
-    .init_status = ZE_RESULT_ERROR_UNINITIALIZED
+    .init_status = ZE_RESULT_ERROR_UNINITIALIZED,
+    .ipc_lock    = PTHREAD_MUTEX_INITIALIZER
 };
 
 
@@ -386,6 +393,104 @@ ze_device_handle_t uct_ze_base_get_device(int ordinal)
     }
 
     return uct_ze_base.devices[ordinal].root_device;
+}
+
+/* All IPC handles and DMA-BUF exports of an allocation can share one fd, which
+ * the driver may close when any of the handles is returned. Level Zero also
+ * does not allow returning the same handle from several threads at a time. So
+ * the functions below duplicate the fd before another one of them can return a
+ * handle, and the caller uses only the duplicate.
+ * The lock does not cover Level Zero calls outside of these functions. In
+ * particular, the driver may close the fd when another device accesses the
+ * allocation. */
+ucs_status_t
+uct_ze_base_dup_ipc_handle(ze_context_handle_t context, const void *ptr,
+                           ucs_log_level_t log_level,
+                           ze_ipc_mem_handle_t *ipc_handle_p, int *dup_fd_p)
+{
+    ucs_status_t status;
+    int fd, dup_fd;
+
+    pthread_mutex_lock(&uct_ze_base.ipc_lock);
+
+    status = UCT_ZE_FUNC(zeMemGetIpcHandle(context, ptr, ipc_handle_p),
+                         log_level);
+    if (status != UCS_OK) {
+        goto out_unlock;
+    }
+
+    fd     = uct_ze_base_get_ipc_handle_fd(ipc_handle_p);
+    dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        ucs_error("failed to duplicate IPC handle fd %d for %p: %m", fd, ptr);
+        status = UCS_ERR_IO_ERROR;
+    } else {
+        *dup_fd_p = dup_fd;
+    }
+
+    /* The duplicate stays valid if this fails, so only log it */
+    UCT_ZE_FUNC(zeMemPutIpcHandle(context, *ipc_handle_p), UCS_LOG_LEVEL_WARN);
+
+out_unlock:
+    pthread_mutex_unlock(&uct_ze_base.ipc_lock);
+    return status;
+}
+
+int uct_ze_base_get_ipc_handle_fd(const ze_ipc_mem_handle_t *ipc_handle)
+{
+    int fd;
+
+    /* The handle is opaque in Level Zero, but on Linux the driver stores the
+     * fd at its start. The data has no alignment guarantee, so copy it. */
+    memcpy(&fd, ipc_handle->data, sizeof(fd));
+    return fd;
+}
+
+ucs_status_t uct_ze_base_export_dmabuf(ze_context_handle_t context,
+                                       const void *ptr, int *dmabuf_fd_p)
+{
+    ze_external_memory_export_fd_t export_fd = {
+        .stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD,
+        .flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
+        .fd    = UCT_DMABUF_FD_INVALID
+    };
+    ze_memory_allocation_properties_t props  = {
+        .stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES,
+        .pNext = &export_fd
+    };
+    ucs_status_t status                      = UCS_OK;
+    int dmabuf_fd                            = UCT_DMABUF_FD_INVALID;
+    ze_result_t ret;
+
+    pthread_mutex_lock(&uct_ze_base.ipc_lock);
+
+    ret = zeMemGetAllocProperties(context, ptr, &props, NULL);
+    if (ret != ZE_RESULT_SUCCESS) {
+        status = UCS_ERR_INVALID_ADDR;
+        goto out_unlock;
+    }
+
+    /* NOTE: Do not close export_fd.fd. Level Zero caches this fd internally per
+     * allocation. Closing it can invalidate the cache and lead to fd reuse
+     * conflicts with other transports.
+     * The export is not returned to the driver either: the caller asks for a
+     * DMA-BUF to register the memory, and until the memory is released the
+     * driver can use the same fd for other exports. */
+    if (export_fd.fd != UCT_DMABUF_FD_INVALID) {
+        dmabuf_fd = fcntl(export_fd.fd, F_DUPFD_CLOEXEC, 0);
+        if (dmabuf_fd < 0) {
+            ucs_error("failed to duplicate DMA-BUF fd %d for %p: %m",
+                      export_fd.fd, ptr);
+            status = UCS_ERR_IO_ERROR;
+            goto out_unlock;
+        }
+    }
+
+    *dmabuf_fd_p = dmabuf_fd;
+
+out_unlock:
+    pthread_mutex_unlock(&uct_ze_base.ipc_lock);
+    return status;
 }
 
 

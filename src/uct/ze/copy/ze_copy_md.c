@@ -545,18 +545,13 @@ static void uct_ze_copy_md_close(uct_md_h uct_md)
 
 static ucs_status_t
 uct_ze_copy_md_query_attributes(uct_md_h md, const void *addr, size_t length,
-                                ucs_memory_info_t *mem_info, int *dmabuf_fd)
+                                ucs_memory_info_t *mem_info)
 {
-    uct_ze_copy_md_t *ze_md                  = ucs_derived_of(md, uct_ze_copy_md_t);
-    ze_external_memory_export_fd_t export_fd = {
-        .stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD,
-        .flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
-        .fd    = UCT_DMABUF_FD_INVALID
-    };
-    ze_memory_allocation_properties_t props  = {
+    uct_ze_copy_md_t *ze_md = ucs_derived_of(md, uct_ze_copy_md_t);
+    ze_memory_allocation_properties_t props = {
         .stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES
     };
-    ze_device_handle_t ze_device             = NULL;
+    ze_device_handle_t ze_device            = NULL;
     ucs_memory_type_t mem_type;
     ze_result_t ret;
     void *base_address;
@@ -581,25 +576,10 @@ uct_ze_copy_md_query_attributes(uct_md_h md, const void *addr, size_t length,
         mem_type = UCS_MEMORY_TYPE_ZE_MANAGED;
     }
 
-    /* Request export only for 'dmabuf_mem_types', so that the query of other
-     * types cannot fail because of it and never returns a DMA-BUF the MD does
-     * not advertise */
-    if ((dmabuf_fd != NULL) &&
-        (UCS_BIT(mem_type) & UCT_ZE_COPY_MD_DMABUF_MEM_TYPES)) {
-        props.pNext = &export_fd;
-        ret = zeMemGetAllocProperties(ze_md->ze_context, addr, &props, NULL);
-        if (ret != ZE_RESULT_SUCCESS) {
-            return UCS_ERR_INVALID_ADDR;
-        }
-    }
-
     mem_info->type         = mem_type;
     mem_info->base_address = base_address;
     mem_info->alloc_length = alloc_length;
     mem_info->sys_dev      = uct_ze_base_get_sys_dev_from_handle(ze_device);
-    if (dmabuf_fd) {
-        *dmabuf_fd = export_fd.fd;
-    }
     return UCS_OK;
 }
 
@@ -609,19 +589,24 @@ static ucs_status_t uct_ze_copy_md_mem_query(uct_md_h md, const void *addr,
 {
     uct_ze_copy_md_t *ze_md = ucs_derived_of(md, uct_ze_copy_md_t);
     int dmabuf_fd           = UCT_DMABUF_FD_INVALID;
-    int *dmabuf_fd_p        = NULL;
     ucs_memory_info_t mem_info;
     ucs_status_t status;
 
-    if ((mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) &&
-        ze_md->dmabuf_supported) {
-        dmabuf_fd_p = &dmabuf_fd;
-    }
-
-    status = uct_ze_copy_md_query_attributes(md, addr, length, &mem_info,
-                                             dmabuf_fd_p);
+    status = uct_ze_copy_md_query_attributes(md, addr, length, &mem_info);
     if (status != UCS_OK) {
         return status;
+    }
+
+    /* Export only 'dmabuf_mem_types', so that the query of other types cannot
+     * fail because of it and never returns a DMA-BUF the MD does not
+     * advertise */
+    if ((mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) &&
+        ze_md->dmabuf_supported &&
+        (UCS_BIT(mem_info.type) & UCT_ZE_COPY_MD_DMABUF_MEM_TYPES)) {
+        status = uct_ze_base_export_dmabuf(ze_md->ze_context, addr, &dmabuf_fd);
+        if (status != UCS_OK) {
+            return status;
+        }
     }
 
     ucs_memtype_cache_update(mem_info.base_address, mem_info.alloc_length,
@@ -645,19 +630,8 @@ static ucs_status_t uct_ze_copy_md_mem_query(uct_md_h md, const void *addr,
     }
 
     if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) {
-        if (dmabuf_fd == UCT_DMABUF_FD_INVALID) {
-            mem_attr_p->dmabuf_fd = UCT_DMABUF_FD_INVALID;
-        } else {
-            mem_attr_p->dmabuf_fd = dup(dmabuf_fd);
-            if (mem_attr_p->dmabuf_fd < 0) {
-                return UCS_ERR_IO_ERROR;
-            }
-
-            /* NOTE: Do not close(dmabuf_fd) here. Level Zero caches this fd
-             * internally per allocation. Closing it can invalidate the cache
-             * and lead to fd reuse conflicts with other transports.
-             */
-        }
+        /* The caller of the query closes it */
+        mem_attr_p->dmabuf_fd = dmabuf_fd;
     }
 
     if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET) {

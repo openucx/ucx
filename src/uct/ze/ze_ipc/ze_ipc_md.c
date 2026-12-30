@@ -95,33 +95,21 @@ static ucs_status_t uct_ze_ipc_pack_key(uct_ze_ipc_md_t *md, void *address,
         return UCS_ERR_IO_ERROR;
     }
 
-    /* Get IPC handle for the memory */
-    status = UCT_ZE_FUNC_LOG_ERR(
-            zeMemGetIpcHandle(md->ze_context, base_address, &key->ipc_handle));
+    /* Get IPC handle for the memory. Peers get our own duplicate of the fd and
+     * the handle goes back at once: while a handle is held, the driver may
+     * close its fd when another device accesses the allocation, and then close
+     * that fd number again on put */
+    status = uct_ze_base_dup_ipc_handle(md->ze_context, base_address,
+                                        UCS_LOG_LEVEL_ERROR, &key->ipc_handle,
+                                        &fd);
     if (status != UCS_OK) {
         ucs_error("failed to get IPC handle for %p", address);
         return status;
     }
 
-    /* Peers get our own duplicate of the fd and the handle goes back at once:
-     * while a handle is held, the driver may close its fd when another device
-     * accesses the allocation, and then close that fd number again on put */
-    fd = fcntl(*(int*)key->ipc_handle.data, F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) {
-        ucs_error("failed to duplicate IPC handle fd %d for %p: %m",
-                  *(int*)key->ipc_handle.data, address);
-    }
+    key->export_fd = uct_ze_base_get_ipc_handle_fd(&key->ipc_handle);
 
-    ret = zeMemPutIpcHandle(md->ze_context, key->ipc_handle);
-    if (ret != ZE_RESULT_SUCCESS) {
-        ucs_warn("zeMemPutIpcHandle failed with error 0x%x", ret);
-    }
-
-    if (fd < 0) {
-        return UCS_ERR_IO_ERROR;
-    }
-
-    key->export_fd              = *(int*)key->ipc_handle.data;
+    /* Replace the fd of the driver with our duplicate */
     *(int*)key->ipc_handle.data = fd;
 
     key->pid              = getpid();

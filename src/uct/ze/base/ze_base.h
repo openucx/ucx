@@ -90,6 +90,25 @@ uct_ze_base_get_queue_ordinal(ze_device_handle_t device, uct_ze_engine_t engine,
 /* Get root device handle by ordinal, returns NULL if out of range */
 ze_device_handle_t uct_ze_base_get_device(int ordinal);
 
+/* Get an IPC handle of the allocation which contains ptr with a duplicate of
+ * its fd, and return the handle to the driver. On success the caller owns the
+ * duplicate and has to close it. The handle is only a copy of the data: its own
+ * fd must not be used, as the driver may have closed it. A failure to get the
+ * handle is logged at log_level, as the caller may be able to continue. */
+ucs_status_t
+uct_ze_base_dup_ipc_handle(ze_context_handle_t context, const void *ptr,
+                           ucs_log_level_t log_level,
+                           ze_ipc_mem_handle_t *ipc_handle_p, int *dup_fd_p);
+
+/* Get the fd number which is stored in an IPC handle */
+int uct_ze_base_get_ipc_handle_fd(const ze_ipc_mem_handle_t *ipc_handle);
+
+/* Get a DMA-BUF of the allocation which contains ptr. On success the caller
+ * owns the fd and has to close it, unless it is UCT_DMABUF_FD_INVALID because
+ * the driver did not provide one. */
+ucs_status_t uct_ze_base_export_dmabuf(ze_context_handle_t context,
+                                       const void *ptr, int *dmabuf_fd_p);
+
 
 int uct_ze_base_get_num_devices(void);
 
