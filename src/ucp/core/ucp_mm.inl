@@ -23,6 +23,49 @@ static UCS_F_ALWAYS_INLINE size_t ucp_memh_size(ucp_context_h context)
     return sizeof(ucp_mem_t) + (sizeof(uct_mem_h) * context->num_mds);
 }
 
+static UCS_F_ALWAYS_INLINE ucp_md_map_t
+ucp_memh_missing_md_map(ucp_context_h context, const ucp_mem_t *memh,
+                        ucp_md_map_t md_map)
+{
+    ucp_md_map_t reg_md_map = md_map & ~memh->md_map;
+    ucp_md_index_t md_index;
+
+    ucs_for_each_bit(md_index, reg_md_map) {
+        if (!ucs_test_all_flags(
+                    memh->mem_flags,
+                    context->tl_mds[md_index].attr.required_mem_flags)) {
+            reg_md_map &= ~UCS_BIT(md_index);
+        }
+    }
+
+    return reg_md_map;
+}
+
+static UCS_F_ALWAYS_INLINE void
+ucp_memh_set_md_map(ucp_context_h context, ucp_mem_h memh, ucp_md_map_t md_map)
+{
+    ucs_assert(memh->mem_type < UCS_MEMORY_TYPE_LAST);
+    memh->md_map = md_map;
+    if (ucp_memh_missing_md_map(context, memh,
+                                context->reg_md_map[memh->mem_type]) == 0) {
+        memh->flags |= UCP_MEMH_FLAG_FULLY_REGISTERED;
+    } else {
+        memh->flags &= ~UCP_MEMH_FLAG_FULLY_REGISTERED;
+    }
+}
+
+static UCS_F_ALWAYS_INLINE int
+ucp_memh_is_fully_registered(const ucp_mem_t *memh)
+{
+    ucs_assertv(!(memh->flags & UCP_MEMH_FLAG_FULLY_REGISTERED) ||
+                (ucp_memh_missing_md_map(
+                         memh->context, memh,
+                         memh->context->reg_md_map[memh->mem_type]) == 0),
+                "memh %p: md_map 0x%" PRIx64 " changed without "
+                "ucp_memh_set_md_map()", memh, memh->md_map);
+    return memh->flags & UCP_MEMH_FLAG_FULLY_REGISTERED;
+}
+
 static UCS_F_ALWAYS_INLINE void
 ucp_memh_rcache_print(ucp_mem_h memh, void *address, size_t length)
 {

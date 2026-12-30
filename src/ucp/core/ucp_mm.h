@@ -56,7 +56,12 @@ enum {
      * The memory was added to the memtype map, and must be removed from it.
      * Recorded at registration, since the global options may change later.
      */
-    UCP_MEMH_FLAG_MEMTYPE_MAP        = UCS_BIT(6)
+    UCP_MEMH_FLAG_MEMTYPE_MAP        = UCS_BIT(6),
+
+    /**
+     * The memory is registered on all usable memory domains for its memory type.
+     */
+    UCP_MEMH_FLAG_FULLY_REGISTERED   = UCS_BIT(7)
 };
 
 
