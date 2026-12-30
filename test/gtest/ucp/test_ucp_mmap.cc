@@ -11,6 +11,7 @@
 extern "C" {
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_mm.h>
+#include <ucp/core/ucp_mm.inl>
 #include <ucp/core/ucp_rkey.h>
 #include <ucp/core/ucp_ep.inl>
 #include <ucs/datastruct/mpool.inl>
@@ -23,6 +24,7 @@ extern "C" {
 
 #include <cmath>
 #include <list>
+#include <memory>
 
 class test_ucp_mmap : public ucp_test {
 public:
@@ -1715,6 +1717,223 @@ UCS_TEST_P(test_ucp_rcache_merge, adjacent_region_unregistered,
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rcache_merge, rcx, "rc_x,cuda_copy")
+
+class test_ucp_rcache_mem_flags : public test_ucp_rcache_merge {
+public:
+    virtual void init()
+    {
+        modify_config("RCACHE_ENABLE", "y");
+        /* Expect exact region boundaries */
+        modify_config("RCACHE_MERGE_ADJACENT", "n");
+        test_ucp_rcache_merge::init();
+    }
+
+    virtual void cleanup()
+    {
+        m_buffer.reset();
+        test_ucp_rcache_merge::cleanup();
+    }
+
+protected:
+    /* Pages used by the tests */
+    static constexpr size_t NUM_PAGES      = 5;
+    /* Page which does not overlap with the tests, even if it stays cached */
+    static constexpr size_t REFERENCE_PAGE = NUM_PAGES + 1;
+
+    static size_t page_size()
+    {
+        return ucs_get_page_size();
+    }
+
+    ucp_context_h context()
+    {
+        return sender().ucph();
+    }
+
+    void init_buffer()
+    {
+        m_mem_type = static_cast<ucs_memory_type_t>(get_variant_value());
+        if (!mem_buffer::is_mem_type_supported(m_mem_type)) {
+            UCS_TEST_SKIP_R("memory type is not supported");
+        }
+
+        m_buffer.reset(
+                new mem_buffer((REFERENCE_PAGE + 1) * page_size(), m_mem_type));
+
+        m_md_map = get_registrable_md_map();
+        if (m_md_map == 0) {
+            UCS_TEST_SKIP_R("cannot register on a memory domain which requires "
+                            "registrable memory");
+        }
+    }
+
+    void *page_ptr(size_t page) const
+    {
+        return UCS_PTR_BYTE_OFFSET(m_buffer->ptr(), page * page_size());
+    }
+
+    ucs_status_t get_memh(size_t first_page, size_t num_pages,
+                          ucp_md_map_t md_map, ucp_mem_h *memh_p)
+    {
+        return ucp_memh_get(context(), page_ptr(first_page),
+                            num_pages * page_size(), m_mem_type, md_map,
+                            UCT_MD_MEM_ACCESS_ALL, "test", memh_p);
+    }
+
+    /* Cache a region whose memory as a whole is not registrable */
+    ucs_status_t get_non_registrable_memh(size_t first_page, size_t num_pages,
+                                          ucp_mem_h *memh_p)
+    {
+        ucs_status_t status = get_memh(first_page, num_pages, 0, memh_p);
+
+        if (status == UCS_OK) {
+            (*memh_p)->mem_flags &= ~UCS_MEM_FLAG_REGISTRABLE;
+            ucp_memh_set_md_map(context(), *memh_p, (*memh_p)->md_map);
+        }
+
+        return status;
+    }
+
+    static bool is_cached(ucp_mem_h memh)
+    {
+        return memh->super.flags & UCS_RCACHE_REGION_FLAG_PGTABLE;
+    }
+
+    void
+    check_registered(ucp_mem_h memh, size_t first_page, size_t num_pages) const
+    {
+        EXPECT_EQ(page_ptr(first_page), ucp_memh_address(memh));
+        EXPECT_EQ(num_pages * page_size(), ucp_memh_length(memh));
+        EXPECT_TRUE(memh->mem_flags & UCS_MEM_FLAG_REGISTRABLE);
+        EXPECT_TRUE(ucs_test_all_flags(memh->md_map, m_md_map))
+                << "md_map=" << memh->md_map << " expected=" << m_md_map;
+        EXPECT_TRUE(is_cached(memh));
+    }
+
+    /* The region must be replaced and not changed, since it can be in use */
+    static void check_replaced(ucp_mem_h memh)
+    {
+        EXPECT_FALSE(is_cached(memh));
+        EXPECT_FALSE(memh->mem_flags & UCS_MEM_FLAG_REGISTRABLE);
+        EXPECT_EQ(0, memh->md_map);
+    }
+
+    /* Get a part of a cached non-registrable region while the memory domains
+     * require the given flags, and expect the region to be kept */
+    void
+    test_region_kept(uint8_t required_mem_flags, ucp_md_map_t expected_md_map)
+    {
+        ucp_mem_h outer, inner;
+        ucs_status_t status;
+
+        ASSERT_UCS_OK(get_non_registrable_memh(0, NUM_PAGES, &outer));
+
+        set_required_mem_flags(required_mem_flags);
+        status = get_memh(1, 2, m_md_map, &inner);
+        set_required_mem_flags(UCS_MEM_FLAG_REGISTRABLE);
+
+        ASSERT_UCS_OK(status);
+        EXPECT_EQ(outer, inner);
+        EXPECT_TRUE(is_cached(outer));
+        EXPECT_EQ(expected_md_map, outer->md_map);
+
+        ucp_memh_put(inner);
+        ucp_memh_put(outer);
+    }
+
+    ucp_md_map_t m_md_map = 0;
+
+private:
+    void set_required_mem_flags(uint8_t required_mem_flags)
+    {
+        ucp_md_index_t md_index;
+
+        ucs_for_each_bit(md_index, m_md_map) {
+            context()->tl_mds[md_index].attr.required_mem_flags =
+                    required_mem_flags;
+        }
+    }
+
+    /* Memory domains which require registrable memory and did register the
+     * reference page, since some devices may not reach GPU memory */
+    ucp_md_map_t get_registrable_md_map()
+    {
+        ucp_md_map_t md_map = 0;
+        ucp_md_index_t md_index;
+        ucs_status_t status;
+        ucp_mem_h memh;
+
+        ucs_for_each_bit(md_index, context()->cache_md_map[m_mem_type]) {
+            if (context()->tl_mds[md_index].attr.required_mem_flags ==
+                UCS_MEM_FLAG_REGISTRABLE) {
+                md_map |= UCS_BIT(md_index);
+            }
+        }
+
+        status = get_memh(REFERENCE_PAGE, 1, md_map, &memh);
+        if (status != UCS_OK) {
+            UCS_TEST_ABORT("failed to register: " << ucs_status_string(status));
+        }
+
+        md_map &= memh->md_map;
+        ucp_memh_put(memh);
+        return md_map;
+    }
+
+    ucs_memory_type_t m_mem_type = UCS_MEMORY_TYPE_HOST;
+    std::unique_ptr<mem_buffer> m_buffer;
+};
+
+UCS_TEST_P(test_ucp_rcache_mem_flags, contained) {
+    ucp_mem_h outer, inner, inner2;
+
+    init_buffer();
+    ASSERT_UCS_OK(get_non_registrable_memh(0, NUM_PAGES, &outer));
+    ASSERT_UCS_OK(get_memh(1, 2, m_md_map, &inner));
+    check_registered(inner, 1, 2);
+    check_replaced(outer);
+
+    /* The new region is reused */
+    ASSERT_UCS_OK(get_memh(1, 2, m_md_map, &inner2));
+    EXPECT_EQ(inner, inner2);
+
+    ucp_memh_put(inner2);
+    ucp_memh_put(inner);
+    ucp_memh_put(outer);
+}
+
+UCS_TEST_P(test_ucp_rcache_mem_flags, partial_overlap) {
+    ucp_mem_h left, right, middle;
+
+    init_buffer();
+    ASSERT_UCS_OK(get_non_registrable_memh(0, 2, &left));
+    ASSERT_UCS_OK(get_non_registrable_memh(3, 2, &right));
+
+    /* The first attempt merges with both regions, and the retry with none */
+    ASSERT_UCS_OK(get_memh(1, 3, m_md_map, &middle));
+    check_registered(middle, 1, 3);
+    check_replaced(left);
+    check_replaced(right);
+
+    ucp_memh_put(middle);
+    ucp_memh_put(right);
+    ucp_memh_put(left);
+}
+
+UCS_TEST_P(test_ucp_rcache_mem_flags, not_required) {
+    init_buffer();
+    /* The memory domains can register the region as it is */
+    test_region_kept(0, m_md_map);
+}
+
+UCS_TEST_P(test_ucp_rcache_mem_flags, not_supported) {
+    init_buffer();
+    /* The requested memory does not have the flags either, so replacing the
+     * region would not help */
+    test_region_kept(UCS_MEM_FLAG_REGISTRABLE | UCS_BIT(7), 0);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_rcache_mem_flags, rcx, "rc_x,cuda_copy")
 
 class test_ucp_mmap_max_hca : public ucp_test {
 public:

@@ -1045,6 +1045,26 @@ static size_t ucp_memh_reg_align(ucp_context_h context, ucp_md_map_t reg_md_map)
     return reg_align;
 }
 
+/* Check that the memory handle does not prevent registering a memory domain
+ * whose required memory flags are supported by the requested memory. */
+static int
+ucp_memh_is_mem_flags_sufficient(ucp_context_h context, const ucp_mem_h memh,
+                                 uint8_t mem_flags, ucp_md_map_t reg_md_map)
+{
+    uint8_t required_mem_flags;
+    ucp_md_index_t md_index;
+
+    ucs_for_each_bit(md_index, reg_md_map & ~memh->md_map) {
+        required_mem_flags = context->tl_mds[md_index].attr.required_mem_flags;
+        if (ucs_test_all_flags(mem_flags, required_mem_flags) &&
+            !ucs_test_all_flags(memh->mem_flags, required_mem_flags)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 static ucs_status_t
 ucp_memh_find_slow(ucp_context_h context, void *address, size_t length,
                    size_t align, ucs_memory_type_t mem_type,
@@ -1076,18 +1096,25 @@ ucp_memh_find_slow(ucp_context_h context, void *address, size_t length,
         ucs_ptr_check_align(ucp_memh_address(memh), ucp_memh_length(memh),
                             align);
 
-        if (ucs_test_all_flags(memh->uct_flags, access_flags)) {
+        if (ucs_test_all_flags(memh->uct_flags, access_flags) &&
+            ucp_memh_is_mem_flags_sufficient(context, memh, mem_info->mem_flags,
+                                             reg_md_map)) {
             *memh_p = memh;
             return UCS_OK;
         }
 
-        ucs_trace("memh %p uct_flags mismatch, expected 0x%x got 0x%x", memh,
-                  access_flags, UCP_MM_UCT_ACCESS_FLAGS(memh->uct_flags));
+        ucs_trace("memh %p flags mismatch, expected uct_flags 0x%x mem_flags "
+                  "0x%x got uct_flags 0x%x mem_flags 0x%x",
+                  memh, access_flags, mem_info->mem_flags,
+                  UCP_MM_UCT_ACCESS_FLAGS(memh->uct_flags), memh->mem_flags);
 
         /* Augment permissions to avoid back and forth invalidation */
         uct_flags |= UCP_MM_UCT_ACCESS_FLAGS(memh->uct_flags);
 
-        /* Invalidate the mismatching region and get a new one */
+        /* Invalidate the mismatching region and get a new one. A new region can
+         * lack memory flags only by merging with a cached region which lacks
+         * them. Merging removes that region from the cache, so the number of
+         * retries is bounded. */
         ucs_rcache_region_invalidate(
                 context->rcache, &memh->super,
                 (ucs_rcache_invalidate_comp_func_t)ucs_empty_function, NULL);
