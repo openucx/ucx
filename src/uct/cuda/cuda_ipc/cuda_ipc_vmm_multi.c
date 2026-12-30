@@ -506,6 +506,7 @@ uct_cuda_ipc_vmm_multi_fetch_chunks(const uct_cuda_ipc_rkey_t *key,
 {
     const uct_cuda_ipc_vmm_multi_info_t *info = &key->ph.vmm_multi;
     uct_cuda_ipc_vmm_chunk_desc_t *chunks;
+    CUmemGenericAllocationHandle handle;
     CUdeviceptr dev_ptr;
     size_t chunks_size;
     ucs_status_t status;
@@ -525,7 +526,7 @@ uct_cuda_ipc_vmm_multi_fetch_chunks(const uct_cuda_ipc_rkey_t *key,
     }
 
     status = uct_cuda_ipc_open_memhandle_vmm(
-            info->meta_size, cu_dev, &dev_ptr,
+            info->meta_size, cu_dev, &dev_ptr, &handle,
             (void*)&key->ph.handle.fabric_handle, CU_MEM_HANDLE_TYPE_FABRIC,
             log_level);
     if (status != UCS_OK) {
@@ -546,6 +547,7 @@ uct_cuda_ipc_vmm_multi_fetch_chunks(const uct_cuda_ipc_rkey_t *key,
         }
     }
     UCT_CUDADRV_FUNC_LOG_WARN(cuMemUnmap(dev_ptr, info->meta_size));
+    UCT_CUDADRV_FUNC_LOG_WARN(cuMemRelease(handle));
     UCT_CUDADRV_FUNC_LOG_WARN(cuMemAddressFree(dev_ptr, info->meta_size));
     if (status != UCS_OK) {
         goto err_free;
