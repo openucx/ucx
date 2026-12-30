@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2015. ALL RIGHTS RESERVED.
  * Copyright (C) Los Alamos National Security, LLC. 2018. ALL RIGHTS RESERVED.
  * Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
@@ -2592,6 +2592,8 @@ private:
             EXPECT_TRUE(ucs_queue_is_empty(&worker->rndv_mtype_fc.pending_q[i]))
                     << "pending_q[" << i << "] should be empty";
         }
+
+        EXPECT_EQ(0u, worker->rndv_mtype_fc.ppln_copies);
     }
 
     void send_message(size_t num_frags)
@@ -2661,6 +2663,67 @@ UCS_TEST_P(test_ucp_am_nbx_rndv_mtype_fc, fc_disabled,
 
 
 UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_am_nbx_rndv_mtype_fc);
+
+
+/* The receiver exposes its device buffer with a single RTR for the whole
+ * message. The managed buffer of the sender cannot be registered, so it stages
+ * the data through a pipeline of fragments. */
+class test_ucp_am_nbx_rndv_send_ppln_fc : public test_ucp_am_nbx_rndv_mtype_fc {
+public:
+    test_ucp_am_nbx_rndv_send_ppln_fc()
+    {
+        modify_config("RNDV_SCHEME", "auto");
+        modify_config("RNDV_FRAG_SIZE", "cuda:64K");
+        modify_config("RNDV_FRAG_MEM_TYPE", "cuda");
+    }
+
+protected:
+    ucs_memory_type_t tx_memtype() const override
+    {
+        return UCS_MEMORY_TYPE_CUDA_MANAGED;
+    }
+
+    ucs_memory_type_t rx_memtype() const override
+    {
+        return UCS_MEMORY_TYPE_CUDA;
+    }
+
+    uint64_t send_and_get_throttled(size_t num_frags)
+    {
+        const uint64_t cntr = UCP_WORKER_STAT_RNDV_MTYPE_FC_THROTTLED;
+
+        if (!mem_buffer::is_mem_type_supported(UCS_MEMORY_TYPE_CUDA_MANAGED)) {
+            UCS_TEST_SKIP_R("cuda-managed memory is not supported");
+        }
+
+        test_am_send_recv(get_rndv_frag_size(UCS_MEMORY_TYPE_CUDA) * num_frags);
+
+        /* RNDV_PUT_MTYPE_ZCOPY does not count the fragments of a pipeline, so
+         * check that the sender allocated a pool of fragments */
+        if ((kh_size(&sender().worker()->mpool_hash) == 0) ||
+            (get_stats(receiver(), UCP_WORKER_STAT_RNDV_RTR_MTYPE) > 0)) {
+            UCS_TEST_SKIP_R("sender side pipeline was not selected");
+        }
+
+        EXPECT_EQ(0u, get_stats(receiver(), cntr));
+        verify_clean_fc_state();
+        return get_stats(sender(), cntr);
+    }
+};
+
+UCS_TEST_P(test_ucp_am_nbx_rndv_send_ppln_fc, copy_limit)
+{
+    EXPECT_EQ(0u, send_and_get_throttled(UCP_WORKER_RNDV_PPLN_MAX_COPIES / 2));
+    EXPECT_GT(send_and_get_throttled(UCP_WORKER_RNDV_PPLN_MAX_COPIES * 2), 0u);
+}
+
+UCS_TEST_P(test_ucp_am_nbx_rndv_send_ppln_fc, no_copy_limit,
+           "RNDV_FRAG_WORKER_MAX_MEM=inf")
+{
+    EXPECT_EQ(0u, send_and_get_throttled(UCP_WORKER_RNDV_PPLN_MAX_COPIES * 2));
+}
+
+UCP_INSTANTIATE_TEST_CASE_GPU_AWARE(test_ucp_am_nbx_rndv_send_ppln_fc);
 
 
 /* The sender buffer is in host memory, so the RTS carries a remote key and

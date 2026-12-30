@@ -475,8 +475,9 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "each fragment memory type, and per device when available. It is\n"
    "converted to a fragment count using RNDV_FRAG_SIZE. When the limit is\n"
    "reached, further fragment requests are queued until fragments are\n"
-   "released. The limit is at least two fragments. See also\n"
-   "RNDV_FRAG_RTR_RATIO",
+   "released. The limit is at least two fragments. With \"auto\", the send\n"
+   "pipelines limit the number of copies to cuda fragments in progress\n"
+   "instead, \"inf\" turns this off as well. See also RNDV_FRAG_RTR_RATIO",
    ucs_offsetof(ucp_context_config_t, rndv_frag_worker_max_mem),
    UCS_CONFIG_TYPE_MEMUNITS},
 

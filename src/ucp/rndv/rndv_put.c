@@ -491,6 +491,20 @@ ucp_proto_t ucp_rndv_put_zcopy_proto = {
 };
 
 
+/* A pipeline starts copying a whole message at once, and completed copies are
+ * not sent in the meantime. Limit the copies in progress to keep the link busy.
+ * Copies from one GPU run one after another, so waiting does not delay them. */
+static UCS_F_ALWAYS_INLINE int
+ucp_proto_rndv_put_mtype_is_copy_limited(ucp_request_t *req)
+{
+    const ucp_proto_rndv_put_priv_t *rpriv = req->send.proto_config->priv;
+    ucp_context_h context                  = req->send.ep->worker->context;
+
+    return UCP_MEM_IS_CUDA(rpriv->bulk.frag_mem_type) &&
+           ucp_proto_rndv_request_is_ppln_frag(req) &&
+           (context->config.ext.rndv_frag_worker_max_mem == UCS_MEMUNITS_AUTO);
+}
+
 static void ucp_proto_rndv_put_mtype_pack_completion(uct_completion_t *uct_comp)
 {
     ucp_request_t *req = ucs_container_of(uct_comp, ucp_request_t,
@@ -498,6 +512,12 @@ static void ucp_proto_rndv_put_mtype_pack_completion(uct_completion_t *uct_comp)
     const ucp_proto_rndv_put_priv_t *rpriv;
 
     ucp_trace_req(req, "mtype_pack_completion mdesc %p", req->send.rndv.mdesc);
+
+    if (ucp_proto_rndv_put_mtype_is_copy_limited(req)) {
+        --req->send.ep->worker->rndv_mtype_fc.ppln_copies;
+        ucp_proto_rndv_mtype_fc_reschedule_pending(
+                req->send.ep->worker, UCP_WORKER_RNDV_FC_OP_PUT + 1);
+    }
 
     rpriv = req->send.proto_config->priv;
     ucp_proto_completion_init(&req->send.state.uct_comp, rpriv->put_comp_cb);
@@ -521,12 +541,29 @@ static ucs_status_t
 ucp_proto_rndv_put_mtype_copy_progress(uct_pending_req_t *uct_req)
 {
     ucp_request_t *req = ucs_container_of(uct_req, ucp_request_t, send.uct);
+    int is_limited     = ucp_proto_rndv_put_mtype_is_copy_limited(req);
     const ucp_proto_rndv_put_priv_t *rpriv;
+    ucs_queue_head_t *pending_q;
+    ucp_worker_h worker;
     ucs_status_t status;
 
     ucs_assert(!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED));
 
     rpriv = req->send.proto_config->priv;
+
+    /* Wait until a copy completes, behind the requests which already wait. A
+     * request which was woken up can start its copy. */
+    worker    = req->send.ep->worker;
+    pending_q = &worker->rndv_mtype_fc.pending_q[UCP_WORKER_RNDV_FC_OP_PUT];
+    if (is_limited &&
+        (req->send.rndv.fc_state == UCP_REQUEST_RNDV_MTYPE_FC_NONE) &&
+        ((worker->rndv_mtype_fc.ppln_copies >=
+          UCP_WORKER_RNDV_PPLN_MAX_COPIES) ||
+         !ucs_queue_is_empty(pending_q))) {
+        ucp_trace_req(req, "mtype_fc: copy limit reached, queue put");
+        ucp_proto_rndv_mtype_fc_enqueue(req, UCP_WORKER_RNDV_FC_OP_PUT);
+        return UCS_OK;
+    }
 
     /* Try to allocate a staging buffer. If the mpool quota is exhausted
      * the request is queued and will be rescheduled later. */
@@ -544,6 +581,7 @@ ucp_proto_rndv_put_mtype_copy_progress(uct_pending_req_t *uct_req)
 
     ucp_proto_rndv_put_common_request_init(req);
     req->flags |= UCP_REQUEST_FLAG_PROTO_INITIALIZED;
+    worker->rndv_mtype_fc.ppln_copies += is_limited;
     ucp_proto_rndv_mdesc_mtype_copy(req, uct_ep_get_zcopy,
                                     ucp_proto_rndv_put_mtype_pack_completion,
                                     "in from");
