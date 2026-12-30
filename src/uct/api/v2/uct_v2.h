@@ -1317,8 +1317,8 @@ enum uct_iface_attr_field {
                                                                @ref uct_ep_outstanding_purge
                                                                is supported. */
         /* PUT capabilities */
-/** @ref uct_ep_put_short_v2 with completion */
-#define UCT_IFACE_FLAG_V2_PUT_SHORT_COMP      UCS_BIT(3)
+#define UCT_IFACE_FLAG_V2_PUT_SHORT_COMP      UCS_BIT(3)  /**< @ref uct_ep_put_short_v2
+                                                               with completion */
 /**
  * @}
  */
