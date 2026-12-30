@@ -69,14 +69,6 @@ uct_rc_mlx5_base_ep_sgl_zcopy_check(uct_rc_mlx5_iface_common_t *iface,
 }
 
 static UCS_F_ALWAYS_INLINE void
-uct_rc_mlx5_ep_sgl_zcopy_reserve(uct_rc_iface_t *iface, uct_rc_ep_t *ep,
-                                 size_t count)
-{
-    uct_rc_ep_reserve_cq_credits(iface, ep, count - 1);
-    uct_rc_ep_reserve_txqp_credits(ep, count - 1);
-}
-
-static UCS_F_ALWAYS_INLINE void
 uct_rc_mlx5_ep_fence_put(uct_rc_mlx5_iface_common_t *iface, uct_ib_mlx5_txwq_t *txwq,
                          uct_rkey_t *rkey, uint64_t *addr, uint16_t offset,
                          uint8_t *fm_ce_se)
