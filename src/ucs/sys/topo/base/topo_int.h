@@ -49,6 +49,7 @@ typedef struct {
 
     ucs_numa_node_t         numa_node;
     ucs_sys_pci_id_t        pci_id;
+    ucs_sys_pci_id_t        pf_pci_id; /* valid for a VF whose PF is visible */
     uintptr_t               user_value;
     ucs_topo_device_class_t device_class;
     unsigned                flags; /* ucs_topo_device_flags_t */
@@ -121,6 +122,21 @@ int ucs_topo_is_same_root_port(ucs_sys_device_t sys_dev1,
  *         UCS_TOPO_ROOT_PORT_NONE if the device is not behind a root port.
  */
 ucs_bus_id_bit_rep_t ucs_topo_sysfs_get_root_port(const char *dev_path);
+
+
+/**
+ * Read the PCI identifier of the physical function of a virtual function from
+ * sysfs, through its "physfn" link, as the registration of a system device
+ * does. For unit tests.
+ *
+ * @param [in] dev_name    Device name, used for logging.
+ * @param [in] sysfs_path  sysfs path of the virtual function, or NULL.
+ *
+ * @return PCI identifier of the physical function, or UCS_SYS_PCI_ID_UNDEFINED
+ *         if @a sysfs_path is NULL or has no "physfn" link.
+ */
+ucs_sys_pci_id_t
+ucs_topo_get_sysfs_pf_pci_id(const char *dev_name, const char *sysfs_path);
 
 
 /**
