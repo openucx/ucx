@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2012. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -8,6 +8,7 @@
 extern "C" {
 #include <ucs/debug/debug_int.h>
 #include <ucs/sys/compiler.h>
+#include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 }
 
@@ -23,10 +24,7 @@ class test_debug : public ucs::test {
 };
 
 std::string __basename(const std::string& path) {
-    char *p = strdup(path.c_str());
-    std::string bn(::basename(p));
-    free(p);
-    return bn;
+    return ucs_basename(path.c_str());
 }
 
 UCS_TEST_F(test_debug, lookup_ucs_func) {

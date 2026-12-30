@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2020-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -12,7 +12,7 @@
 
 #include <ucs/datastruct/khash.h>
 #include <ucs/debug/log_def.h>
-#include <sys/poll.h>
+#include <poll.h>
 #include <signal.h>
 
 

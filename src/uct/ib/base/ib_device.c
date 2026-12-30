@@ -21,7 +21,7 @@
 #include <ucs/sys/netlink.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
-#include <sys/poll.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <libgen.h>
 #include <pthread.h>
