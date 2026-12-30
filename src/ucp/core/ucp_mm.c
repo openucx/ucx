@@ -918,7 +918,7 @@ ucp_memh_create_from_mem(ucp_context_h context,
 }
 
 static UCS_F_ALWAYS_INLINE void
-ucp_memh_init_from_parent(ucp_mem_h memh, ucp_md_map_t parent_md_map)
+ucp_memh_share_parent_mds(ucp_mem_h memh, ucp_md_map_t parent_md_map)
 {
     ucp_md_index_t md_index;
 
@@ -926,13 +926,49 @@ ucp_memh_init_from_parent(ucp_mem_h memh, ucp_md_map_t parent_md_map)
                 "memh %p: md_map 0x%lx parent_md_map 0x%lx", memh,
                 memh->md_map, parent_md_map);
 
-    memh->reg_id = memh->parent->reg_id;
-    memh->flags  = memh->parent->flags;
     ucp_memh_set_md_map(memh->context, memh, memh->md_map | parent_md_map);
 
     ucs_for_each_bit(md_index, parent_md_map) {
         memh->uct[md_index] = memh->parent->uct[md_index];
     }
+
+    if (parent_md_map & memh->context->gva_md_map[memh->mem_type]) {
+        memh->flags |= memh->parent->flags & UCP_MEMH_FLAG_HAS_AUTO_GVA;
+    }
+}
+
+static UCS_F_ALWAYS_INLINE void
+ucp_memh_init_from_parent(ucp_mem_h memh, ucp_md_map_t parent_md_map)
+{
+    memh->reg_id = memh->parent->reg_id;
+    memh->flags  = memh->parent->flags;
+    ucp_memh_share_parent_mds(memh, parent_md_map);
+}
+
+ucs_status_t ucp_memh_register_user(ucp_context_h context, ucp_mem_h memh,
+                                    ucp_md_map_t md_map, unsigned uct_flags,
+                                    const char *alloc_name)
+{
+    ucp_md_map_t cache_md_map;
+    ucs_status_t status;
+
+    ucs_assert(ucp_memh_is_user_memh(memh));
+
+    if (memh->parent != memh) {
+        /* ucp_memh_cleanup() leaves the MDs of the parent to the rcache */
+        cache_md_map = md_map & ~memh->md_map &
+                       context->cache_md_map[memh->mem_type];
+        status       = ucp_memh_register(context, memh->parent, cache_md_map,
+                                         uct_flags, alloc_name);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        ucp_memh_share_parent_mds(memh, cache_md_map & memh->parent->md_map);
+        md_map &= ~cache_md_map;
+    }
+
+    return ucp_memh_register(context, memh, md_map, uct_flags, alloc_name);
 }
 
 /* Apply UCX_MAX_HCA_PER_GPU policy.
@@ -954,6 +990,11 @@ ucp_memh_apply_reg_policy(ucp_context_h context, ucp_mem_h memh,
     policy_md_map = reg_md_map & net_md_map;
     selected      = ucp_context_select_reg_mds(context, policy_md_map,
                                                memh->sys_dev);
+
+    /* Device memory lists need the memory registered on the MDs of all the
+     * device lanes of the GPU, which the device transport selects by itself */
+    selected     |= ucp_context_get_device_md_map(context, memh->sys_dev) &
+                    policy_md_map;
 
     if (ucs_log_is_enabled(UCS_LOG_LEVEL_TRACE)) {
         UCS_STRING_BUFFER_ONSTACK(strb, 256);
