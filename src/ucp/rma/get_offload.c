@@ -16,6 +16,7 @@
 #include <ucp/dt/datatype_iter.inl>
 #include <ucp/proto/proto_init.h>
 #include <ucp/proto/proto_multi.inl>
+#include <ucp/proto/proto_single.inl>
 
 
 static void ucp_proto_get_offload_bcopy_unpack(void *arg, const void *data,
@@ -83,7 +84,59 @@ static ucs_status_t ucp_proto_get_offload_bcopy_progress(uct_pending_req_t *self
 }
 
 static void
-ucp_proto_get_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
+ucp_proto_get_offload_bcopy_mtype_unpack(void *arg, const void *data,
+                                         size_t length)
+{
+    ucp_request_t *req           = arg;
+    ucp_datatype_iter_t *dt_iter = &req->send.state.dt_iter;
+
+    ucs_assertv(length == dt_iter->length, "length=%zu expected=%zu", length,
+                dt_iter->length);
+    ucp_mem_type_unpack(req->send.ep->worker, dt_iter->type.contig.buffer,
+                        data, length, dt_iter->mem_info.type,
+                        &dt_iter->mem_info);
+}
+
+static ucs_status_t
+ucp_proto_get_offload_bcopy_mtype_progress(uct_pending_req_t *self)
+{
+    ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
+    const ucp_proto_multi_priv_t *mpriv      = req->send.proto_config->priv;
+    const ucp_proto_multi_lane_priv_t *lpriv = &mpriv->lanes[0];
+    ucp_datatype_iter_t *dt_iter             = &req->send.state.dt_iter;
+    uct_rkey_t tl_rkey;
+    ucs_status_t status;
+
+    /* The unpack callback uses the start of the destination buffer. */
+    ucs_assert(mpriv->num_lanes == 1);
+    ucs_assert(dt_iter->offset == 0);
+    ucs_assert(dt_iter->length <= lpriv->max_frag);
+
+    if (!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
+        ucp_proto_completion_init(&req->send.state.uct_comp,
+                                  ucp_proto_get_offload_bcopy_completion);
+        status = ucp_proto_multi_rma_init_func(req);
+        if (status != UCS_OK) {
+            ucp_proto_request_abort(req, status);
+            return UCS_OK;
+        }
+
+        req->flags |= UCP_REQUEST_FLAG_PROTO_INITIALIZED;
+    }
+
+    tl_rkey = ucp_rkey_get_tl_rkey(req->send.rma.rkey, lpriv->super.rkey_index);
+    status  = uct_ep_get_bcopy(ucp_ep_get_lane(req->send.ep, lpriv->super.lane),
+                               ucp_proto_get_offload_bcopy_mtype_unpack, req,
+                               dt_iter->length, req->send.rma.remote_addr,
+                               tl_rkey, &req->send.state.uct_comp);
+    /* Like zcopy, a buffered GET can complete asynchronously. */
+    return ucp_proto_single_status_handle(
+            req, 1, ucp_request_invoke_uct_completion_success,
+            lpriv->super.lane, status);
+}
+
+static void ucp_proto_get_offload_bcopy_probe_common(
+        const ucp_proto_init_params_t *init_params, int is_mtype)
 {
     ucp_context_t *context               = init_params->worker->context;
     ucp_proto_multi_init_params_t params = {
@@ -124,7 +177,34 @@ ucp_proto_get_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
         return;
     }
 
+    if (is_mtype) {
+        /* Use one buffered reply for device reads below min_zcopy. */
+        params.max_rails         = ucp_max_rails_make(1);
+        params.super.memtype_op  = UCT_EP_OP_PUT_SHORT;
+        params.super.flags      |= UCP_PROTO_COMMON_INIT_FLAG_SINGLE_FRAG;
+        params.super.cfg_thresh  = UCS_MEMUNITS_INF;
+    }
+
     ucp_proto_multi_probe(&params);
+}
+
+static void
+ucp_proto_get_offload_bcopy_probe(const ucp_proto_init_params_t *init_params)
+{
+    ucp_proto_get_offload_bcopy_probe_common(init_params, 0);
+}
+
+static void ucp_proto_get_offload_bcopy_mtype_probe(
+        const ucp_proto_init_params_t *init_params)
+{
+    ucs_memory_type_t mem_type = init_params->select_param->mem_type;
+
+    if ((init_params->ep_config_key->err_mode ==
+         UCP_ERR_HANDLING_MODE_FAILOVER) &&
+        !UCP_MEM_IS_ACCESSIBLE_FROM_CPU(mem_type) &&
+        (init_params->worker->mem_type_ep[mem_type] != NULL)) {
+        ucp_proto_get_offload_bcopy_probe_common(init_params, 1);
+    }
 }
 
 static void ucp_proto_get_offload_reset(ucp_request_t *req)
@@ -153,6 +233,17 @@ ucp_proto_t ucp_get_offload_bcopy_proto = {
     .query    = ucp_proto_multi_query,
     .progress = {ucp_proto_get_offload_bcopy_progress},
     .abort    = ucp_proto_request_bcopy_abort,
+    .reset    = ucp_proto_get_offload_bcopy_reset
+};
+
+ucp_proto_t ucp_get_offload_bcopy_mtype_proto = {
+    .name     = "get/bcopy/mtype",
+    .desc     = UCP_PROTO_COPY_OUT_DESC,
+    .dt_mask  = UCS_BIT(UCP_DATATYPE_CONTIG),
+    .probe    = ucp_proto_get_offload_bcopy_mtype_probe,
+    .query    = ucp_proto_multi_query,
+    .progress = {ucp_proto_get_offload_bcopy_mtype_progress},
+    .abort    = ucp_proto_request_zcopy_abort,
     .reset    = ucp_proto_get_offload_bcopy_reset
 };
 
