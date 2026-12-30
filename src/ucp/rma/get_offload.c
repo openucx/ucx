@@ -232,6 +232,7 @@ ucp_proto_get_offload_zcopy_probe_param(
                                UCP_PROTO_COMMON_INIT_FLAG_REMOTE_ACCESS |
                                UCP_PROTO_COMMON_INIT_FLAG_RESPONSE |
                                UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING |
+                               UCP_PROTO_COMMON_INIT_FLAG_FAILOVER |
                                extra_flags,
         .super.exclude_map   = 0,
         .super.reg_mem_info  = ucp_proto_common_select_param_mem_info(
@@ -260,10 +261,7 @@ static void
 ucp_proto_get_offload_zcopy_probe(const ucp_proto_init_params_t *init_params)
 {
     ucp_proto_get_offload_zcopy_probe_param(
-            init_params, 30,
-            UCP_PROTO_COMMON_INIT_FLAG_MIN_FRAG |
-                    UCP_PROTO_COMMON_INIT_FLAG_FAILOVER,
-            0);
+            init_params, 30, UCP_PROTO_COMMON_INIT_FLAG_MIN_FRAG, 0);
 }
 
 static ucs_status_t ucp_proto_get_offload_zcopy_reset(ucp_request_t *req)
