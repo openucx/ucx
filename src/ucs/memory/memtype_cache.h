@@ -54,6 +54,20 @@ void ucs_memtype_cache_global_init(void);
 void ucs_memtype_cache_global_create(void);
 
 
+/**
+ * Get the memory types whose allocations the global memory type cache would
+ * miss, since UCM does not report their memory events. The cache returns such
+ * memory as not found, so it is detected as host memory. Creates the cache if
+ * @a mem_types is not empty.
+ *
+ * @param [in]  mem_types       Bitmap of memory types to check.
+ *
+ * @return Subset of @a mem_types whose events are not reported, or 0 if the
+ *         memory type cache is not used.
+ */
+uint64_t ucs_memtype_cache_unreported_mem_types(uint64_t mem_types);
+
+
 void ucs_memtype_cache_cleanup(void);
 
 

@@ -39,6 +39,7 @@ static pthread_rwlock_t ucm_event_lock       = PTHREAD_RWLOCK_INITIALIZER;
 static ucs_init_once_t ucm_library_init_once = UCS_INIT_ONCE_INITIALIZER;
 static ucs_list_link_t ucm_event_handlers;
 static int ucm_external_events = 0;
+static uint64_t ucm_installed_mem_types = 0;
 static khash_t(ucm_ptr_size) ucm_shmat_ptrs;
 
 static size_t ucm_shm_size(int shmid)
@@ -553,6 +554,11 @@ static ucs_status_t ucm_event_install(int events)
         if (status != UCS_OK) {
             goto out_unlock;
         }
+        if (events & (UCM_EVENT_MEM_TYPE_ALLOC | UCM_EVENT_MEM_TYPE_FREE)) {
+            ucm_event_enter_exclusive();
+            ucm_installed_mem_types |= event_installer->mem_types;
+            ucm_event_leave();
+        }
     }
 
 out_unlock:
@@ -683,6 +689,23 @@ void ucm_unset_external_event(int events)
     ucm_debug("unset external events: 0x%x", events);
     ucm_external_events &= ~events;
     ucm_event_leave();
+}
+
+uint64_t ucm_get_installed_mem_types(void)
+{
+    uint64_t mem_types;
+
+    ucm_event_enter();
+    if (ucs_test_all_flags(ucm_external_events,
+                           UCM_EVENT_MEM_TYPE_ALLOC |
+                           UCM_EVENT_MEM_TYPE_FREE)) {
+        mem_types = UCS_MASK(UCS_MEMORY_TYPE_LAST);
+    } else {
+        mem_types = ucm_installed_mem_types;
+    }
+    ucm_event_leave();
+
+    return mem_types;
 }
 
 void ucm_unset_event_handler(int events, ucm_event_callback_t cb, void *arg)

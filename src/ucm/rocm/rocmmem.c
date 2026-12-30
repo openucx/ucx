@@ -220,7 +220,9 @@ out:
 
 static ucm_event_installer_t ucm_rocm_initializer = {
     .install      = ucm_rocmmem_install,
-    .path_pattern = "/dev/dri"
+    .path_pattern = "/dev/dri",
+    .mem_types    = UCS_BIT(UCS_MEMORY_TYPE_ROCM) |
+                    UCS_BIT(UCS_MEMORY_TYPE_ROCM_MANAGED)
 };
 
 UCS_STATIC_INIT {

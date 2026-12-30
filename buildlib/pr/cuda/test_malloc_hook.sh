@@ -1,4 +1,10 @@
 #!/bin/bash -eExl
+#
+# Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2022-2026. ALL RIGHTS RESERVED.
+#
+# See file LICENSE for terms.
+#
+
 realdir=$(realpath $(dirname $0))
 source ${realdir}/../../az-helpers.sh
 
@@ -86,9 +92,48 @@ test_malloc_hook() {
 	unset UCX_MEM_BISTRO_FORCE_FAR_JUMP
 }
 
+#
+# Without the CUDA memory hooks module, UCP must fail to initialize rather than
+# detect CUDA memory as host memory, unless the user opts out of the memory type
+# cache for CUDA memory.
+#
+test_memtype_cache_without_hooks() {
+	echo "==== Running UCP init without the CUDA memory hooks ===="
+	hidden_dir=$(mktemp -d)
+	mv ./modules/libucm_cuda.so* ${hidden_dir}/
+	ucx_info="./src/tools/info/ucx_info -p -u t"
+	log=${hidden_dir}/ucx_info.log
+	status="pass"
+
+	# Do not load the module from an installed tree either
+	export UCX_MODULE_DIR=${hidden_dir}/none
+	if ${ucx_info} >& ${log} || \
+	   ! grep -q "memory events are not reported" ${log}
+	then
+		status="fail"
+	fi
+	cat ${log}
+	for opt_out in "UCX_MEMTYPE_CACHE=n" \
+	               "UCX_MEMTYPE_CACHE=y UCX_MEM_EVENTS=n" \
+	               "UCX_TLS=^cuda_copy"
+	do
+		env ${opt_out} ${ucx_info} > /dev/null || status="fail"
+	done
+	unset UCX_MODULE_DIR
+
+	mv ${hidden_dir}/libucm_cuda.so* ./modules/
+	rm -rf ${hidden_dir}
+	if [ ${status} != "pass" ]
+	then
+		echo "UCP init without the CUDA memory hooks did not behave as expected"
+		exit 1
+	fi
+}
+
 check_gpu 'gpu'
 prepare
 build
 check_ucm_no_ucs_symbols
 check_cuda_driver
 test_malloc_hook
+test_memtype_cache_without_hooks

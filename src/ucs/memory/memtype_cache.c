@@ -21,6 +21,7 @@
 #include <ucs/sys/sys.h>
 #include <ucs/sys/ptr_arith.h>
 #include <ucm/api/ucm.h>
+#include <ucm/event/event.h>
 
 
 static ucs_spinlock_t ucs_memtype_cache_global_instance_lock;
@@ -147,6 +148,15 @@ static UCS_F_ALWAYS_INLINE ucs_memtype_cache_t *ucs_memtype_cache_get_global()
 void ucs_memtype_cache_global_create()
 {
     ucs_memtype_cache_get_global();
+}
+
+uint64_t ucs_memtype_cache_unreported_mem_types(uint64_t mem_types)
+{
+    if ((mem_types == 0) || (ucs_memtype_cache_get_global() == NULL)) {
+        return 0;
+    }
+
+    return mem_types & ~ucm_get_installed_mem_types();
 }
 
 static UCS_F_ALWAYS_INLINE void

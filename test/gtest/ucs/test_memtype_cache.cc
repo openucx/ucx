@@ -578,6 +578,67 @@ UCS_MT_TEST_P(test_memtype_cache_deferred_create, mt_cache_init, 8) {
 INSTANTIATE_TEST_SUITE_P(mem_type, test_memtype_cache_deferred_create,
                         ::testing::ValuesIn(mem_buffer::supported_mem_types()));
 
+/* No UCM module reports the memory events of RDMA memory */
+class test_memtype_cache_unreported : public ucs::test {
+protected:
+    static const uint64_t RDMA = UCS_BIT(UCS_MEMORY_TYPE_RDMA);
+
+    virtual void init() {
+        ucs::test::init();
+        memtype_map_guard::reset_cache();
+    }
+
+    virtual void cleanup() {
+        memtype_map_guard::reset_cache();
+        ucs::test::cleanup();
+    }
+
+    void create_cache() {
+        modify_config("MEMTYPE_CACHE", "try");
+        ucs_memtype_cache_global_create();
+        if (ucs_memtype_cache_global_instance == NULL) {
+            UCS_TEST_SKIP_R("memory type cache is not available");
+        }
+    }
+
+    uint64_t unreported_with_external(int events) const {
+        uint64_t mem_types;
+
+        ucm_set_external_event(events);
+        mem_types = ucs_memtype_cache_unreported_mem_types(RDMA);
+        ucm_unset_external_event(events);
+        return mem_types;
+    }
+};
+
+const uint64_t test_memtype_cache_unreported::RDMA;
+
+UCS_TEST_F(test_memtype_cache_unreported, missing) {
+    create_cache();
+    EXPECT_EQ(RDMA, ucs_memtype_cache_unreported_mem_types(RDMA));
+    EXPECT_EQ(RDMA, unreported_with_external(UCM_EVENT_MEM_TYPE_ALLOC));
+}
+
+UCS_TEST_F(test_memtype_cache_unreported, external) {
+    create_cache();
+    EXPECT_EQ(0ul, unreported_with_external(UCM_EVENT_MEM_TYPE_ALLOC |
+                                            UCM_EVENT_MEM_TYPE_FREE));
+}
+
+UCS_TEST_F(test_memtype_cache_unreported, cache_not_used) {
+    memtype_map_guard guard;
+
+    EXPECT_EQ(0ul, ucs_memtype_cache_unreported_mem_types(0));
+    EXPECT_TRUE(ucs_memtype_cache_global_instance == NULL);
+
+    modify_config("MEMTYPE_CACHE", "n");
+    EXPECT_EQ(0ul, ucs_memtype_cache_unreported_mem_types(RDMA));
+
+    modify_config("MEMTYPE_CACHE", "y");
+    guard.enable();
+    EXPECT_EQ(0ul, ucs_memtype_cache_unreported_mem_types(RDMA));
+}
+
 class test_memtype_map : public ucs::test {
 protected:
     virtual void init() {

@@ -36,6 +36,8 @@ typedef struct ucm_event_installer {
     /* Prefix of the mapped device file path (as in /proc/self/maps) used to
      * report existing allocations, or NULL if the module has none */
     const char            *path_pattern;
+    /* Bitmap of memory types whose events are reported by this module */
+    uint64_t              mem_types;
     ucs_list_link_t       list;
 } ucm_event_installer_t;
 
@@ -52,6 +54,13 @@ void ucm_event_enter();
 void ucm_event_enter_exclusive();
 
 void ucm_event_leave();
+
+/**
+ * @return Bitmap of @ref ucs_memory_type_t for which the hooks that report
+ *         UCM_EVENT_MEM_TYPE_ALLOC and UCM_EVENT_MEM_TYPE_FREE are installed,
+ *         or all memory types if both events are external.
+ */
+uint64_t ucm_get_installed_mem_types(void);
 
 static UCS_F_ALWAYS_INLINE void
 ucm_dispatch_vm_mmap(void *addr, size_t length)

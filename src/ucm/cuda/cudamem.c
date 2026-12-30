@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
@@ -367,7 +367,9 @@ out:
 
 static ucm_event_installer_t ucm_cuda_initializer = {
     .install      = ucm_cudamem_install,
-    .path_pattern = "/dev/nvidia"
+    .path_pattern = "/dev/nvidia",
+    .mem_types    = UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
+                    UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED)
 };
 
 UCS_STATIC_INIT
