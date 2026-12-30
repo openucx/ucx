@@ -87,6 +87,9 @@ jobs:
           cd pkg-build
           ../contrib/configure-release --with-cuda --with-java=no
           ../contrib/buildrpm.sh -s -t -b --noclean
+          # The tarball must be owned by uid/gid 0 regardless of the build user
+          tar --numeric-owner -tvzf ucx*.tar.gz | \
+              awk '$2 != "0/0" {print; bad=1} END {exit bad}'
           cd rpm-dist/$(uname -m)
           tar -cjf "../../../${AZ_ARTIFACT_NAME}" *.rpm
           cd ../../..

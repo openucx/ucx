@@ -71,7 +71,14 @@ fi
 mkdir -p rpm-dist
 
 if [ $opt_tarball -eq 1 ]; then
-    make dist
+    # "make dist" silently creates an empty tarball when the build user's
+    # uid/gid does not fit the ustar format (automake sets am__tar=false), so
+    # archive the staged tree directly with root ownership.
+    distdir=${PACKAGE}-$(sed -n 's/^VERSION = //p' Makefile)
+    make distdir
+    tar --format=ustar --owner=0 --group=0 -chf "${distdir}.tar" "${distdir}"
+    rm -rf "${distdir}"
+    gzip --best -f "${distdir}.tar"
 fi
 
 # Version includes revision, while tarball in Source doesn't have it since
@@ -79,6 +86,10 @@ fi
 # ucx-1.3.0.6a61458.tar.gz --> v1.3.0.tar.gz for rpmbuild
 tgz=(ucx*.tar.gz)
 tarball=${tgz[0]}
+if ! tar -tzf "${tarball}" 2>/dev/null | grep -q .; then
+    echo "Error: ${tarball} is missing, empty or not a valid tarball" >&2
+    exit 1
+fi
 link_tarball=$(perl -e '$fname=$ARGV[0]; ($new_name=$fname)=~s/^.+-(\d+\.\d+\.\d+)/v$1/; print $new_name' $tarball)
 rm -f $link_tarball
 ln -s $tarball $link_tarball
