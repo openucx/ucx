@@ -1968,6 +1968,7 @@ protected:
     };
 
     bool m_require_zcopy_lane = true;
+    bool m_zero_length_memhs  = false;
 
     virtual void check_posted_request(ucs_status_ptr_t sptr) {
     }
@@ -1985,6 +1986,7 @@ protected:
         std::vector<size_t>                  lengths;
         std::vector<size_t>                  remote_lengths;
         std::vector<ucp_mem_h>               memhs;
+        std::vector<ucs::handle<ucp_mem_h, ucp_context_h>> zero_length_memhs;
         std::vector<ucp_rkey_h>              rkeys;
         ucs_status_t                         cb_status;
         uint64_t                             null_local_arrays  = 0;
@@ -2031,6 +2033,32 @@ protected:
 
     void init_sgl_ctx(sgl_ctx &ctx, size_t num_elems, size_t buf_size) {
         init_sgl_ctx(ctx, std::vector<size_t>(num_elems, buf_size));
+    }
+
+    void map_zero_length_memhs(sgl_ctx &ctx) {
+        ucp_mem_map_params_t params = {};
+        ucp_mem_h memh;
+
+        params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                            UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+        params.length     = 0;
+
+        ctx.zero_length_memhs.resize(ctx.lengths.size());
+        for (size_t i = 0; i < ctx.lengths.size(); i++) {
+            if (ctx.lengths[i] != 0) {
+                continue;
+            }
+
+            params.address = ctx.buffers[i];
+            ASSERT_UCS_OK(ucp_mem_map(sender().ucph(), &params, &memh));
+            ctx.zero_length_memhs[i].reset(
+                    memh,
+                    [](ucp_mem_h zero_memh, ucp_context_h ucph) {
+                        EXPECT_UCS_OK(ucp_mem_unmap(ucph, zero_memh));
+                    },
+                    sender().ucph());
+            ctx.memhs[i] = memh;
+        }
     }
 
     void init_sgl_ctx_mixed_mem_types(sgl_ctx &ctx) {
@@ -2181,6 +2209,9 @@ protected:
 
         sgl_ctx ctx;
         init_sgl_ctx(ctx, elem_sizes);
+        if (m_zero_length_memhs) {
+            map_zero_length_memhs(ctx);
+        }
 
         auto sptr = post_sgl(ctx, use_memhs, use_callback, set_remote_count);
         check_posted_request(sptr);
@@ -2862,6 +2893,13 @@ UCS_TEST_P(test_ucp_rma_sgl_data, short_elements) {
     test_sgl({0, 7, 0, 4 * UCS_KBYTE, 4 * UCS_KBYTE, 0});
     test_sgl({64, 65, 4 * UCS_KBYTE, 64}, false);
     test_sgl({1, 4 * UCS_KBYTE, 4 * UCS_KBYTE, 2}, true, true);
+}
+
+UCS_TEST_P(test_ucp_rma_sgl_data, zero_length_memhs) {
+    m_zero_length_memhs = true;
+    test_sgl({0, 64, 0, 4 * UCS_KBYTE, 0});
+    test_sgl({64, 0, 4 * UCS_KBYTE});
+    test_sgl({0, 0});
 }
 
 /* Fragments of long elements which are shorter than the minimal fragment of a
