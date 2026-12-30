@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019. ALL RIGHTS RESERVED.
+ * Copyright (C) Dmitry Spikhalsky 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -13,6 +14,7 @@
 #include "cuda_md.h"
 
 #include <ucs/sys/string.h>
+#include <ucs/arch/atomic.h>
 
 
 #define UCT_CUDA_DEV_NAME "cuda"
@@ -69,9 +71,12 @@ void CUDA_CB uct_cuda_base_iface_stream_cb_fxn(CUstream hStream, CUresult status
                                                void *arg)
 #endif
 {
-    uct_cuda_iface_t *cuda_iface = arg;
+    uct_cuda_queue_desc_t *q_desc = arg;
+    int eventfd                   = q_desc->eventfd;
 
-    ucs_async_eventfd_signal(cuda_iface->eventfd);
+    /* Clear before signaling, so the woken thread can enqueue a new callback */
+    ucs_atomic_swap32(&q_desc->wakeup_pending, 0);
+    ucs_async_eventfd_signal(eventfd);
 }
 
 ucs_status_t uct_cuda_base_iface_event_fd_get(uct_iface_h tl_iface, int *fd_p)
@@ -154,20 +159,25 @@ ucs_status_t uct_cuda_base_iface_event_fd_arm(uct_iface_h tl_iface,
     ucs_queue_for_each_safe(q_desc, iter, &iface->active_queue, queue) {
         event_q = &q_desc->event_queue;
         stream  = &q_desc->stream;
-        if (!ucs_queue_is_empty(event_q)) {
-            status =
+        /* A callback which is still enqueued will signal the event fd, and the
+         * next arm will enqueue a new one if there are outstanding events */
+        if (!ucs_queue_is_empty(event_q) &&
+            (ucs_atomic_swap32(&q_desc->wakeup_pending, 1) == 0)) {
+            q_desc->eventfd = iface->eventfd;
+            status          =
 #if (__CUDACC_VER_MAJOR__ >= 100000)
                 UCT_CUDADRV_FUNC_LOG_ERR(
                         cuLaunchHostFunc(*stream,
                                          uct_cuda_base_iface_stream_cb_fxn,
-                                         iface));
+                                         q_desc));
 #else
                 UCT_CUDADRV_FUNC_LOG_ERR(
                         cuStreamAddCallback(*stream,
                                             uct_cuda_base_iface_stream_cb_fxn,
-                                            iface, 0));
+                                            q_desc, 0));
 #endif
             if (UCS_OK != status) {
+                ucs_atomic_swap32(&q_desc->wakeup_pending, 0);
                 return status;
             }
         }
@@ -377,6 +387,9 @@ void uct_cuda_base_stream_destroy(const uct_cuda_ctx_rsc_t *ctx_rsc,
         return;
     }
 
+    /* cuStreamDestroy() does not wait for wakeup callbacks, which access the
+     * queue descriptor and the event fd */
+    (void)UCT_CUDADRV_FUNC_LOG_WARN(cuStreamSynchronize(*stream));
     (void)UCT_CUDADRV_FUNC_LOG_WARN(cuStreamDestroy(*stream));
 }
 
@@ -404,7 +417,9 @@ static void uct_cuda_base_event_desc_cleanup(ucs_mpool_t *mp, void *obj)
 
 void uct_cuda_base_queue_desc_init(uct_cuda_queue_desc_t *qdesc)
 {
-    qdesc->stream = NULL;
+    qdesc->stream         = NULL;
+    qdesc->eventfd        = UCS_ASYNC_EVENTFD_INVALID_FD;
+    qdesc->wakeup_pending = 0;
     ucs_queue_head_init(&qdesc->event_queue);
 }
 
