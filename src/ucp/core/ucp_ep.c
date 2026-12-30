@@ -1928,7 +1928,7 @@ void ucp_ep_lane_activate(ucp_ep_h ep, ucp_lane_index_t lane)
     if (status != UCS_OK) {
         ucs_diag("ep %p: lane %d activation failed: %s", ep, lane,
                  ucs_status_string(status));
-        ucp_ep_set_lanes_failed_schedule(ep, 0, status);
+        ucp_ep_set_lanes_failed_schedule(ep, UCS_BIT(lane), status);
     }
 }
 
