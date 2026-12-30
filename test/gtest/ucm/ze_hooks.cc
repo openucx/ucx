@@ -52,6 +52,16 @@ protected:
         check_event_present(m_free_events, "free", ptr, size, expect_mem_type);
     }
 
+    void check_last_mem_free_event(void *ptr, size_t size,
+                                   ucs_memory_type_t mem_type) const
+    {
+        const mem_event &event = m_free_events.back();
+
+        EXPECT_EQ(ptr, event.address);
+        EXPECT_GE(event.size, size);
+        EXPECT_EQ(mem_type, event.mem_type);
+    }
+
     size_t free_event_count() const
     {
         return m_free_events.size();
@@ -65,6 +75,52 @@ protected:
     ze_device_handle_t ze_device() const
     {
         return m_ze_device;
+    }
+
+    void skip_if_no_driver_extension(const char *name) const
+    {
+        std::vector<ze_driver_extension_properties_t> extensions;
+        uint32_t count = 0;
+        ze_result_t ret;
+
+        ret = zeDriverGetExtensionProperties(m_ze_driver, &count, NULL);
+        if (ret != ZE_RESULT_SUCCESS) {
+            UCS_TEST_ABORT("zeDriverGetExtensionProperties failed: " << ret);
+        }
+
+        extensions.resize(count);
+        ret = zeDriverGetExtensionProperties(m_ze_driver, &count,
+                                             extensions.data());
+        if (ret != ZE_RESULT_SUCCESS) {
+            UCS_TEST_ABORT("zeDriverGetExtensionProperties failed: " << ret);
+        }
+
+        extensions.resize(count);
+        for (const auto &extension : extensions) {
+            if (name == std::string(extension.name)) {
+                return;
+            }
+        }
+
+        UCS_TEST_SKIP_R(std::string(name) + " is not supported");
+    }
+
+    ze_driver_memory_free_policy_ext_flags_t free_policies() const
+    {
+        ze_driver_memory_free_ext_properties_t free_props = {};
+        ze_driver_properties_t driver_props               = {};
+        ze_result_t ret;
+
+        free_props.stype = ZE_STRUCTURE_TYPE_DRIVER_MEMORY_FREE_EXT_PROPERTIES;
+
+        driver_props.stype = ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES;
+        driver_props.pNext = &free_props;
+        ret                = zeDriverGetProperties(m_ze_driver, &driver_props);
+        if (ret != ZE_RESULT_SUCCESS) {
+            UCS_TEST_ABORT("zeDriverGetProperties failed: " << ret);
+        }
+
+        return free_props.freePolicies;
     }
 
 private:
@@ -226,6 +282,41 @@ UCS_TEST_F(ze_hooks, test_zeMemAllocShared) {
 
     ASSERT_EQ(ZE_RESULT_SUCCESS, zeMemFree(ze_context(), ptr));
     check_mem_free_events(ptr, 64, UCS_MEMORY_TYPE_ZE_MANAGED);
+}
+
+UCS_TEST_F(ze_hooks, test_zeMemFreeExt) {
+    const ze_driver_memory_free_policy_ext_flags_t policies[] =
+            {0, ZE_DRIVER_MEMORY_FREE_POLICY_EXT_FLAG_BLOCKING_FREE,
+             ZE_DRIVER_MEMORY_FREE_POLICY_EXT_FLAG_DEFER_FREE};
+    ze_device_mem_alloc_desc_t device_desc = {};
+    ze_memory_free_ext_desc_t free_desc    = {};
+    ze_driver_memory_free_policy_ext_flags_t supported;
+    size_t free_events_before;
+    void *ptr;
+
+    skip_if_no_driver_extension(ZE_MEMORY_FREE_POLICIES_EXT_NAME);
+    supported = free_policies();
+
+    free_desc.stype = ZE_STRUCTURE_TYPE_MEMORY_FREE_EXT_DESC;
+    for (auto policy : policies) {
+        if ((policy != 0) && !(supported & policy)) {
+            UCS_TEST_MESSAGE << "free policy " << policy << " not supported";
+            continue;
+        }
+
+        ASSERT_EQ(ZE_RESULT_SUCCESS,
+                  zeMemAllocDevice(ze_context(), &device_desc, UCS_MBYTE, 1,
+                                   ze_device(), &ptr));
+        check_mem_alloc_events(ptr, UCS_MBYTE, UCS_MEMORY_TYPE_ZE_DEVICE);
+
+        free_events_before   = free_event_count();
+        free_desc.freePolicy = policy;
+        ASSERT_EQ(ZE_RESULT_SUCCESS,
+                  zeMemFreeExt(ze_context(), &free_desc, ptr));
+        ASSERT_EQ(free_events_before + 1, free_event_count())
+                << "free policy " << policy;
+        check_last_mem_free_event(ptr, UCS_MBYTE, UCS_MEMORY_TYPE_ZE_DEVICE);
+    }
 }
 
 UCS_TEST_F(ze_hooks, test_zeMemFreeNull) {
