@@ -338,8 +338,8 @@ ucp_proto_rndv_mtype_fc_cancel(ucp_request_t *req, unsigned fc_op)
 }
 
 /**
- * Release the staging buffer back to the mpool and reschedule any pending
- * throttled request.  This pairs with ucp_proto_rndv_mtype_request_init()
+ * Release the staging buffer back to the mpool and reschedule a request that
+ * waits for a fragment.  This pairs with ucp_proto_rndv_mtype_request_init()
  * which allocates the mdesc from the mpool.
  */
 static UCS_F_ALWAYS_INLINE void
