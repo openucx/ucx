@@ -20,25 +20,6 @@
 
 BEGIN_C_DECLS
 
-/**
- * @brief External plugin maximum PUT SGL zero-copy entry count callback.
- *
- * @return Maximum number of SGL entries supported by the plugin's
- *         @ref uct_ib_mlx5_ext_ep_put_sgl_zcopy implementation, or 0 if
- *         unsupported.
- */
-typedef size_t (*uct_ib_mlx5_ext_max_put_sgl_zcopy_count_func_t)(void);
-
-/**
- * @brief External plugin maximum GET SGL zero-copy entry count callback.
- *
- * @return Maximum number of SGL entries supported by the plugin's
- *         @ref uct_ib_mlx5_ext_ep_get_sgl_zcopy implementation, or 0 if
- *         unsupported.
- */
-typedef size_t (*uct_ib_mlx5_ext_max_get_sgl_zcopy_count_func_t)(void);
-
-
 /* RC-specific provider hooks. */
 
 enum {
@@ -81,9 +62,13 @@ typedef struct uct_rc_mlx5_ext_ops {
     /**
      * @brief Initialize provider state on an existing RC endpoint.
      *
+     * Called by uct_ep_activate() after the upper layer confirms both
+     * endpoints are ready for data transfer.
+     *
      * @param [in]  ep        Existing RC endpoint.
      * @param [in]  iface_ctx Provider context from iface_init.
-     * @param [out] ep_ctx_p  Provider context, published only on success.
+     * @param [out] ep_ctx_p  Non-NULL provider context required on success,
+     *                       published only on success.
      * @return UCS_OK on success, or an error if initialization failed.
      */
     ucs_status_t (*ep_init)(uct_ep_h ep, void *iface_ctx, void **ep_ctx_p);
@@ -123,6 +108,60 @@ typedef struct uct_rc_mlx5_ext_ops {
      * @param [in] ep_ctx Provider context from ep_init.
      */
     void (*ep_qp_cleanup)(void *ep_ctx);
+
+    /**
+     * @brief Provider implementation of @ref uct_ep_put_sgl_zcopy.
+     *
+     * This optional hook handles the requests which the transport delegates
+     * to the provider.
+     *
+     * @param [in] ep_ctx       Provider context from ep_init.
+     * @param [in] ep           Endpoint to write on.
+     * @param [in] buffers      Array of local buffer pointers.
+     * @param [in] lengths      Array of block lengths in bytes.
+     * @param [in] memhs        Array of local memory handles.
+     * @param [in] remote_addrs Array of remote addresses.
+     * @param [in] rkeys        Array of remote keys.
+     * @param [in] counts       Array of block counts per element, or NULL.
+     * @param [in] strides      Array of local strides in bytes per element,
+     *                          or NULL.
+     * @param [in] count        Number of elements in the arrays.
+     * @param [in] comp         Completion handle.
+     * @return UCS_OK or UCS_INPROGRESS on success, or an error status.
+     */
+    ucs_status_t (*ep_put_sgl_zcopy)(
+            void *ep_ctx, uct_ep_h ep, void * const *buffers,
+            const size_t *lengths, uct_mem_h const *memhs,
+            const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
+            const size_t *counts, const size_t *strides, size_t count,
+            uct_completion_t *comp);
+
+    /**
+     * @brief Provider implementation of @ref uct_ep_get_sgl_zcopy.
+     *
+     * This optional hook handles the requests which the transport delegates
+     * to the provider.
+     *
+     * @param [in] ep_ctx       Provider context from ep_init.
+     * @param [in] ep           Endpoint to read on.
+     * @param [in] buffers      Array of local buffer pointers.
+     * @param [in] lengths      Array of block lengths in bytes.
+     * @param [in] memhs        Array of local memory handles.
+     * @param [in] remote_addrs Array of remote addresses.
+     * @param [in] rkeys        Array of remote keys.
+     * @param [in] counts       Array of block counts per element, or NULL.
+     * @param [in] strides      Array of local strides in bytes per element,
+     *                          or NULL.
+     * @param [in] count        Number of elements in the arrays.
+     * @param [in] comp         Completion handle.
+     * @return UCS_OK or UCS_INPROGRESS on success, or an error status.
+     */
+    ucs_status_t (*ep_get_sgl_zcopy)(
+            void *ep_ctx, uct_ep_h ep, void * const *buffers,
+            const size_t *lengths, uct_mem_h const *memhs,
+            const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
+            const size_t *counts, const size_t *strides, size_t count,
+            uct_completion_t *comp);
 } uct_rc_mlx5_ext_ops_t;
 
 
@@ -130,11 +169,7 @@ typedef struct uct_rc_mlx5_ext_ops {
  * @brief External plugin operations.
  */
 typedef struct uct_ib_mlx5_ext_ops {
-    char                                           name[UCT_COMPONENT_NAME_MAX]; /**< Plugin name */
-    uct_ib_mlx5_ext_max_put_sgl_zcopy_count_func_t max_put_sgl_zcopy_count;      /**< Maximum PUT SGL zero-copy entry count callback */
-    uct_ep_put_sgl_zcopy_func_t                    ep_put_sgl_zcopy;             /**< PUT SGL zero-copy callback */
-    uct_ib_mlx5_ext_max_get_sgl_zcopy_count_func_t max_get_sgl_zcopy_count;      /**< Maximum GET SGL zero-copy entry count callback */
-    uct_ep_get_sgl_zcopy_func_t                    ep_get_sgl_zcopy;             /**< GET SGL zero-copy callback */
+    char name[UCT_COMPONENT_NAME_MAX]; /**< Plugin name */
 
     /**
      * Table of RC-specific operations implemented by the plugin provider,
@@ -165,32 +200,6 @@ void uct_ib_mlx5_ext_unregister(const char *name);
 ucs_status_t uct_ib_mlx5_ext_register(const uct_ib_mlx5_ext_ops_t *ops);
 
 const uct_rc_mlx5_ext_ops_t *uct_ib_mlx5_ext_get_rc_provider(void);
-
-size_t uct_ib_mlx5_ext_max_put_sgl_zcopy_count(void);
-
-ucs_status_t uct_ib_mlx5_ext_ep_put_sgl_zcopy(uct_ep_h ep,
-                                              void * const *buffers,
-                                              const size_t *lengths,
-                                              uct_mem_h const *memhs,
-                                              const uint64_t *remote_addrs,
-                                              uct_rkey_t const *rkeys,
-                                              const size_t *counts,
-                                              const size_t *strides,
-                                              size_t count,
-                                              uct_completion_t *comp);
-
-size_t uct_ib_mlx5_ext_max_get_sgl_zcopy_count(void);
-
-ucs_status_t uct_ib_mlx5_ext_ep_get_sgl_zcopy(uct_ep_h ep,
-                                              void * const *buffers,
-                                              const size_t *lengths,
-                                              uct_mem_h const *memhs,
-                                              const uint64_t *remote_addrs,
-                                              uct_rkey_t const *rkeys,
-                                              const size_t *counts,
-                                              const size_t *strides,
-                                              size_t count,
-                                              uct_completion_t *comp);
 
 END_C_DECLS
 

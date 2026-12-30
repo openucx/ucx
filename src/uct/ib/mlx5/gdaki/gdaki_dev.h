@@ -25,7 +25,8 @@ typedef struct {
 
     uint32_t                     rx_cq_dbrec[2];
     uint8_t                      *rx_cq_daddr;
-    uint8_t                      pad[120];
+    uint64_t                     sq_sys_completed_index;
+    uint8_t                      pad[112];
 } uct_rc_gdaki_dev_qp_t;
 
 
@@ -51,6 +52,7 @@ typedef struct {
 typedef struct {
     uint64_t wqe_idx;
     unsigned channel_id;
+    uint8_t  sys_scope; /* Completion needs a system-scope acquire */
 } uct_rc_gda_completion_t;
 
 #endif /* UCT_GDAKI_DEV_H */

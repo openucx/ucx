@@ -1486,6 +1486,7 @@ static uct_rc_iface_ops_t uct_dc_mlx5_iface_ops = {
             .iface_is_reachable_v2  = uct_dc_mlx5_iface_is_reachable_v2,
             .ep_is_connected        = uct_dc_mlx5_ep_is_connected,
             .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+            .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
             .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
@@ -1602,7 +1603,8 @@ static ucs_status_t uct_dc_mlx5_calc_sq_length(uct_ib_mlx5_md_t *md,
             return status;
         }
 
-        *sq_length_p = ucs_roundup_pow2(tx_queue_len * md->dv_tx_wqe_ratio.dc);
+        *sq_length_p = ucs_roundup_pow2_or0(tx_queue_len *
+                                            md->dv_tx_wqe_ratio.dc);
     }
 
     return UCS_OK;
@@ -1724,6 +1726,7 @@ static UCS_CLASS_INIT_FUNC(uct_dc_mlx5_iface_t, uct_md_h tl_md, uct_worker_h wor
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.dc,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
                                               md->ddp_support_dv.dc,
                                               &config->rc_mlx5_common, "dc");
     if (status != UCS_OK) {

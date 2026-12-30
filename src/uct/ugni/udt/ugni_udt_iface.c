@@ -1,6 +1,6 @@
 /**
  * Copyright (c) UT-Battelle, LLC. 2014-2017. ALL RIGHTS RESERVED.
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -391,6 +391,7 @@ static uct_iface_internal_ops_t uct_ugni_udt_iface_internal_ops = {
         (uct_ep_is_connected_func_t)ucs_empty_function_return_zero_int,
     .ep_get_device_ep      =
         (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+    .ep_activate           = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge  =
         (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
 };

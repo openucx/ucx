@@ -234,10 +234,10 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
 #endif
 
         /* Save last completed WQE. TX QP resources are reserved until purge. */
-        ep->tx.wq.ft_ci            = ep->tx.wq.prev_sw_pi -
-                                     (ep->tx.wq.bb_max -
-                                      uct_rc_txqp_available(&ep->super.txqp));
-        ep->err_handler_inprogress = 1;
+        ep->tx.wq.ft_ci = ep->tx.wq.prev_sw_pi -
+                          (ep->tx.wq.bb_max -
+                           uct_rc_txqp_available(&ep->super.txqp));
+        ep->flags      |= UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS;
 
         ucs_debug("ep %p outstanding WQE range (%u, %u)", ep, ep->tx.wq.ft_ci,
                   ep->tx.wq.sw_pi);
@@ -252,7 +252,7 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
     uct_ib_mlx5_completion_with_err(ib_iface, arg, &ep->tx.wq, log_lvl);
 
 out_update_tx_res:
-    if (!(ep->err_handler_inprogress)) {
+    if (!(ep->flags & UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS)) {
         uct_rc_txqp_purge_outstanding(iface, &ep->super.txqp, ep_status, pi, 0);
         uct_rc_mlx5_ep_update_tx_qp_res(ep, pi);
     }
@@ -1033,6 +1033,7 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_iface_t,
 
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
                                               md->ddp_support_dv.rc,
                                               &config->rc_mlx5_common,
                                               "rc_mlx5");
@@ -1092,18 +1093,18 @@ uct_rc_mlx5_ep_put_sgl_zcopy(uct_ep_h ep, void * const *buffers,
                              const size_t *strides, size_t count,
                              uct_completion_t *comp)
 {
-    ucs_status_t status;
+    UCT_RC_MLX5_BASE_EP_DECL(ep, iface, rc_ep);
 
-    status = uct_ib_mlx5_ext_ep_put_sgl_zcopy(ep, buffers, lengths, memhs,
-                                              remote_addrs, rkeys, counts,
-                                              strides, count, comp);
-    if (status == UCS_ERR_UNSUPPORTED) {
-        status = uct_rc_mlx5_base_ep_put_sgl_zcopy(ep, buffers, lengths, memhs,
-                                                   remote_addrs, rkeys, counts,
-                                                   strides, count, comp);
+    if ((counts != NULL) && (strides != NULL) && (iface->ext_ops != NULL) &&
+        (iface->ext_ops->ep_put_sgl_zcopy != NULL)) {
+        return iface->ext_ops->ep_put_sgl_zcopy(
+                rc_ep->ext_ctx, ep, buffers, lengths, memhs, remote_addrs,
+                rkeys, counts, strides, count, comp);
     }
 
-    return status;
+    return uct_rc_mlx5_base_ep_put_sgl_zcopy(ep, buffers, lengths, memhs,
+                                             remote_addrs, rkeys, counts,
+                                             strides, count, comp);
 }
 
 static ucs_status_t
@@ -1173,28 +1174,29 @@ uct_rc_mlx5_ep_get_sgl_zcopy(uct_ep_h ep, void * const *buffers,
                              const size_t *strides, size_t count,
                              uct_completion_t *comp)
 {
-    ucs_status_t status;
+    UCT_RC_MLX5_BASE_EP_DECL(ep, iface, rc_ep);
 
-    status = uct_ib_mlx5_ext_ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
-                                              remote_addrs, rkeys, counts,
-                                              strides, count, comp);
-    if (status == UCS_ERR_UNSUPPORTED) {
-        status = uct_rc_mlx5_base_ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
-                                                   remote_addrs, rkeys, counts,
-                                                   strides, count, comp);
+    if ((counts != NULL) && (strides != NULL) && (iface->ext_ops != NULL) &&
+        (iface->ext_ops->ep_get_sgl_zcopy != NULL)) {
+        return iface->ext_ops->ep_get_sgl_zcopy(
+                rc_ep->ext_ctx, ep, buffers, lengths, memhs, remote_addrs,
+                rkeys, counts, strides, count, comp);
     }
 
-    return status;
+    return uct_rc_mlx5_base_ep_get_sgl_zcopy(ep, buffers, lengths, memhs,
+                                             remote_addrs, rkeys, counts,
+                                             strides, count, comp);
 }
 
 static ucs_status_t
 uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
                            uct_iface_attr_v2_t *iface_attr)
 {
+    const uct_rc_mlx5_ext_ops_t *ext_ops;
     uct_rc_mlx5_iface_common_t *mlx5_iface;
     uct_ib_mlx5_md_t *md;
-    size_t max_put_sgl, max_get_sgl;
     ucs_status_t status;
+    size_t max_sgl;
 
     uct_iface_query_v2_init(tl_iface, iface_attr);
 
@@ -1243,35 +1245,33 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
         (UCT_IFACE_ATTR_FIELD_CAP_FLAGS |
          UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT |
          UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT)) {
-        mlx5_iface  = ucs_derived_of(tl_iface, uct_rc_mlx5_iface_common_t);
-        max_put_sgl = uct_ib_mlx5_ext_max_put_sgl_zcopy_count();
-        max_get_sgl = uct_ib_mlx5_ext_max_get_sgl_zcopy_count();
-        if (max_put_sgl == 0) {
-            max_put_sgl = uct_rc_mlx5_base_sgl_zcopy_max_count(mlx5_iface);
-        }
+        mlx5_iface = ucs_derived_of(tl_iface, uct_rc_mlx5_iface_common_t);
+        max_sgl    = uct_rc_mlx5_base_sgl_zcopy_max_count(mlx5_iface);
 
-        if (max_get_sgl == 0) {
-            max_get_sgl = uct_rc_mlx5_base_sgl_zcopy_max_count(mlx5_iface);
-        }
-
-        if (iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_CAP_FLAGS) {
-            if (max_put_sgl > 0) {
-                iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY;
+        if ((iface_attr->field_mask & UCT_IFACE_ATTR_FIELD_CAP_FLAGS) &&
+            (max_sgl > 0)) {
+            ext_ops                = mlx5_iface->ext_ops;
+            iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY |
+                                     UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY;
+            if ((ext_ops != NULL) && (ext_ops->ep_put_sgl_zcopy != NULL)) {
+                iface_attr->cap.flags |=
+                        UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY;
             }
 
-            if (max_get_sgl > 0) {
-                iface_attr->cap.flags |= UCT_IFACE_FLAG_V2_GET_SGL_ZCOPY;
+            if ((ext_ops != NULL) && (ext_ops->ep_get_sgl_zcopy != NULL)) {
+                iface_attr->cap.flags |=
+                        UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY;
             }
         }
 
         if (iface_attr->field_mask &
             UCT_IFACE_ATTR_FIELD_MAX_PUT_SGL_ZCOPY_COUNT) {
-            iface_attr->max_put_sgl_zcopy_count = max_put_sgl;
+            iface_attr->max_put_sgl_zcopy_count = max_sgl;
         }
 
         if (iface_attr->field_mask &
             UCT_IFACE_ATTR_FIELD_MAX_GET_SGL_ZCOPY_COUNT) {
-            iface_attr->max_get_sgl_zcopy_count = max_get_sgl;
+            iface_attr->max_get_sgl_zcopy_count = max_sgl;
         }
     }
 
@@ -1281,19 +1281,20 @@ uct_rc_mlx5_iface_query_v2(uct_iface_h tl_iface,
 static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
     .super = {
         .super = {
-            .iface_query_v2         = uct_rc_mlx5_iface_query_v2,
-            .iface_estimate_perf    = uct_rc_iface_estimate_perf,
-            .iface_vfs_refresh      = uct_rc_iface_vfs_refresh,
-            .ep_query               = uct_rc_mlx5_base_ep_query,
-            .ep_invalidate          = uct_rc_mlx5_base_ep_invalidate,
-            .ep_connect_to_ep_v2    = uct_rc_mlx5_ep_connect_to_ep_v2,
-            .iface_is_reachable_v2  = uct_rc_mlx5_iface_is_reachable_v2,
-            .ep_is_connected        = uct_rc_mlx5_base_ep_is_connected,
-            .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
-            .ep_put_sgl_zcopy       = uct_rc_mlx5_ep_put_sgl_zcopy,
-            .ep_get_sgl_zcopy       = uct_rc_mlx5_ep_get_sgl_zcopy,
-            .ep_outstanding_purge   = uct_rc_mlx5_ep_outstanding_purge,
-            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler
+            .iface_query_v2             = uct_rc_mlx5_iface_query_v2,
+            .iface_estimate_perf        = uct_rc_iface_estimate_perf,
+            .iface_vfs_refresh          = uct_rc_iface_vfs_refresh,
+            .ep_query                   = uct_rc_mlx5_base_ep_query,
+            .ep_invalidate              = uct_rc_mlx5_base_ep_invalidate,
+            .ep_connect_to_ep_v2        = uct_rc_mlx5_ep_connect_to_ep_v2,
+            .iface_is_reachable_v2      = uct_rc_mlx5_iface_is_reachable_v2,
+            .ep_is_connected            = uct_rc_mlx5_base_ep_is_connected,
+            .ep_get_device_ep           = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+            .ep_put_sgl_zcopy           = uct_rc_mlx5_ep_put_sgl_zcopy,
+            .ep_get_sgl_zcopy           = uct_rc_mlx5_ep_get_sgl_zcopy,
+            .ep_outstanding_purge       = uct_rc_mlx5_ep_outstanding_purge,
+            .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler,
+            .ep_activate                = uct_rc_mlx5_ep_activate
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
         .destroy_cq     = uct_rc_mlx5_iface_common_destroy_cq,

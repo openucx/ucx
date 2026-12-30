@@ -528,6 +528,7 @@ static uct_rc_iface_ops_t uct_rc_gdaki_internal_ops = {
                                      uct_ib_iface_is_reachable_v2,
                              .ep_is_connected  = uct_rc_gdaki_ep_is_connected,
                              .ep_get_device_ep = uct_rc_gdaki_ep_get_device_ep,
+                             .ep_activate          = (uct_ep_activate_func_t)ucs_empty_function_return_success,
                              .ep_outstanding_purge =
                                      (uct_ep_outstanding_purge_func_t)
                                              ucs_empty_function_return_unsupported},
@@ -647,8 +648,10 @@ static UCS_CLASS_INIT_FUNC(uct_rc_gdaki_iface_t, uct_md_h tl_md,
     self->num_channels  = ucs_roundup_pow2(config->num_channels);
     self->ep_alloc_mode = config->ep_alloc_mode;
 
+    /* Allow AR only along with DDP */
     status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super,
                                               md->dp_ordering_cap_devx.rc,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_ALL,
                                               md->ddp_support_dv.rc,
                                               &config->mlx5, "rc_gda");
     if (status != UCS_OK) {
