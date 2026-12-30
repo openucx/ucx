@@ -638,9 +638,11 @@ protected:
             EXPECT_TRUE(info->rma.field_mask &
                         UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_DATA);
             ASSERT_EQ(ctx->send_len, info->rma.payload.data.length);
-            ASSERT_NE(nullptr, info->rma.payload.data.buffer);
-            mem_buffer::pattern_check(info->rma.payload.data.buffer,
-                                      info->rma.payload.data.length, SEND_SEED);
+            if (ctx->send_len != 0) {
+                ASSERT_NE(nullptr, info->rma.payload.data.buffer);
+                mem_buffer::pattern_check(info->rma.payload.data.buffer,
+                                          ctx->send_len, SEND_SEED);
+            }
         }
 
         ASSERT_NO_FATAL_FAILURE(validate_completion(info, ctx));
@@ -854,8 +856,9 @@ protected:
 
     void test_put_short(size_t size, completion_mode_t mode)
     {
-        mapped_buffer sendbuf(size, SEND_SEED, *m_sender);
-        mapped_buffer recvbuf(size, RECV_SEED, *m_receiver);
+        const size_t alloc_size = ucs_max(size, size_t(1));
+        mapped_buffer sendbuf(alloc_size, SEND_SEED, *m_sender);
+        mapped_buffer recvbuf(alloc_size, RECV_SEED, *m_receiver);
 
         purge_ctx ctx = {this, UCT_EP_OP_PUT_SHORT,
                          {completion_cb, 0, UCS_OK}};
@@ -876,6 +879,9 @@ protected:
         };
 
         test_purge_outstanding(put_short, ctx);
+        if (size == 0) {
+            recvbuf.pattern_check(RECV_SEED);
+        }
     }
 
     void test_put_bcopy(unsigned flush_flags, bool with_rx_token)
@@ -1107,6 +1113,19 @@ UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short,
 {
     test_put_short(ucs::rand() % m_sender->iface_attr().cap.put.max_short + 1,
                    NO_COMP);
+}
+
+UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short_zero,
+                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT))
+{
+    test_put_short(0, NO_COMP);
+}
+
+UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short_v2_zero,
+                     !check_caps(UCT_IFACE_FLAG_PUT_SHORT, 0,
+                                 UCT_IFACE_FLAG_V2_PUT_SHORT_COMP))
+{
+    test_put_short(0, CANCELED);
 }
 
 UCS_TEST_SKIP_COND_P(test_uct_purge_outstanding, put_short_v2,
