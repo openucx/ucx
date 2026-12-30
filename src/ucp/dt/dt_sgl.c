@@ -98,17 +98,28 @@ ucs_status_t ucp_dt_sgl_check_same_rkey_config(const ucp_rkey_h *rkeys,
     return UCS_OK;
 }
 
-ucs_status_t ucp_dt_sgl_check_matching_lengths(const size_t *local_lengths,
-                                               const size_t *remote_lengths,
-                                               size_t count)
+ucs_status_t ucp_dt_sgl_check_lengths(const size_t *local_lengths,
+                                      const ucp_dt_sgl_blocks_t *local_blocks,
+                                      const size_t *remote_lengths,
+                                      size_t count)
 {
-    size_t i;
+    size_t i, local_length;
 
     for (i = 0; i < count; ++i) {
-        if (ucs_unlikely(local_lengths[i] != remote_lengths[i])) {
+        if ((local_blocks->counts != NULL) && (local_blocks->counts[i] > 1) &&
+            ucs_unlikely(local_blocks->strides[i] < local_lengths[i])) {
+            ucs_error("sgl[%zu]: local stride %zu is smaller than block "
+                      "length %zu", i, local_blocks->strides[i],
+                      local_lengths[i]);
+            return UCS_ERR_INVALID_PARAM;
+        }
+
+        local_length = ucp_dt_sgl_elem_length(local_lengths,
+                                              local_blocks->counts, i);
+        if (ucs_unlikely(local_length != remote_lengths[i])) {
             ucs_error("sgl[%zu]: local length %zu does not match remote "
-                      "length %zu, the lengths of both sides must be equal",
-                      i, local_lengths[i], remote_lengths[i]);
+                      "length %zu, the total lengths of both sides must be "
+                      "equal", i, local_length, remote_lengths[i]);
             return UCS_ERR_INVALID_PARAM;
         }
     }
