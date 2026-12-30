@@ -824,8 +824,7 @@ static UCS_F_ALWAYS_INLINE ucs_status_t ucp_datatype_iter_mem_reg(
 static UCS_F_ALWAYS_INLINE int
 ucp_datatype_iter_sgl_owns_memhs(const ucp_datatype_iter_t *dt_iter)
 {
-    return (dt_iter->type.sgl.memhs != NULL) &&
-           !ucp_memh_is_user_memh(dt_iter->type.sgl.memhs[0]);
+    return (dt_iter->type.sgl.memhs != NULL) && !dt_iter->sgl_user_memhs;
 }
 
 /*

@@ -44,6 +44,9 @@ typedef struct {
     ucp_dt_class_t    dt_class; /* Datatype class (contig/iov/...) */
     ucp_memory_info_t mem_info; /* Memory type and locality, needed to
                                    pack/unpack */
+    uint8_t           sgl_user_memhs; /* SGL memhs array is owned by the
+                                         user. Not in the sgl struct, to not
+                                         enlarge the iterator */
     size_t            length; /* Total packed flat length */
     size_t            offset; /* Current flat offset */
     union {

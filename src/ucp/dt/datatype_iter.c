@@ -283,6 +283,20 @@ size_t ucp_datatype_iter_iov_next_iov(const ucp_datatype_iter_t *dt_iter,
     return dst_iov_index;
 }
 
+static ucp_mem_h
+ucp_datatype_iter_sgl_ref_memh(const ucp_dt_local_sgl_t *local, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; ++i) {
+        if (!ucp_memh_is_zero_length(local->memhs[i])) {
+            return local->memhs[i];
+        }
+    }
+
+    return local->memhs[0];
+}
+
 ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
                                         ucp_datatype_iter_t *dt_iter,
                                         const ucp_dt_local_sgl_t *local,
@@ -296,6 +310,7 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
     ucs_assert(remote != NULL);
 
     dt_iter->dt_class             = UCP_DATATYPE_SGL;
+    dt_iter->sgl_user_memhs       = 0;
     dt_iter->length               = count;
     dt_iter->offset               = 0;
     dt_iter->type.sgl.buffers     = local->buffers;
@@ -306,12 +321,11 @@ ucs_status_t ucp_datatype_iter_sgl_init(ucp_context_h context,
         dt_iter->type.sgl.memhs = NULL;
         ucp_memory_info_set_host(&dt_iter->mem_info);
     } else if (local->field_mask & UCP_DT_LOCAL_SGL_FIELD_MEMHS) {
-        ucs_assertv(ucp_memh_is_user_memh(local->memhs[0]), "memh=%p",
-                    local->memhs[0]);
         dt_iter->type.sgl.memhs = (ucp_mem_h*)local->memhs;
+        dt_iter->sgl_user_memhs = 1;
 
-        status = ucp_datatype_iter_init_mem_info_from_user_memh(dt_iter,
-                                                                local->memhs[0]);
+        status = ucp_datatype_iter_init_mem_info_from_user_memh(
+                dt_iter, ucp_datatype_iter_sgl_ref_memh(local, count));
         if (status != UCS_OK) {
             return status;
         }
@@ -522,6 +536,11 @@ int ucp_datatype_iter_is_user_memh_valid(const ucp_datatype_iter_t *dt_iter,
             if (sgl_memh == NULL) {
                 ucs_error("sgl[%zu]: got NULL memory handle", i);
                 return 0;
+            }
+
+            if (ucp_memh_is_zero_length(sgl_memh) &&
+                (dt_iter->type.sgl.lengths[i] == 0)) {
+                continue;
             }
 
             if (!ucp_memh_is_buffer_in_range(sgl_memh,
