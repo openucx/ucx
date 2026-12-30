@@ -438,9 +438,10 @@ ucs_status_t uct_mm_ep_pending_add(uct_ep_h tl_ep, uct_pending_req_t *n,
     uct_mm_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_mm_iface_t);
     uct_mm_ep_t *ep = ucs_derived_of(tl_ep, uct_mm_ep_t);
 
-    /* check if resources became available */
-    if (uct_mm_ep_has_tx_resources(ep)) {
-        ucs_assert(ucs_arbiter_group_is_empty(&ep->arb_group));
+    /* send with non-empty group would reorder; send only when head of line */
+    if (ucs_arbiter_group_is_empty(&ep->arb_group) &&
+        /* only reached for non-flush, mm_flush() confirmed non-empty group */
+        uct_mm_ep_has_tx_resources(ep)) {
         return UCS_ERR_BUSY;
     }
 
@@ -539,15 +540,18 @@ ucs_status_t uct_mm_ep_flush(uct_ep_h tl_ep, unsigned flags,
 {
     uct_mm_ep_t *ep = ucs_derived_of(tl_ep, uct_mm_ep_t);
 
-    if (!uct_mm_ep_has_tx_resources(ep)) {
-        if (!ucs_arbiter_group_is_empty(&ep->arb_group)) {
-            return UCS_ERR_NO_RESOURCE;
-        } else {
-            uct_mm_ep_update_cached_tail(ep);
-            if (!uct_mm_ep_has_tx_resources(ep)) {
-                return UCS_ERR_NO_RESOURCE;
-            }
-        }
+    /* Report completion when nothing is queued ahead of this request:
+     *   group state            is_empty  is_scheduled  flush
+     *   ---------------------  --------  ------------  -----------
+     *   empty                  1         0             OK
+     *   flush is head of line  0         0             OK
+     *   queued                 0         1             NO_RESOURCE
+     * Like all requests, must not report NO_RESOURCE where
+     * uct_mm_ep_pending_add() reports BUSY.
+     */
+    if (!ucs_arbiter_group_is_empty(&ep->arb_group) &&
+        ucs_arbiter_group_is_scheduled(&ep->arb_group)) {
+        return UCS_ERR_NO_RESOURCE;
     }
 
     ucs_memory_cpu_store_fence();
