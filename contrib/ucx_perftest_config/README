@@ -1,3 +1,6 @@
 This is an example of the "batch" configuration files for ucx_perftest.
-The files are passed as an input parameter to the ucx_pertest benchmark:
-ucx_perftest -b msg_pow2 -b test_types_uct -b transports <...>
+The files are passed as an input parameter to the ucx_perftest benchmark:
+ucx_perftest -b test_types_uct -b msg_pow2 -b transports <...>
+
+The test to run (-t) must be set by the first batch file, as above, or in the
+command line.
