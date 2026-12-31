@@ -85,6 +85,8 @@ typedef struct ucp_ep_discard_lanes_arg {
     ucs_status_t           status;
     /* Flush requests to complete after the requests are purged */
     ucs_hlist_head_t       flush_reqs;
+    /* Discard which waits for this one to complete */
+    struct ucp_ep_discard_lanes_arg *next;
 } ucp_ep_discard_lanes_arg_t;
 
 
@@ -1604,6 +1606,8 @@ static void ucp_ep_discard_lanes_callback(void *request, ucs_status_t status,
                                           void *user_data)
 {
     ucp_ep_discard_lanes_arg_t *arg = (ucp_ep_discard_lanes_arg_t*)user_data;
+    ucp_ep_discard_lanes_arg_t *next;
+    ucs_hlist_head_t flush_reqs;
     ucp_request_t *req;
 
     ucs_assert(arg != NULL);
@@ -1615,12 +1619,45 @@ static void ucp_ep_discard_lanes_callback(void *request, ucs_status_t status,
 
     ucs_trace("ep %p: discard lanes completed", arg->ucp_ep);
     ucp_ep_reqs_purge(arg->ucp_ep, arg->status);
-    ucs_hlist_for_each_extract(req, &arg->flush_reqs, send.list) {
-        ucp_ep_flush_discard_completed(req);
-    }
+    flush_reqs = arg->flush_reqs;
+    next       = arg->next;
     ucp_ep_config_deactivate_worker_ifaces(arg->ucp_ep->worker,
                                            arg->deactivate_cfg_index);
     ucp_ep_release_discard_arg(arg);
+
+    /* Flush callbacks may destroy the failed stubs and release arg */
+    ucs_hlist_for_each_extract(req, &flush_reqs, send.list) {
+        ucp_ep_flush_discard_completed(req);
+    }
+
+    if (next != NULL) {
+        ucp_ep_discard_lanes_callback(NULL, UCS_OK, next);
+    }
+}
+
+static void ucp_ep_discard_lanes_wait(ucp_ep_discard_lanes_arg_t *arg,
+                                      uct_ep_h uct_ep)
+{
+    ucp_ep_discard_lanes_arg_t *prev;
+
+    if (!ucp_is_uct_ep_failed(uct_ep)) {
+        return;
+    }
+
+    prev = ucs_container_of(uct_ep, ucp_ep_discard_lanes_arg_t, failed_ep);
+    if ((prev == &ucp_failed_tl_ep_discard_arg) ||
+        (prev->discard_counter == 0)) {
+        return;
+    }
+
+    for (; prev->next != NULL; prev = prev->next) {
+        if (prev->next == arg) {
+            return;
+        }
+    }
+
+    prev->next = arg;
+    ++arg->discard_counter;
 }
 
 static ucs_status_t ucp_ep_failed_op(uct_ep_h ep)
@@ -1683,6 +1720,7 @@ static void ucp_ep_discard_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
     discard_arg->discard_counter      = 1;
     discard_arg->destroy_counter      = ucs_popcount(lanes);
     discard_arg->status               = discard_status;
+    discard_arg->next                 = NULL;
     ucs_hlist_head_init(&discard_arg->flush_reqs);
 
     /* Activate ifaces for the new configuration upfront before discard callback
@@ -1703,6 +1741,7 @@ static void ucp_ep_discard_lanes(ucp_ep_h ep, ucp_lane_map_t lanes,
             continue;
         }
 
+        ucp_ep_discard_lanes_wait(discard_arg, uct_ep);
         ucs_debug("ep %p: discard uct_ep[%d]=%p", ep, lane, uct_ep);
         /* The callback may be called before ucp_worker_discard_uct_ep()
          * returns, so count it in advance */
