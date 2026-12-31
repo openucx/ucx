@@ -239,6 +239,8 @@ protected:
                             max_assigned_lanes);
         expect_rails_config(config.max_rma_rails, max_lanes,
                             max_assigned_lanes);
+        EXPECT_FALSE(config.max_rndv_rails.is_auto);
+        EXPECT_FALSE(config.max_rma_rails.is_auto);
     }
 };
 
@@ -275,9 +277,22 @@ UCS_TEST_P(test_ucp_context_max_rails, max_rails_at_limit)
 UCS_TEST_P(test_ucp_context_max_rails, values) {
     expect_rails("0", 0, 0);
     expect_rails("3", 3, 3);
+    expect_rails("inf", UCP_MAX_LANES, UCP_MAX_LANES);
     expect_rails("2,assigned:auto", 2, UCP_MAX_LANES);
     expect_rails("2,assigned:5", 2, 5);
     expect_rails("default:3,assigned:2", 3, 2);
+}
+
+UCS_TEST_P(test_ucp_context_max_rails, auto_limits) {
+    modify_config("MAX_RNDV_RAILS", "auto");
+    modify_config("MAX_RMA_RAILS", "auto,assigned:1");
+
+    const ucp_context_config_t &config = create_entity()->ucph()->config.ext;
+
+    expect_rails_config(config.max_rndv_rails, 2, UCP_MAX_LANES);
+    expect_rails_config(config.max_rma_rails, 1, 1);
+    EXPECT_TRUE(config.max_rndv_rails.is_auto);
+    EXPECT_TRUE(config.max_rma_rails.is_auto);
 }
 
 UCS_TEST_P(test_ucp_context_max_rails, aliases) {
@@ -297,8 +312,7 @@ UCS_TEST_P(test_ucp_context_max_rails, invalid_values_rejected) {
     const struct {
         std::string value;
         std::string error;
-    } tests[] = {{"auto", ": 'auto' is supported only for 'assigned'"},
-                 {"2,assigned:0", zero_mismatch_error},
+    } tests[] = {{"2,assigned:0", zero_mismatch_error},
                  {"0,assigned:auto", zero_mismatch_error},
                  {"0,assigned:2", zero_mismatch_error},
                  {"2,assigned:" + above_limit, " " + above_limit + " exceeds"}};

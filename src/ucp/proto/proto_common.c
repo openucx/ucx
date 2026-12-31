@@ -325,6 +325,7 @@ static void ucp_proto_common_tl_perf_reset(ucp_proto_common_tl_perf_t *tl_perf)
     tl_perf->sys_latency        = 0;
     tl_perf->min_length         = 0;
     tl_perf->max_frag           = SIZE_MAX;
+    tl_perf->num_paths          = 1;
     tl_perf->node               = NULL;
 }
 
@@ -382,6 +383,7 @@ ucp_proto_common_get_lane_perf(const ucp_proto_common_init_params_t *params,
                                                  context->config.est_num_eps);
 
     perf_attr.field_mask        = UCT_PERF_ATTR_FIELD_OPERATION |
+                                  UCT_PERF_ATTR_FIELD_NUM_PATHS |
                                   UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD |
                                   UCT_PERF_ATTR_FIELD_SEND_POST_OVERHEAD |
                                   UCT_PERF_ATTR_FIELD_RECV_OVERHEAD |
@@ -410,6 +412,7 @@ ucp_proto_common_get_lane_perf(const ucp_proto_common_init_params_t *params,
     tl_perf->sys_latency        = 0;
     tl_perf->min_length         = ucs_max(params->min_length, tl_min_frag);
     tl_perf->max_frag           = tl_max_frag;
+    tl_perf->num_paths          = perf_attr.num_paths;
 
     ucp_proto_common_lane_perf_node(context, rsc_index, &perf_attr,
                                     &lane_perf_node);

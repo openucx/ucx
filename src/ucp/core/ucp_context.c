@@ -73,6 +73,8 @@
 #define UCP_CPU_EST_BCOPY_BW_DEFAULT         (7000 * UCS_MBYTE)
 #define UCP_CPU_EST_BCOPY_BW_DEFAULT_PROTOV1 (5800 * UCS_MBYTE)
 #define UCP_CPU_EST_BCOPY_BW_AMD_PROTOV1     (5008 * UCS_MBYTE)
+#define UCP_MAX_RNDV_LANES_DEFAULT           2
+#define UCP_MAX_RMA_LANES_DEFAULT            1
 
 #define UCP_TL_AUX_SUFFIX    "aux"
 #define UCP_TL_AUX(_tl_name) _tl_name ":" UCP_TL_AUX_SUFFIX
@@ -134,17 +136,19 @@ static const char *ucp_gpu_nic_assignment_modes[] = {
 
 enum {
     UCP_RAILS_AUTO,
+    UCP_RAILS_INF,
     UCP_RAILS_LAST
 };
 
-static const char *ucp_rails_auto_names[] = {
+static const char *ucp_rails_names[] = {
     [UCP_RAILS_AUTO] = "auto",
+    [UCP_RAILS_INF]  = "inf",
     [UCP_RAILS_LAST] = NULL
 };
 
 #define UCP_CONFIG_TYPE_RAILS \
     UCS_CONFIG_TYPE_KEY_VALUE( \
-            UCS_CONFIG_TYPE_UINT_ENUM(ucp_rails_auto_names), \
+            UCS_CONFIG_TYPE_UINT_ENUM(ucp_rails_names), \
             {"default", "limit for buffers that 'assigned' doesn't cover", \
              ucs_offsetof(ucp_max_rails_t, max_lanes)}, \
             {"assigned", \
@@ -284,15 +288,19 @@ static ucs_config_field_t ucp_context_config_table[] = {
   {"MAX_RNDV_LANES", NULL, "",
    ucs_offsetof(ucp_context_config_t, max_rndv_rails), UCP_CONFIG_TYPE_RAILS},
 
-  {"MAX_RNDV_RAILS", "2,assigned:auto",
-   "Maximal number of devices on which a rendezvous operation may be executed in parallel",
+  {"MAX_RNDV_RAILS", "auto",
+   "Maximal number of devices on which a rendezvous operation may be executed in parallel.\n"
+   "An 'auto' value uses the default of 2 and lets multi-send GET operations use\n"
+   "the number of paths recommended by the transport.",
    ucs_offsetof(ucp_context_config_t, max_rndv_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"MAX_RMA_LANES", NULL, "",
    ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
 
-  {"MAX_RMA_RAILS", "1,assigned:auto",
-   "Maximal number of devices on which a RMA operation may be executed in parallel",
+  {"MAX_RMA_RAILS", "auto",
+   "Maximal number of devices on which a RMA operation may be executed in parallel.\n"
+   "An 'auto' value uses the default of 1 and lets multi-send GET operations use\n"
+   "the number of paths recommended by the transport.",
    ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"AM_LANE_MODE", "auto",
@@ -2666,13 +2674,15 @@ static int ucp_max_rails_config_valid(const char *env_prefix, const char *name,
 }
 
 static int ucp_context_resolve_rails(const char *env_prefix, const char *name,
+                                     unsigned default_lanes,
                                      ucp_max_rails_t *rails)
 {
-    if (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_lanes) == UCP_RAILS_AUTO) {
-        ucs_error("%s%s: 'auto' is supported only for 'assigned', set "
-                  "'<N>,assigned:auto'",
-                  env_prefix, name);
-        return 0;
+    rails->is_auto = UCS_CONFIG_UINT_ENUM_INDEX(rails->max_lanes) ==
+                     UCP_RAILS_AUTO;
+    if (rails->is_auto) {
+        rails->max_lanes = default_lanes;
+    } else if (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_lanes) == UCP_RAILS_INF) {
+        rails->max_lanes = UCP_MAX_LANES;
     }
 
     /* Check the default limit first, so a plain number reports it */
@@ -2680,8 +2690,10 @@ static int ucp_context_resolve_rails(const char *env_prefix, const char *name,
         return 0;
     }
 
-    if (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_assigned_lanes) ==
-        UCP_RAILS_AUTO) {
+    if ((UCS_CONFIG_UINT_ENUM_INDEX(rails->max_assigned_lanes) ==
+         UCP_RAILS_AUTO) ||
+        (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_assigned_lanes) ==
+         UCP_RAILS_INF)) {
         rails->max_assigned_lanes = UCP_MAX_LANES;
     } else if (!ucp_max_rails_config_valid(env_prefix, name,
                                            rails->max_assigned_lanes)) {
@@ -2787,8 +2799,10 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
     if (!ucp_max_rails_config_valid(config->env_prefix, "MAX_EAGER_RAILS",
                                     context->config.ext.max_eager_lanes) ||
         !ucp_context_resolve_rails(config->env_prefix, "MAX_RNDV_RAILS",
+                                   UCP_MAX_RNDV_LANES_DEFAULT,
                                    &context->config.ext.max_rndv_rails) ||
         !ucp_context_resolve_rails(config->env_prefix, "MAX_RMA_RAILS",
+                                   UCP_MAX_RMA_LANES_DEFAULT,
                                    &context->config.ext.max_rma_rails)) {
         status = UCS_ERR_INVALID_PARAM;
         goto err_free_config_ext;

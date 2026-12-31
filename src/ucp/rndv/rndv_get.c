@@ -258,6 +258,10 @@ static UCS_F_ALWAYS_INLINE ucs_status_t ucp_proto_rndv_get_mtype_send_func(
     size_t offset                           = req->send.state.dt_iter.offset;
     uct_iov_t iov;
 
+    if (rpriv->mpriv.lane_per_request) {
+        *lane_shift = 0;
+    }
+
     ucp_proto_rndv_mtype_next_iov(req, rpriv, lpriv, next_iter, &iov);
 
     ucs_assert(iov.count == 1);

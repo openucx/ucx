@@ -89,6 +89,8 @@ typedef struct {
     unsigned max_lanes;
     /* Limit for GPU buffers with NICs from the GPU-NIC assignment */
     unsigned max_assigned_lanes;
+    /* Allow transport recommendations for the default limit */
+    int is_auto;
 } ucp_max_rails_t;
 
 
@@ -96,7 +98,7 @@ typedef struct {
 static UCS_F_ALWAYS_INLINE ucp_max_rails_t
 ucp_max_rails_make(unsigned max_lanes)
 {
-    ucp_max_rails_t max_rails = {max_lanes, max_lanes};
+    ucp_max_rails_t max_rails = {max_lanes, max_lanes, 0};
 
     return max_rails;
 }

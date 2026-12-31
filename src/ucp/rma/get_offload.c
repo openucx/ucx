@@ -167,6 +167,7 @@ ucp_proto_get_offload_zcopy_send_func(ucp_request_t *req,
     size_t offset      = req->send.state.dt_iter.offset;
     const ucp_proto_multi_priv_t *mpriv;
     ucp_proto_multi_lane_priv_t adjusted;
+    size_t max_payload;
     uct_iov_t iov;
 
     mpriv = req->send.proto_config->priv;
@@ -176,8 +177,15 @@ ucp_proto_get_offload_zcopy_send_func(ucp_request_t *req,
         return ucp_proto_rma_skip_lane(req, next_iter);
     }
 
-    ucp_datatype_iter_next_iov(&req->send.state.dt_iter,
-                               ucp_proto_multi_max_payload(req, lpriv, 0),
+    /* Honor the measured split when a path is degraded. */
+    if (mpriv->lane_per_request && (lpriv != &adjusted)) {
+        max_payload = lpriv->max_frag;
+        *lane_shift = 0;
+    } else {
+        max_payload = ucp_proto_multi_max_payload(req, lpriv, 0);
+    }
+
+    ucp_datatype_iter_next_iov(&req->send.state.dt_iter, max_payload,
                                lpriv->super.md_index, UCP_DT_MASK_CONTIG_IOV,
                                next_iter, &iov, 1);
 
@@ -188,13 +196,28 @@ ucp_proto_get_offload_zcopy_send_func(ucp_request_t *req,
                             tl_rkey, &req->send.state.uct_comp);
 }
 
+static ucs_status_t
+ucp_proto_get_offload_zcopy_request_init(ucp_request_t *req)
+{
+    const ucp_proto_multi_priv_t *mpriv = req->send.proto_config->priv;
+    ucs_status_t status;
+
+    status = ucp_proto_multi_rma_init_func(req);
+    if ((status == UCS_OK) && mpriv->lane_per_request) {
+        ucp_proto_multi_request_init_lane(req, mpriv);
+    }
+
+    return status;
+}
+
 static ucs_status_t ucp_proto_get_offload_zcopy_progress(uct_pending_req_t *self)
 {
     ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
 
     /* coverity[tainted_data_downcast] */
     return ucp_proto_multi_zcopy_progress(
-            req, req->send.proto_config->priv, ucp_proto_multi_rma_init_func,
+            req, req->send.proto_config->priv,
+            ucp_proto_get_offload_zcopy_request_init,
             UCT_MD_MEM_ACCESS_LOCAL_WRITE, UCP_DT_MASK_CONTIG_IOV,
             ucp_proto_get_offload_zcopy_send_func,
             ucp_request_invoke_uct_completion_success,

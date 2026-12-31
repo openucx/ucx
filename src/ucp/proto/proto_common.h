@@ -187,6 +187,9 @@ typedef struct {
     /* Maximum single message length */
     size_t max_frag;
 
+    /* Number of paths recommended for the operation */
+    unsigned num_paths;
+
     /* Performance selection tree node */
     ucp_proto_perf_node_t *node;
 } ucp_proto_common_tl_perf_t;

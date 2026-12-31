@@ -714,11 +714,11 @@ static UCS_F_NOINLINE ucp_md_map_t ucp_proto_multi_failover_reg_md_map(
 }
 
 /* Resolve the owner GPU's assignment and apply it to the assignable lanes.
- * Set *max_lanes_p to the maximal number of lanes to select. */
+ * Set *use_assigned_p if the assigned rail limit applies. */
 static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
         const ucp_proto_multi_init_params_t *params,
         ucs_sys_device_t gpu_sys_dev, ucp_lane_index_t *lanes,
-        ucp_lane_index_t *num_lanes_p, ucp_lane_index_t *max_lanes_p)
+        ucp_lane_index_t *num_lanes_p, int *use_assigned_p)
 {
     const ucp_proto_init_params_t *init_params = &params->super.super;
     ucp_context_h context                      = init_params->worker->context;
@@ -738,7 +738,7 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
     assigned_nic_bitmap = ucp_proto_multi_get_assigned_nic_bitmap(params,
                                                                   gpu_sys_dev);
     if (assigned_nic_bitmap == NULL) {
-        *max_lanes_p = params->max_rails.max_lanes;
+        *use_assigned_p = 0;
         return UCS_OK;
     }
 
@@ -812,12 +812,10 @@ static ucs_status_t ucp_proto_multi_filter_gpu_nic_lanes(
         return UCS_ERR_NO_ELEM;
     }
 
-    *num_lanes_p = num_filtered_lanes;
-    *max_lanes_p = (num_gpu_lanes_kept > 0) ?
-                           params->max_rails.max_assigned_lanes :
-                           params->max_rails.max_lanes;
-    ucs_trace("assignment retained %u/%u lanes, max_lanes %u",
-              num_filtered_lanes, num_lanes, *max_lanes_p);
+    *num_lanes_p    = num_filtered_lanes;
+    *use_assigned_p = num_gpu_lanes_kept > 0;
+    ucs_trace("assignment retained %u/%u lanes, use assigned limit %d",
+              num_filtered_lanes, num_lanes, *use_assigned_p);
     return UCS_OK;
 }
 
@@ -887,21 +885,73 @@ ucp_proto_multi_filter_slow_lanes(const ucp_proto_multi_init_params_t *params,
     return num_fast_lanes;
 }
 
-/* Select the lanes to use from the filtered candidates. */
-static void
+/* Select lanes and return whether the transport added per-request paths. */
+static int
 ucp_proto_multi_select_lanes(const ucp_proto_multi_init_params_t *params,
                              const ucp_lane_index_t *lanes,
-                             ucp_lane_index_t num_lanes,
-                             ucp_lane_index_t max_lanes,
+                             ucp_lane_index_t num_lanes, int use_assigned,
                              const ucp_proto_common_tl_perf_t *lanes_perf,
                              int fixed_first_lane, unsigned owner_sys_dev_ord,
                              ucp_proto_lane_selection_t *selection)
 {
+    const ucp_proto_select_param_t *select_param =
+            params->super.super.select_param;
+    unsigned max_lanes = use_assigned ? params->max_rails.max_assigned_lanes :
+                                        params->max_rails.max_lanes;
+    unsigned max_paths = 0;
+    const ucp_proto_common_tl_perf_t *lane_perf;
+    ucp_lane_map_t index_map;
+    ucp_lane_index_t i, lane, lane_index;
+    ucp_rsc_index_t dev_index;
+
     ucs_log_indent(1);
 
     ucp_proto_multi_select_bw_lanes(&params->super.super, lanes, num_lanes,
                                     max_lanes, lanes_perf, fixed_first_lane,
                                     owner_sys_dev_ord, selection);
+
+    if (!use_assigned && params->max_rails.is_auto &&
+        (params->super.send_op == UCT_EP_OP_GET_ZCOPY) &&
+        (select_param->dt_class != UCP_DATATYPE_SGL) &&
+        (ucp_proto_select_op_attr_unpack(select_param->op_attr) &
+         UCP_OP_ATTR_FLAG_MULTI_SEND)) {
+        ucs_for_each_bit(lane, selection->lane_map) {
+            max_paths = ucs_max(max_paths, lanes_perf[lane].num_paths);
+        }
+    }
+
+    max_paths = ucs_min(max_paths, UCP_PROTO_MAX_LANES);
+    while (selection->num_lanes < max_paths) {
+        index_map = 0;
+        for (i = 0; i < num_lanes; ++i) {
+            lane = lanes[i];
+            if (selection->lane_map & UCS_BIT(lane)) {
+                continue;
+            }
+
+            lane_perf = &lanes_perf[lane];
+            dev_index = ucp_proto_common_get_dev_index(&params->super.super,
+                                                        lane);
+            if ((selection->dev_count[dev_index] > 0) &&
+                (selection->dev_count[dev_index] < lane_perf->num_paths)) {
+                index_map |= UCS_BIT(i);
+            }
+        }
+
+        if (index_map == 0) {
+            break;
+        }
+
+        lane_index = ucp_proto_multi_find_max_avail_bw_lane(
+                &params->super.super, lanes, lanes_perf, selection, index_map,
+                owner_sys_dev_ord);
+        if (lane_index == UCP_NULL_LANE) {
+            break;
+        }
+
+        ucp_proto_select_add_lane(selection, &params->super.super,
+                                  lanes[lane_index]);
+    }
 
     ucs_assertv(ucs_ilog2(selection->lane_map) < UCP_MAX_LANES,
                 "lane_map exceeds max number of lanes: lane_map=0x%" PRIx64,
@@ -911,6 +961,28 @@ ucp_proto_multi_select_lanes(const ucp_proto_multi_init_params_t *params,
 
     ucs_trace("selected %u lanes for %s", selection->num_lanes,
               ucp_proto_id_field(params->super.super.proto_id, name));
+
+    return selection->num_lanes > max_lanes;
+}
+
+static void ucp_proto_multi_adjust_path_perf(
+        const ucp_proto_multi_init_params_t *params,
+        const ucp_proto_lane_selection_t *selection,
+        ucp_proto_common_tl_perf_t *lanes_perf)
+{
+    double scale = (double)params->max_rails.max_lanes / selection->num_lanes;
+    ucp_proto_common_tl_perf_t *lane_perf;
+    ucp_lane_index_t lane;
+
+    /* Extra device paths distribute whole requests without increasing the
+     * configured lane count, so keep its performance estimate. */
+    ucs_for_each_bit(lane, selection->lane_map) {
+        lane_perf = &lanes_perf[lane];
+        lane_perf->bandwidth          *= scale;
+        lane_perf->send_pre_overhead  *= scale;
+        lane_perf->send_post_overhead *= scale;
+        lane_perf->recv_overhead      *= scale;
+    }
 }
 
 /* Calculate the aggregate performance of the selected lanes. */
@@ -1167,10 +1239,10 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     ucp_lane_index_t lanes[UCP_PROTO_MAX_LANES];
     ucp_proto_lane_selection_t selection;
     double max_bandwidth, max_frag_ratio, min_bandwidth;
-    ucp_lane_index_t num_lanes, max_lanes;
+    ucp_lane_index_t num_lanes;
     ucp_md_map_t reg_md_map;
     ucs_status_t status;
-    int fixed_first_lane;
+    int fixed_first_lane, use_assigned;
     unsigned owner_sys_dev_ord;
 
     status = ucp_proto_multi_check_params(params);
@@ -1184,7 +1256,7 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     }
 
     status = ucp_proto_multi_filter_gpu_nic_lanes(params, owner_sys_dev, lanes,
-                                                  &num_lanes, &max_lanes);
+                                                  &num_lanes, &use_assigned);
     if (status != UCS_OK) {
         return status;
     }
@@ -1222,9 +1294,13 @@ ucs_status_t ucp_proto_multi_init(const ucp_proto_multi_init_params_t *params,
     }
 
     /* Select the lanes to use, and calculate their aggregate performance */
-    ucp_proto_multi_select_lanes(params, lanes, num_lanes, max_lanes,
-                                 lanes_perf, fixed_first_lane,
-                                 owner_sys_dev_ord, &selection);
+    mpriv->lane_per_request = ucp_proto_multi_select_lanes(
+            params, lanes, num_lanes, use_assigned, lanes_perf,
+            fixed_first_lane, owner_sys_dev_ord, &selection);
+    if (mpriv->lane_per_request) {
+        ucp_proto_multi_adjust_path_perf(params, &selection, lanes_perf);
+    }
+
     ucp_proto_multi_aggregate_perf(params, &selection, lanes_perf, &perf,
                                    &max_frag_ratio, &min_bandwidth);
 
