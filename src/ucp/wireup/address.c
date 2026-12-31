@@ -127,10 +127,11 @@ typedef struct {
     float            bandwidth;
     float            lat_ovh;
     uint32_t         prio_cap_flags; /* 8 lsb : prio
-                                      * 22 msb:
+                                      * 21 bits:
                                       *        - iface flags
                                       *        - iface event flags
-                                      * 2 hsb :
+                                      * 3 hsb :
+                                      *        - IMM RX enabled
                                       *        - amo32
                                       *        - amo64 */
 } UCS_S_PACKED ucp_address_packed_iface_attr_t;
@@ -175,6 +176,7 @@ typedef struct {
 UCS_ARRAY_DECLARE_TYPE(ucp_address_remote_device_array_t, unsigned,
                        ucp_address_remote_device_t);
 
+#define UCP_ADDRESS_V1_FLAG_IMM_RX_ENABLED UCS_BIT(29) /* Accepts WRITE_IMM */
 #define UCP_ADDRESS_V1_FLAG_ATOMIC32  UCS_BIT(30) /* 32bit atomic operations */
 #define UCP_ADDRESS_V1_FLAG_ATOMIC64  UCS_BIT(31) /* 64bit atomic operations */
 
@@ -306,9 +308,13 @@ ucp_address_get_device(ucp_context_h context, ucp_rsc_index_t rsc_index,
     const ucp_tl_resource_desc_t *tl_rsc = context->tl_rscs;
     ucp_address_packed_device_t *dev;
 
+    /* Group by device name rather than dev_index: resources sharing a system
+     * device (e.g. TCP interfaces on the same NIC) have the same dev_index but
+     * different device addresses */
     for (dev = devices; dev < devices + *num_devices_p; ++dev) {
         if ((tl_rsc[rsc_index].md_index == tl_rsc[dev->rsc_index].md_index) &&
-            (tl_rsc[rsc_index].dev_index == tl_rsc[dev->rsc_index].dev_index)) {
+            !strcmp(tl_rsc[rsc_index].tl_rsc.dev_name,
+                    tl_rsc[dev->rsc_index].tl_rsc.dev_name)) {
             goto out;
         }
     }
@@ -717,6 +723,10 @@ static uint64_t ucp_address_flags_from_iface_flags(uint64_t iface_cap_flags,
         iface_flags |= UCP_ADDR_IFACE_FLAG_EVENT_RECV;
     }
 
+    if (iface_cap_flags & UCT_IFACE_FLAG_DEVICE_RX_NOTIF) {
+        iface_flags |= UCP_ADDR_IFACE_FLAG_IMM_RX_ENABLED;
+    }
+
     return iface_flags;
 }
 
@@ -740,6 +750,10 @@ ucp_address_pack_iface_attr_v1(const ucp_worker_iface_t *wiface, void *ptr,
             iface_attr->cap.event_flags, UCP_ADDRESS_IFACE_EVENT_FLAGS,
             8 + ucs_popcount(UCP_ADDRESS_IFACE_FLAGS));
 
+    if (iface_attr->cap.flags & UCT_IFACE_FLAG_DEVICE_RX_NOTIF) {
+        packed->prio_cap_flags |= UCP_ADDRESS_V1_FLAG_IMM_RX_ENABLED;
+    }
+
     if (atomic_flags & UCP_ADDR_IFACE_FLAG_ATOMIC32) {
         packed->prio_cap_flags |= UCP_ADDRESS_V1_FLAG_ATOMIC32;
     }
@@ -749,7 +763,7 @@ ucp_address_pack_iface_attr_v1(const ucp_worker_iface_t *wiface, void *ptr,
     }
 
     ucs_assert_always((ucs_popcount(UCP_ADDRESS_IFACE_FLAGS) +
-                ucs_popcount(UCP_ADDRESS_IFACE_EVENT_FLAGS)) <= 22);
+                ucs_popcount(UCP_ADDRESS_IFACE_EVENT_FLAGS)) <= 21);
 
     return sizeof(*packed);
 }
@@ -885,6 +899,10 @@ ucp_address_unpack_iface_attr_v1(ucp_worker_t *worker,
                                   8 + ucs_popcount(UCP_ADDRESS_IFACE_FLAGS));
     iface_attr->flags       = ucp_address_flags_from_iface_flags(iface_flags,
                                                                  event_flags);
+
+    if (packed->prio_cap_flags & UCP_ADDRESS_V1_FLAG_IMM_RX_ENABLED) {
+        iface_attr->flags |= UCP_ADDR_IFACE_FLAG_IMM_RX_ENABLED;
+    }
 
     if (packed->prio_cap_flags & UCP_ADDRESS_V1_FLAG_ATOMIC32) {
         iface_attr->flags  |= UCP_ADDR_IFACE_FLAG_ATOMIC32;
@@ -1139,7 +1157,7 @@ static void *ucp_address_unpack_header(const void *ptr,
     if (*addr_version == UCP_OBJECT_VERSION_V1) {
         *addr_flags  = *addr_header >> UCP_ADDRESS_HEADER_SHIFT;
         /* With address v1 it is packed after devices */
-        *dst_version = 0;
+        *dst_version = UCP_VERSION_LEGACY;
         return UCS_PTR_TYPE_OFFSET(ptr, uint8_t);
     }
 
@@ -1638,12 +1656,11 @@ static ucp_rsc_index_t ucp_address_get_remote_device_index(
 static void
 ucp_address_adjust_unpacked_md_index(ucp_unpacked_address_t *unpacked_address)
 {
-    /* Last version that still packs legacy bits in MD index field */
-    const unsigned max_legacy_api_version = 18u;
     size_t i;
 
     if ((unpacked_address->addr_version > UCP_OBJECT_VERSION_V1) ||
-        (unpacked_address->dst_version > max_legacy_api_version)) {
+        (unpacked_address->dst_version >=
+         UCP_MIN_DST_VERSION_ADDRESS_MD_INDEX)) {
         return;
     }
 

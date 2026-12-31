@@ -16,6 +16,63 @@
 #include <cuda.h>
 
 
+UCS_F_DEVICE ucs_status_t
+ucp_test_put_with_notif(const test_ucp_device_kernel_params_t &params)
+{
+    const auto &batch = params.notif;
+    uint32_t notif;
+    ucs_status_t status;
+
+    /* Test send rejection without first polling a disabled receiver. */
+    if (batch.recv_list == nullptr) {
+        return ucp_device_put_with_notif(params.local_mem_list, 0, 0,
+                                         params.remote_mem_list, 0, 0,
+                                         sizeof(uint64_t), 0, 0,
+                                         UCP_DEVICE_FLAG_NODELAY, nullptr);
+    }
+
+    /* At wraparound the first slot still contains the previous lap's CQE. */
+    status = ucp_device_read_notif(batch.recv_list, 0, 0, batch.first, &notif);
+    if (status != UCS_INPROGRESS) {
+        ucs_device_error("expected empty CQ at index %u, status %d",
+                         batch.first, status);
+        return (status == UCS_OK) ? UCS_ERR_IO_ERROR : status;
+    }
+
+    for (unsigned index = batch.first; index < batch.end; ++index) {
+        size_t offset = index * sizeof(uint64_t);
+        status = ucp_device_put_with_notif(params.local_mem_list, 0, offset,
+                                           params.remote_mem_list, 0, offset,
+                                           sizeof(uint64_t), batch.base + index,
+                                           0, UCP_DEVICE_FLAG_NODELAY, nullptr);
+        if (UCS_STATUS_IS_ERR(status)) {
+            return status;
+        }
+    }
+
+    for (unsigned index = batch.first; index < batch.read_end; ++index) {
+        const unsigned long long start = clock64();
+        do {
+            status = ucp_device_read_notif(batch.recv_list, 0, 0, index,
+                                           &notif);
+        } while ((status == UCS_INPROGRESS) &&
+                 (clock64() - start < 1000000000ull));
+        if (status != UCS_OK) {
+            ucs_device_error("read failed at index %u, status %d", index,
+                             status);
+            return (status == UCS_INPROGRESS) ? UCS_ERR_TIMED_OUT : status;
+        }
+
+        const uint64_t payload = batch.dst[index];
+        if ((notif != batch.base + index) || (payload != batch.src[index])) {
+            ucs_device_error("index %u: notif %#x, payload %#llx", index, notif,
+                             (unsigned long long)payload);
+            return UCS_ERR_IO_ERROR;
+        }
+    }
+    return UCS_OK;
+}
+
 template<ucs_device_level_t level>
 ucs_status_t UCS_F_DEVICE
 ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
@@ -40,6 +97,16 @@ ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
                                        params.put.length, channel_id, flags,
                                        req_ptr);
         break;
+    case TEST_UCP_DEVICE_KERNEL_GET:
+        status = ucp_device_get<level>(params.local_mem_list,
+                                       params.put.mem_list_index, 0,
+                                       params.remote_mem_list,
+                                       params.put.remote_mem_list_index, 0,
+                                       params.put.length, channel_id, flags,
+                                       req_ptr);
+        break;
+    case TEST_UCP_DEVICE_KERNEL_PUT_WITH_NOTIF:
+        return ucp_test_put_with_notif(params);
     case TEST_UCP_DEVICE_KERNEL_COUNTER_INC:
         status = ucp_device_counter_inc<level>(
                 params.counter_inc.inc_value,
@@ -67,7 +134,7 @@ ucp_test_kernel_do_operation(const test_ucp_device_kernel_params_t &params,
         return status;
     }
 
-    if (!(flags & UCT_DEVICE_FLAG_NODELAY) || (req_ptr == nullptr)) {
+    if (!(flags & UCP_DEVICE_FLAG_NODELAY) || (req_ptr == nullptr)) {
         return UCS_OK;
     }
 
@@ -130,21 +197,27 @@ ucp_test_kernel_job(const test_ucp_device_kernel_params_t &params,
     device_request<level> req(shared_reqs);
 
     ucp_device_request_t *req_ptr = params.with_request ? req.ptr() : nullptr;
-    uint64_t flags                = params.with_no_delay ?
-                                                UCT_DEVICE_FLAG_NODELAY : 0;
+    uint64_t flags    = params.with_no_delay ? UCP_DEVICE_FLAG_NODELAY : 0;
+    size_t loop_iters = params.use_flush ? params.num_iters :
+                                           params.num_iters - 1;
 
-    for (size_t i = 0; i < params.num_iters - 1; i++) {
+    for (size_t i = 0; i < loop_iters; i++) {
         status = ucp_test_kernel_do_operation<level>(params, flags, req_ptr);
         if (status != UCS_OK) {
             return;
         }
     }
 
-    // Last iteration must use no-delay flag and request, to be able to wait
-    // properly for completion. Alternatively, we could add a device flush
-    // function to the API.
-    status = ucp_test_kernel_do_operation<level>(params, UCT_DEVICE_FLAG_NODELAY,
-                                                 req.ptr());
+    if (params.use_flush) {
+        uint64_t flush_flags = params.with_no_delay ? 0 : UCP_DEVICE_FLAG_PUSH;
+        status = ucp_device_flush<level>(params.remote_mem_list, 0,
+                                         flush_flags);
+    } else {
+        // Last iteration must use no-delay flag, to force execution
+        status = ucp_test_kernel_do_operation<level>(params,
+                                                     UCP_DEVICE_FLAG_NODELAY,
+                                                     req.ptr());
+    }
 }
 
 template<ucs_device_level_t level>

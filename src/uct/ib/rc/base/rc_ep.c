@@ -118,7 +118,6 @@ void uct_rc_ep_cleanup_qp(uct_rc_ep_t *ep,
 
     ucs_assertv(cq_credits < (UINT16_MAX / 2), "cq_credits=%d", cq_credits);
 
-    ucs_list_del(&ep->list);
     uct_rc_iface_remove_qp(iface, qp_num);
 
     cleanup_ctx->super.cbq  = &iface->super.super.worker->super.progress_q;
@@ -147,10 +146,9 @@ UCS_CLASS_INIT_FUNC(uct_rc_ep_t, uct_rc_iface_t *iface, uint32_t qp_num,
         return status;
     }
 
-    self->path_index   = UCT_EP_PARAMS_GET_PATH_INDEX(params);
-    self->flags        = 0;
-    self->txqp_reserve = 0;
-    self->cq_reserve   = 0;
+    self->path_index = UCT_EP_PARAMS_GET_PATH_INDEX(params);
+    self->flags      = 0;
+    uct_rc_ep_reset_reserve(self);
 
     status = uct_rc_fc_init(&self->fc, iface UCS_STATS_ARG(self->super.stats));
     if (status != UCS_OK) {
@@ -186,6 +184,7 @@ static UCS_CLASS_CLEANUP_FUNC(uct_rc_ep_t)
 
     ucs_debug("destroy rc ep %p", self);
 
+    ucs_list_del(&self->list);
     uct_rc_ep_pending_purge(&self->super.super,
                             uct_rc_ep_pending_purge_warn_cb, self);
     uct_rc_fc_cleanup(&self->fc);
@@ -425,8 +424,9 @@ ucs_arbiter_cb_result_t uct_rc_ep_process_pending(ucs_arbiter_t *arbiter,
 
     status = uct_rc_iface_invoke_pending_cb(iface, req);
     if (status == UCS_OK) {
-        ep->txqp_reserve = 0;
-        ep->cq_reserve   = 0;
+        /* Keep the reserve because other requests may still be queued, and new
+         * sends must not pass them. It is reset when the group is empty, on TX
+         * completion or purge. */
         return UCS_ARBITER_CB_RESULT_REMOVE_ELEM;
     } else if (status == UCS_INPROGRESS) {
         return UCS_ARBITER_CB_RESULT_NEXT_GROUP;
@@ -468,7 +468,9 @@ uct_rc_ep_arbiter_purge_internal_cb(ucs_arbiter_t *arbiter,
 
         ucs_mpool_put(req);
     } else if (req->func == uct_rc_ep_fc_grant) {
-        freq = ucs_derived_of(req, uct_rc_pending_req_t);
+        /* The peer may wait for this grant, so send it with the next AM */
+        ep->flags |= UCT_RC_EP_FLAG_FC_GRANT;
+        freq       = ucs_derived_of(req, uct_rc_pending_req_t);
         ucs_mpool_put(freq);
     } else {
         /* Non-internal request was found */
@@ -512,6 +514,8 @@ void uct_rc_ep_pending_purge(uct_ep_h tl_ep, uct_pending_purge_callback_t cb,
 
     ucs_arbiter_group_purge(&iface->tx.arbiter, &ep->arb_group,
                             uct_rc_ep_arbiter_purge_cb, &args);
+
+    uct_rc_ep_reset_reserve(ep);
 }
 
 ucs_status_t uct_rc_ep_fc_grant(uct_pending_req_t *self)
@@ -541,8 +545,9 @@ void uct_rc_txqp_purge_outstanding(uct_rc_iface_t *iface, uct_rc_txqp_t *txqp,
                                UCS_CIRCULAR_COMPARE16(op->sn, <=, sn)) {
         if ((op->handler != (uct_rc_send_handler_t)ucs_mpool_put) &&
             (op->handler != uct_rc_ep_short_dm_desc_handler)) {
-            /* Allow from destroy flow: clean flush cancel and ep_check ops. */
+            /* Allow internal, flush cancel and ep_check ops in destroy flow. */
             if (warn &&
+                !(op->flags & UCT_RC_IFACE_SEND_OP_FLAG_CANCEL_ON_PURGE) &&
                 (op->handler != uct_rc_ep_flush_op_completion_handler) &&
                 (op->handler != uct_rc_ep_check_completion_handler)) {
                 ucs_warn("destroying txqp %p with uncompleted operation %p"
@@ -624,13 +629,13 @@ ucs_status_t uct_rc_ep_flush(uct_rc_ep_t *ep, int16_t max_available,
         return UCS_ERR_NO_RESOURCE;
     }
 
+    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
+        ep->flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
+    }
+
     if (uct_rc_txqp_available(&ep->txqp) == max_available) {
         UCT_TL_EP_STAT_FLUSH(&ep->super);
         return UCS_OK;
-    }
-
-    if (ucs_unlikely(flags & UCT_FLUSH_FLAG_CANCEL)) {
-        ep->flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
     }
 
     return UCS_INPROGRESS;

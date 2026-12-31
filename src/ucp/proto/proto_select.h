@@ -22,6 +22,13 @@
 #define UCP_PROTO_SELECT_OP_ATTR_MASK   (UCP_OP_ATTR_FLAG_FAST_CMPL | \
                                          UCP_OP_ATTR_FLAG_MULTI_SEND)
 
+/* Internal selection attributes start bit, above the packed op_attr_mask flags */
+#define UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE UCS_BIT(4)
+
+/* The operation buffer is already registered on every relevant memory domain */
+#define UCP_PROTO_SELECT_OP_ATTR_REGISTERED \
+    (UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE << 0)
+
 /* Operation flags start bit. The uint8_t op_id_flags field is full; adding
  * another operation flag requires widening the field first. */
 #define UCP_PROTO_SELECT_OP_FLAGS_BASE UCS_BIT(4)
@@ -246,6 +253,14 @@ ucp_proto_select_t *
 ucp_proto_select_get(ucp_worker_h worker, ucp_worker_cfg_index_t ep_cfg_index,
                      ucp_worker_cfg_index_t rkey_cfg_index,
                      ucp_worker_cfg_index_t *new_rkey_cfg_index);
+
+
+/* Lookup the initialized protocols for another select parameter, on the same
+ * endpoint and remote key configuration as the given init parameters */
+const ucp_proto_select_init_protocols_t *
+ucp_proto_select_lookup_init(const ucp_proto_init_params_t *init_params,
+                             const ucp_proto_select_param_t *select_param,
+                             ucp_worker_cfg_index_t *rkey_cfg_index_p);
 
 
 void ucp_proto_config_query(ucp_worker_h worker,

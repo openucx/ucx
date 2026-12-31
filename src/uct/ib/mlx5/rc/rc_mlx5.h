@@ -8,6 +8,7 @@
 #define UCT_RC_MLX5_H
 
 #include "rc_mlx5_common.h"
+#include <uct/ib/mlx5/ib_mlx5_ext.h>
 
 #include <uct/ib/rc/base/rc_iface.h>
 #include <uct/ib/rc/base/rc_ep.h>
@@ -48,7 +49,15 @@ enum {
     /* EP address includes flush_rkey value */
     UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_RKEY       = UCS_BIT(0),
     /* atomic key has no offset */
-    UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET = UCS_BIT(1)
+    UCT_RC_MLX5_EP_ADDR_FLAG_NO_ATOMIC_OFFSET = UCS_BIT(1),
+    /* The flush MR covers at least 64 KiB starting at offset zero. */
+    UCT_RC_MLX5_EP_ADDR_FLAG_FLUSH_MR_64K     = UCS_BIT(2)
+};
+
+
+enum {
+    UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS = UCS_BIT(0),
+    UCT_RC_MLX5_EP_FLAG_PEER_FLUSH_MR_64K      = UCS_BIT(1)
 };
 
 
@@ -60,7 +69,8 @@ typedef struct uct_rc_mlx5_base_ep {
     struct {
         uct_ib_mlx5_txwq_t   wq;
     } tx;
-    uint8_t                  err_handler_inprogress;
+    uint8_t                  flags; /* UCT_RC_MLX5_EP_FLAG_* */
+    void                    *ext_ctx;
 } uct_rc_mlx5_base_ep_t;
 
 typedef __be32 uct_rc_mlx5_tx_token_t;
@@ -85,6 +95,7 @@ typedef struct {
     uct_ib_mlx5_qp_t              qp; /* Main QP */
     uct_ib_mlx5_qp_t              tm_qp; /* TM Rendezvous QP */
     uct_ib_mlx5_mmio_reg_t        *reg; /* Doorbell register */
+    void                          *ext_ctx; /* Provider endpoint context */
 } uct_rc_mlx5_iface_qp_cleanup_ctx_t;
 
 typedef struct uct_rc_mlx5_base_ep_address {
@@ -225,8 +236,6 @@ ucs_status_t
 uct_rc_mlx5_base_ep_invalidate(uct_ep_h tl_ep,
                                const uct_ep_invalidate_params_t *params);
 
-void uct_rc_mlx5_ep_save_ft_ci(uct_rc_mlx5_base_ep_t *ep);
-
 ucs_status_t uct_rc_mlx5_ep_outstanding_purge(
         uct_ep_h tl_ep, const uct_ep_outstanding_purge_params_t *params);
 
@@ -249,6 +258,9 @@ uct_rc_mlx5_ep_connect_qp(uct_rc_mlx5_iface_common_t *iface,
 
 int uct_rc_mlx5_base_ep_is_connected(
         const uct_ep_h tl_ep, const uct_ep_is_connected_params_t *params);
+
+ucs_status_t uct_rc_mlx5_ep_activate(uct_ep_h ep);
+
 
 ucs_status_t
 uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,

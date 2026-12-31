@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Huawei Technologies Co., Ltd. 2021.  ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
@@ -530,12 +530,13 @@ void uct_rc_mlx5_iface_fill_attr(uct_rc_mlx5_iface_common_t *iface,
 {
     switch (srq->type) {
     case UCT_IB_MLX5_OBJ_TYPE_VERBS:
-        uct_rc_iface_fill_attr(&iface->super, &qp_attr->super, max_send_wr,
+        uct_rc_iface_fill_attr(&iface->super, &qp_attr->super, max_send_wr, 0,
                                srq->verbs.srq);
         break;
     case UCT_IB_MLX5_OBJ_TYPE_DEVX:
     case UCT_IB_MLX5_OBJ_TYPE_NULL:
-        uct_rc_iface_fill_attr(&iface->super, &qp_attr->super, max_send_wr, NULL);
+        uct_rc_iface_fill_attr(&iface->super, &qp_attr->super, max_send_wr, 0,
+                               NULL);
         break;
     case UCT_IB_MLX5_OBJ_TYPE_LAST:
         break;
@@ -608,6 +609,7 @@ ucs_status_t
 uct_rc_mlx5_dp_ordering_ooo_init(uct_ib_mlx5_md_t *md,
                                  uct_rc_mlx5_iface_common_t *iface,
                                  uct_ib_mlx5_dp_ordering_t dp_ordering_cap_devx,
+                                 uct_ib_mlx5_dp_ordering_t ar_min_dp_ordering,
                                  int ddp_supported_dv,
                                  uct_rc_mlx5_iface_common_config_t *config,
                                  const char *tl_name)
@@ -653,6 +655,9 @@ uct_rc_mlx5_dp_ordering_ooo_init(uct_ib_mlx5_md_t *md,
         /* Force IBTA ordering only */
         max_dp_ordering = ucs_min(max_dp_ordering,
                                   UCT_IB_MLX5_DP_ORDERING_IBTA);
+    } else if ((max_dp_ordering < ar_min_dp_ordering) &&
+               (md->flags & UCT_IB_MLX5_MD_FLAG_DP_ORDERING_FORCE)) {
+        max_dp_ordering = UCT_IB_MLX5_DP_ORDERING_IBTA;
     }
 
     /*

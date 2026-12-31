@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2021. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -255,6 +256,13 @@ ucp_proto_init_add_memreg_time(const ucp_proto_common_init_params_t *params,
         return UCS_OK;
     }
 
+    if ((cpu_factor_id == UCP_PROTO_PERF_FACTOR_LOCAL_CPU) &&
+        ((params->flags & UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER) ||
+         ucp_proto_select_param_is_registered(params->super.select_param))) {
+        /* The local buffer is already registered on all relevant MDs. */
+        return UCS_OK;
+    }
+
     if (context->rcache != NULL) {
         perf_factors[cpu_factor_id] =
                 ucs_linear_func_make(context->config.ext.rcache_overhead, 0);
@@ -282,10 +290,20 @@ ucp_proto_buffer_copy_factor_id(ucs_memory_type_t local_mem_type,
     int h2h = UCP_MEM_IS_HOST(local_mem_type) &&
               UCP_MEM_IS_HOST(remote_mem_type);
 
-    /* RNDV mtype protocols which do async copy set ZCOPY as `memtype_op`
-     * while eager procols that imply blocking copy set SHORT */
+    /* Protocols which access the payload directly set LAST, which is allowed
+     * only for CPU accessible memory */
+    ucs_assertv((memtype_op != UCT_EP_OP_LAST) ||
+                (UCP_MEM_IS_ACCESSIBLE_FROM_CPU(local_mem_type) &&
+                 UCP_MEM_IS_ACCESSIBLE_FROM_CPU(remote_mem_type)),
+                "local_mem_type=%s remote_mem_type=%s",
+                ucs_memory_type_names[local_mem_type],
+                ucs_memory_type_names[remote_mem_type]);
+
+    /* RNDV mtype protocols which do async copy set ZCOPY as `memtype_op`,
+     * while eager protocols that imply blocking copy set SHORT */
     if ((memtype_op == UCT_EP_OP_GET_SHORT) ||
-        (memtype_op == UCT_EP_OP_PUT_SHORT) || h2h) {
+        (memtype_op == UCT_EP_OP_PUT_SHORT) ||
+        (memtype_op == UCT_EP_OP_LAST) || h2h) {
         return ucp_proto_buffer_copy_cpu_factor_id(is_local);
     }
 
@@ -298,14 +316,19 @@ ucp_proto_buffer_copy_factor_id(ucs_memory_type_t local_mem_type,
 
 ucs_status_t
 ucp_proto_init_add_buffer_copy_time(ucp_worker_h worker, const char *title,
-                                    ucs_memory_type_t local_mem_type,
-                                    ucs_memory_type_t remote_mem_type,
+                                    const ucp_memory_info_t *local_mem_info,
+                                    const ucp_memory_info_t *remote_mem_info,
                                     uct_ep_operation_t memtype_op,
                                     size_t range_start, size_t range_end,
                                     int local, ucp_proto_perf_t *perf)
 {
     ucp_proto_perf_factors_t perf_factors = UCP_PROTO_PERF_FACTORS_INITIALIZER;
     ucp_context_h context                 = worker->context;
+
+    const ucs_memory_type_t local_mem_type  = local_mem_info->type;
+    const ucs_memory_type_t remote_mem_type = remote_mem_info->type;
+    const ucp_memory_info_t *copy_mem_info;
+    ucp_ep_h async_ep;
     ucp_proto_perf_factor_id_t buffer_copy_factor_id;
     ucs_memory_type_t src_mem_type, dst_mem_type;
     ucp_proto_perf_node_t *tl_perf_node;
@@ -322,7 +345,14 @@ ucp_proto_init_add_buffer_copy_time(ucp_worker_h worker, const char *title,
     buffer_copy_factor_id = ucp_proto_buffer_copy_factor_id(local_mem_type,
                                                             remote_mem_type,
                                                             memtype_op, local);
-    if (UCP_MEM_IS_HOST(local_mem_type) && UCP_MEM_IS_HOST(remote_mem_type)) {
+    /* A copy between CPU-accessible buffers is modeled as memcpy when its cost
+     * is attributed to the CPU factor: ucp_dt_contig_pack()/unpack() use
+     * memcpy for such memory and the memtype endpoint otherwise. ZCOPY
+     * involving non-host memory keeps the copy interface estimation. */
+    if ((buffer_copy_factor_id ==
+         ucp_proto_buffer_copy_cpu_factor_id(local)) &&
+        UCP_MEM_IS_ACCESSIBLE_FROM_CPU(local_mem_type) &&
+        UCP_MEM_IS_ACCESSIBLE_FROM_CPU(remote_mem_type)) {
         perf_factors[buffer_copy_factor_id] =
                 ucs_linear_func_make(0, 1.0 / context->config.ext.bcopy_bw);
         perf_node = ucp_proto_perf_node_new_data(title, "memcpy");
@@ -331,9 +361,11 @@ ucp_proto_init_add_buffer_copy_time(ucp_worker_h worker, const char *title,
     }
 
     if (worker->mem_type_ep[local_mem_type] != NULL) {
-        ep_config = ucp_ep_config(worker->mem_type_ep[local_mem_type]);
+        ep_config     = ucp_ep_config(worker->mem_type_ep[local_mem_type]);
+        copy_mem_info = local_mem_info;
     } else if (worker->mem_type_ep[remote_mem_type] != NULL) {
-        ep_config = ucp_ep_config(worker->mem_type_ep[remote_mem_type]);
+        ep_config     = ucp_ep_config(worker->mem_type_ep[remote_mem_type]);
+        copy_mem_info = remote_mem_info;
     } else {
         ucs_debug("cannot copy memory between %s and %s",
                   ucs_memory_type_names[local_mem_type],
@@ -349,7 +381,14 @@ ucp_proto_init_add_buffer_copy_time(ucp_worker_h worker, const char *title,
     switch (memtype_op) {
     case UCT_EP_OP_PUT_SHORT:
     case UCT_EP_OP_GET_SHORT:
-        lane = ep_config->key.rma_lanes[0];
+        async_ep = ucp_worker_stream_ordered_ep_for_short(worker, copy_mem_info,
+                                                          memtype_op, &lane);
+        if (async_ep != NULL) {
+            ep_config = ucp_ep_config(async_ep);
+        } else {
+            /* Retain the existing estimate for every non-async-GDR case. */
+            lane = ep_config->key.rma_lanes[0];
+        }
         break;
     case UCT_EP_OP_PUT_ZCOPY:
     case UCT_EP_OP_GET_ZCOPY:
@@ -423,8 +462,14 @@ ucp_proto_init_add_buffer_perf(const ucp_proto_common_init_params_t *params,
                                ucp_md_map_t reg_md_map, ucp_proto_perf_t *perf)
 {
     const ucp_proto_select_param_t *select_param = params->super.select_param;
-    ucs_memory_type_t buffer_mem_type;
-    ucs_memory_type_t recv_mem_type;
+    ucp_memory_info_t host_mem_info              = {
+        .type    = UCS_MEMORY_TYPE_HOST,
+        .sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN,
+        .flags   = 0
+    };
+    ucp_memory_info_t buffer_mem_info;
+    ucp_memory_info_t select_mem_info;
+    ucp_memory_info_t recv_mem_info;
     uint32_t op_attr_mask;
     ucs_status_t status;
 
@@ -443,14 +488,15 @@ ucp_proto_init_add_buffer_perf(const ucp_proto_common_init_params_t *params,
          * protocols. Consider moving it to the corresponding probe functions.
          */
         if (params->reg_mem_info.type != UCS_MEMORY_TYPE_UNKNOWN) {
-            buffer_mem_type = params->reg_mem_info.type;
+            buffer_mem_info = params->reg_mem_info;
         } else {
-            buffer_mem_type = UCS_MEMORY_TYPE_HOST;
+            buffer_mem_info = host_mem_info;
         }
-        status = ucp_proto_init_add_buffer_copy_time(
-                params->super.worker, "local copy", buffer_mem_type,
-                select_param->mem_type, params->memtype_op, range_start,
-                range_end, 1, perf);
+        select_mem_info = ucp_proto_common_select_param_mem_info(select_param);
+        status          = ucp_proto_init_add_buffer_copy_time(
+                params->super.worker, "local copy", &buffer_mem_info,
+                &select_mem_info, params->memtype_op, range_start, range_end, 1,
+                perf);
         if (status != UCS_OK) {
             return status;
         }
@@ -473,13 +519,15 @@ ucp_proto_init_add_buffer_perf(const ucp_proto_common_init_params_t *params,
 
     /* Receiver has to copy data.
      * Assume same memory type as sender if no rkey */
-    recv_mem_type = (params->super.rkey_config_key == NULL) ?
-                            select_param->mem_type :
-                            params->super.rkey_config_key->mem_type;
-    status        = ucp_proto_init_add_buffer_copy_time(
-            params->super.worker, "remote copy", UCS_MEMORY_TYPE_HOST,
-            recv_mem_type, UCT_EP_OP_PUT_SHORT, range_start, range_end, 0,
-            perf);
+    recv_mem_info.type    = (params->super.rkey_config_key == NULL) ?
+                                       select_param->mem_type :
+                                       params->super.rkey_config_key->mem_type;
+    /* Do not infer receiver allocation flags from the local sender buffer. */
+    recv_mem_info.sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN;
+    recv_mem_info.flags   = 0;
+    status                = ucp_proto_init_add_buffer_copy_time(
+            params->super.worker, "remote copy", &host_mem_info, &recv_mem_info,
+            UCT_EP_OP_PUT_SHORT, range_start, range_end, 0, perf);
 
     return status;
 }

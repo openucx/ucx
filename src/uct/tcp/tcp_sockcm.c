@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2019-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -27,6 +27,8 @@ ucs_config_field_t uct_tcp_sockcm_config_table[] = {
    UCT_TCP_SYN_CNT(ucs_offsetof(uct_tcp_sockcm_config_t, syn_cnt)),
 
    UCT_TCP_USER_TIMEOUT(ucs_offsetof(uct_tcp_sockcm_config_t, user_timeout)),
+
+   UCT_TCP_MAXSEG(ucs_offsetof(uct_tcp_sockcm_config_t, maxseg)),
 
   {NULL}
 };
@@ -205,6 +207,7 @@ static uct_iface_internal_ops_t uct_tcp_sockcm_iface_internal_ops = {
     .iface_is_reachable_v2  = (uct_iface_is_reachable_v2_func_t)ucs_empty_function_return_zero,
     .ep_is_connected        = (uct_ep_is_connected_func_t)ucs_empty_function_return_zero_int,
     .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+    .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
 };
 
@@ -213,6 +216,7 @@ UCS_CLASS_INIT_FUNC(uct_tcp_sockcm_t, uct_component_h component,
 {
     uct_tcp_sockcm_config_t *cm_config = ucs_derived_of(config,
                                                         uct_tcp_sockcm_config_t);
+    ucs_status_t status;
 
     UCS_CLASS_CALL_SUPER_INIT(uct_cm_t, &uct_tcp_sockcm_ops,
                               &uct_tcp_sockcm_iface_ops,
@@ -225,6 +229,12 @@ UCS_CLASS_INIT_FUNC(uct_tcp_sockcm_t, uct_component_h component,
     self->sockopt_rcvbuf = cm_config->sockopt.rcvbuf;
     self->syn_cnt        = cm_config->syn_cnt;
     self->user_timeout   = cm_config->user_timeout;
+    self->maxseg         = cm_config->maxseg;
+
+    status = ucs_tcp_base_check_maxseg(self->maxseg);
+    if (status != UCS_OK) {
+        return status;
+    }
 
     ucs_list_head_init(&self->ep_list);
 

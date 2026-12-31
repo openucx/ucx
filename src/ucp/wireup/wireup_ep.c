@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2019. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -118,10 +118,19 @@ ucs_status_t ucp_wireup_ep_progress_pending(uct_pending_req_t *self)
     ucp_wireup_ep_t *wireup_ep = proxy_req->send.proxy.wireup_ep;
     ucs_status_t status;
 
+    /* The request is already removed from the pending queue, and sending it
+     * may fail the endpoint and destroy wireup_ep */
+    ucs_atomic_sub32(&wireup_ep->pending_count, 1);
     status = req->func(req);
     if (status == UCS_OK) {
-        ucs_atomic_sub32(&wireup_ep->pending_count, 1);
         ucp_request_mem_free(proxy_req);
+    } else if (status == UCS_ERR_NO_RESOURCE) {
+        ucs_atomic_add32(&wireup_ep->pending_count, +1);
+    } else {
+        ucs_bug("wireup message request %p returned %s", req,
+                ucs_status_string(status));
+        ucp_request_mem_free(proxy_req);
+        status = UCS_OK;
     }
     return status;
 }
@@ -730,7 +739,7 @@ ucp_wireup_ep_connect_to_ep_v2(uct_ep_h tl_ep,
                                const ucp_address_entry_t *address_entry,
                                const ucp_address_entry_ep_addr_t *ep_entry)
 {
-    const uct_ep_connect_to_ep_params_t param = {
+    uct_ep_connect_to_ep_params_t param = {
         .field_mask = UCT_EP_CONNECT_TO_EP_PARAM_FIELD_DEVICE_ADDR_LENGTH |
                       UCT_EP_CONNECT_TO_EP_PARAM_FIELD_EP_ADDR_LENGTH,
         .device_addr_length = address_entry->dev_addr_len,
@@ -738,6 +747,10 @@ ucp_wireup_ep_connect_to_ep_v2(uct_ep_h tl_ep,
     };
     ucp_wireup_ep_t *wireup_ep                = ucp_wireup_ep(tl_ep);
     ucs_status_t status;
+
+    if (address_entry->iface_attr.flags & UCP_ADDR_IFACE_FLAG_IMM_RX_ENABLED) {
+        param.field_mask |= UCT_EP_CONNECT_TO_EP_FLAG_REMOTE_RX_NOTIF;
+    }
 
     if (wireup_ep == NULL) {
         return uct_ep_connect_to_ep_v2(tl_ep, address_entry->dev_addr,

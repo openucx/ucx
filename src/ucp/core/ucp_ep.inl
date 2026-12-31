@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -44,7 +44,16 @@ ucp_ep_get_lane(ucp_ep_h ep, ucp_lane_index_t lane_index)
 static UCS_F_ALWAYS_INLINE void ucp_ep_set_lane(ucp_ep_h ep, size_t lane_index,
                                                 uct_ep_h uct_ep)
 {
+    uct_ep_h old_uct_ep;
+
     ucs_assert(lane_index != UCP_NULL_LANE);
+
+    old_uct_ep = ucp_ep_get_lane(ep, lane_index);
+    if (old_uct_ep == uct_ep) {
+        return;
+    }
+
+    ++ep->ext->lane_generation;
 
     if (lane_index < UCP_MAX_FAST_PATH_LANES) {
         ep->uct_eps[lane_index] = uct_ep;
@@ -166,6 +175,21 @@ static inline const uct_md_attr_v2_t* ucp_ep_md_attr(ucp_ep_h ep, ucp_lane_index
 {
     ucp_context_h context = ep->worker->context;
     return &context->tl_mds[ucp_ep_md_index(ep, lane)].attr;
+}
+
+/* Stream-ordered short copies waive the legacy peer-pinning requirement. */
+static UCS_F_ALWAYS_INLINE unsigned
+ucp_stream_ordered_missing_mem_flags(unsigned mem_flags)
+{
+    return ~(mem_flags | UCS_MEM_FLAG_GDR_CAPABLE);
+}
+
+static UCS_F_ALWAYS_INLINE int
+ucp_stream_ordered_mem_flags_match(const uct_md_attr_v2_t *md_attr,
+                                   unsigned mem_flags)
+{
+    return !(md_attr->required_mem_flags &
+             ucp_stream_ordered_missing_mem_flags(mem_flags));
 }
 
 static UCS_F_ALWAYS_INLINE ucp_ep_flush_state_t* ucp_ep_flush_state(ucp_ep_h ep)

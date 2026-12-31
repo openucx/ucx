@@ -76,7 +76,11 @@ typedef enum {
 
     /* Supports starting the request when its datatype iterator offset is > 0 */
     UCP_PROTO_COMMON_INIT_FLAG_RESUME        = UCS_BIT(10),
-    UCP_PROTO_COMMON_KEEP_MD_MAP             = UCS_BIT(11),
+
+    /* Local buffer is already registered on its full MD map (e.g. a
+     * pre-registered fragment), so it keeps its full MD map and incurs no
+     * per-message memory registration cost */
+    UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER = UCS_BIT(11),
 
     /* Supports failover error handling mode */
     UCP_PROTO_COMMON_INIT_FLAG_FAILOVER      = UCS_BIT(12)
@@ -167,6 +171,9 @@ typedef struct {
 
     /* Single path ratio of the full bandwidth */
     double path_ratio;
+
+    /* Single path bandwidth, without the limits of the system distances */
+    double path_bandwidth;
 
     /* Transport performance flags */
     uint64_t flags;
@@ -349,6 +356,12 @@ void ucp_proto_request_check_reset_state(const ucp_request_t *req);
 
 void ucp_proto_request_restart(ucp_request_t *req);
 
+/* Restart from worker progress outside the transport completion callback. */
+void ucp_proto_request_restart_from_completion(ucp_request_t *req);
+
+/* Cancel queued restarts before purging or destroying an endpoint. */
+void ucp_proto_request_restart_purge(ucp_ep_h ep, ucs_status_t status);
+
 void ucp_proto_request_bcopy_abort(ucp_request_t *req, ucs_status_t status);
 
 void ucp_proto_request_bcopy_id_abort(ucp_request_t *req, ucs_status_t status);
@@ -356,6 +369,9 @@ void ucp_proto_request_bcopy_id_abort(ucp_request_t *req, ucs_status_t status);
 ucs_status_t ucp_proto_request_bcopy_reset(ucp_request_t *req);
 
 ucs_status_t ucp_proto_request_bcopy_id_reset(ucp_request_t *req);
+
+void ucp_proto_request_zcopy_reg_failed(ucp_request_t *req,
+                                        ucs_status_t status);
 
 void ucp_proto_request_zcopy_abort(ucp_request_t *req, ucs_status_t status);
 

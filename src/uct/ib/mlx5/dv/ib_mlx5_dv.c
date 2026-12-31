@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -134,10 +134,8 @@ ucs_status_t uct_ib_mlx5_devx_create_qp_common(uct_ib_iface_t *iface,
     uct_ib_mlx5_md_t *md = ucs_derived_of(iface->super.md, uct_ib_mlx5_md_t);
     uct_ib_device_t *dev = &md->super.dev;
     uint64_t bf_size     = 0;
-    char in[UCT_IB_MLX5DV_ST_SZ_BYTES(create_qp_in)]           = {};
-    char out[UCT_IB_MLX5DV_ST_SZ_BYTES(create_qp_out)]         = {};
-    char in_2init[UCT_IB_MLX5DV_ST_SZ_BYTES(rst2init_qp_in)]   = {};
-    char out_2init[UCT_IB_MLX5DV_ST_SZ_BYTES(rst2init_qp_out)] = {};
+    char in[UCT_IB_MLX5DV_ST_SZ_BYTES(create_qp_in)]   = {};
+    char out[UCT_IB_MLX5DV_ST_SZ_BYTES(create_qp_out)] = {};
     uct_ib_mlx5_mmio_mode_t mmio_mode;
     uct_ib_mlx5_devx_uar_t *uar;
     ucs_status_t status;
@@ -193,14 +191,23 @@ ucs_status_t uct_ib_mlx5_devx_create_qp_common(uct_ib_iface_t *iface,
     UCT_IB_MLX5DV_SET(qpc, qpc, uar_page,
                       attr->uar_page_id ? attr->uar_page_id : uar->uar->page_id);
     ucs_assert((attr->super.srq == NULL) || (attr->super.srq_num != 0));
-    UCT_IB_MLX5DV_SET(qpc, qpc, rq_type, attr->super.srq_num ? 1 /* SRQ */ :
-                                                               3 /* no RQ */);
     UCT_IB_MLX5DV_SET(qpc, qpc, srqn_rmpn_xrqn, attr->super.srq_num);
     UCT_IB_MLX5DV_SET(qpc, qpc, cqn_snd, send_cq->cq_num);
     UCT_IB_MLX5DV_SET(qpc, qpc, cqn_rcv, recv_cq->cq_num);
     /* cppcheck-suppress internalAstError */
     UCT_IB_MLX5DV_SET(qpc, qpc, log_sq_size, ucs_ilog2_or0(attr->max_tx));
-    UCT_IB_MLX5DV_SET(qpc, qpc, log_rq_size, 0);
+    if (attr->max_rx > 0) {
+        unsigned rq_stride = ucs_roundup_pow2(
+                ucs_max(1u, attr->super.cap.max_recv_sge));
+
+        UCT_IB_MLX5DV_SET(qpc, qpc, rq_type, UCT_IB_MLX5_QPC_RQ_TYPE_REGULAR);
+        UCT_IB_MLX5DV_SET(qpc, qpc, log_rq_size, ucs_ilog2(attr->max_rx));
+        UCT_IB_MLX5DV_SET(qpc, qpc, log_rq_stride, ucs_ilog2(rq_stride));
+    } else {
+        UCT_IB_MLX5DV_SET(qpc, qpc, rq_type,
+                          attr->super.srq_num ? UCT_IB_MLX5_QPC_RQ_TYPE_SRQ :
+                                                UCT_IB_MLX5_QPC_RQ_TYPE_NONE);
+    }
     UCT_IB_MLX5DV_SET(qpc, qpc, cs_req,
             uct_ib_mlx5_qpc_cs_req(attr->super.max_inl_cqe[UCT_IB_DIR_TX]));
     UCT_IB_MLX5DV_SET(qpc, qpc, cs_res,
@@ -241,38 +248,28 @@ ucs_status_t uct_ib_mlx5_devx_create_qp_common(uct_ib_iface_t *iface,
     }
 
     qp->qp_num = UCT_IB_MLX5DV_GET(create_qp_out, out, qpn);
+    qp->type   = UCT_IB_MLX5_OBJ_TYPE_DEVX;
 
     if (attr->super.qp_type == IBV_QPT_RC) {
-        qpc = UCT_IB_MLX5DV_ADDR_OF(rst2init_qp_in, in_2init, qpc);
-        UCT_IB_MLX5DV_SET(rst2init_qp_in, in_2init, opcode, UCT_IB_MLX5_CMD_OP_RST2INIT_QP);
-        UCT_IB_MLX5DV_SET(rst2init_qp_in, in_2init, qpn, qp->qp_num);
-        UCT_IB_MLX5DV_SET(qpc, qpc, pm_state, UCT_IB_MLX5_QPC_PM_STATE_MIGRATED);
-        UCT_IB_MLX5DV_SET(qpc, qpc, primary_address_path.vhca_port_num, attr->super.port);
-        if (!uct_ib_iface_is_roce(iface)) {
-            UCT_IB_MLX5DV_SET(qpc, qpc, primary_address_path.pkey_index,
-                              iface->pkey_index);
-        }
-        UCT_IB_MLX5DV_SET(qpc, qpc, counter_set_id,
-                          uct_ib_mlx5_iface_get_counter_set_id(iface));
-        UCT_IB_MLX5DV_SET(qpc, qpc, rwe, true);
-
-        status = uct_ib_mlx5_devx_obj_modify(qp->devx.obj, in_2init,
-                                             sizeof(in_2init), out_2init,
-                                             sizeof(out_2init), "2INIT_QP");
+        status = uct_ib_mlx5_devx_qp_rst2init(iface, qp, attr->super.qp_type);
         if (status != UCS_OK) {
             goto err_free;
         }
     }
 
-    qp->type = UCT_IB_MLX5_OBJ_TYPE_DEVX;
-
     attr->super.cap.max_send_wr = attr->max_tx;
-    attr->super.cap.max_recv_wr = 0;
+    attr->super.cap.max_recv_wr = attr->max_rx;
 
     if (tx != NULL) {
         tx->reg    = &uar->super;
-        tx->qstart = qp->devx.wq_buf;
-        tx->qend   = UCS_PTR_BYTE_OFFSET(qp->devx.wq_buf, attr->len);
+        tx->qstart = (qp->devx.wq_buf == NULL) ?
+                             NULL :
+                             UCS_PTR_BYTE_OFFSET(
+                                     qp->devx.wq_buf,
+                                     attr->len -
+                                             attr->max_tx * MLX5_SEND_WQE_BB);
+        tx->qend   = UCS_PTR_BYTE_OFFSET(tx->qstart,
+                                         attr->max_tx * MLX5_SEND_WQE_BB);
         tx->dbrec  = &qp->devx.dbrec->db[MLX5_SND_DBR];
         tx->bb_max = attr->max_tx - 2 * UCT_IB_MLX5_MAX_BB;
         uct_ib_mlx5_txwq_reset(tx);
@@ -284,6 +281,7 @@ ucs_status_t uct_ib_mlx5_devx_create_qp_common(uct_ib_iface_t *iface,
     return UCS_OK;
 
 err_free:
+    qp->type = UCT_IB_MLX5_OBJ_TYPE_LAST;
     uct_ib_mlx5_devx_obj_destroy(qp->devx.obj, "QP");
 err_uar:
     uct_worker_tl_data_put(uar, uct_ib_mlx5_devx_uar_cleanup);
@@ -424,6 +422,35 @@ ucs_status_t uct_ib_mlx5_devx_modify_qp_state(uct_ib_mlx5_qp_t *qp,
 
     UCT_IB_MLX5DV_SET(modify_qp_in, in, qpn, qp->qp_num);
     return uct_ib_mlx5_devx_modify_qp(qp, in, sizeof(in), out, sizeof(out));
+}
+
+ucs_status_t uct_ib_mlx5_devx_qp_rst2init(uct_ib_iface_t *iface,
+                                          uct_ib_mlx5_qp_t *qp, int qp_type)
+{
+    char in_2init[UCT_IB_MLX5DV_ST_SZ_BYTES(rst2init_qp_in)]   = {};
+    char out_2init[UCT_IB_MLX5DV_ST_SZ_BYTES(rst2init_qp_out)] = {};
+    void *qpc;
+
+    UCT_IB_MLX5DV_SET(rst2init_qp_in, in_2init, opcode,
+                      UCT_IB_MLX5_CMD_OP_RST2INIT_QP);
+    UCT_IB_MLX5DV_SET(rst2init_qp_in, in_2init, qpn, qp->qp_num);
+
+    qpc = UCT_IB_MLX5DV_ADDR_OF(rst2init_qp_in, in_2init, qpc);
+    UCT_IB_MLX5DV_SET(qpc, qpc, pm_state, UCT_IB_MLX5_QPC_PM_STATE_MIGRATED);
+    UCT_IB_MLX5DV_SET(qpc, qpc, primary_address_path.vhca_port_num,
+                      iface->config.port_num);
+    if (!uct_ib_iface_is_roce(iface)) {
+        UCT_IB_MLX5DV_SET(qpc, qpc, primary_address_path.pkey_index,
+                          iface->pkey_index);
+    }
+    UCT_IB_MLX5DV_SET(qpc, qpc, counter_set_id,
+                      uct_ib_mlx5_iface_get_counter_set_id(iface));
+    if (qp_type == IBV_QPT_RC) {
+        UCT_IB_MLX5DV_SET(qpc, qpc, rwe, true);
+    }
+
+    return uct_ib_mlx5_devx_modify_qp(qp, in_2init, sizeof(in_2init), out_2init,
+                                      sizeof(out_2init));
 }
 
 void uct_ib_mlx5_devx_destroy_qp_common(uct_ib_mlx5_qp_t *qp)
@@ -644,9 +671,15 @@ uct_ib_mlx5_devx_create_cq_common(uct_ib_iface_t *iface, uct_ib_dir_t dir,
         goto err_uar;
     }
 
+    /* The CQ doorbell must be written to the UAR page given by uar_page. When a
+     * system page holds several UAR pages, base_addr is the address of the
+     * first one, so take the page of the doorbell register instead. */
     uct_ib_mlx5_init_cq_common(cq, attr->cq_size, attr->cqe_size,
                                UCT_IB_MLX5DV_GET(create_cq_out, out, cqn),
-                               cq->devx.cq_buf, cq->devx.uar->uar->base_addr,
+                               cq->devx.cq_buf,
+                               ucs_align_down_pow2_ptr(
+                                       cq->devx.uar->uar->reg_addr,
+                                       UCT_IB_MLX5_UAR_PAGE_SIZE),
                                cq->devx.dbrec->db,
                                !!(attr->flags & UCT_IB_MLX5_CQ_CQE_ZIP));
 

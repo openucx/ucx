@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2020. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (c) UT-Battelle, LLC. 2015-2017. ALL RIGHTS RESERVED.
  * Copyright (C) Los Alamos National Security, LLC. 2019 ALL RIGHTS RESERVED.
  *
@@ -69,7 +69,25 @@ enum {
     UCP_REQUEST_FLAG_RNDV_SEND_INTERNAL    = UCS_BIT(26),
     UCP_REQUEST_FLAG_RNDV_GET_REQ          = UCS_BIT(27),
     UCP_REQUEST_FLAG_RNDV_FLUSH            = UCS_BIT(28),
-    UCP_REQUEST_FLAG_RNDV_START_FLUSH      = UCS_BIT(29)
+    UCP_REQUEST_FLAG_RNDV_START_FLUSH      = UCS_BIT(29),
+    UCP_REQUEST_FLAG_PENDING_RMA           = UCS_BIT(30),
+    UCP_REQUEST_FLAG_BLOCK_FLUSH           = UCS_BIT(31)
+};
+
+
+/**
+ * Fragment flow control state of a rndv request. Every rndv request must be
+ * initialized with ucp_proto_rndv_req_fc_init() when it is set up, since
+ * ucp_proto_rndv_mtype_fc_cancel() reads the state for any aborted or reset
+ * request.
+ */
+enum {
+    /* Not throttled */
+    UCP_REQUEST_RNDV_MTYPE_FC_NONE,
+    /* Waiting in the worker-level pending queue */
+    UCP_REQUEST_RNDV_MTYPE_FC_QUEUED,
+    /* Dequeued, a retry is scheduled from the progress loop */
+    UCP_REQUEST_RNDV_MTYPE_FC_RESCHED
 };
 
 
@@ -142,6 +160,14 @@ typedef struct {
     /* List of memory areas to track 0-read flush operations */
     ucp_mem_area_t   *entries;
 } ucp_mem_flush_t;
+
+
+/* Remote-completion stage of an endpoint lane flush. */
+enum {
+    UCP_FLUSH_SW_STATE_NOT_STARTED,
+    UCP_FLUSH_SW_STATE_STARTED,
+    UCP_FLUSH_SW_STATE_RESTART_PENDING
+};
 
 
 /**
@@ -248,6 +274,9 @@ struct ucp_request {
                     struct {
                         const uint64_t   *remote_addrs;
                         ucp_rkey_h const *rkeys;
+                        size_t           length; /* Total length in bytes */
+                        size_t           min_elem_length; /* Shortest non-zero
+                                                             element length */
                     } sgl;
                 } rma;
 
@@ -313,6 +342,9 @@ struct ucp_request {
                             /* Data start offset of this request */
                             size_t offset;
 
+                            /* UCP_REQUEST_RNDV_MTYPE_FC_* state */
+                            uint8_t fc_state;
+
                             union {
                                 /* Used by rndv/put and rndv/put/frag */
                                 struct {
@@ -333,6 +365,13 @@ struct ucp_request {
                                     /* Size to send in ack message */
                                     ssize_t ack_data_size;
                                 } ppln;
+
+                                /* Used by rndv mtype requests while fc_state
+                                 * is not UCP_REQUEST_RNDV_MTYPE_FC_NONE */
+                                struct {
+                                    /* Element in worker-level pending queue */
+                                    ucs_queue_elem_t queue_elem;
+                                } fc;
 
                                 /* Used by rndv/rkey_ptr */
                                 struct {
@@ -359,22 +398,38 @@ struct ucp_request {
                 } rkey_ptr;
 
                 struct {
-                    /* All lanes that are being flushed */
+                    /* Snapshot of live lanes on the endpoint */
                     ucp_lane_map_t     all_lanes;
                     /* Which lanes flush has been started on */
                     ucp_lane_map_t     started_lanes;
-                    /* Sequence number of the remote completion this request is
-                     * waiting for */
-                    uint32_t           cmpl_sn;
+                    /* Lanes targeted by this flush. Replacement lanes are
+                     * added if endpoint failover changes the live topology. */
+                    ucp_lane_map_t     lane_mask;
                     /* Flags to pass to @ref uct_ep_flush */
                     uint8_t            uct_flags;
                     /* Originally requested UCT flush flags, used to restore
                      * uct_flags on rewind after fast-forwarding */
                     uint8_t            uct_flags_orig;
-                    uint8_t            sw_started;
-                    uint8_t            sw_done;
-                    /* Memory specific flushes */
-                    ucp_mem_flush_t    mem;
+                    uint8_t            sw_state;
+                    uint8_t            sw_done:1;
+                    /* Wait for the pending RMA requests of the endpoint, also
+                     * when a lane failure restarts the flush */
+                    uint8_t            wait_rma_reqs:1;
+                    /* Snapshot used to detect same-index lane replacement */
+                    uint32_t           lane_generation;
+                    /* 'cmpl_sn' is valid only while this request is linked in
+                     * the endpoint remote-completion queue. The queue removes
+                     * the request before calling ucp_ep_flush_remote_completed(),
+                     * which may start 'mem'. A failover restart also removes a
+                     * queued request before resetting the flush state. */
+                    union {
+                        /* Sequence number of the remote completion this
+                         * request is waiting for */
+                        uint32_t        cmpl_sn;
+                        /* Used after the transport and remote-completion
+                         * stages complete */
+                        ucp_mem_flush_t mem;
+                    };
                 } flush;
 
                 struct {
@@ -580,6 +635,8 @@ extern ucs_mpool_ops_t ucp_request_mpool_ops;
 extern ucs_mpool_ops_t ucp_rndv_get_mpool_ops;
 extern const ucp_request_param_t ucp_request_null_param;
 
+
+void ucp_request_pending_rma_add(ucp_request_t *req);
 
 int ucp_request_pending_add(ucp_request_t *req);
 

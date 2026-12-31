@@ -11,6 +11,7 @@
 
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_ep.h>
+#include <ucp/core/ucp_mm.inl>
 #include <ucp/core/ucp_worker.h>
 #include <ucp/dt/dt_contig.h>
 #include <ucp/dt/datatype_iter.h>
@@ -49,8 +50,16 @@ ucp_proto_select_op_attr_unpack(uint8_t op_attr)
 {
     UCS_STATIC_ASSERT(
             (UCP_PROTO_SELECT_OP_ATTR_MASK / UCP_PROTO_SELECT_OP_ATTR_BASE) <
-            UCP_PROTO_SELECT_OP_FLAGS_BASE);
-    return op_attr * UCP_PROTO_SELECT_OP_ATTR_BASE;
+            UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE);
+    return (op_attr & (UCP_PROTO_SELECT_OP_ATTR_INTERNAL_BASE - 1)) *
+           UCP_PROTO_SELECT_OP_ATTR_BASE;
+}
+
+static UCS_F_ALWAYS_INLINE int
+ucp_proto_select_param_is_registered(
+        const ucp_proto_select_param_t *select_param)
+{
+    return !!(select_param->op_attr & UCP_PROTO_SELECT_OP_ATTR_REGISTERED);
 }
 
 static UCS_F_ALWAYS_INLINE ucp_operation_id_t
@@ -144,6 +153,19 @@ static UCS_F_ALWAYS_INLINE void ucp_proto_select_param_init_common(
     select_param->mem_type      = mem_info->type;
     select_param->sys_dev       = mem_info->sys_dev;
     select_param->sg_count      = sg_count;
+}
+
+static UCS_F_ALWAYS_INLINE void
+ucp_proto_select_param_set_registered(ucp_proto_select_param_t *select_param,
+                                      ucp_context_h context,
+                                      const ucp_datatype_iter_t *dt_iter)
+{
+    if ((context->rcache == NULL) &&
+        (dt_iter->dt_class == UCP_DATATYPE_CONTIG) &&
+        (dt_iter->type.contig.memh != NULL) &&
+        ucp_memh_is_fully_registered(dt_iter->type.contig.memh)) {
+        select_param->op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
+    }
 }
 
 static UCS_F_ALWAYS_INLINE void

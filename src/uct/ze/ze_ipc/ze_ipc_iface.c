@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Intel Corporation, 2023-2024. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2023-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -522,67 +522,11 @@ static uct_iface_internal_ops_t uct_ze_ipc_iface_internal_ops = {
             ucs_empty_function_return_unsupported,
     .iface_is_reachable_v2 = uct_ze_ipc_iface_is_reachable_v2,
     .ep_is_connected       = uct_ze_ipc_ep_is_connected,
+    .ep_activate           = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge  = (uct_ep_outstanding_purge_func_t)
             ucs_empty_function_return_unsupported
 };
 
-
-/* Find the copy engine queue group ordinal for a device */
-static ucs_status_t uct_ze_ipc_find_copy_ordinal(ze_device_handle_t device,
-                                                 uint32_t *ordinal_p,
-                                                 uint32_t *num_queues_p)
-{
-    ze_command_queue_group_properties_t queue_props[16];
-    uint32_t num_queue_groups = 16;
-    uint32_t i;
-    ze_result_t ret;
-
-    /* Initialize structure types */
-    for (i = 0; i < 16; i++) {
-        queue_props[i].stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
-        queue_props[i].pNext = NULL;
-    }
-
-    /* Get queue group properties */
-    ret = zeDeviceGetCommandQueueGroupProperties(device, &num_queue_groups,
-                                                 queue_props);
-    if (ret != ZE_RESULT_SUCCESS) {
-        ucs_error("ze_ipc_iface: zeDeviceGetCommandQueueGroupProperties "
-                  "failed: 0x%x",
-                  ret);
-        return UCS_ERR_IO_ERROR;
-    }
-
-    /* First pass: find dedicated copy engine (COPY flag but NOT COMPUTE) */
-    for (i = 0; i < num_queue_groups; i++) {
-        if ((queue_props[i].flags &
-             ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) &&
-            !(queue_props[i].flags &
-              ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
-            *ordinal_p    = i;
-            *num_queues_p = queue_props[i].numQueues;
-            ucs_debug("ze_ipc_iface: using dedicated copy engine queue group "
-                      "%u (numQueues=%u)",
-                      i, queue_props[i].numQueues);
-            return UCS_OK;
-        }
-    }
-
-    /* Second pass: find any queue group that supports COPY */
-    for (i = 0; i < num_queue_groups; i++) {
-        if (queue_props[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) {
-            *ordinal_p    = i;
-            *num_queues_p = queue_props[i].numQueues;
-            ucs_debug("ze_ipc_iface: using copy-capable queue group %u "
-                      "(numQueues=%u)",
-                      i, queue_props[i].numQueues);
-            return UCS_OK;
-        }
-    }
-
-    ucs_error("ze_ipc_iface: no copy-capable queue group found");
-    return UCS_ERR_NO_DEVICE;
-}
 
 static UCS_CLASS_INIT_FUNC(uct_ze_ipc_iface_t, uct_md_h md, uct_worker_h worker,
                            const uct_iface_params_t *params,
@@ -614,8 +558,9 @@ static UCS_CLASS_INIT_FUNC(uct_ze_ipc_iface_t, uct_md_h md, uct_worker_h worker,
     self->next_cmd_list = 0;
 
     /* Find copy engine queue group ordinal and available queue count */
-    status = uct_ze_ipc_find_copy_ordinal(self->ze_device, &copy_ordinal,
-                                          &num_queues);
+    status = uct_ze_base_get_queue_ordinal(self->ze_device, UCT_ZE_ENGINE_COPY,
+                                           UCS_LOG_LEVEL_ERROR, &copy_ordinal,
+                                           &num_queues);
     if (status != UCS_OK) {
         return status;
     }

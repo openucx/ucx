@@ -22,7 +22,6 @@
 
 
 #define UCP_PROTO_RMA_RNDV_RTS_NAME             "RMA_RTS"
-#define UCP_PROTO_RMA_RNDV_MIN_DST_VERSION      22
 #define UCP_PROTO_RMA_RNDV_ZERO_GET_PENALTY     1e-3
 
 
@@ -36,7 +35,7 @@ ucp_proto_rma_rndv_probe_check(const ucp_proto_init_params_t *init_params,
         ucp_proto_rndv_init_params_is_ppln_frag(init_params) ||
         (sel_param->dt_class != UCP_DATATYPE_CONTIG) ||
         (init_params->ep_config_key->dst_version <
-         UCP_PROTO_RMA_RNDV_MIN_DST_VERSION) ||
+         UCP_MIN_DST_VERSION_PROTO_RMA_RNDV) ||
         (init_params->rkey_config_key == NULL)) {
         return 0;
     }
@@ -209,7 +208,8 @@ ucp_rma_rndv_send_ats_err(ucp_ep_h ep, ucs_ptr_map_key_t remote_req_id,
         return;
     }
 
-    ucp_proto_request_send_init(req, ep, 0);
+    req->send.ep = ep;
+    req->flags   = 0;
     ucp_rndv_req_send_ack(req, 0, remote_req_id, status, UCP_AM_ID_RNDV_ATS,
                           "send_ats_err");
 }
@@ -316,12 +316,9 @@ ucp_proto_get_rndv_add_variant(
 static void
 ucp_proto_get_rndv_probe(const ucp_proto_init_params_t *init_params)
 {
-    ucp_worker_h worker                     = init_params->worker;
     const ucp_proto_select_init_protocols_t *proto_init;
     ucp_proto_select_param_t rndv_sel_param;
     ucp_worker_cfg_index_t rkey_cfg_index;
-    ucp_proto_select_elem_t *select_elem;
-    ucp_proto_select_t *proto_select;
     ucp_proto_init_elem_t *proto;
     ucp_memory_info_t mem_info;
     ucp_lane_index_t lane;
@@ -340,23 +337,16 @@ ucp_proto_get_rndv_probe(const ucp_proto_init_params_t *init_params)
             init_params->select_param);
     ucp_proto_select_param_init(&rndv_sel_param, UCP_OP_ID_RNDV_RECV, 0, 0,
                                 UCP_DATATYPE_CONTIG, &mem_info, 1);
+    if (ucp_proto_select_param_is_registered(init_params->select_param)) {
+        rndv_sel_param.op_attr |= UCP_PROTO_SELECT_OP_ATTR_REGISTERED;
+    }
 
-    proto_select = ucp_proto_select_get(worker, init_params->ep_cfg_index,
-                                        init_params->rkey_cfg_index,
-                                        &rkey_cfg_index);
-    if (proto_select == NULL) {
+    proto_init = ucp_proto_select_lookup_init(init_params, &rndv_sel_param,
+                                              &rkey_cfg_index);
+    if (proto_init == NULL) {
         return;
     }
 
-    select_elem = ucp_proto_select_lookup_slow(worker, proto_select, 1,
-                                               init_params->ep_cfg_index,
-                                               rkey_cfg_index,
-                                               &rndv_sel_param);
-    if (select_elem == NULL) {
-        return;
-    }
-
-    proto_init = &select_elem->proto_init;
     ucs_array_for_each(proto, &proto_init->protocols) {
         if (ucp_proto_id_field(proto->proto_id, flags) &
             UCP_PROTO_FLAG_INVALID) {
@@ -510,6 +500,7 @@ static ucs_status_t ucp_proto_get_rndv_init(ucp_request_t *get_req,
     rndv_req->send.rndv.remote_address     = address;
     rndv_req->send.rndv.rkey               = get_req->send.rma.rkey;
     rndv_req->send.rndv.offset             = 0;
+    ucp_proto_rndv_req_fc_init(rndv_req);
 
     UCS_PROFILE_CALL_VOID(ucp_datatype_iter_move,
                           &rndv_req->send.state.dt_iter,
@@ -617,7 +608,7 @@ ucp_proto_t ucp_put_rndv_proto = {
     .name        = "put/rndv",
     .desc        = UCP_PROTO_RNDV_DESC,
     .flags       = 0,
-    .proto_class = UCP_PROTO_CLASS_RMA_RNDV,
+    .proto_class = UCP_PROTO_CLASS_RMA_FALLBACK,
     .dt_mask     = UCS_BIT(UCP_DATATYPE_CONTIG),
     .probe       = ucp_proto_put_rndv_probe,
     .query       = ucp_proto_rma_rndv_query,
@@ -630,7 +621,7 @@ ucp_proto_t ucp_get_rndv_proto = {
     .name        = "get/rndv",
     .desc        = UCP_PROTO_RNDV_DESC,
     .flags       = 0,
-    .proto_class = UCP_PROTO_CLASS_RMA_RNDV,
+    .proto_class = UCP_PROTO_CLASS_RMA_FALLBACK,
     .dt_mask     = UCS_BIT(UCP_DATATYPE_CONTIG),
     .probe       = ucp_proto_get_rndv_probe,
     .query       = ucp_proto_rma_rndv_query,

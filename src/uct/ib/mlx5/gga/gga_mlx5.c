@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2024. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2024-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -470,7 +470,6 @@ static UCS_CLASS_CLEANUP_FUNC(uct_gga_mlx5_ep_t)
     uct_rc_iface_remove_qp(&iface->super, self->super.tx.wq.super.qp_num);
     uct_ib_mlx5_destroy_qp(md, &self->super.tx.wq.super);
     uct_ib_mlx5_qp_mmio_cleanup(&self->super.tx.wq.super, self->super.tx.wq.reg);
-    ucs_list_del(&self->super.super.list);
     uct_rc_iface_add_cq_credits(&iface->super, outstanding - wqe_count);
 }
 
@@ -742,6 +741,7 @@ static uct_rc_iface_ops_t uct_gga_mlx5_iface_ops = {
             .iface_is_reachable_v2  = uct_gga_mlx5_iface_is_reachable_v2,
             .ep_is_connected        = uct_gga_mlx5_ep_is_connected,
             .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+            .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
             .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
         },
         .create_cq      = uct_rc_mlx5_iface_common_create_cq,
@@ -787,8 +787,10 @@ static UCS_CLASS_INIT_FUNC(uct_gga_mlx5_iface_t,
     dp_ordering                     = ucs_min(md->dp_ordering_cap_devx.rc,
                                               UCT_IB_MLX5_DP_ORDERING_OOO_RW);
 
-    status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super, dp_ordering, 0,
-                                              &config->rc_mlx5_common, "gga");
+    status = uct_rc_mlx5_dp_ordering_ooo_init(md, &self->super, dp_ordering,
+                                              UCT_IB_MLX5_DP_ORDERING_OOO_RW,
+                                              0, &config->rc_mlx5_common,
+                                              "gga");
     if (status != UCS_OK) {
         return status;
     }

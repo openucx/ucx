@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2014. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -20,7 +20,6 @@
 #include <ucs/sys/sys.h>
 #include <ucs/vfs/base/vfs_cb.h>
 #include <ucs/vfs/base/vfs_obj.h>
-#include <stdio.h>
 #include <string.h>
 
 
@@ -359,7 +358,16 @@ void uct_ib_mlx5_iface_put_res_domain(uct_ib_mlx5_qp_t *qp)
 void uct_ib_mlx5_wq_calc_sizes(uct_ib_mlx5_qp_attr_t *attr)
 {
     attr->max_tx = uct_ib_mlx5_devx_sq_length(attr->super.cap.max_send_wr);
-    attr->len    = attr->max_tx * MLX5_SEND_WQE_BB;
+    attr->max_rx = (attr->super.srq_num != 0) ?
+                           0 :
+                           uct_ib_mlx5_devx_rq_length(
+                                   attr->super.cap.max_recv_wr);
+    /* A private RQ precedes the SQ in a DevX QP's WQ UMEM. */
+    attr->len    = attr->max_tx * MLX5_SEND_WQE_BB +
+                   attr->max_rx *
+                           ucs_roundup_pow2(
+                                ucs_max(1u, attr->super.cap.max_recv_sge)) *
+                           sizeof(struct mlx5_wqe_data_seg);
 }
 
 ucs_status_t uct_ib_mlx5_iface_create_qp(uct_ib_iface_t *iface,
@@ -1161,20 +1169,9 @@ size_t uct_ib_mlx5_devx_sq_length(size_t tx_qp_length)
     return ucs_roundup_pow2_or0(tx_qp_length * UCT_IB_MLX5_MAX_BB);
 }
 
-int uct_ib_mlx5_fw_ver_release_at_least(const char *fw_ver,
-                                        unsigned min_release,
-                                        unsigned min_build)
+size_t uct_ib_mlx5_devx_rq_length(size_t rx_qp_length)
 {
-    unsigned release, build;
-
-    ucs_assert(fw_ver != NULL);
-
-    if (sscanf(fw_ver, "%*u.%u.%u", &release, &build) != 2) {
-        return 0;
-    }
-
-    return (release > min_release) ||
-           ((release == min_release) && (build >= min_build));
+    return ucs_roundup_pow2_or0(rx_qp_length);
 }
 
 /* Keep the function as a separate to test SL selection */

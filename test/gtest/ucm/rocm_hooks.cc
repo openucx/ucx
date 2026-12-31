@@ -1,6 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2017. ALL RIGHTS RESERVED.
-* Copyright (C) Advanced Micro Devices, Inc. 2019.  ALL RIGHTS RESERVED.
+* Copyright (C) Advanced Micro Devices, Inc. 2019-2026.  ALL RIGHTS RESERVED.
 * See file LICENSE for terms.
 */
 #include <ucm/api/ucm.h>
@@ -136,6 +136,49 @@ UCS_TEST_F(rocm_hooks, test_hipMallocManaged) {
     }
 }
 
+#ifdef HAVE_ROCM_VMM_TYPE
+UCS_TEST_F(rocm_hooks, test_hipMem_vmm_map_unmap) {
+    hipMemGenericAllocationHandle_t handle;
+    hipMemAllocationProp prop = {};
+    hipMemAccessDesc access   = {};
+    size_t granularity;
+    int dev = 0;
+    void *ptr;
+
+    if (!mem_buffer::is_vmm_supported(UCS_MEMORY_TYPE_ROCM)) {
+        UCS_TEST_SKIP_R("ROCm VMM is not supported");
+    }
+
+    ASSERT_EQ(hipGetDevice(&dev), hipSuccess);
+    prop.type          = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id   = dev;
+
+    /* allocate a granularity-aligned size so the mapped size matches the
+     * size reported by the vmem_map/unmap hooks */
+    ASSERT_EQ(hipMemGetAllocationGranularity(&granularity, &prop,
+                  hipMemAllocationGranularityMinimum), hipSuccess);
+
+    ASSERT_EQ(hipMemCreate(&handle, granularity, &prop, 0), hipSuccess);
+    ASSERT_EQ(hipMemAddressReserve(&ptr, granularity, 0, 0, 0), hipSuccess);
+
+    /* hipMemMap drives hsa_amd_vmem_map, which fires the alloc hook. The hook
+     * dispatches UNKNOWN. */
+    ASSERT_EQ(hipMemMap(ptr, granularity, 0, handle, 0), hipSuccess);
+    access.location = prop.location;
+    access.flags    = hipMemAccessFlagsProtReadWrite;
+    ASSERT_EQ(hipMemSetAccess(ptr, granularity, &access, 1), hipSuccess);
+    check_mem_alloc_events(ptr, granularity);
+
+    /* hipMemUnmap drives hsa_amd_vmem_unmap, which fires the free hook */
+    ASSERT_EQ(hipMemUnmap(ptr, granularity), hipSuccess);
+    check_mem_free_events(ptr, granularity);
+
+    ASSERT_EQ(hipMemAddressFree(ptr, granularity), hipSuccess);
+    ASSERT_EQ(hipMemRelease(handle), hipSuccess);
+}
+#endif
+
 UCS_TEST_F(rocm_hooks, test_hipMallocPitch) {
     hipError_t ret;
     void * dptr;
@@ -150,4 +193,31 @@ UCS_TEST_F(rocm_hooks, test_hipMallocPitch) {
         ASSERT_EQ(ret, hipSuccess);
         check_mem_free_events((void*)dptr, 0);
     }
+}
+
+class rocm_hooks_disabled : public ucs::test {
+protected:
+    virtual void init() {
+        int dev_count;
+        ucs::test::init();
+
+        if ((hipGetDeviceCount(&dev_count) != hipSuccess) || (dev_count < 1)) {
+            UCS_TEST_SKIP_R("no ROCm device detected");
+        }
+
+        /* Only meaningful when hooks are disabled, e.g. UCX_MEM_ROCM_HOOK_MODE=none. */
+        if (ucm_global_opts.rocm_hook_modes &
+            (UCS_BIT(UCM_MMAP_HOOK_BISTRO) | UCS_BIT(UCM_MMAP_HOOK_RELOC))) {
+            UCS_TEST_SKIP_R("rocm memory hooks are enabled");
+        }
+    }
+};
+
+UCS_TEST_F(rocm_hooks_disabled, mem_type_events_unsupported) {
+    ucs_status_t status;
+
+    status = ucm_set_event_handler(UCM_EVENT_MEM_TYPE_ALLOC, 0,
+                                   rocm_mem_alloc_callback,
+                                   reinterpret_cast<void*>(this));
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, status);
 }

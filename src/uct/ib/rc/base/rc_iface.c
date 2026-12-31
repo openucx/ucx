@@ -403,16 +403,33 @@ ucs_status_t uct_rc_iface_fc_handler(uct_rc_iface_t *iface, unsigned qp_num,
         UCS_STATS_UPDATE_COUNTER(ep->fc.stats, UCT_RC_FC_STAT_RX_SOFT_REQ, 1);
 
         /* Got soft credit request. Mark ep that it needs to grant
-         * credits to the peer in outgoing AM (if any). */
-        ep->flags |= UCT_RC_EP_FLAG_FC_GRANT;
+         * credits to the peer in outgoing AM (if any), and keep the request
+         * until the hard request of the same peer window. */
+        ep->flags |= UCT_RC_EP_FLAG_FC_SOFT_REQ | UCT_RC_EP_FLAG_FC_GRANT;
 
     } else if (fc_hdr & UCT_RC_EP_FLAG_FC_HARD_REQ) {
         UCS_STATS_UPDATE_COUNTER(ep->fc.stats, UCT_RC_FC_STAT_RX_HARD_REQ, 1);
+
+        /* A grant restores the whole peer window, so grant once per window,
+         * otherwise the peer may overrun the receive resources. If an outgoing
+         * AM already granted the soft request of this window, that grant is
+         * on its way to the peer. Otherwise the pure grant also answers the
+         * soft request, if any: a peer whose soft and hard thresholds are
+         * equal sends only hard requests. */
+        if ((ep->flags & UCT_RC_EP_FLAG_FC_SOFT_REQ) &&
+            !(ep->flags & UCT_RC_EP_FLAG_FC_GRANT)) {
+            ep->flags &= ~UCT_RC_EP_FLAG_FC_SOFT_REQ;
+            goto out;
+        }
+
         fc_req = ucs_mpool_get(&iface->tx.pending_mp);
         if (ucs_unlikely(fc_req == NULL)) {
             ucs_error("fc_ep=%p: failed to allocate FC request", ep);
             return UCS_ERR_NO_MEMORY;
         }
+
+        ep->flags         &= ~(UCT_RC_EP_FLAG_FC_SOFT_REQ |
+                               UCT_RC_EP_FLAG_FC_GRANT);
         fc_req->ep         = &ep->super.super;
         fc_req->super.func = uct_rc_ep_fc_grant;
 
@@ -720,8 +737,9 @@ UCS_CLASS_INIT_FUNC(uct_rc_iface_t, uct_iface_ops_t *tl_ops,
          * Then FC window size is the same for all endpoints as well.
          * TODO: Make wnd size to be a property of the particular interface.
          * We could distribute it via rc address then.*/
+        ucs_assert(init_attr->fc_max_wnd_size > 0);
         self->config.fc_wnd_size    = ucs_min(config->fc.wnd_size,
-                                              config->super.rx.queue_len);
+                                              init_attr->fc_max_wnd_size);
         self->config.fc_hard_thresh = ucs_max((int)(self->config.fc_wnd_size *
                                               config->fc.hard_thresh), 1);
     } else {
@@ -745,6 +763,18 @@ err_destroy_rx_mp:
     ucs_mpool_cleanup(&self->rx.mp, 1);
 err:
     return status;
+}
+
+void uct_rc_iface_qp_cleanup_ready(uct_rc_iface_t *iface, uint32_t qp_num)
+{
+    uct_ib_async_event_t event;
+
+    /* TODO: signal the cleanup context directly instead of using the
+     * hardware LAST_WQE event. */
+    event.event_type = IBV_EVENT_QP_LAST_WQE_REACHED;
+    event.qp_num     = qp_num;
+    uct_ib_device_async_event_dispatch(uct_ib_iface_device(&iface->super),
+                                       &event);
 }
 
 unsigned uct_rc_iface_qp_cleanup_progress(void *arg)
@@ -810,11 +840,12 @@ static UCS_CLASS_CLEANUP_FUNC(uct_rc_iface_t)
 UCS_CLASS_DEFINE(uct_rc_iface_t, uct_ib_iface_t);
 
 void uct_rc_iface_fill_attr(uct_rc_iface_t *iface, uct_ib_qp_attr_t *attr,
-                            unsigned max_send_wr, struct ibv_srq *srq)
+                            unsigned max_send_wr, unsigned max_recv_wr,
+                            struct ibv_srq *srq)
 {
     attr->srq                        = srq;
     attr->cap.max_send_wr            = max_send_wr;
-    attr->cap.max_recv_wr            = 0;
+    attr->cap.max_recv_wr            = max_recv_wr;
     attr->cap.max_send_sge           = iface->config.tx_min_sge;
     attr->cap.max_recv_sge           = 1;
     attr->cap.max_inline_data        = iface->config.tx_min_inline;
@@ -826,9 +857,9 @@ void uct_rc_iface_fill_attr(uct_rc_iface_t *iface, uct_ib_qp_attr_t *attr,
 
 ucs_status_t uct_rc_iface_qp_create(uct_rc_iface_t *iface, struct ibv_qp **qp_p,
                                     uct_ib_qp_attr_t *attr, unsigned max_send_wr,
-                                    struct ibv_srq *srq)
+                                    unsigned max_recv_wr, struct ibv_srq *srq)
 {
-    uct_rc_iface_fill_attr(iface, attr, max_send_wr, srq);
+    uct_rc_iface_fill_attr(iface, attr, max_send_wr, max_recv_wr, srq);
 
     return uct_ib_iface_create_qp(&iface->super, attr, qp_p);
 }

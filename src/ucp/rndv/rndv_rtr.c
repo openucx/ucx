@@ -359,9 +359,10 @@ static size_t ucp_proto_rndv_rtr_mtype_pack(void *dest, void *arg)
 static UCS_F_ALWAYS_INLINE void
 ucp_proto_rndv_rtr_mtype_complete(ucp_request_t *req, int abort)
 {
-    if (!abort || (req->send.rndv.mdesc != NULL)) {
-        ucs_mpool_put_inline(req->send.rndv.mdesc);
+    if (!abort || (req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
+        ucp_proto_rndv_mtype_mdesc_release(req);
     }
+
     if (ucp_proto_rndv_request_is_ppln_frag(req)) {
         ucp_proto_rndv_ppln_recv_frag_complete(req, 0, abort);
     } else {
@@ -374,6 +375,7 @@ ucp_proto_rndv_rtr_mtype_abort(ucp_request_t *req, ucs_status_t status)
 {
     ucp_request_t *super_req = ucp_request_get_super(req);
 
+    ucp_proto_rndv_mtype_fc_cancel(req, UCP_WORKER_RNDV_FC_OP_RTR);
     super_req->status = status;
 
     /* When pipeline is used, there is a top-level 'recv' request that we also
@@ -389,9 +391,10 @@ ucp_proto_rndv_rtr_mtype_abort(ucp_request_t *req, ucs_status_t status)
 
 static ucs_status_t ucp_proto_rndv_rtr_mtype_reset(ucp_request_t *req)
 {
+    ucp_proto_rndv_mtype_fc_cancel(req, UCP_WORKER_RNDV_FC_OP_RTR);
+
     if (req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED) {
-        ucs_mpool_put_inline(req->send.rndv.mdesc);
-        req->send.rndv.mdesc = NULL;
+        ucp_proto_rndv_mtype_mdesc_release(req);
     }
 
     return ucp_proto_request_zcopy_id_reset(req);
@@ -424,12 +427,21 @@ ucp_proto_rndv_rtr_mtype_data_received(ucp_request_t *req, int in_buffer)
 static ucs_status_t ucp_proto_rndv_rtr_mtype_progress(uct_pending_req_t *self)
 {
     ucp_request_t *req = ucs_container_of(self, ucp_request_t, send.uct);
-    const ucp_proto_rndv_rtr_mtype_priv_t *rpriv = req->send.proto_config->priv;
+    const ucp_proto_rndv_rtr_mtype_priv_t *rpriv;
     ucs_status_t status;
 
     if (!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
+        rpriv = req->send.proto_config->priv;
+
+        /* Try to allocate a staging buffer. If the mpool quota is exhausted
+         * the request is queued and will be rescheduled later. */
         status = ucp_proto_rndv_mtype_request_init(req, rpriv->frag_mem_type,
-                                                   rpriv->frag_sys_dev);
+                                                   rpriv->frag_sys_dev,
+                                                   UCP_WORKER_RNDV_FC_OP_RTR);
+        if (status == UCS_ERR_NO_RESOURCE) {
+            return UCS_OK;
+        }
+
         if (status != UCS_OK) {
             ucp_proto_request_abort(req, status);
             return UCS_OK;
@@ -466,7 +478,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
         .super.send_op       = UCT_EP_OP_AM_BCOPY,
         .super.memtype_op    = UCT_EP_OP_LAST,
         .super.flags         = UCP_PROTO_COMMON_INIT_FLAG_ERR_HANDLING |
-                               UCP_PROTO_COMMON_KEEP_MD_MAP,
+                               UCP_PROTO_COMMON_INIT_FLAG_REGISTERED_BUFFER,
         .super.exclude_map   = 0,
         .remote_op_id        = UCP_OP_ID_RNDV_SEND,
         .remote_op_flags     = ucp_proto_rndv_shm_pipeline_force_enabled(
@@ -481,6 +493,7 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
     };
     ucs_memory_type_t frag_mem_type;
     ucp_proto_rndv_rtr_mtype_priv_t rpriv;
+    ucp_memory_info_t select_mem_info;
     ucp_md_map_t dummy_md_map;
     ucp_md_index_t md_index;
     ucs_status_t status;
@@ -517,11 +530,12 @@ ucp_proto_rndv_rtr_mtype_probe(const ucp_proto_init_params_t *init_params)
             return;
         }
 
-        status = ucp_proto_init_add_buffer_copy_time(
-                init_params->worker, "unpack copy", frag_mem_type,
-                init_params->select_param->mem_type, UCT_EP_OP_PUT_ZCOPY,
-                params.super.min_length, params.super.max_length, 1,
-                params.unpack_perf);
+        select_mem_info = ucp_proto_common_select_param_mem_info(
+                init_params->select_param);
+        status          = ucp_proto_init_add_buffer_copy_time(
+                init_params->worker, "unpack copy", &params.super.reg_mem_info,
+                &select_mem_info, UCT_EP_OP_PUT_ZCOPY, params.super.min_length,
+                params.super.max_length, 1, params.unpack_perf);
         if (status != UCS_OK) {
             goto out_unpack_perf_destroy;
         }
