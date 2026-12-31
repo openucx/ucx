@@ -1449,7 +1449,8 @@ protected:
     }
 };
 
-UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
+UCS_TEST_SKIP_COND_P(test_md_sysv, force_hugetlb, RUNNING_ON_VALGRIND,
+                     "SYSV_HUGETLB_MODE=y")
 {
     const ssize_t huge_page_size = ucs_get_huge_page_size();
     ucs_status_t status;
@@ -1487,7 +1488,9 @@ UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
         }
     }
 
-    /* Probe the kernel independently of UCX's permission and size checks. */
+    /* Probe the kernel independently of UCX's permission and size checks.
+     * Clear RLIMIT_MEMLOCK, since older kernels accept it but UCX does not. */
+    ucs::rlimit_setter memlock(RLIMIT_MEMLOCK, 0);
     shmid = shmget(IPC_PRIVATE, huge_page_size, IPC_CREAT | SHM_HUGETLB | 0600);
     if (shmid < 0) {
         UCS_TEST_SKIP_R("cannot allocate a SysV huge page");
