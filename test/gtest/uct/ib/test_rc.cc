@@ -3336,6 +3336,66 @@ UCT_INSTANTIATE_RC_TEST_CASE(test_rc_keepalive)
 class test_rc_mlx5 : public test_rc {
 };
 
+UCS_TEST_P(test_rc_mlx5, ep_activate) {
+    struct ext_state {
+        unsigned init = 0;
+        unsigned cleanup = 0;
+    } state;
+    uct_rc_mlx5_ext_ops_t ops = {};
+    std::unique_ptr<entity> e(create_entity(0));
+    auto *iface = ucs_derived_of(e->iface(), uct_rc_mlx5_iface_common_t);
+
+    if (iface->ext_ops != nullptr) {
+        UCS_TEST_SKIP_R("an external provider is already attached");
+    }
+
+    ops.ep_init    = [](uct_ep_h ep, void *arg, void **ctx_p) {
+        auto *state = static_cast<ext_state*>(arg);
+
+        ++state->init;
+        if (state->init == 1) {
+            return UCS_ERR_IO_ERROR;
+        }
+
+        *ctx_p = (state->init == 2) ? nullptr : state;
+        return UCS_OK;
+    };
+    ops.ep_cleanup = [](void *arg) { ++static_cast<ext_state*>(arg)->cleanup; };
+    e->create_ep(0);
+    iface->ext_ops = &ops;
+    iface->ext_ctx = &state;
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        EXPECT_EQ(UCS_ERR_NOT_CONNECTED, uct_ep_activate(e->ep(0)));
+    }
+    EXPECT_EQ(0u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    e->destroy_ep(0);
+    EXPECT_EQ(0u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+
+    iface->ext_ops = nullptr;
+    e->create_ep(0);
+    iface->ext_ops = &ops;
+    e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
+    EXPECT_EQ(UCS_ERR_IO_ERROR, uct_ep_activate(e->ep(0)));
+    EXPECT_EQ(1u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        EXPECT_EQ(UCS_ERR_INVALID_PARAM, uct_ep_activate(e->ep(0)));
+    }
+    EXPECT_EQ(2u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    ASSERT_UCS_OK(uct_ep_activate(e->ep(0)));
+    ASSERT_UCS_OK(uct_ep_activate(e->ep(0)));
+    EXPECT_EQ(3u, state.init);
+    EXPECT_EQ(0u, state.cleanup);
+    e.reset();
+    EXPECT_EQ(1u, state.cleanup);
+}
+
 UCS_TEST_P(test_rc_mlx5, peer_flush_mr)
 {
     auto *ep   = ucs_derived_of(m_e1->ep(0), uct_rc_mlx5_base_ep_t);
@@ -3398,6 +3458,31 @@ UCS_TEST_P(test_rc_mlx5, ep_event_handler)
     ASSERT_UCS_OK(uct_iface_set_ep_event_handler(m_e1->iface(), &params));
     EXPECT_EQ(nullptr, iface->ep_event_cb);
     EXPECT_EQ(nullptr, iface->ep_event_arg);
+}
+
+UCS_TEST_SKIP_COND_P(test_rc_mlx5, sgl_provider_caps,
+                     !check_caps_v2(UCT_IFACE_FLAG_V2_PUT_SGL_ZCOPY))
+{
+    auto *iface = ucs_derived_of(m_e1->iface(), uct_rc_mlx5_iface_common_t);
+    uct_rc_mlx5_ext_ops_t ops = {};
+    ucs::handle<uct_rc_mlx5_iface_common_t*, const uct_rc_mlx5_ext_ops_t*>
+            restore(iface, [](uct_rc_mlx5_iface_common_t *iface,
+                              const uct_rc_mlx5_ext_ops_t *ops) {
+                iface->ext_ops = ops;
+            }, iface->ext_ops);
+
+    iface->ext_ops = NULL;
+    EXPECT_FALSE(m_e1->check_caps_v2(UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY));
+
+    ops.ep_put_sgl_zcopy = [](void*, uct_ep_h, void* const*, const size_t*,
+                              uct_mem_h const*, const uint64_t*,
+                              uct_rkey_t const*, const size_t*, const size_t*,
+                              size_t, uct_completion_t*) {
+        return UCS_ERR_UNSUPPORTED;
+    };
+    iface->ext_ops = &ops;
+    EXPECT_TRUE(m_e1->check_caps_v2(UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY));
+    EXPECT_FALSE(m_e1->check_caps_v2(UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY));
 }
 
 _UCT_INSTANTIATE_TEST_CASE(test_rc_mlx5, rc_mlx5)

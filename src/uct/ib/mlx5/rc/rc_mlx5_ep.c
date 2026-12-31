@@ -92,7 +92,8 @@ ucs_status_t uct_rc_mlx5_base_ep_query(uct_ep_h tl_ep, uct_ep_attr_t *ep_attr)
 
     if (ep_attr->field_mask & UCT_EP_ATTR_FIELD_BANDWIDTH) {
         status = UCS_ERR_UNSUPPORTED;
-        if ((iface->ext_ops != NULL) && (iface->ext_ops->ep_query != NULL)) {
+        if ((ep->ext_ctx != NULL) && (iface->ext_ops != NULL) &&
+            (iface->ext_ops->ep_query != NULL)) {
             status = iface->ext_ops->ep_query(ep->ext_ctx, &result);
         }
 
@@ -2291,6 +2292,40 @@ int uct_rc_mlx5_base_ep_is_connected(const uct_ep_h tl_ep,
 
     return uct_rc_ep_is_connected(&ep->super, &ah_attr, params, qp_num,
                                   addr_qp);
+}
+
+ucs_status_t uct_rc_mlx5_ep_activate(uct_ep_h tl_ep)
+{
+    UCT_RC_MLX5_EP_DECL(tl_ep, iface, ep);
+    void *ctx = NULL;
+    ucs_status_t status;
+
+    if ((ep->super.ext_ctx != NULL) || (iface->ext_ops == NULL) ||
+        (iface->ext_ops->ep_init == NULL)) {
+        return UCS_OK;
+    }
+
+    if (!(ep->super.super.flags & UCT_RC_EP_FLAG_CONNECTED)) {
+        ucs_error("rc mlx5 ep %p: cannot activate an unconnected endpoint",
+                  tl_ep);
+        return UCS_ERR_NOT_CONNECTED;
+    }
+
+    status = iface->ext_ops->ep_init(tl_ep, iface->ext_ctx, &ctx);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    if (ctx == NULL) {
+        ucs_error(
+                "rc mlx5 ep %p: extension ep_init returned success with a null "
+                "context",
+                tl_ep);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    ep->super.ext_ctx = ctx;
+    return UCS_OK;
 }
 
 ucs_status_t
