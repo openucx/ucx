@@ -17,42 +17,90 @@
 
 namespace ucx_cuda {
 
+struct uct_put_result {
+    ucs_status_t status[2];
+};
+
+template<uct_device_ep_sharing_mode_t sharing_mode>
 static __global__ void
 uct_put_kernel(uct_device_ep_h ep, const uct_device_mem_elem_t *src_elem,
                const uct_device_mem_elem_t *mem_elem, const void *va,
-               uint64_t rva, size_t length, ucs_status_t *status_p)
+               uint64_t rva, size_t length, unsigned num_ops,
+               uct_put_result *result)
 {
+    constexpr unsigned warp_size = UCS_DEVICE_NUM_THREADS_IN_WARP;
+    const bool stress         = (sharing_mode == UCT_DEVICE_EP_SHARING_CTA) &&
+                                (num_ops > 1);
+    const unsigned producer   = stress ? threadIdx.x / warp_size : 0;
+    const unsigned iterations = stress ? num_ops : 1;
+    const size_t offset       = producer * length;
     uct_device_completion_t comp;
+    ucs_status_t status;
 
-    ucs_status_t status = uct_device_ep_put<UCS_DEVICE_LEVEL_THREAD>(
-            ep, src_elem, mem_elem, va, rva, length, 0, UCT_DEVICE_FLAG_NODELAY,
-            &comp);
-    if (status != UCS_INPROGRESS) {
-        *status_p = status;
+    /* The CTA stress case uses one producer per warp. */
+    if (stress && ((threadIdx.x % warp_size) != 0)) {
         return;
+    }
+
+    for (unsigned i = 0; i < iterations; ++i) {
+        const bool last      = (i == iterations - 1);
+        const uint64_t flags = last ? UCT_DEVICE_FLAG_NODELAY : 0;
+        auto *completion     = last ? &comp : nullptr;
+        const auto start     = stress ? clock64() : 0;
+
+        do {
+            status = uct_device_ep_put<UCS_DEVICE_LEVEL_THREAD, sharing_mode>(
+                    ep, src_elem, mem_elem, UCS_PTR_BYTE_OFFSET(va, offset),
+                    rva + offset, length, 0, flags, completion);
+        } while (stress && (status == UCS_ERR_NO_RESOURCE) &&
+                 (clock64() - start < 1000000000ull));
+        if (status != UCS_INPROGRESS) {
+            result->status[producer] = status;
+            return;
+        }
     }
 
     while ((status = uct_device_ep_check_completion<UCS_DEVICE_LEVEL_THREAD>(
                     ep, &comp)) == UCS_INPROGRESS) {
         uct_device_ep_progress<UCS_DEVICE_LEVEL_THREAD>(ep);
     }
-    *status_p = status;
+    result->status[producer] = status;
 }
 
-/**
- * Basic single element put operation.
- */
-ucs_status_t launch_uct_put(uct_device_ep_h ep,
-                            const uct_device_mem_elem_t *src_elem,
-                            const uct_device_mem_elem_t *mem_elem,
-                            const void *va, uint64_t rva, size_t length)
+ucs_status_t
+launch_uct_put(uct_device_ep_h ep, const uct_device_mem_elem_t *src_elem,
+               const uct_device_mem_elem_t *mem_elem, const void *va,
+               uint64_t rva, size_t length, bool cta_sharing, unsigned num_ops)
 {
-    device_result_ptr<ucs_status_t> status = UCS_ERR_NOT_IMPLEMENTED;
+    const unsigned producers = (cta_sharing && (num_ops > 1)) ? 2 : 1;
+    device_result_ptr<uct_put_result> result(
+            uct_put_result{{UCS_ERR_NOT_IMPLEMENTED, UCS_ERR_NOT_IMPLEMENTED}});
 
-    uct_put_kernel<<<1, 1>>>(ep, src_elem, mem_elem, va, rva, length,
-                             status.device_ptr());
-    synchronize();
-    return *status;
+    if (cta_sharing) {
+        const unsigned threads = (producers == 1) ?
+                                         1 :
+                                         2 * UCS_DEVICE_NUM_THREADS_IN_WARP;
+        uct_put_kernel<UCT_DEVICE_EP_SHARING_CTA>
+                <<<1, threads>>>(ep, src_elem, mem_elem, va, rva,
+                                 length / producers, num_ops,
+                                 result.device_ptr());
+    } else {
+        uct_put_kernel<UCT_DEVICE_EP_SHARING_DEFAULT>
+                <<<1, 1>>>(ep, src_elem, mem_elem, va, rva, length, 1,
+                           result.device_ptr());
+    }
+
+    const ucs_status_t status = synchronize();
+    if (cta_sharing && (status != UCS_OK)) {
+        return status;
+    }
+
+    for (unsigned i = 0; i < producers; ++i) {
+        if ((*result).status[i] != UCS_OK) {
+            return (*result).status[i];
+        }
+    }
+    return UCS_OK;
 }
 
 static __global__ void

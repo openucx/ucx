@@ -65,6 +65,19 @@ union uct_device_completion {
 };
 
 
+#if UCT_RC_MLX5_GDA_SUPPORTED
+template<uct_device_ep_sharing_mode_t sharing_mode>
+struct uct_device_gdaki_sharing_mode {
+    static constexpr doca_gpu_dev_verbs_resource_sharing_mode value =
+            (sharing_mode == UCT_DEVICE_EP_SHARING_DEFAULT) ?
+                    UCT_RC_GDAKI_RESOURCE_SHARING_MODE :
+            (sharing_mode == UCT_DEVICE_EP_SHARING_CTA) ?
+                    DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA :
+                    DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU;
+};
+#endif
+
+
 /**
  * @ingroup UCT_DEVICE
  * @brief Posts one memory put operation.
@@ -77,6 +90,9 @@ union uct_device_completion {
  * User can pass @a comp to track execution and completion status.
  * The @a flags parameter can be used to modify the behavior
  * of the routine.
+ *
+ * @tparam      sharing_mode    Endpoint sharing mode. See
+ *                              @ref uct_device_ep_sharing_mode_t.
  *
  * @param [in]  device_ep       Device endpoint to be used for the operation.
  * @param [in]  src_mem_elem    Local memory element representing the memory to be transferred.
@@ -95,7 +111,8 @@ union uct_device_completion {
  * @return UCS_OK             - Operation completed successfully.
  * @return Error code as defined by @ref ucs_status_t
  */
-template<ucs_device_level_t level>
+template<ucs_device_level_t level, uct_device_ep_sharing_mode_t sharing_mode =
+                                           UCT_DEVICE_EP_SHARING_DEFAULT>
 UCS_F_DEVICE ucs_status_t uct_device_ep_put(
         uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_uct_elem,
         const uct_device_mem_elem_t *mem_elem, const void *address,
@@ -104,9 +121,10 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
 {
 #if UCT_RC_MLX5_GDA_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
-        return uct_rc_mlx5_gda_ep_put<level>(device_ep, src_uct_elem, mem_elem,
-                                             address, remote_address, length,
-                                             channel_id, flags, comp);
+        return uct_rc_mlx5_gda_ep_put<
+                level, uct_device_gdaki_sharing_mode<sharing_mode>::value>(
+                device_ep, src_uct_elem, mem_elem, address, remote_address,
+                length, channel_id, flags, comp);
     }
 #endif
 #if UCT_CUDA_IPC_SUPPORTED
@@ -147,6 +165,9 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
  * available at @a address only after the operation completes.
  * The @a flags parameter can be used to modify the behavior of the routine.
  *
+ * @tparam      sharing_mode    Endpoint sharing mode. See
+ *                              @ref uct_device_ep_sharing_mode_t.
+ *
  * @param [in]  device_ep       Device endpoint to be used for the operation.
  * @param [in]  dst_mem_elem    Local memory element representing the memory
  *                              to receive the data.
@@ -167,7 +188,8 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put(
  * @return UCS_OK             - Operation completed successfully.
  * @return Error code as defined by @ref ucs_status_t
  */
-template<ucs_device_level_t level>
+template<ucs_device_level_t level, uct_device_ep_sharing_mode_t sharing_mode =
+                                           UCT_DEVICE_EP_SHARING_DEFAULT>
 UCS_F_DEVICE ucs_status_t uct_device_ep_get(
         uct_device_ep_h device_ep, const uct_device_mem_elem_t *dst_mem_elem,
         const uct_device_mem_elem_t *src_mem_elem, void *address,
@@ -176,10 +198,10 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_get(
 {
 #if UCT_RC_MLX5_GDA_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
-        return uct_rc_mlx5_gda_ep_get<level>(device_ep, dst_mem_elem,
-                                             src_mem_elem, address,
-                                             remote_address, length, channel_id,
-                                             flags, comp);
+        return uct_rc_mlx5_gda_ep_get<
+                level, uct_device_gdaki_sharing_mode<sharing_mode>::value>(
+                device_ep, dst_mem_elem, src_mem_elem, address, remote_address,
+                length, channel_id, flags, comp);
     }
 #endif
 #if UCT_CUDA_IPC_SUPPORTED
@@ -209,6 +231,8 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_get(
  * per peer and channel does not exceed the receiver's configured limit.
  *
  * @tparam      level           Level of cooperation of the transfer.
+ * @tparam      sharing_mode    Endpoint sharing mode. See
+ *                              @ref uct_device_ep_sharing_mode_t.
  * @param [in]  device_ep       Device endpoint to be used for the operation.
  * @param [in]  src_uct_elem    Local memory element for the source region.
  * @param [in]  mem_elem        Remote memory element for the destination.
@@ -226,7 +250,8 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_get(
  * @return UCS_ERR_NO_RESOURCE - No send queue space. Retry the operation.
  * @return UCS_ERR_UNSUPPORTED - The transport does not support notifications.
  */
-template<ucs_device_level_t level>
+template<ucs_device_level_t level, uct_device_ep_sharing_mode_t sharing_mode =
+                                           UCT_DEVICE_EP_SHARING_DEFAULT>
 UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
         uct_device_ep_h device_ep, const uct_device_mem_elem_t *src_uct_elem,
         const uct_device_mem_elem_t *mem_elem, const void *address,
@@ -235,11 +260,10 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_put_with_notif(
 {
 #if UCT_RC_MLX5_GDA_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
-        return uct_rc_mlx5_gda_ep_put_with_notif<level>(device_ep, src_uct_elem,
-                                                        mem_elem, address,
-                                                        remote_address, length,
-                                                        notif, channel_id,
-                                                        flags, comp);
+        return uct_rc_mlx5_gda_ep_put_with_notif<
+                level, uct_device_gdaki_sharing_mode<sharing_mode>::value>(
+                device_ep, src_uct_elem, mem_elem, address, remote_address,
+                length, notif, channel_id, flags, comp);
     }
 #endif
     return UCS_ERR_UNSUPPORTED;
@@ -303,6 +327,9 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_read_notif(uct_device_ep_h device_ep,
  * The @a flags parameter can be used to modify the behavior
  * of the routine.
  *
+ * @tparam      sharing_mode    Endpoint sharing mode. See
+ *                              @ref uct_device_ep_sharing_mode_t.
+ *
  * @param [in]  device_ep       Device endpoint to be used for the operation.
  * @param [in]  mem_elem        Memory element representing the memory to be modified.
  * @param [in]  inc_value       Value of the remote increment.
@@ -318,7 +345,8 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_read_notif(uct_device_ep_h device_ep,
  * @return UCS_OK              - Operation completed successfully.
  * @return Error code as defined by @ref ucs_status_t
  */
-template<ucs_device_level_t level>
+template<ucs_device_level_t level, uct_device_ep_sharing_mode_t sharing_mode =
+                                           UCT_DEVICE_EP_SHARING_DEFAULT>
 UCS_F_DEVICE ucs_status_t uct_device_ep_atomic_add(
         uct_device_ep_h device_ep, const uct_device_mem_elem_t *mem_elem,
         uint64_t inc_value, uint64_t remote_address, unsigned channel_id,
@@ -326,9 +354,10 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_atomic_add(
 {
 #if UCT_RC_MLX5_GDA_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
-        return uct_rc_mlx5_gda_ep_atomic_add<level>(device_ep, mem_elem,
-                                                    inc_value, remote_address,
-                                                    channel_id, flags, comp);
+        return uct_rc_mlx5_gda_ep_atomic_add<
+                level, uct_device_gdaki_sharing_mode<sharing_mode>::value>(
+                device_ep, mem_elem, inc_value, remote_address, channel_id,
+                flags, comp);
     }
 #endif
 #if UCT_CUDA_IPC_SUPPORTED
@@ -444,6 +473,9 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_check_completion(
  * This device routine blocks until all operations previously posted on
  * @a channel_id of @a device_ep have completed.
  *
+ * @tparam      sharing_mode    Endpoint sharing mode. See
+ *                              @ref uct_device_ep_sharing_mode_t.
+ *
  * @param [in]  device_ep       Device endpoint to be used for the operation.
  * @param [in]  channel_id      Channel ID to flush.
  * @param [in]  flags           Flags to modify the function behavior, see
@@ -453,14 +485,17 @@ UCS_F_DEVICE ucs_status_t uct_device_ep_check_completion(
  *                              have completed.
  * @return Error code as defined by @ref ucs_status_t
  */
-template<ucs_device_level_t level>
+template<ucs_device_level_t level, uct_device_ep_sharing_mode_t sharing_mode =
+                                           UCT_DEVICE_EP_SHARING_DEFAULT>
 UCS_F_DEVICE ucs_status_t uct_device_ep_flush(uct_device_ep_h device_ep,
                                               unsigned channel_id,
                                               uint64_t flags)
 {
 #if UCT_RC_MLX5_GDA_SUPPORTED
     if (device_ep->uct_tl_id == UCT_DEVICE_TL_RC_MLX5_GDA) {
-        return uct_rc_mlx5_gda_ep_flush<level>(device_ep, channel_id, flags);
+        return uct_rc_mlx5_gda_ep_flush<
+                level, uct_device_gdaki_sharing_mode<sharing_mode>::value>(
+                device_ep, channel_id, flags);
     }
 #endif
 #if UCT_CUDA_IPC_SUPPORTED

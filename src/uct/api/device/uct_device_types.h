@@ -71,6 +71,22 @@ typedef enum {
 } uct_device_flags_t;
 
 
+/**
+ * @ingroup UCT_DEVICE
+ * @brief Scope of concurrent submissions to a device endpoint channel.
+ *
+ * Use the same mode for operations that submit concurrently to a shared
+ * queue, including flush. In CTA mode all such callers must be in the same
+ * thread block. Transports without configurable sharing use their usual
+ * synchronization.
+ */
+typedef enum {
+    UCT_DEVICE_EP_SHARING_DEFAULT, /**< Use the transport's default mode. */
+    UCT_DEVICE_EP_SHARING_CTA,     /**< Share within one thread block. */
+    UCT_DEVICE_EP_SHARING_GPU      /**< Share across thread blocks on a GPU. */
+} uct_device_ep_sharing_mode_t;
+
+
 /* Device transport id (for internal use) */
 typedef enum {
     UCT_DEVICE_TL_RC_MLX5_GDA,

@@ -13,10 +13,10 @@
 
 namespace ucx_cuda {
 
-ucs_status_t launch_uct_put(uct_device_ep_h ep,
-                            const uct_device_mem_elem_t *src_elem,
-                            const uct_device_mem_elem_t *mem_elem,
-                            const void *va, uint64_t rva, size_t length);
+ucs_status_t
+launch_uct_put(uct_device_ep_h ep, const uct_device_mem_elem_t *src_elem,
+               const uct_device_mem_elem_t *mem_elem, const void *va,
+               uint64_t rva, size_t length, bool cta_sharing, unsigned num_ops);
 
 ucs_status_t launch_uct_atomic(uct_device_ep_h ep,
                                uct_device_mem_elem_t *mem_elem, uint64_t rva,

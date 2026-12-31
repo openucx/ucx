@@ -114,8 +114,9 @@ protected:
         }
     }
 
-    ucs_status_t
-    device_put(uint64_t send_seed, uint64_t recv_seed, unsigned ep_index = 0)
+    ucs_status_t device_put(uint64_t send_seed, uint64_t recv_seed,
+                            unsigned ep_index = 0, bool cta_sharing = false,
+                            unsigned num_ops = 1)
     {
         constexpr size_t length = 1024;
         mapped_buffer sendbuf(length, send_seed, *m_sender, 0,
@@ -135,7 +136,8 @@ protected:
 
         status = ucx_cuda::launch_uct_put(dev_ep, elem.dev_ptr(),
                                           elem.dev_ptr(), sendbuf.ptr(),
-                                          (uintptr_t)recvbuf.ptr(), length);
+                                          (uintptr_t)recvbuf.ptr(), length,
+                                          cta_sharing, num_ops);
         if (status != UCS_OK) {
             return status;
         }
@@ -261,6 +263,17 @@ UCS_TEST_P(test_device, put)
 {
     skip_if_no_cuda();
     ASSERT_UCS_OK(device_put(0x1111111111111111lu, 0x2222222222222222lu));
+    if (has_transport("rc_gda")) {
+        ASSERT_UCS_OK(device_put(0x3333333333333333lu, 0x4444444444444444lu, 0,
+                                 true));
+    }
+}
+
+UCS_TEST_P(test_device, put_stress_test, "RC_GDA_TX_QUEUE_LEN?=16") {
+    skip_if_not_rc_gda();
+    skip_if_no_cuda();
+    ASSERT_UCS_OK(device_put(0x1111111111111111lu, 0x2222222222222222lu, 0,
+                             true, 1000));
 }
 
 UCS_TEST_P(test_device, reconnect)
