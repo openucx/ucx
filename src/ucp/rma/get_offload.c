@@ -108,9 +108,10 @@ ucp_proto_get_offload_bcopy_mtype_progress(uct_pending_req_t *self)
     ucs_status_t status;
 
     /* The unpack callback uses the start of the destination buffer. */
-    ucs_assert(mpriv->num_lanes == 1);
-    ucs_assert(dt_iter->offset == 0);
-    ucs_assert(dt_iter->length <= lpriv->max_frag);
+    ucs_assertv(mpriv->num_lanes == 1, "num_lanes=%u", mpriv->num_lanes);
+    ucs_assertv(dt_iter->offset == 0, "offset=%zu", dt_iter->offset);
+    ucs_assertv(dt_iter->length <= lpriv->max_frag,
+                "length=%zu max_frag=%zu", dt_iter->length, lpriv->max_frag);
 
     if (!(req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED)) {
         ucp_proto_completion_init(&req->send.state.uct_comp,

@@ -1606,6 +1606,8 @@ UCP_FT_TESTS(test_ucp_fault_tolerance_tf)
 
 UCP_INSTANTIATE_TEST_CASE(test_ucp_fault_tolerance)
 /* cuda_copy detects device memory. RC performs the transfer. */
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance, rcx_cuda,
+                              "rc_x,cuda_copy")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_tf, rcx,
                               "rc_x,cuda_copy")
 
