@@ -368,7 +368,10 @@ int ucm_shmdt(const void *shmaddr)
         size = ucm_get_shm_seg_size(shmaddr);
     }
 
-    ucm_dispatch_vm_munmap((void*)shmaddr, size);
+    /* Nothing is attached at this address, so nothing gets unmapped */
+    if (size != 0) {
+        ucm_dispatch_vm_munmap((void*)shmaddr, size);
+    }
 
     event.shmdt.result  = -1;
     event.shmdt.shmaddr = shmaddr;
