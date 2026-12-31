@@ -1152,6 +1152,14 @@ protected:
         run_probe_after_peer_recovery(UCS_OK);
     }
 
+    void run_activate_failure();
+
+    static ucs_status_t recovery_activate_fail(uct_ep_h ep)
+    {
+        ++m_activate_count;
+        return UCS_ERR_ENDPOINT_TIMEOUT;
+    }
+
     static unsigned m_activate_count;
     static ucs_status_t (*m_activate_orig)(uct_ep_h ep);
 
@@ -1660,6 +1668,37 @@ void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
 }
 
 
+void test_ucp_fault_tolerance::run_activate_failure()
+{
+    skip_unless_rc_probe_gate();
+    flush_workers();
+    const auto lanes = get_p2p_am_lanes();
+    if (lanes.empty()) {
+        UCS_TEST_SKIP_R("no p2p AM bandwidth lane");
+    }
+
+    ucp_ep_h ep = sender().ep(0, INJECTED_EP_INDEX);
+    auto *iface = ucs_derived_of(ucp_ep_get_lane(ep, lanes.front())->iface,
+                                 uct_base_iface_t);
+    ucs::mock mock;
+    m_activate_count = 0;
+    mock.setup(&iface->internal_ops->ep_activate, recovery_activate_fail);
+    scoped_log_handler slh(wrap_errors_logger);
+
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(ep, lanes.front()),
+                                            0);
+    if (status == UCS_ERR_UNSUPPORTED) {
+        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+    }
+    ASSERT_UCS_OK(status);
+    wait_for_cond([this]() { return m_initiator_err_count != 0; },
+                  [this]() { short_progress_loop(); });
+    EXPECT_EQ(1u, m_initiator_err_count);
+    EXPECT_GT(m_activate_count, 0u);
+    EXPECT_TRUE(ep->flags & UCP_EP_FLAG_FAILED);
+}
+
+
 void test_ucp_fault_tolerance::run_connect_failure(unsigned failures)
 {
     skip_unless_rc_probe_gate();
@@ -1818,12 +1857,13 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "RECOVERY_RETRIES=100") \
     UCP_FT_TEST(_fixture, teardown_with_outstanding_probe, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000") \
-    UCP_FT_TEST(_fixture, worker_flush_during_recovery, \
-                "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000", \
-                "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, worker_flush_during_recovery, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s") \
     UCP_FT_TEST(_fixture, recovery_retries_exhausted_live_lanes, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=2", \
                 "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, activate_failure, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=100", "KEEPALIVE_INTERVAL=0.1s") \
     UCP_FT_TEST(_fixture, connect_error_during_recovery, "MAX_EAGER_LANES=8", \
                 "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s", \
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \

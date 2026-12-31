@@ -722,6 +722,7 @@ unsigned ucp_wireup_eps_progress(void *arg)
     ucp_wireup_ep_t *wireup_ep;
     ucs_queue_head_t tmp_pending_queue;
     ucp_lane_index_t lane;
+    ucs_status_t status;
 
     UCS_ASYNC_BLOCK(&ucp_ep->worker->async);
 
@@ -742,6 +743,23 @@ unsigned ucp_wireup_eps_progress(void *arg)
         goto out_unblock;
     }
 
+    /* Keep proxies and their pending requests until activation succeeds. */
+    for (lane = 0; lane < ucp_ep_num_lanes(ucp_ep); ++lane) {
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ucp_ep, lane));
+        if ((wireup_ep == NULL) ||
+            !(wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY) ||
+            (ucp_ep_get_failed_lanes(ucp_ep) & UCS_BIT(lane))) {
+            continue;
+        }
+
+        status = ucp_ep_lane_activate(ucp_ep, lane, wireup_ep->super.uct_ep);
+        if (status != UCS_OK) {
+            wireup_ep->flags &= ~UCP_WIREUP_EP_FLAG_READY;
+            ucp_ep_set_lanes_failed_schedule(ucp_ep, UCS_BIT(lane), status);
+            goto out_unblock;
+        }
+    }
+
     /* Move wireup pending queue to temporary queue and remove references to
      * the wireup progress function
      */
@@ -759,7 +777,6 @@ unsigned ucp_wireup_eps_progress(void *arg)
 
         /* Switch to real transport and destroy proxy endpoint (aux_ep as well) */
         ucp_proxy_ep_replace(&wireup_ep->super);
-        ucp_ep_lane_activate(ucp_ep, lane);
     }
 
     /* Replay pending requests */
@@ -2320,7 +2337,13 @@ ucp_wireup_connect_lane_to_iface(ucp_ep_h ep, ucp_lane_index_t lane,
         ucp_wireup_ep_lane_set_next_ep(ep, lane, uct_ep);
     }
 
-    ucp_ep_lane_activate(ep, lane);
+    if (!(ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane))) {
+        status = ucp_ep_lane_activate(ep, lane, ucp_ep_get_lane(ep, lane));
+        if (status != UCS_OK) {
+            return status;
+        }
+    }
+
     if (ucp_wireup_should_activate_wiface(wiface, ep, lane)) {
         ucp_worker_iface_progress_ep(wiface);
     }

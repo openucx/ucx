@@ -1152,8 +1152,9 @@ ucs_status_t ucp_ep_flush_mem_progress(uct_pending_req_t *self);
 ucp_lane_map_t ucp_ep_config_get_failed_lanes(const ucp_ep_config_key_t *key);
 
 
-/* Activate a lane once its proxy and FAILED state are gone. */
-void ucp_ep_lane_activate(ucp_ep_h ep, ucp_lane_index_t lane);
+/* Activate a transport before making its lane available for data transfer. */
+ucs_status_t
+ucp_ep_lane_activate(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep);
 
 
 /**
