@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2016. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -49,6 +50,7 @@ ucm_global_config_t ucm_global_opts = {
     .enable_malloc_reloc        = 0,
     .cuda_hook_modes            = UCM_DEFAULT_GPU_HOOK_MODES,
     .rocm_hook_modes            = UCM_DEFAULT_GPU_HOOK_MODES,
+    .ze_hook_modes              = UCS_BIT(UCM_MMAP_HOOK_RELOC),
     .enable_dynamic_mmap_thresh = 1,
     .alloc_alignment            = 16,
     .dlopen_process_rpath       = 1,

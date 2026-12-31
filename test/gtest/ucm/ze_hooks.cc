@@ -40,16 +40,15 @@ protected:
     }
 
     void check_mem_alloc_events(void *ptr, size_t size,
-                                ucs_memory_type_t expect_mem_type) const
+                                ucs_memory_type_t expect_mem_type)
     {
-        check_event_present(m_alloc_events, "alloc", ptr, size,
-                            expect_mem_type);
+        check_one_event(m_alloc_events, "alloc", ptr, size, expect_mem_type);
     }
 
     void check_mem_free_events(void *ptr, size_t size,
-                               ucs_memory_type_t expect_mem_type) const
+                               ucs_memory_type_t expect_mem_type)
     {
-        check_event_present(m_free_events, "free", ptr, size, expect_mem_type);
+        check_one_event(m_free_events, "free", ptr, size, expect_mem_type);
     }
 
     size_t free_event_count() const
@@ -114,21 +113,26 @@ private:
         }
     }
 
-    void check_event_present(const mem_event_vec_t &events,
-                             const std::string &name, void *ptr, size_t size,
-                             ucs_memory_type_t mem_type) const
+    /* Exactly one event since the previous check: with both bistro and reloc
+     * hooks installed, a call must still be dispatched once */
+    static void check_one_event(mem_event_vec_t &events,
+                                const std::string &name, void *ptr, size_t size,
+                                ucs_memory_type_t mem_type)
     {
+        size_t count = 0;
+
         for (const auto &event : events) {
             if ((event.address == ptr) && (event.size >= size) &&
                 ((event.mem_type == mem_type) ||
                  (event.mem_type == UCS_MEMORY_TYPE_UNKNOWN))) {
-                return;
+                ++count;
             }
         }
 
-        FAIL() << "Could not find memory " << name << " event for " << ptr
-               << " size " << size << " type "
-               << ucs_memory_type_names[mem_type];
+        events.clear();
+        EXPECT_EQ(1u, count)
+                << "memory " << name << " events for " << ptr << " size "
+                << size << " type " << ucs_memory_type_names[mem_type];
     }
 
     static void ze_mem_alloc_callback(ucm_event_type_t event_type,
@@ -236,4 +240,35 @@ UCS_TEST_F(ze_hooks, test_zeMemFreeNull) {
     ret = zeMemFree(ze_context(), NULL);
     ASSERT_NE(ZE_RESULT_SUCCESS, ret);
     EXPECT_EQ(free_events_before, free_event_count());
+}
+
+class ze_hooks_disabled : public ucs::test {
+protected:
+    void init() override
+    {
+        ucs::test::init();
+
+        /* Only meaningful with UCX_MEM_ZE_HOOK_MODE=none */
+        if (ucm_global_opts.ze_hook_modes &
+            (UCS_BIT(UCM_MMAP_HOOK_BISTRO) | UCS_BIT(UCM_MMAP_HOOK_RELOC))) {
+            UCS_TEST_SKIP_R("ze memory hooks are enabled");
+        }
+    }
+
+    static void mem_event_callback(ucm_event_type_t event_type,
+                                   ucm_event_t *event, void *arg)
+    {
+    }
+};
+
+UCS_TEST_F(ze_hooks_disabled, mem_type_events_unsupported) {
+    ucs_status_t status;
+
+    status = ucm_set_event_handler(UCM_EVENT_MEM_TYPE_ALLOC, 0,
+                                   mem_event_callback, this);
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, status);
+    if (status == UCS_OK) {
+        ucm_unset_event_handler(UCM_EVENT_MEM_TYPE_ALLOC, mem_event_callback,
+                                this);
+    }
 }

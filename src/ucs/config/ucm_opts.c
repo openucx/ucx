@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -103,6 +104,28 @@ static ucs_config_field_t ucm_global_config_table[] = {
 #endif
    ,ucs_offsetof(ucm_global_config_t, rocm_hook_modes),
                  UCS_CONFIG_TYPE_BITMAP(ucm_mmap_hook_modes)},
+
+  {"ZE_HOOK_MODE", UCM_MMAP_HOOK_RELOC_STR,
+   "Level Zero memory hook modes. A combination of:\n"
+   " none   - Don't set Level Zero hooks.\n"
+   " reloc  - Use ELF relocation table to set hooks. In this mode, if a\n"
+   "          caller resolves the Level Zero memory APIs via dlopen/dlsym\n"
+   "          rather than the GOT, its allocations are missed and reported\n"
+   "          as host memory."
+#if UCM_BISTRO_HOOKS
+   "\n bistro - Use binary instrumentation to set hooks, which also\n"
+   "          intercepts callers that resolve the memory APIs via dlsym.\n"
+   "          A patched function starts with a jump instead of its endbr64\n"
+   "          landing pad, so this mode is incompatible with enforced\n"
+   "          user-space indirect branch tracking (CET IBT). If a required\n"
+   "          hook fails, installation reports an error and does not fall\n"
+   "          back to reloc. Hooks already installed remain active."
+#endif
+   "\nWith none, or if installation fails, memory type event registration\n"
+   "fails: the process-wide memory type cache is not created, and the\n"
+   "registration cache follows UCX_RCACHE_ENABLE.",
+   ucs_offsetof(ucm_global_config_t, ze_hook_modes),
+   UCS_CONFIG_TYPE_BITMAP(ucm_mmap_hook_modes)},
 
   {"DYNAMIC_MMAP_THRESH", "yes",
    "Enable dynamic mmap threshold: for every released block, the\n"
