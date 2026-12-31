@@ -203,7 +203,12 @@ enum {
      * Endpoint is in an intermediate connection establishment phase,
      * some capabilities may be limited or disabled.
      */
-    UCP_EP_CONFIG_KEY_FLAG_INTERMEDIATE = UCS_BIT(2)
+    UCP_EP_CONFIG_KEY_FLAG_INTERMEDIATE = UCS_BIT(2),
+
+    /**
+     * The primary AM lane was selected using the node-local ID.
+     */
+    UCP_EP_CONFIG_KEY_FLAG_BALANCED_AM  = UCS_BIT(3)
 };
 
 
