@@ -345,6 +345,10 @@ static int ucp_flush_check_completion(ucp_request_t *req)
     ucp_trace_req(req, "flush ep %p completed", req->send.ep);
     ucs_callbackq_remove_oneshot(&worker->uct->progress_q, req,
                                  ucp_ep_flush_slow_path_remove_filter, req);
+    if (ucp_ep_discard_defer_flush(req)) {
+        return 1;
+    }
+
     status = ucp_ep_flush_mem_start(req);
     if (status == UCS_OK) {
         /* Nothing more to perform regarding memory specific flush */
@@ -643,6 +647,11 @@ void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status)
     ucp_send_request_invoke_uct_completion(req);
 }
 
+void ucp_ep_flush_discard_completed(ucp_request_t *req)
+{
+    ucp_flush_check_completion(req);
+}
+
 void ucp_ep_flush_remote_completed(ucp_request_t *req)
 {
     ucp_trace_req(req, "flush ep %p remote ops completed", req->send.ep);
@@ -813,7 +822,7 @@ ucp_ep_flush_request_start(ucp_request_t *req, const ucp_request_param_t *param)
         ucp_ep_flush_progress(req);
     }
 
-    if (ucp_ep_flush_is_completed(req)) {
+    if (ucp_ep_flush_is_completed(req) && !ucp_ep_discard_defer_flush(req)) {
         status = ucp_ep_flush_mem_start(req);
         if (status == UCS_OK) {
             status = req->status;
