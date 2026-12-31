@@ -371,19 +371,32 @@ ucp_wireup_write_token_section(uint8_t *ptr, ucp_ep_h ep,
 }
 
 static ucp_lane_map_t
-ucp_wireup_lanes_connected(ucp_ep_h ep, ucp_lane_map_t lanes)
+ucp_wireup_lanes_connected(ucp_ep_h ep, ucp_lane_map_t lanes,
+                           const ucp_unpacked_address_t *remote_address)
 {
+    const ucp_address_entry_t *address_entry;
+    const ucp_address_entry_ep_addr_t *ep_entry;
     ucp_lane_map_t connected = 0;
     ucp_wireup_ep_t *wireup_ep;
     ucp_lane_index_t lane;
 
     ucs_for_each_bit(lane, lanes) {
         wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
-        if ((wireup_ep != NULL) &&
-            (wireup_ep->flags &
-             (UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED | UCP_WIREUP_EP_FLAG_READY))) {
-            connected |= UCS_BIT(lane);
+        if ((wireup_ep == NULL) ||
+            !(wireup_ep->flags & (UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED |
+                                  UCP_WIREUP_EP_FLAG_READY))) {
+            continue;
         }
+
+        if ((remote_address != NULL) && ucp_ep_is_lane_p2p(ep, lane) &&
+            ((ucp_wireup_find_remote_p2p_addr(ep, lane, remote_address,
+                                              &address_entry,
+                                              &ep_entry) != UCS_OK) ||
+             !ucp_wireup_is_lane_connected(ep, lane, address_entry))) {
+            continue;
+        }
+
+        connected |= UCS_BIT(lane);
     }
 
     return connected;
@@ -1502,7 +1515,8 @@ ucp_wireup_lanes_addr_request_reply(ucp_ep_h ep, ucp_wireup_tf_reply_t *reply,
      * so its RX tokens belong to them. */
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REPLY,
                                    reply->provided_lane_map, provided,
-                                   ucp_wireup_lanes_connected(ep, provided),
+                                   ucp_wireup_lanes_connected(ep, provided,
+                                                              NULL),
                                    reply->request_id, reply->rx_tokens);
 }
 
@@ -1887,7 +1901,9 @@ ucp_wireup_process_lanes_addr_reply(
     connected = rebuilt |
                 ucp_wireup_lanes_connected(ep,
                                            lanes_info->provided_lane_map &
-                                                   ucp_ep_get_failed_lanes(ep));
+                                                   ucp_ep_get_failed_lanes(ep) &
+                                                   ~rebuilt,
+                                           remote_address);
     ucp_ep_recovery_on_reply_received(ep);
 
     ucs_debug("ep %p: LANES_ADDR_REP requested=0x%" PRIx64
