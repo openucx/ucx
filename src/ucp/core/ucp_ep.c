@@ -2358,7 +2358,8 @@ void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane)
     ucp_ep_recovery_reset_probe(&arg->probe[lane]);
 
     /* A probe can finish after connect failed. That lane stays failed. */
-    if ((wireup_ep == NULL) || (wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY)) {
+    if ((wireup_ep == NULL) ||
+        (wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY)) {
         return;
     }
 
@@ -2375,7 +2376,7 @@ void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane)
 
     ucp_wireup_update_flags(ep, UCS_BIT(lane),
                             UCP_WIREUP_EP_FLAG_READY |
-                                    UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED);
+                            UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED);
     ucs_debug("ep %p: recovered p2p-lane[%d] via rsc[%d]", ep, lane,
               ucp_ep_get_rsc_index(ep, lane));
     /* Rebuild schedules this only when the probe already finished. An
@@ -2386,8 +2387,9 @@ void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane)
 }
 
 static ucs_status_t
-ucp_ep_recovery_rebuild_p2p_lane(ucp_ep_h ep, ucp_lane_index_t lane,
-                                 const ucp_unpacked_address_t *remote_address)
+ucp_ep_recovery_rebuild_p2p_lane(
+        ucp_ep_h ep, ucp_lane_index_t lane,
+        const ucp_unpacked_address_t *remote_address)
 {
     const ucp_address_entry_t *address_entry;
     const ucp_address_entry_ep_addr_t *ep_entry;
@@ -2444,8 +2446,9 @@ ucp_ep_recovery_rebuild_p2p_lane(ucp_ep_h ep, ucp_lane_index_t lane,
         } else if (status != UCS_OK) {
             ucp_wireup_ep_destroy_aux_ep(wireup_ep);
             status = ucp_ep_recovery_create_aux(
-                    ep, lane, remote_address, UCS_BIT(address_entry->dev_index),
-                    &aux_ep, &aux_rsc_index);
+                    ep, lane, remote_address,
+                    UCS_BIT(address_entry->dev_index), &aux_ep,
+                    &aux_rsc_index);
             if (status != UCS_OK) {
                 ucs_debug("ep %p: cannot create aux for p2p lane %d: %s", ep,
                           lane, ucs_status_string(status));
@@ -2538,7 +2541,8 @@ ucp_ep_recovery_rebuild_lanes(ucp_ep_h ep, ucp_lane_map_t lanes_to_rebuild,
                 }
             }
 
-            status = ucp_ep_recovery_rebuild_p2p_lane(ep, lane, remote_address);
+            status = ucp_ep_recovery_rebuild_p2p_lane(ep, lane,
+                                                      remote_address);
         } else {
             status = ucp_ep_recovery_rebuild_iface_lane(ep, lane,
                                                         remote_address);

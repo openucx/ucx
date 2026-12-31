@@ -1818,8 +1818,9 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "RECOVERY_RETRIES=100") \
     UCP_FT_TEST(_fixture, teardown_with_outstanding_probe, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000") \
-    UCP_FT_TEST(_fixture, worker_flush_during_recovery, "MAX_EAGER_LANES=8", \
-                "RECOVERY_RETRIES=1000", "KEEPALIVE_INTERVAL=0.1s") \
+    UCP_FT_TEST(_fixture, worker_flush_during_recovery, \
+                "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=1000", \
+                "KEEPALIVE_INTERVAL=0.1s") \
     UCP_FT_TEST(_fixture, recovery_retries_exhausted_live_lanes, \
                 "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=2", \
                 "KEEPALIVE_INTERVAL=0.1s") \

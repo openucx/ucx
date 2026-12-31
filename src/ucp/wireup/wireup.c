@@ -1859,7 +1859,8 @@ ucp_wireup_invalidate_unaware_failed_lanes(
     return UCS_OK;
 }
 
-static UCS_F_NOINLINE void ucp_wireup_process_lanes_addr_reply(
+static UCS_F_NOINLINE void
+ucp_wireup_process_lanes_addr_reply(
         ucp_worker_h worker, ucp_ep_h ep, const ucp_wireup_msg_t *msg,
         const ucp_wireup_msg_lanes_info_t *lanes_info, uint32_t request_id,
         ucp_lane_map_t remote_connected,
