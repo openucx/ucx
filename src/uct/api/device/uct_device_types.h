@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Advanced Micro Devices, Inc. 2026. ALL RIGHTS RESERVED.
  * 
  * See file LICENSE for terms.
@@ -69,6 +69,22 @@ typedef enum {
     UCT_DEVICE_FLAG_PUSH    = UCS_BIT(1), /**< Push operations posted
                                                without NODELAY */
 } uct_device_flags_t;
+
+
+/**
+ * @ingroup UCT_DEVICE
+ * @brief Scope of concurrent submissions to a device endpoint channel.
+ *
+ * Use the same mode for operations that submit concurrently to a shared
+ * queue, including flush. In CTA mode all such callers must be in the same
+ * thread block. Transports without configurable sharing use their usual
+ * synchronization.
+ */
+typedef enum {
+    UCT_DEVICE_EP_SHARING_DEFAULT, /**< Use the transport's default mode. */
+    UCT_DEVICE_EP_SHARING_CTA,     /**< Share within one thread block. */
+    UCT_DEVICE_EP_SHARING_GPU      /**< Share across thread blocks on a GPU. */
+} uct_device_ep_sharing_mode_t;
 
 
 /* Device transport id (for internal use) */

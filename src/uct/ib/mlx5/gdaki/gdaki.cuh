@@ -20,6 +20,25 @@
 #define UCT_RC_GDA_WQE_ERR              UCS_BIT(63)
 #define UCT_RC_GDA_WQE_MASK             UCS_MASK(63)
 
+/* A CTA-shared QP requires all concurrent submitters to use the same block
+ * and sharing mode, including flush. */
+#ifndef UCT_RC_GDAKI_RESOURCE_SHARING_MODE
+#define UCT_RC_GDAKI_RESOURCE_SHARING_MODE \
+    DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU
+#endif
+
+template<doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
+struct uct_rc_gdaki_scope {
+    static constexpr bool cta = sharing_mode ==
+                                DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_CTA;
+    static_assert(cta || (sharing_mode ==
+                          DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU),
+                  "GDAKI QPs require CTA or GPU resource sharing");
+
+    static constexpr cuda::thread_scope thread_scope =
+            cta ? cuda::thread_scope_block : cuda::thread_scope_device;
+};
+
 #ifndef UCT_RC_GDA_USE_LDG
 #define UCT_RC_GDA_USE_LDG 0
 #endif
@@ -87,71 +106,105 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_parse_cqe(uct_rc_gdaki_dev_ep_t *ep,
     return rsvd_idx - ((rsvd_idx - *wqe_cnt) & 0xffff);
 }
 
-UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_max_alloc_wqe_base(
-        uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
+template<doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
+UCS_F_DEVICE uint64_t
+uct_rc_mlx5_gda_refresh_rsvd_limit(uct_rc_gdaki_dev_ep_t *ep, unsigned cid)
 {
-    uint16_t wqe_cnt;
+    using scope = uct_rc_gdaki_scope<sharing_mode>;
+    uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     uint64_t pi;
 
-    pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
-    return pi + ep->sq_wqe_num + 1 - count;
+    if (scope::cta) {
+        uint16_t wqe_cnt;
+
+        pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
+    } else {
+        cuda::atomic_ref<uint64_t, scope::thread_scope> rsvd_ref(
+                qp->sq_rsvd_index);
+        auto *cqe = reinterpret_cast<mlx5_cqe64*>(qp->cq_buff);
+
+        /* A delayed poller must decode the CQE against its earlier SQ index. */
+        const uint64_t rsvd_idx = rsvd_ref.load(cuda::memory_order_acquire);
+        const uint32_t data     = READ_ONCE(
+                *reinterpret_cast<uint32_t*>(&cqe->wqe_counter));
+        const uint64_t delta =
+                (rsvd_idx - uct_rc_mlx5_gda_bswap16(data)) & 0xffff;
+        if (((data >> 28) == DOCA_GPUNETIO_IB_MLX5_CQE_INVALID) ||
+            (delta > rsvd_idx)) {
+            cuda::atomic_ref<uint64_t, scope::thread_scope> limit_ref(
+                    qp->sq_rsvd_limit);
+
+            return limit_ref.load(cuda::memory_order_relaxed);
+        }
+        pi = rsvd_idx - delta;
+    }
+
+    const uint64_t limit = pi + ep->sq_wqe_num + 1;
+    const uint64_t old_limit =
+            doca_gpu_dev_verbs_atomic_max<uint64_t, sharing_mode>(
+                    &qp->sq_rsvd_limit, limit);
+    return (old_limit > limit) ? old_limit : limit;
 }
 
+template<doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
 UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
         uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
 {
+    using scope = uct_rc_gdaki_scope<sharing_mode>;
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    /* Do not attempt to reserve if the available space is less than the
-     * requested count, to avoid starvation of threads trying to rollback the
-     * reservation with atomicCAS. */
-    uint64_t max_wqe_base = uct_rc_mlx5_gda_max_alloc_wqe_base(ep, cid, count);
-    if (qp->sq_rsvd_index > max_wqe_base) {
-        return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
-    }
+    cuda::atomic_ref<uint64_t, scope::thread_scope> rsvd_ref(qp->sq_rsvd_index);
+    cuda::atomic_ref<uint64_t, scope::thread_scope> limit_ref(qp->sq_rsvd_limit);
 
-    uint64_t wqe_base = atomicAdd(reinterpret_cast<unsigned long long*>(
-                                          &qp->sq_rsvd_index),
-                                  static_cast<unsigned long long>(count));
+    if (scope::cta) {
+        const uint64_t wqe_base =
+                rsvd_ref.fetch_add(count, cuda::memory_order_relaxed);
+        const uint64_t wqe_end = wqe_base + count;
+        uint64_t limit         = limit_ref.load(cuda::memory_order_relaxed);
 
-    /*
-     *  Attempt to reserve 'count' WQEs by atomically incrementing the reserved
-     *  index. If the reservation exceeds the available space in the work queue,
-     *  enter a rollback loop.
-     *
-     *  Rollback Logic:
-     *  - Calculate the next potential index (wqe_next) after attempting the
-     *    reservation.
-     *  - Use atomic CAS to check if the current reserved index matches wqe_next.
-     *    If it does, revert the reservation by resetting the reserved index to
-     *    wqe_base.
-     *  - A successful CAS indicates no other thread has modified the reserved
-     *    index, allowing the rollback to complete, and the function returns
-     *    UCT_RC_GDA_RESV_WQE_NO_RESOURCE to signal insufficient resources.
-     *  - If CAS fails, it means another thread has modified the reserved index.
-     *    The loop continues to reevaluate resource availability to determine if
-     *    the reservation can now be satisfied, possibly due to other operations
-     *    freeing up resources.
-     */
-    while (wqe_base > max_wqe_base) {
-        uint64_t wqe_next = wqe_base + count;
-        if (atomicCAS(reinterpret_cast<unsigned long long*>(&qp->sq_rsvd_index),
-                      wqe_next, wqe_base) == wqe_next) {
-            return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+        while (wqe_end > limit) {
+            limit = uct_rc_mlx5_gda_refresh_rsvd_limit<sharing_mode>(ep, cid);
+            if (wqe_end <= limit) {
+                break;
+            }
+
+            uint64_t wqe_next = wqe_end;
+            if (rsvd_ref.compare_exchange_strong(wqe_next, wqe_base,
+                                                 cuda::memory_order_relaxed)) {
+                return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+            }
+            limit = limit_ref.load(cuda::memory_order_relaxed);
         }
 
-        max_wqe_base = uct_rc_mlx5_gda_max_alloc_wqe_base(ep, cid, count);
+        return wqe_base;
     }
+
+    uint64_t wqe_base = rsvd_ref.load(cuda::memory_order_relaxed);
+    uint64_t limit    = limit_ref.load(cuda::memory_order_relaxed);
+    uint64_t wqe_end;
+
+    do {
+        wqe_end = wqe_base + count;
+        if (wqe_end > limit) {
+            limit = uct_rc_mlx5_gda_refresh_rsvd_limit<sharing_mode>(ep, cid);
+            if (wqe_end > limit) {
+                return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+            }
+        }
+    } while (!rsvd_ref.compare_exchange_weak(wqe_base, wqe_end,
+                                            cuda::memory_order_relaxed));
 
     return wqe_base;
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
 UCS_F_DEVICE void
 uct_rc_mlx5_gda_reserv_wqe(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                            unsigned count, unsigned lane_id, uint64_t &wqe_base)
 {
     if (lane_id == 0) {
-        wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, count);
+        wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread<sharing_mode>(ep, cid,
+                                                                   count);
     }
 
     if (level == UCS_DEVICE_LEVEL_WARP) {
@@ -162,17 +215,15 @@ uct_rc_mlx5_gda_reserv_wqe(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
 }
 
 UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
-        uct_rc_gdaki_dev_ep_t *ep, void *wqe_ptr, uint16_t wqe_idx,
-        uint32_t opcode, unsigned ctrl_flags, uint64_t raddr, uint32_t rkey,
-        uint64_t laddr, uint32_t lkey, uint32_t bytes, bool is_atomic,
-        uint64_t add, unsigned cid, uint32_t immediate)
+        void *wqe_ptr, uint16_t wqe_idx, uint32_t qpn_ds, uint32_t opcode,
+        unsigned ctrl_flags, uint64_t raddr, uint32_t rkey, uint64_t laddr,
+        uint32_t lkey, uint32_t bytes, bool is_atomic, uint64_t add,
+        uint32_t immediate)
 {
-    uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     uint64_t *dseg_ptr  = (uint64_t*)wqe_ptr + 4 + 2 * is_atomic;
     uint64_t *cseg_ptr  = (uint64_t*)wqe_ptr;
     uint64_t *rseg_ptr  = (uint64_t*)wqe_ptr + 2;
     uint64_t *atseg_ptr = (uint64_t*)wqe_ptr + 4;
-    int ds              = 3 + is_atomic;
     struct doca_gpu_dev_verbs_wqe_ctrl_seg cseg;
     struct mlx5_wqe_raddr_seg rseg;
     struct mlx5_wqe_data_seg dseg;
@@ -180,7 +231,8 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
 
     cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
             ((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) | opcode);
-    cseg.qpn_ds           = doca_gpu_dev_verbs_bswap32((qp->sq_num << 8) | ds);
+    /* The pre-encoded QPN leaves the highest byte free for the segment count. */
+    cseg.qpn_ds           = qpn_ds | ((3u + is_atomic) << 24);
     cseg.fm_ce_se         = ctrl_flags;
     cseg.imm              = doca_gpu_dev_verbs_bswap32(immediate);
 
@@ -219,37 +271,54 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_nop(
             reinterpret_cast<uint64_t*>(&cseg));
 }
 
-UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
-                                     uint64_t wqe_base, unsigned count,
-                                     uint64_t flags)
+UCS_F_DEVICE bool uct_rc_mlx5_gda_sq_boundary(const uct_rc_gdaki_dev_ep_t *ep,
+                                              uint64_t wqe_base,
+                                              uint64_t wqe_next)
 {
-    auto qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> ref(
-            qp->sq_ready_index);
-    const uint64_t wqe_next = wqe_base + count;
-    const bool skip_db      = !(flags & UCT_DEVICE_FLAG_NODELAY) &&
-                              !((wqe_base ^ wqe_next) & 128);
+    return (wqe_base ^ wqe_next) & uct_rc_mlx5_load_const(&ep->sq_wqe_num);
+}
 
-    if (skip_db) {
+template<doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
+UCS_F_DEVICE void
+uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, uct_rc_gdaki_dev_qp_t *qp,
+                   uint32_t qpn_ds, uint64_t *db_ptr, uint64_t wqe_base,
+                   unsigned count, uint64_t flags)
+{
+    using scope = uct_rc_gdaki_scope<sharing_mode>;
+    cuda::atomic_ref<uint64_t, scope::thread_scope> ref(qp->sq_ready_index);
+    constexpr bool cta_sharing = scope::cta;
+    const uint64_t wqe_next = wqe_base + count;
+    const bool skip_db         = !(flags & UCT_DEVICE_FLAG_NODELAY) &&
+                                 !uct_rc_mlx5_gda_sq_boundary(ep, wqe_base, wqe_next);
+
+    if (!cta_sharing && skip_db) {
         doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
         const uint64_t wqe_base_orig = wqe_base;
         while (!ref.compare_exchange_strong(wqe_base, wqe_next,
-                                            cuda::std::memory_order_relaxed)) {
+                                            cuda::memory_order_relaxed)) {
             wqe_base = wqe_base_orig;
         }
     } else {
-        uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
-        auto *db_ptr = (uint64_t*)uct_rc_mlx5_load_const((uintptr_t*)&qp->sq_db);
-        auto dbrec_ptr = &ep->qps[cid].qp_dbrec[MLX5_SND_DBR];
-
-        while (READ_ONCE(qp->sq_ready_index) != wqe_base) {
+        /* Only the producer holding this ticket can advance the ready index. */
+        while (ref.load(cta_sharing ? cuda::memory_order_acquire :
+                                      cuda::memory_order_relaxed) != wqe_base) {
         }
-        doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
-        doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
-        doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
-        ref.store(wqe_next, cuda::std::memory_order_relaxed);
+
+        if (!skip_db) {
+            auto dbrec_ptr = &qp->qp_dbrec[MLX5_SND_DBR];
+
+            doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+            doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
+            doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+        }
+
+        ref.store(wqe_next, cta_sharing ? cuda::memory_order_release :
+                                          cuda::memory_order_relaxed);
     }
-    doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA>();
+
+    if (!cta_sharing || !skip_db) {
+        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA>();
+    }
 }
 
 UCS_F_DEVICE bool
@@ -258,13 +327,14 @@ uct_rc_mlx5_gda_fc(const uct_rc_gdaki_dev_ep_t *ep, uint16_t wqe_idx)
     return !(wqe_idx & ep->sq_fc_mask);
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
-        uct_rc_gdaki_dev_ep_t *ep, const uct_device_mem_elem_t *tl_mem_elem,
+        uct_rc_gdaki_dev_ep_t *ep, uct_rc_gdaki_dev_qp_t *qp,
         const void *address, uint32_t lkey, uint64_t remote_address,
-        uint32_t rkey, size_t length, unsigned cid, uint64_t flags,
-        uct_device_completion_t *tl_comp, uint32_t opcode, bool is_atomic,
-        uint64_t add, uint32_t immediate)
+        uint32_t rkey, size_t length, unsigned cid, uint32_t qpn_ds,
+        uint64_t *db_ptr, uint64_t flags, uct_device_completion_t *tl_comp,
+        uint32_t opcode, bool is_atomic, uint64_t add, uint32_t immediate)
 {
     uct_rc_gda_completion_t *comp = &tl_comp->rc_gda;
     unsigned cflag                = 0;
@@ -273,14 +343,17 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
     unsigned num_lanes;
 
     uct_dev_exec_init<level>(lane_id, num_lanes);
-    uct_rc_mlx5_gda_reserv_wqe<level>(ep, cid, 1, lane_id, wqe_base);
+    uct_rc_mlx5_gda_reserv_wqe<level, sharing_mode>(ep, cid, 1, lane_id,
+                                                    wqe_base);
     if (wqe_base == UCT_RC_GDA_RESV_WQE_NO_RESOURCE) {
         return UCS_ERR_NO_RESOURCE;
     }
 
     if (lane_id == 0) {
         uint16_t wqe_idx = (uint16_t)wqe_base;
-        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
+        /* Return the final credit before the next deferred batch fills the SQ. */
+        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx) ||
+            uct_rc_mlx5_gda_sq_boundary(ep, wqe_base, wqe_base + 1)) {
             cflag = DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
             if (comp != nullptr) {
                 comp->wqe_idx    = wqe_base;
@@ -289,24 +362,29 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
             }
         }
 
-        uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
-                ep, uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx), wqe_idx,
-                opcode, cflag, remote_address, rkey,
-                reinterpret_cast<uint64_t>(address), lkey, length, is_atomic,
-                add, cid, immediate);
+        auto *wqe = uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx);
+        uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(wqe, wqe_idx, qpn_ds, opcode,
+                                                  cflag, remote_address, rkey,
+                                                  reinterpret_cast<uint64_t>(
+                                                          address),
+                                                  lkey, length, is_atomic, add,
+                                                  immediate);
     }
 
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1, flags);
+        uct_rc_mlx5_gda_db<sharing_mode>(ep, qp, qpn_ds, db_ptr, wqe_base, 1,
+                                         flags);
     }
 
     uct_dev_sync<level>();
     return UCS_INPROGRESS;
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode =
+                 UCT_RC_GDAKI_RESOURCE_SHARING_MODE>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
         uct_device_ep_h tl_ep, const uct_device_mem_elem_t *src_uct_elem,
         const uct_device_mem_elem_t *tl_mem_elem, const void *address,
@@ -320,16 +398,20 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
             reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
                     src_uct_elem);
     auto cid = channel_id & ep->channel_mask;
+    auto *qp              = uct_rc_mlx5_gda_get_qp(ep, cid);
+    const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+    auto *db_ptr          = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+            reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
-                                            local_mem_elem->lkey,
-                                            remote_address, mem_elem->rkey,
-                                            length, cid, flags, comp,
-                                            MLX5_OPCODE_RDMA_WRITE, false, 0,
-                                            0);
+    return uct_rc_mlx5_gda_ep_single<level, sharing_mode>(
+            ep, qp, address, local_mem_elem->lkey, remote_address,
+            mem_elem->rkey, length, cid, qpn_ds, db_ptr, flags, comp,
+            MLX5_OPCODE_RDMA_WRITE, false, 0, 0);
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode =
+                 UCT_RC_GDAKI_RESOURCE_SHARING_MODE>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put_with_notif(
         uct_device_ep_h tl_ep, const uct_device_mem_elem_t *src_uct_elem,
         const uct_device_mem_elem_t *tl_mem_elem, const void *address,
@@ -348,12 +430,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put_with_notif(
         return UCS_ERR_UNSUPPORTED;
     }
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
-                                            local_mem_elem->lkey,
-                                            remote_address, mem_elem->rkey,
-                                            length, cid, flags, comp,
-                                            MLX5_OPCODE_RDMA_WRITE_IMM, false,
-                                            0, notif);
+    auto *qp              = uct_rc_mlx5_gda_get_qp(ep, cid);
+    const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+    auto *db_ptr          = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+            reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
+
+    return uct_rc_mlx5_gda_ep_single<level, sharing_mode>(
+            ep, qp, address, local_mem_elem->lkey, remote_address,
+            mem_elem->rkey, length, cid, qpn_ds, db_ptr, flags, comp,
+            MLX5_OPCODE_RDMA_WRITE_IMM, false, 0, notif);
 }
 
 UCS_F_DEVICE void uct_rc_mlx5_gda_publish_rx(uct_rc_gdaki_dev_qp_t *qp,
@@ -419,7 +504,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_read_notif(uct_device_ep_h tl_ep,
     return UCS_OK;
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode =
+                 UCT_RC_GDAKI_RESOURCE_SHARING_MODE>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_get(
         uct_device_ep_h tl_ep, const uct_device_mem_elem_t *dst_uct_elem,
         const uct_device_mem_elem_t *tl_mem_elem, void *address,
@@ -433,16 +520,20 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_get(
             reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
                     dst_uct_elem);
     const unsigned cid = channel_id & ep->channel_mask;
+    auto *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
+    const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+    auto *db_ptr = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+            reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
-                                            local_mem_elem->lkey,
-                                            remote_address, mem_elem->rkey,
-                                            length, cid, flags, comp,
-                                            MLX5_OPCODE_RDMA_READ, false, 0,
-                                            0);
+    return uct_rc_mlx5_gda_ep_single<level, sharing_mode>(
+            ep, qp, address, local_mem_elem->lkey, remote_address,
+            mem_elem->rkey, length, cid, qpn_ds, db_ptr, flags, comp,
+            MLX5_OPCODE_RDMA_READ, false, 0, 0);
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode =
+                 UCT_RC_GDAKI_RESOURCE_SHARING_MODE>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_atomic_add(
         uct_device_ep_h tl_ep, const uct_device_mem_elem_t *tl_mem_elem,
         uint64_t value, uint64_t remote_address, unsigned channel_id,
@@ -452,13 +543,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_atomic_add(
     auto mem_elem = reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
             tl_mem_elem);
     auto cid      = channel_id & ep->channel_mask;
+    auto *qp      = uct_rc_mlx5_gda_get_qp(ep, cid);
+    const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+    auto *db_ptr          = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+            reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, ep->atomic_va,
-                                            ep->atomic_lkey, remote_address,
-                                            mem_elem->rkey, sizeof(uint64_t),
-                                            cid, flags, comp,
-                                            MLX5_OPCODE_ATOMIC_FA, true, value,
-                                            0);
+    return uct_rc_mlx5_gda_ep_single<level, sharing_mode>(
+            ep, qp, ep->atomic_va, ep->atomic_lkey, remote_address,
+            mem_elem->rkey, sizeof(uint64_t), cid, qpn_ds, db_ptr, flags, comp,
+            MLX5_OPCODE_ATOMIC_FA, true, value, 0);
 }
 
 UCS_F_DEVICE void
@@ -541,7 +634,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_check_completion(
     return uct_rc_mlx5_gda_check_cqe(ep, tl_comp->rc_gda);
 }
 
-template<ucs_device_level_t level>
+template<ucs_device_level_t level,
+         doca_gpu_dev_verbs_resource_sharing_mode sharing_mode =
+                 UCT_RC_GDAKI_RESOURCE_SHARING_MODE>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
                                                    unsigned channel_id,
                                                    uint64_t flags)
@@ -557,7 +652,8 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
 
     if (lane_id == 0) {
         do {
-            wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, 1);
+            wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread<sharing_mode>(ep, cid,
+                                                                       1);
         } while (wqe_base == UCT_RC_GDA_RESV_WQE_NO_RESOURCE);
 
         uct_rc_mlx5_gda_wqe_prepare_nop(
@@ -573,8 +669,12 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1,
-                           flags | UCT_DEVICE_FLAG_NODELAY);
+        auto *qp              = uct_rc_mlx5_gda_get_qp(ep, cid);
+        const uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
+        auto *db_ptr = reinterpret_cast<uint64_t*>(uct_rc_mlx5_load_const(
+                reinterpret_cast<const uintptr_t*>(&qp->sq_db)));
+        uct_rc_mlx5_gda_db<sharing_mode>(ep, qp, qpn_ds, db_ptr, wqe_base, 1,
+                                         flags | UCT_DEVICE_FLAG_NODELAY);
 
         /* The flushed operations may include GETs */
         uct_rc_gda_completion_t comp = {wqe_base, cid, 1};
