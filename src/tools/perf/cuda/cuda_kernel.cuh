@@ -114,6 +114,9 @@ __host__ UCS_F_DEVICE unsigned ucx_perf_cuda_thread_index(size_t tid)
     case UCX_PERF_CMD_PUT: \
         _func(UCX_PERF_CMD_PUT, __VA_ARGS__); \
         break; \
+    case UCX_PERF_CMD_GET: \
+        _func(UCX_PERF_CMD_GET, __VA_ARGS__); \
+        break; \
     case UCX_PERF_CMD_ADD: \
         _func(UCX_PERF_CMD_ADD, __VA_ARGS__); \
         break; \
@@ -250,7 +253,8 @@ template<typename Runner> ucs_status_t
 ucx_perf_cuda_dispatch(ucx_perf_context_t *perf)
 {
     Runner runner(*perf);
-    if (perf->params.command == UCX_PERF_CMD_ADD) {
+    switch (perf->params.command) {
+    case UCX_PERF_CMD_ADD:
         if (ucx_perf_get_message_size(&perf->params) != sizeof(uint64_t)) {
             ucs_error("device add supports only 64-bit size");
             return UCS_ERR_UNSUPPORTED;
@@ -264,12 +268,21 @@ ucx_perf_cuda_dispatch(ucx_perf_context_t *perf)
         if (perf->params.test_type == UCX_PERF_TEST_TYPE_STREAM_UNI) {
             return runner.run_stream_uni();
         }
-    } else if (perf->params.command == UCX_PERF_CMD_PUT) {
+        break;
+    case UCX_PERF_CMD_PUT:
         if (perf->params.test_type == UCX_PERF_TEST_TYPE_PINGPONG) {
             return runner.run_pingpong();
         } else if (perf->params.test_type == UCX_PERF_TEST_TYPE_STREAM_UNI) {
             return runner.run_stream_uni();
         }
+        break;
+    case UCX_PERF_CMD_GET:
+        if (perf->params.test_type == UCX_PERF_TEST_TYPE_STREAM_UNI) {
+            return runner.run_stream_uni();
+        }
+        break;
+    default:
+        break;
     }
     return UCS_ERR_INVALID_PARAM;
 }

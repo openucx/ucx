@@ -1319,8 +1319,11 @@ enum uct_iface_attr_field {
                                                                support token query, and
                                                                @ref uct_ep_outstanding_purge
                                                                is supported. */
+        /* Strided SGL capabilities */
+#define UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY UCS_BIT(3) /**< Zero-copy strided SGL put */
+#define UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY UCS_BIT(4) /**< Zero-copy strided SGL get */
         /* PUT capabilities */
-#define UCT_IFACE_FLAG_V2_PUT_SHORT_COMP      UCS_BIT(3)  /**< @ref uct_ep_put_short_v2
+#define UCT_IFACE_FLAG_V2_PUT_SHORT_COMP      UCS_BIT(5)  /**< @ref uct_ep_put_short_v2
                                                                with completion */
 /**
  * @}
@@ -1656,11 +1659,17 @@ uct_ep_put_short_v2(uct_ep_h ep, const void *buffer, unsigned length,
  *                          @ref ::uct_rkey_unpack.
  * @param [in] counts       Array of repetition counts per element, or NULL.
  *                          When provided, element @a i represents @a counts[i]
- *                          blocks of @a lengths[i] bytes, each separated by
- *                          @a strides[i] bytes, starting at @a buffers[i] /
+ *                          local blocks of @a lengths[i] bytes, each separated
+ *                          by @a strides[i] bytes, starting at @a buffers[i],
+ *                          which are written contiguously starting at
  *                          @a remote_addrs[i]. When NULL, each element is
  *                          transferred once (equivalent to count=1, stride=0).
+ *                          Can be non-NULL only if the interface supports
+ *                          @ref UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY.
  * @param [in] strides      Array of strides in bytes per element, or NULL.
+ *                          Must be non-NULL if and only if @a counts is, and
+ *                          @a strides[i] must not be smaller than
+ *                          @a lengths[i].
  * @param [in] count        Number of elements in the arrays. Must not exceed
  *                          @ref uct_iface_attr_v2_max_put_sgl_zcopy_count
  *                          "uct_iface_attr_v2_t::max_put_sgl_zcopy_count".
@@ -1699,11 +1708,17 @@ uct_ep_put_sgl_zcopy(uct_ep_h ep, void * const *buffers,
  *                          @ref ::uct_rkey_unpack.
  * @param [in] counts       Array of repetition counts per element, or NULL.
  *                          When provided, element @a i represents @a counts[i]
- *                          blocks of @a lengths[i] bytes, each separated by
- *                          @a strides[i] bytes, starting at @a buffers[i] /
+ *                          local blocks of @a lengths[i] bytes, each separated
+ *                          by @a strides[i] bytes, starting at @a buffers[i],
+ *                          which are read contiguously starting at
  *                          @a remote_addrs[i]. When NULL, each element is
  *                          transferred once (equivalent to count=1, stride=0).
+ *                          Can be non-NULL only if the interface supports
+ *                          @ref UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY.
  * @param [in] strides      Array of strides in bytes per element, or NULL.
+ *                          Must be non-NULL if and only if @a counts is, and
+ *                          @a strides[i] must not be smaller than
+ *                          @a lengths[i].
  * @param [in] count        Number of elements in the arrays. Must not exceed
  *                          @ref uct_iface_attr_v2_max_get_sgl_zcopy_count
  *                          "uct_iface_attr_v2_t::max_get_sgl_zcopy_count".
