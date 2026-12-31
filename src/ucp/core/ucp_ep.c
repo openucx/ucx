@@ -1499,6 +1499,8 @@ ucp_ep_extract_failed_lanes(ucp_ep_h ep, ucp_lane_map_t lanes, uct_ep_h stub_ep,
         ucp_ep_release_id(ep);
         ucp_ep_update_flags(ep, UCP_EP_FLAG_FAILED,
                             UCP_EP_FLAG_LOCAL_CONNECTED);
+        /* The remote flush entries point to the UCT EPs being discarded */
+        ep->ext->flush_sys_dev_map = 0;
     }
 
     ucs_for_each_bit(lane, lanes) {
