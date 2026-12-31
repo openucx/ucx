@@ -1010,6 +1010,10 @@ void ucp_ep_flush_mem_completion(uct_completion_t *self);
 
 void ucp_ep_flush_request_ff(ucp_request_t *req, ucs_status_t status);
 
+void ucp_ep_flush_discard_completed(ucp_request_t *req);
+
+int ucp_ep_discard_defer_flush(ucp_request_t *req);
+
 void ucp_ep_pending_rma_reqs_add(ucp_request_t *req);
 
 void ucp_ep_pending_rma_reqs_block_flush(ucp_ep_h ep, ucp_request_t *req);
