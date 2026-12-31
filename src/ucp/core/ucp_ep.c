@@ -2623,7 +2623,7 @@ static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
     }
     ucp_ep_tf_set_request_id(ep, recovery_lanes, ep->ext->tf_request_id);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REQUEST, 0,
-                                   recovery_lanes, ep->ext->tf_request_id,
+                                   recovery_lanes, 0, ep->ext->tf_request_id,
                                    NULL);
     return 1;
 }
@@ -5750,8 +5750,8 @@ ucs_status_t ucp_ep_do_uct_ep_am_keepalive(ucp_ep_h ucp_ep, uct_ep_h uct_ep,
 
     UCS_STATIC_BITMAP_SET(&tl_bitmap, rsc_idx);
 
-    status = ucp_wireup_msg_prepare(ucp_ep, UCP_WIREUP_MSG_EP_CHECK,
-                                    &tl_bitmap, NULL, 0, 0, &wireup_msg,
+    status = ucp_wireup_msg_prepare(ucp_ep, UCP_WIREUP_MSG_EP_CHECK, &tl_bitmap,
+                                    NULL, 0, 0, 0, &wireup_msg,
                                     &wireup_msg_iov[1].iov_base,
                                     &wireup_msg_iov[1].iov_len);
     if (status != UCS_OK) {

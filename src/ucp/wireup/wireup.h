@@ -236,14 +236,11 @@ const char* ucp_wireup_msg_str(uint8_t msg_type);
  */
 ucs_status_t ucp_wireup_msg_progress(uct_pending_req_t *self);
 
-ucs_status_t
-ucp_wireup_msg_prepare(ucp_ep_h ep, uint8_t type,
-                       const ucp_tl_bitmap_t *tl_bitmap,
-                       const ucp_lane_index_t *lanes2remote,
-                       ucp_lane_map_t requested_lane_map,
-                       ucp_lane_map_t provided_lane_map,
-                       ucp_wireup_msg_t *msg_hdr, void **address_p,
-                       size_t *address_length_p);
+ucs_status_t ucp_wireup_msg_prepare(
+        ucp_ep_h ep, uint8_t type, const ucp_tl_bitmap_t *tl_bitmap,
+        const ucp_lane_index_t *lanes2remote, ucp_lane_map_t requested_lane_map,
+        ucp_lane_map_t provided_lane_map, ucp_lane_map_t connected_lane_map,
+        ucp_wireup_msg_t *msg_hdr, void **address_p, size_t *address_length_p);
 
 int ucp_wireup_msg_ack_cb_pred(const ucs_callbackq_elem_t *elem, void *arg);
 
@@ -315,13 +312,15 @@ typedef struct ucp_wireup_lane_token {
  * exchange and is echoed by the peer. @a rx_tokens supplies the RX section,
  * indexed by lane; NULL sends an empty one. The TX section is the snapshotted
  * token of each provided lane that was published for @a request_id.
- * For ACK, @a provided_lane_map reports connected lanes and carries no
- * lane addresses or TX tokens.
+ * @a connected_lane_map reports locally connected lanes in REPLY and ACK.
+ * For ACK, @a provided_lane_map is empty: no lane addresses or TX tokens.
  */
-void ucp_wireup_send_lanes_addr_msg(
-        ucp_ep_h ep, uint8_t msg_type, ucp_lane_map_t requested_lane_map,
-        ucp_lane_map_t provided_lane_map, uint32_t request_id,
-        const ucp_wireup_lane_token_t *rx_tokens);
+void ucp_wireup_send_lanes_addr_msg(ucp_ep_h ep, uint8_t msg_type,
+                                    ucp_lane_map_t requested_lane_map,
+                                    ucp_lane_map_t provided_lane_map,
+                                    ucp_lane_map_t connected_lane_map,
+                                    uint32_t request_id,
+                                    const ucp_wireup_lane_token_t *rx_tokens);
 
 
 /* Drop @a lanes from a parked LANES_ADDR reply. The reply is sent once
