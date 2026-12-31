@@ -110,16 +110,39 @@ template<doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
 UCS_F_DEVICE uint64_t
 uct_rc_mlx5_gda_refresh_rsvd_limit(uct_rc_gdaki_dev_ep_t *ep, unsigned cid)
 {
+    using scope = uct_rc_gdaki_scope<sharing_mode>;
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    uint16_t wqe_cnt;
     uint64_t pi;
-    uint64_t limit;
-    uint64_t old_limit;
 
-    pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
-    limit     = pi + ep->sq_wqe_num + 1;
-    old_limit = doca_gpu_dev_verbs_atomic_max<uint64_t, sharing_mode>(
-            &qp->sq_rsvd_limit, limit);
+    if (scope::cta) {
+        uint16_t wqe_cnt;
+
+        pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
+    } else {
+        cuda::atomic_ref<uint64_t, scope::thread_scope> rsvd_ref(
+                qp->sq_rsvd_index);
+        auto *cqe = reinterpret_cast<mlx5_cqe64*>(qp->cq_buff);
+
+        /* A delayed poller must decode the CQE against its earlier SQ index. */
+        const uint64_t rsvd_idx = rsvd_ref.load(cuda::memory_order_acquire);
+        const uint32_t data     = READ_ONCE(
+                *reinterpret_cast<uint32_t*>(&cqe->wqe_counter));
+        const uint64_t delta =
+                (rsvd_idx - uct_rc_mlx5_gda_bswap16(data)) & 0xffff;
+        if (((data >> 28) == DOCA_GPUNETIO_IB_MLX5_CQE_INVALID) ||
+            (delta > rsvd_idx)) {
+            cuda::atomic_ref<uint64_t, scope::thread_scope> limit_ref(
+                    qp->sq_rsvd_limit);
+
+            return limit_ref.load(cuda::memory_order_relaxed);
+        }
+        pi = rsvd_idx - delta;
+    }
+
+    const uint64_t limit = pi + ep->sq_wqe_num + 1;
+    const uint64_t old_limit =
+            doca_gpu_dev_verbs_atomic_max<uint64_t, sharing_mode>(
+                    &qp->sq_rsvd_limit, limit);
     return (old_limit > limit) ? old_limit : limit;
 }
 
@@ -127,28 +150,48 @@ template<doca_gpu_dev_verbs_resource_sharing_mode sharing_mode>
 UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
         uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
 {
+    using scope = uct_rc_gdaki_scope<sharing_mode>;
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    constexpr auto scope      = uct_rc_gdaki_scope<sharing_mode>::thread_scope;
-    cuda::atomic_ref<uint64_t, scope> rsvd_ref(qp->sq_rsvd_index);
-    cuda::atomic_ref<uint64_t, scope> limit_ref(qp->sq_rsvd_limit);
+    cuda::atomic_ref<uint64_t, scope::thread_scope> rsvd_ref(qp->sq_rsvd_index);
+    cuda::atomic_ref<uint64_t, scope::thread_scope> limit_ref(qp->sq_rsvd_limit);
 
-    const uint64_t wqe_base = rsvd_ref.fetch_add(count,
-                                                 cuda::memory_order_relaxed);
-    const uint64_t wqe_end  = wqe_base + count;
-    uint64_t limit          = limit_ref.load(cuda::memory_order_relaxed);
-    while (wqe_end > limit) {
-        limit = uct_rc_mlx5_gda_refresh_rsvd_limit<sharing_mode>(ep, cid);
-        if (wqe_end <= limit) {
-            break;
+    if (scope::cta) {
+        const uint64_t wqe_base =
+                rsvd_ref.fetch_add(count, cuda::memory_order_relaxed);
+        const uint64_t wqe_end = wqe_base + count;
+        uint64_t limit         = limit_ref.load(cuda::memory_order_relaxed);
+
+        while (wqe_end > limit) {
+            limit = uct_rc_mlx5_gda_refresh_rsvd_limit<sharing_mode>(ep, cid);
+            if (wqe_end <= limit) {
+                break;
+            }
+
+            uint64_t wqe_next = wqe_end;
+            if (rsvd_ref.compare_exchange_strong(wqe_next, wqe_base,
+                                                 cuda::memory_order_relaxed)) {
+                return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+            }
+            limit = limit_ref.load(cuda::memory_order_relaxed);
         }
 
-        uint64_t wqe_next = wqe_end;
-        if (rsvd_ref.compare_exchange_strong(wqe_next, wqe_base,
-                                             cuda::memory_order_relaxed)) {
-            return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
-        }
-        limit = limit_ref.load(cuda::memory_order_relaxed);
+        return wqe_base;
     }
+
+    uint64_t wqe_base = rsvd_ref.load(cuda::memory_order_relaxed);
+    uint64_t limit    = limit_ref.load(cuda::memory_order_relaxed);
+    uint64_t wqe_end;
+
+    do {
+        wqe_end = wqe_base + count;
+        if (wqe_end > limit) {
+            limit = uct_rc_mlx5_gda_refresh_rsvd_limit<sharing_mode>(ep, cid);
+            if (wqe_end > limit) {
+                return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
+            }
+        }
+    } while (!rsvd_ref.compare_exchange_weak(wqe_base, wqe_end,
+                                            cuda::memory_order_relaxed));
 
     return wqe_base;
 }
