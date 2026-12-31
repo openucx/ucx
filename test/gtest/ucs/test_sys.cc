@@ -10,6 +10,7 @@ extern "C" {
 #include <ucs/sys/lib.h>
 #include <ucs/sys/module.h>
 #include <ucs/sys/module_int.h>
+#include <ucs/sys/ptr_arith.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/sock.h>
 #include <ucs/type/spinlock.h>
@@ -155,6 +156,43 @@ UCS_TEST_F(test_sys, read_file_number) {
     test_read_file_number("42\n43", UCS_ERR_INVALID_PARAM);
     test_read_file_number("42\n43\n", UCS_ERR_INVALID_PARAM);
 }
+
+#if defined(SHM_HUGETLB) && defined(SHM_REMAP)
+UCS_TEST_F(test_sys, sysv_hugetlb_fixed)
+{
+    const ssize_t huge_page_size = ucs_get_huge_page_size();
+    const size_t page_size       = ucs_get_page_size();
+    size_t length                = page_size;
+    ucs_status_t status;
+    int shmid;
+
+    if (huge_page_size <= static_cast<ssize_t>(page_size)) {
+        UCS_TEST_SKIP_R("huge pages are not supported");
+    }
+
+    /* Keep both neighbors and the entire rounded mapping in the reservation. */
+    ucs::mmap_fixed_address region(2 * huge_page_size);
+    char *base = static_cast<char*>(*region);
+    char *ptr  = ucs_align_up_pow2_ptr(base + page_size, huge_page_size);
+    void *addr = ptr;
+
+    ptr[-1]        = 'a';
+    ptr[page_size] = 'b';
+    status         = ucs_sysv_alloc(&length, SIZE_MAX, &addr, SHM_HUGETLB,
+                                    "fixed_hugetlb", &shmid);
+    EXPECT_EQ('a', ptr[-1]);
+    EXPECT_EQ('b', ptr[page_size]);
+    if (status == UCS_ERR_NO_MEMORY) {
+        UCS_TEST_SKIP_R("SysV huge pages are unavailable");
+    }
+
+    EXPECT_EQ(UCS_ERR_EXCEEDS_LIMIT, status);
+    if (status == UCS_OK) {
+        ASSERT_UCS_OK(ucs_sysv_free(addr));
+        region.mark_unmapped(addr, length);
+    }
+}
+#endif
 
 UCS_TEST_F(test_sys, uuid) {
     std::set<uint64_t> uuids;

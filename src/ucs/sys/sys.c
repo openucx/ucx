@@ -808,6 +808,46 @@ static ssize_t ucs_get_huge_pages_count()
 
     return huge_page_count;
 }
+
+static int ucs_sysv_is_hugetlb_group_member(void)
+{
+    ucs_status_t status;
+    long gid;
+    gid_t *groups;
+    size_t size;
+    int count, i;
+
+    status = ucs_read_file_number(&gid, 1, "/proc/sys/vm/hugetlb_shm_group");
+    if ((status != UCS_OK) || (gid < 0)) {
+        return 0;
+    }
+
+    /* getgroups() may omit the effective group. */
+    if (gid == getegid()) {
+        return 1;
+    }
+
+    count = getgroups(0, NULL);
+    if (count <= 0) {
+        return 0;
+    }
+
+    size   = count * sizeof(*groups);
+    groups = ucs_alloc_on_stack(size, "hugetlb_groups");
+    if (groups == NULL) {
+        return 0;
+    }
+
+    count = getgroups(count, groups);
+    for (i = 0; i < count; ++i) {
+        if (groups[i] == gid) {
+            break;
+        }
+    }
+
+    ucs_free_on_stack(groups, size);
+    return i < count;
+}
 #endif /* SHM_HUGETLB */
 
 size_t ucs_get_phys_mem_size()
@@ -1052,10 +1092,9 @@ static int ucs_sys_get_mlock_cap()
 static void ucs_sysv_shmget_error_check_EPERM(int flags, char *buf, size_t max)
 {
     if (!ucs_sys_get_mlock_cap()) {
-        /* detected missing CAP_IPC_LOCK */
         snprintf(buf, max,
-                 ", please check for CAP_IPC_LOCK privilege for using "
-                 "SHM_HUGETLB");
+                 ", please check CAP_IPC_LOCK or membership in "
+                 "vm.hugetlb_shm_group for SHM_HUGETLB");
     }
 }
 #endif
@@ -1131,13 +1170,23 @@ ucs_status_t ucs_sysv_alloc(size_t *size, size_t max_size, void **address_p,
 #ifdef SHM_HUGETLB
     if (flags & SHM_HUGETLB) {
         huge_page_size = ucs_get_huge_page_size();
-        if ((huge_page_size <= 0) || (ucs_get_huge_pages_count() <= 0) ||
-            !ucs_sys_get_mlock_cap()) {
+        if ((huge_page_size <= 0) || (ucs_get_huge_pages_count() <= 0)) {
             ucs_debug("SHM_HUGETLB are not supported on the system");
             return UCS_ERR_NO_MEMORY; /* SHM_HUGETLB not supported */
         }
 
+        if (!ucs_sys_get_mlock_cap() && !ucs_sysv_is_hugetlb_group_member()) {
+            ucs_debug("SHM_HUGETLB requires CAP_IPC_LOCK or membership in "
+                      "vm.hugetlb_shm_group");
+            return UCS_ERR_NO_MEMORY;
+        }
+
         alloc_size = ucs_align_up(*size, huge_page_size);
+        /* SHM_REMAP must not replace pages outside the requested range. */
+        if ((*address_p != NULL) &&
+            (alloc_size > ucs_align_up(*size, ucs_get_page_size()))) {
+            return UCS_ERR_EXCEEDS_LIMIT;
+        }
     } else
 #endif
     {
