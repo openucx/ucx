@@ -1,5 +1,6 @@
 /**
  * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2017-2026. ALL RIGHTS RESERVED.
+ * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -9,10 +10,10 @@
 
 #include "gdr_copy_md.h"
 
-#include <dlfcn.h>
 #include <string.h>
 #include <limits.h>
 #include <ucs/debug/log.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/string.h>
 #include <ucs/sys/sys.h>
 #include <ucs/sys/ptr_arith.h>
@@ -72,59 +73,24 @@ static int uct_gdr_copy_using_dmabuf(gdr_t gdr_ctx)
 #if HAVE_DECL_GDR_GET_ATTRIBUTE && HAVE_DECL_GDR_ATTR_USING_DMA_BUF_MMAP
     typedef int (*uct_gdr_get_attribute_func_t)(gdr_t, gdr_attr_t, int*);
     uct_gdr_get_attribute_func_t get_attribute;
-    Dl_info lib_info, attr_info;
-    void *dl_handle;
-    const char *error;
     int using_dmabuf;
     int ret;
 
-    /* Resolve the optional query in the runtime which created this context. */
-    if (dladdr(gdr_open, &lib_info) == 0) {
-        ucs_debug("could not identify GDRCopy runtime providing gdr_open");
-        return 0;
-    }
-
-    dl_handle = dlopen(lib_info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-    if (dl_handle == NULL) {
-        error = dlerror();
-        ucs_debug("could not open loaded GDRCopy runtime: %s",
-                  (error != NULL) ? error : "unknown error");
-        return 0;
-    }
-
-    get_attribute = (uct_gdr_get_attribute_func_t)dlsym(dl_handle,
-                                                        "gdr_get_attribute");
+    /* Resolve the optional query in the runtime which created this context.
+     * The runtime stays loaded as a dependency of this module. */
+    get_attribute = (uct_gdr_get_attribute_func_t)
+            ucs_sys_lib_dlsym(gdr_open, "gdr_get_attribute");
     if (get_attribute == NULL) {
-        ucs_debug("gdr_get_attribute is not available in loaded GDRCopy "
-                  "runtime");
-        goto err_dlclose;
-    }
-
-    if (dladdr(get_attribute, &attr_info) == 0) {
-        ucs_debug("could not identify GDRCopy runtime providing "
-                  "gdr_get_attribute");
-        goto err_dlclose;
-    }
-
-    if (attr_info.dli_fbase != lib_info.dli_fbase) {
-        ucs_debug("gdr_get_attribute library %p differs from gdr_open "
-                  "library %p",
-                  attr_info.dli_fbase, lib_info.dli_fbase);
-        goto err_dlclose;
+        return 0;
     }
 
     ret = get_attribute(gdr_ctx, GDR_ATTR_USING_DMA_BUF_MMAP, &using_dmabuf);
-    dlclose(dl_handle);
     if (ret != 0) {
         ucs_debug("failed to query GDRCopy DMA-BUF backend: %d", ret);
         return 0;
     }
 
     return using_dmabuf;
-
-err_dlclose:
-    dlclose(dl_handle);
-    return 0;
 #else
     return 0;
 #endif
@@ -182,6 +148,11 @@ static ucs_config_field_t uct_gdr_copy_md_config_table[] = {
      ucs_offsetof(uct_gdr_copy_md_config_t, use_pcie),
      UCS_CONFIG_TYPE_TERNARY_AUTO},
 
+    {"CUDA_ASYNC", "yes",
+     "Enable GDRCopy for CUDA stream-ordered allocations when GDRCopy 2.6 "
+     "or newer uses DMA-BUF mmap and the CUDA driver API is 13.5 or newer.",
+     ucs_offsetof(uct_gdr_copy_md_config_t, cuda_async), UCS_CONFIG_TYPE_BOOL},
+
     {"", "RCACHE_PURGE_ON_FORK=n", NULL,
      ucs_offsetof(uct_gdr_copy_md_config_t, rcache_config),
      UCS_CONFIG_TYPE_TABLE(ucs_config_rcache_table)},
@@ -203,6 +174,12 @@ uct_gdr_copy_md_query(uct_md_h uct_md, uct_md_attr_v2_t *md_attr)
     /* Pinning goes through nvidia_p2p_get_pages, which the driver refuses
      * for memory it did not allocate as GPUDirect RDMA capable */
     md_attr->required_mem_flags = UCS_MEM_FLAG_GDR_CAPABLE;
+
+    if (md->cuda_async_supported) {
+        md_attr->stream_ordered_mem_types =
+                UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
+                UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED);
+    }
 
     /* In absence of own cache require proper alignment from the global cache */
     if (md->rcache == NULL) {
@@ -625,6 +602,7 @@ uct_gdr_copy_md_create(uct_component_t *component,
     md->reg_cost        = md_config->uc_reg_cost;
     md->super.ops       = &uct_gdr_copy_md_ops;
     md->rcache          = NULL;
+    md->cuda_async      = md_config->cuda_async;
     status              = uct_gdr_copy_use_pcie_params_get(md_config->use_pcie,
                                                            &md->pin_gdr_flags,
                                                            &md->pin_pcie_fallback);
@@ -638,6 +616,9 @@ uct_gdr_copy_md_create(uct_component_t *component,
         status = UCS_ERR_IO_ERROR;
         goto err_free;
     }
+
+    md->cuda_async_supported = md->cuda_async &&
+                               uct_gdr_copy_cuda_async_detect(md->gdrcpy_ctx);
 
     if (!md_config->enable_rcache) {
         goto out;
@@ -701,6 +682,13 @@ uct_gdr_copy_md_open(uct_component_t *component, const char *md_name,
             ucs_error("inconsistent gdr_copy rcache enable param");
             status = UCS_ERR_INVALID_PARAM;
         } else {
+            if (uct_gdr_copy_context.md->cuda_async != md_config->cuda_async) {
+                ucs_debug("gdr_copy shared MD keeps CUDA_ASYNC %s "
+                          "(requested %s)",
+                          uct_gdr_copy_context.md->cuda_async ? "yes" : "no",
+                          md_config->cuda_async ? "yes" : "no");
+            }
+
             status = uct_gdr_copy_use_pcie_params_get(md_config->use_pcie,
                                                       &new_pin_flags,
                                                       &new_pin_fallback);

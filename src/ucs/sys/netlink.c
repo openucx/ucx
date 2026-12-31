@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2025-2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -10,18 +10,21 @@
 
 #include "netlink.h"
 
+#include <ucs/config/global_opts.h>
 #include <ucs/datastruct/khash.h>
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
 #include <ucs/sys/compiler.h>
 #include <ucs/sys/sock.h>
 #include <ucs/sys/sys.h>
+#include <ucs/time/time.h>
 #include <ucs/type/status.h>
 #include <ucs/type/init_once.h>
 
 #include <errno.h>
 #include <limits.h>
 #include <linux/rtnetlink.h>
+#include <poll.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -40,6 +43,9 @@
 
 /* 198.51.100.1, a TEST-NET-2 address which is not assigned to any host */
 #define UCS_NETLINK_TEST_NET_2_ADDR 0xc6336401
+
+/* How many times to read again a dump which was interrupted by a change */
+#define UCS_NETLINK_DUMP_INTR_RETRIES 3
 
 
 typedef struct {
@@ -74,6 +80,7 @@ typedef struct {
 
 typedef struct {
     ucs_status_t        status;
+    ucs_time_t          lookup_time;
     ucs_netlink_route_t route;
 } ucs_netlink_route_result_t;
 
@@ -113,9 +120,13 @@ static khash_t(ucs_netlink_vrf_cache) ucs_netlink_vrf_master_cache;
 UCS_ARRAY_DECLARE_TYPE(ucs_netlink_host_addrs_t, unsigned,
                        struct sockaddr_storage);
 
-/* Addresses of all network interfaces, in all routing domains */
+/* Addresses of all network interfaces, in all routing domains, and the time
+ * they were last read from the kernel */
 static ucs_netlink_host_addrs_t ucs_netlink_host_addrs =
         UCS_ARRAY_DYNAMIC_INITIALIZER;
+static ucs_time_t ucs_netlink_host_addrs_time;
+static int ucs_netlink_host_addrs_read;
+static pthread_mutex_t ucs_netlink_host_addrs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Look up an initialized VRF cache */
 static int ucs_netlink_vrf_master_lookup(int if_index)
@@ -135,6 +146,37 @@ static inline int ucs_netlink_is_msg_done(const struct nlmsghdr *nlh)
     return (nlh->nlmsg_type == NLMSG_DONE);
 }
 
+/* Check whether an error message replies to a route lookup, not a dump */
+static int ucs_netlink_is_route_lookup_error(const struct nlmsghdr *nlh)
+{
+    const struct nlmsgerr *nlerr = NLMSG_DATA(nlh);
+
+    return (nlh->nlmsg_type == NLMSG_ERROR) &&
+           (nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(*nlerr))) &&
+           (nlerr->msg.nlmsg_type == RTM_GETROUTE) &&
+           !(nlerr->msg.nlmsg_flags & NLM_F_DUMP);
+}
+
+static ucs_status_t
+ucs_netlink_error_status(const struct nlmsghdr *nlh, int err)
+{
+    switch (err) {
+    case -ENETUNREACH:
+    case -EHOSTUNREACH:
+        /* Route lookups fail with these errors when the kernel has no route */
+        return UCS_ERR_UNREACHABLE;
+    case -EACCES:
+        /* Route lookups fail with this error on prohibit routes */
+        return ucs_netlink_is_route_lookup_error(nlh) ? UCS_ERR_UNREACHABLE :
+                                                        UCS_ERR_IO_ERROR;
+    case -ENOBUFS:
+    case -ENOMEM:
+        return UCS_ERR_NO_MEMORY;
+    default:
+        return UCS_ERR_IO_ERROR;
+    }
+}
+
 static ucs_status_t ucs_netlink_socket_init(int *fd_p, int protocol)
 {
     struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
@@ -144,12 +186,13 @@ static ucs_status_t ucs_netlink_socket_init(int *fd_p, int protocol)
     if (status != UCS_OK) {
         ucs_error("failed to create netlink socket: %s",
                   ucs_status_string(status));
+        status = UCS_ERR_NO_RESOURCE;
         goto err;
     }
 
     if (bind(*fd_p, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         ucs_error("failed to bind netlink socket %d: %m", *fd_p);
-        status = UCS_ERR_IO_ERROR;
+        status = UCS_ERR_NO_RESOURCE;
         goto err_close_socket;
     }
 
@@ -204,10 +247,44 @@ ucs_status_t ucs_netlink_parse_msg(const void *msg, size_t msg_len,
 err:
     ucs_log(err_log_level, "received error response from netlink err %d: %s",
             err, strerror(-err));
-    /* Route lookups fail with these errors when the kernel has no route */
-    return ((err == -ENETUNREACH) || (err == -EHOSTUNREACH)) ?
-                   UCS_ERR_UNREACHABLE :
-                   UCS_ERR_IO_ERROR;
+    return ucs_netlink_error_status(nlh, err);
+}
+
+/* Wait for the next datagram of a reply, so that a reply which never comes,
+ * e.g. after a missed end of a dump, fails the request instead of blocking */
+static ucs_status_t
+ucs_netlink_wait_reply(int fd, const struct nlmsghdr *nlh)
+{
+    double timeout    = ucs_global_opts.netlink_timeout;
+    ucs_time_t start  = ucs_get_time();
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    double remaining_ms;
+    int timeout_ms, ret;
+
+    /* poll() is not restarted after a signal handler, even with SA_RESTART */
+    do {
+        if (timeout == UCS_INFINITY) {
+            timeout_ms = -1;
+        } else {
+            remaining_ms = (timeout - ucs_time_to_sec(ucs_get_time() - start)) *
+                           UCS_MSEC_PER_SEC;
+            timeout_ms   = ucs_min(ucs_max(ceil(remaining_ms), 0.0), INT_MAX);
+        }
+
+        ret = poll(&pfd, 1, timeout_ms);
+    } while ((ret < 0) && (errno == EINTR));
+
+    if (ret < 0) {
+        ucs_error("poll(fd %d) failed: %m", fd);
+        return UCS_ERR_IO_ERROR;
+    } else if (ret == 0) {
+        ucs_error("no reply to netlink request type %u flags 0x%x on fd %d "
+                  "within %.3f seconds", nlh->nlmsg_type, nlh->nlmsg_flags, fd,
+                  timeout);
+        return UCS_ERR_TIMED_OUT;
+    }
+
+    return UCS_OK;
 }
 
 ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
@@ -247,17 +324,25 @@ ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
     if (status != UCS_OK) {
         ucs_error("failed to send netlink message on fd=%d: %s",
                   netlink_fd, ucs_status_string(status));
+        status = UCS_ERR_NO_RESOURCE;
         goto out;
     }
 
     /* get message size */
     do {
+        status = ucs_netlink_wait_reply(netlink_fd, &nlh);
+        if (status != UCS_OK) {
+            status = UCS_ERR_NO_RESOURCE;
+            goto out;
+        }
+
         recv_msg_len = 0;
         status = ucs_socket_recv_nb(netlink_fd, NULL, MSG_PEEK | MSG_TRUNC,
                                     &recv_msg_len);
         if (status != UCS_OK) {
             ucs_error("failed to get netlink message size %d (%s)",
                     status, ucs_status_string(status));
+            status = UCS_ERR_NO_RESOURCE;
             goto out;
         }
 
@@ -274,6 +359,7 @@ ucs_status_t ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
             ucs_error("failed to receive netlink message on fd=%d: %s",
                     netlink_fd, ucs_status_string(status));
             ucs_free(recv_msg);
+            status = UCS_ERR_NO_RESOURCE;
             goto out;
         }
 
@@ -318,7 +404,7 @@ ucs_netlink_get_route_info(const struct rtattr *rta, int len, int *if_index_p,
     return UCS_OK;
 }
 
-static ucs_status_t
+ucs_status_t
 ucs_netlink_parse_rt_entry_cb(const struct nlmsghdr *nlh, void *arg)
 {
     const struct rtmsg *rt_msg = NLMSG_DATA(nlh);
@@ -328,6 +414,19 @@ ucs_netlink_parse_rt_entry_cb(const struct nlmsghdr *nlh, void *arg)
     int iface_index;
     khiter_t iter;
     int khret;
+
+    if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*rt_msg))) {
+        ucs_debug("netlink route message is too short (%u bytes)",
+                  nlh->nlmsg_len);
+        return UCS_INPROGRESS;
+    }
+
+    /* A non-unicast default route (e.g. TPROXY local default, IPv6
+     * unreachable default on lo) matches any destination, so it says nothing
+     * about reachability. */
+    if ((rt_msg->rtm_dst_len == 0) && (rt_msg->rtm_type != RTN_UNICAST)) {
+        return UCS_INPROGRESS;
+    }
 
     if (ucs_netlink_get_route_info(RTM_RTA(rt_msg), RTM_PAYLOAD(nlh),
                                    &iface_index, &dst_in_addr,
@@ -776,8 +875,10 @@ ucs_status_t ucs_netlink_route_get(const struct sockaddr *sa_remote,
 {
     ucs_netlink_route_result_t *result;
     ucs_netlink_route_key_t key;
+    ucs_netlink_route_t route;
     ucs_status_t status;
     size_t addr_size;
+    ucs_time_t now;
     khiter_t iter;
     int khret;
 
@@ -786,6 +887,10 @@ ucs_status_t ucs_netlink_route_get(const struct sockaddr *sa_remote,
 
     if (!ucs_netlink_is_fib_match_supported()) {
         return UCS_ERR_UNSUPPORTED;
+    }
+
+    if (ucs_global_opts.netlink_route_cache_ttl == 0) {
+        return ucs_netlink_route_lookup(sa_remote, sa_local, if_index, route_p);
     }
 
     status = ucs_sockaddr_inet_addr_sizeof(sa_remote, &addr_size);
@@ -802,6 +907,23 @@ ucs_status_t ucs_netlink_route_get(const struct sockaddr *sa_remote,
     key.family   = sa_remote->sa_family;
 
     pthread_mutex_lock(&ucs_netlink_route_cache_lock);
+    now  = ucs_get_time();
+    iter = kh_get(ucs_netlink_route_cache, &ucs_netlink_route_cache, key);
+    if (iter != kh_end(&ucs_netlink_route_cache)) {
+        result = &kh_val(&ucs_netlink_route_cache, iter);
+        if (ucs_time_to_sec(now - result->lookup_time) <
+            ucs_global_opts.netlink_route_cache_ttl) {
+            goto out_result;
+        }
+    }
+
+    /* The lock is not held while waiting for the kernel, so that lookups of
+     * other threads are not delayed. Threads which miss the same destination
+     * at the same time each look it up. */
+    pthread_mutex_unlock(&ucs_netlink_route_cache_lock);
+    status = ucs_netlink_route_lookup(sa_remote, sa_local, if_index, &route);
+    pthread_mutex_lock(&ucs_netlink_route_cache_lock);
+
     iter = kh_put(ucs_netlink_route_cache, &ucs_netlink_route_cache, key,
                   &khret);
     if (khret == UCS_KH_PUT_FAILED) {
@@ -811,17 +933,33 @@ ucs_status_t ucs_netlink_route_get(const struct sockaddr *sa_remote,
     }
 
     result = &kh_val(&ucs_netlink_route_cache, iter);
-    if (khret != UCS_KH_PUT_KEY_PRESENT) {
-        result->status = ucs_netlink_route_lookup(sa_remote, sa_local, if_index,
-                                                  &result->route);
+    if ((khret == UCS_KH_PUT_KEY_PRESENT) && (result->lookup_time > now)) {
+        /* Another thread updated the entry after a later lookup meanwhile */
+        goto out_result;
     }
 
+    if ((status == UCS_OK) || (status == UCS_ERR_UNREACHABLE)) {
+        if (status == UCS_OK) {
+            result->route = route;
+        }
+
+        result->status      = status;
+        result->lookup_time = now;
+    } else if ((khret != UCS_KH_PUT_KEY_PRESENT) ||
+               ((status != UCS_ERR_NO_RESOURCE) &&
+                (status != UCS_ERR_NO_MEMORY))) {
+        kh_del(ucs_netlink_route_cache, &ucs_netlink_route_cache, iter);
+        goto out_unlock;
+    } else {
+        /* No answer from the kernel: keep the previous result until the next
+         * TTL, so that the failure is not logged at every call */
+        result->lookup_time = now;
+    }
+
+out_result:
     status = result->status;
     if (status == UCS_OK) {
         *route_p = result->route;
-    } else if (status != UCS_ERR_UNREACHABLE) {
-        /* Other errors can be transient */
-        kh_del(ucs_netlink_route_cache, &ucs_netlink_route_cache, iter);
     }
 
 out_unlock:
@@ -873,8 +1011,9 @@ ucs_status_t ucs_netlink_kernel_route_matches(int if_index,
 static ucs_status_t
 ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
 {
-    const struct ifaddrmsg *ifa_msg = NLMSG_DATA(nlh);
-    const void *in_addr             = NULL;
+    ucs_netlink_host_addrs_t *host_addrs = arg;
+    const struct ifaddrmsg *ifa_msg      = NLMSG_DATA(nlh);
+    const void *in_addr                  = NULL;
     struct sockaddr_storage *addr;
     const struct rtattr *rta;
     int len;
@@ -899,47 +1038,82 @@ ucs_netlink_parse_host_addr_cb(const struct nlmsghdr *nlh, void *arg)
         return UCS_INPROGRESS;
     }
 
-    addr = ucs_array_append(&ucs_netlink_host_addrs,
+    addr = ucs_array_append(host_addrs,
                             ucs_error("could not allocate host address");
                             return UCS_ERR_NO_MEMORY);
 
     memset(addr, 0, sizeof(*addr));
     addr->ss_family = ifa_msg->ifa_family;
     if (ucs_sockaddr_set_inet_addr((struct sockaddr*)addr, in_addr) != UCS_OK) {
-        ucs_array_pop_back(&ucs_netlink_host_addrs);
+        ucs_array_pop_back(host_addrs);
         return UCS_ERR_IO_ERROR;
     }
 
     return UCS_INPROGRESS;
 }
 
-static void ucs_netlink_init_host_addrs(void)
+/* Read the host addresses again when they are older than the route cache TTL.
+ * A dump interrupted by an address change is read again, and kept if it is
+ * still interrupted, since it is wrong only about the changed addresses. A
+ * failed read keeps the previous addresses until the next TTL, so that the
+ * failure is not logged at every call. The TTL starts when the read finishes,
+ * since a timed out read can take longer than the TTL. */
+static void ucs_netlink_update_host_addrs(void)
 {
-    static ucs_init_once_t init_once = UCS_INIT_ONCE_INITIALIZER;
-    struct ifaddrmsg ifa_msg         = {.ifa_family = AF_UNSPEC};
+    ucs_netlink_host_addrs_t host_addrs = UCS_ARRAY_DYNAMIC_INITIALIZER;
+    struct ifaddrmsg ifa_msg            = {.ifa_family = AF_UNSPEC};
+    ucs_time_t now                      = ucs_get_time();
+    ucs_status_t status;
+    unsigned retry;
 
-    UCS_INIT_ONCE(&init_once) {
-        ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR, NLM_F_DUMP,
-                                 &ifa_msg, sizeof(ifa_msg),
-                                 ucs_netlink_parse_host_addr_cb, NULL,
-                                 UCS_LOG_LEVEL_ERROR);
+    if (ucs_netlink_host_addrs_read &&
+        (ucs_time_to_sec(now - ucs_netlink_host_addrs_time) <
+         ucs_global_opts.netlink_route_cache_ttl)) {
+        return;
     }
+
+    for (retry = 0;; ++retry) {
+        status = ucs_netlink_send_request(NETLINK_ROUTE, RTM_GETADDR,
+                                          NLM_F_DUMP, &ifa_msg,
+                                          sizeof(ifa_msg),
+                                          ucs_netlink_parse_host_addr_cb,
+                                          &host_addrs, UCS_LOG_LEVEL_ERROR);
+        if ((status != UCS_ERR_BUSY) ||
+            (retry == UCS_NETLINK_DUMP_INTR_RETRIES)) {
+            break;
+        }
+
+        ucs_array_clear(&host_addrs);
+    }
+
+    if ((status == UCS_OK) || (status == UCS_ERR_BUSY)) {
+        ucs_array_cleanup_dynamic(&ucs_netlink_host_addrs);
+        ucs_netlink_host_addrs = host_addrs;
+    } else {
+        ucs_array_cleanup_dynamic(&host_addrs);
+    }
+
+    ucs_netlink_host_addrs_read = 1;
+    ucs_netlink_host_addrs_time = ucs_get_time();
 }
 
 int ucs_netlink_is_host_addr(const struct sockaddr *sa)
 {
     const struct sockaddr_storage *addr;
+    int found = 0;
 
-    ucs_netlink_init_host_addrs();
-
+    pthread_mutex_lock(&ucs_netlink_host_addrs_lock);
+    ucs_netlink_update_host_addrs();
     ucs_array_for_each(addr, &ucs_netlink_host_addrs) {
         if ((addr->ss_family == sa->sa_family) &&
             !ucs_sockaddr_ip_cmp((const struct sockaddr*)addr, sa)) {
-            return 1;
+            found = 1;
+            break;
         }
     }
+    pthread_mutex_unlock(&ucs_netlink_host_addrs_lock);
 
-    return 0;
+    return found;
 }
 
 static int ucs_netlink_is_vrf_kind(const struct rtattr *rta)

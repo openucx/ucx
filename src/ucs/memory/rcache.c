@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2018. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  * Copyright (C) Huawei Technologies Co., Ltd. 2021.  ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
@@ -114,7 +114,7 @@ ucs_config_field_t ucs_config_rcache_table[] = {
      "Purge registration cache upon fork",
      ucs_offsetof(ucs_rcache_config_t, purge_on_fork), UCS_CONFIG_TYPE_BOOL},
 
-    {"RCACHE_MERGE_ADJACENT", "n", "Merge adjacent registration cache regions",
+    {"RCACHE_MERGE_ADJACENT", "y", "Merge adjacent registration cache regions",
      ucs_offsetof(ucs_rcache_config_t, merge_adjacent), UCS_CONFIG_TYPE_BOOL},
 
     {NULL}
@@ -1114,9 +1114,9 @@ retry:
             ucs_free(region);
             goto out_unlock;
         }
-
-        ucs_rcache_lru_evict(rcache);
     }
+
+    ucs_rcache_lru_evict(rcache);
 
     UCS_STATS_UPDATE_COUNTER(rcache->stats, UCS_RCACHE_MISSES, 1);
 

@@ -188,6 +188,24 @@ uct_ib_mlx5_poll_cq(uct_ib_iface_t *iface, uct_ib_mlx5_cq_t *cq, int poll_flags,
 }
 
 
+/**
+ * Check whether a poll which did not return a CQE consumed one, for example an
+ * error CQE handled by the check callback. Such a CQE must be reported as
+ * progress, otherwise the caller may arm the CQ while more CQEs are pending,
+ * and the CQ may not generate an event for them.
+ *
+ * @param cq     CQ which was polled.
+ * @param cq_ci  CQ consumer index before the poll.
+ *
+ * @return 1 if the poll consumed a CQE, 0 otherwise.
+ */
+static UCS_F_ALWAYS_INLINE unsigned
+uct_ib_mlx5_cq_consumed(const uct_ib_mlx5_cq_t *cq, unsigned cq_ci)
+{
+    return cq->cq_ci != cq_ci;
+}
+
+
 static UCS_F_ALWAYS_INLINE uint16_t
 uct_ib_mlx5_txwq_update_bb(uct_ib_mlx5_txwq_t *wq, uint16_t hw_ci)
 {

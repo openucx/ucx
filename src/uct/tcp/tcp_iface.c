@@ -425,7 +425,12 @@ static void uct_tcp_iface_handle_events(void *callback_data,
     unsigned *count  = (unsigned*)arg;
     uct_tcp_ep_t *ep = (uct_tcp_ep_t*)callback_data;
 
-    ucs_assertv(ep->conn_state != UCT_TCP_EP_CONN_STATE_CLOSED, "ep=%p", ep);
+    if (ucs_unlikely(ep->conn_state == UCT_TCP_EP_CONN_STATE_CLOSED)) {
+        /* Handling an earlier event of the same batch closed the endpoint and
+         * removed it from the event set */
+        ucs_assertv(ep->events == 0, "ep=%p events=0x%x", ep, ep->events);
+        return;
+    }
 
     if (events & UCS_EVENT_SET_EVREAD) {
         *count += uct_tcp_ep_cm_state[ep->conn_state].rx_progress(ep);
@@ -748,6 +753,7 @@ static uct_iface_internal_ops_t uct_tcp_iface_internal_ops = {
     .iface_is_reachable_v2  = uct_tcp_iface_is_reachable_v2,
     .ep_is_connected        = uct_tcp_ep_is_connected,
     .ep_get_device_ep       = (uct_ep_get_device_ep_func_t)ucs_empty_function_return_unsupported,
+    .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
     .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
 };
 

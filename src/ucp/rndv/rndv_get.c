@@ -49,13 +49,7 @@ ucp_proto_rndv_get_common_probe(const ucp_proto_init_params_t *init_params,
                                UCP_PROTO_COMMON_INIT_FLAG_MIN_FRAG,
         .super.exclude_map   = 0,
         .super.reg_mem_info  = *reg_mem_info,
-        .max_lanes           = context->config.ext.max_rndv_lanes,
-        .use_device_num_paths  =
-                (context->config.ext.max_rndv_lanes_config ==
-                 UCS_ULUNITS_AUTO) &&
-                (ucp_proto_select_op_attr_unpack(
-                         init_params->select_param->op_attr) &
-                 UCP_OP_ATTR_FLAG_MULTI_SEND),
+        .max_rails           = context->config.ext.max_rndv_rails,
         .min_chunk           = context->config.ext.min_rndv_chunk_size,
         .initial_reg_md_map  = initial_reg_md_map,
         .first.tl_cap_flags  = UCT_IFACE_FLAG_GET_ZCOPY,

@@ -72,16 +72,6 @@ UCS_TEST_P(test_ucp_context, max_hca_per_gpu_config)
     EXPECT_EQ(2u, ucp_reg_devices_count(e->ucph()->config.ext.max_hca_per_gpu));
 }
 
-UCS_TEST_P(test_ucp_context, max_lanes_inf_config)
-{
-    modify_config("MAX_RNDV_RAILS", "inf");
-    modify_config("MAX_RMA_RAILS", "inf");
-
-    entity *e = create_entity();
-    EXPECT_EQ(UCP_MAX_LANES, e->ucph()->config.ext.max_rndv_lanes);
-    EXPECT_EQ(UCP_MAX_LANES, e->ucph()->config.ext.max_rma_lanes);
-}
-
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_context, all, "all")
 
 class test_ucp_context_gpu_nic_assignment : public test_ucp_context {
@@ -193,6 +183,15 @@ protected:
     void expect_init_rejected(const char *name)
     {
         const std::string value = std::to_string(UCP_MAX_LANES + 1);
+
+        expect_init_rejected(name, value,
+                             std::string("UCX_") + name + " " + value +
+                                     " exceeds");
+    }
+
+    void expect_init_rejected(const char *name, const std::string &value,
+                              const std::string &error)
+    {
         ucs::handle<ucp_config_t*> config;
         ucp_context_h ucph;
         ucs_status_t status;
@@ -208,16 +207,40 @@ protected:
             status = ucp_init(&get_variant_ctx_params(), config.get(), &ucph);
         }
 
-        EXPECT_EQ(UCS_ERR_INVALID_PARAM, status);
+        EXPECT_EQ(UCS_ERR_INVALID_PARAM, status) << name << "=" << value;
         if (status == UCS_OK) {
             ucp_cleanup(ucph);
         }
 
         ASSERT_GT(m_errors.size(), num_errors);
-        EXPECT_NE(std::string::npos,
-                  m_errors.back().find(std::string("UCX_") + name + " " +
-                                       value + " exceeds"))
+        EXPECT_NE(std::string::npos, m_errors.back().find(error))
                 << m_errors.back();
+    }
+
+    static void expect_rails_config(const ucp_max_rails_t &rails,
+                                    unsigned max_lanes,
+                                    unsigned max_assigned_lanes)
+    {
+        EXPECT_EQ(max_lanes, rails.max_lanes);
+        EXPECT_EQ(max_assigned_lanes, rails.max_assigned_lanes);
+    }
+
+    void expect_rails(const char *value, unsigned max_lanes,
+                      unsigned max_assigned_lanes)
+    {
+        SCOPED_TRACE(value);
+
+        modify_config("MAX_RNDV_RAILS", value);
+        modify_config("MAX_RMA_RAILS", value);
+
+        const ucp_context_config_t &config = create_entity()->ucph()->config.ext;
+
+        expect_rails_config(config.max_rndv_rails, max_lanes,
+                            max_assigned_lanes);
+        expect_rails_config(config.max_rma_rails, max_lanes,
+                            max_assigned_lanes);
+        EXPECT_FALSE(config.max_rndv_rails.is_auto);
+        EXPECT_FALSE(config.max_rma_rails.is_auto);
     }
 };
 
@@ -245,10 +268,59 @@ UCS_TEST_P(test_ucp_context_max_rails, max_rails_at_limit)
     modify_config("MAX_RNDV_RAILS", value);
     modify_config("MAX_RMA_RAILS", value);
 
-    entity *e = create_entity();
-    EXPECT_EQ(max_lanes, e->ucph()->config.ext.max_eager_lanes);
-    EXPECT_EQ(max_lanes, e->ucph()->config.ext.max_rndv_lanes);
-    EXPECT_EQ(max_lanes, e->ucph()->config.ext.max_rma_lanes);
+    const ucp_context_config_t &config = create_entity()->ucph()->config.ext;
+    EXPECT_EQ(max_lanes, config.max_eager_lanes);
+    expect_rails_config(config.max_rndv_rails, max_lanes, max_lanes);
+    expect_rails_config(config.max_rma_rails, max_lanes, max_lanes);
+}
+
+UCS_TEST_P(test_ucp_context_max_rails, values) {
+    expect_rails("0", 0, 0);
+    expect_rails("3", 3, 3);
+    expect_rails("inf", UCP_MAX_LANES, UCP_MAX_LANES);
+    expect_rails("2,assigned:auto", 2, UCP_MAX_LANES);
+    expect_rails("2,assigned:5", 2, 5);
+    expect_rails("default:3,assigned:2", 3, 2);
+}
+
+UCS_TEST_P(test_ucp_context_max_rails, auto_limits) {
+    modify_config("MAX_RNDV_RAILS", "auto");
+    modify_config("MAX_RMA_RAILS", "auto,assigned:1");
+
+    const ucp_context_config_t &config = create_entity()->ucph()->config.ext;
+
+    expect_rails_config(config.max_rndv_rails, 2, UCP_MAX_LANES);
+    expect_rails_config(config.max_rma_rails, 1, 1);
+    EXPECT_TRUE(config.max_rndv_rails.is_auto);
+    EXPECT_TRUE(config.max_rma_rails.is_auto);
+}
+
+UCS_TEST_P(test_ucp_context_max_rails, aliases) {
+    modify_config("MAX_RNDV_LANES", "3");
+    modify_config("MAX_RMA_LANES", "2,assigned:auto");
+
+    const ucp_context_config_t &config = create_entity()->ucph()->config.ext;
+
+    expect_rails_config(config.max_rndv_rails, 3, 3);
+    expect_rails_config(config.max_rma_rails, 2, UCP_MAX_LANES);
+}
+
+UCS_TEST_P(test_ucp_context_max_rails, invalid_values_rejected) {
+    const std::string above_limit         = std::to_string(UCP_MAX_LANES + 1);
+    const std::string zero_mismatch_error = ": 'default' and 'assigned' must "
+                                            "both be 0 or both non-zero";
+    const struct {
+        std::string value;
+        std::string error;
+    } tests[] = {{"2,assigned:0", zero_mismatch_error},
+                 {"0,assigned:auto", zero_mismatch_error},
+                 {"0,assigned:2", zero_mismatch_error},
+                 {"2,assigned:" + above_limit, " " + above_limit + " exceeds"}};
+
+    for (const auto &test : tests) {
+        expect_init_rejected("MAX_RMA_RAILS", test.value,
+                             "UCX_MAX_RMA_RAILS" + test.error);
+    }
 }
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_context_max_rails, all, "all")

@@ -5,6 +5,7 @@
 %bcond_without ib
 %bcond_with    knem
 %bcond_without rdmacm
+%bcond_with    musa
 %bcond_with    rocm
 %bcond_with    ugni
 %bcond_with    xpmem
@@ -134,6 +135,7 @@ Provides header files and examples for developing with UCX.
            %_with_arg efa efa \
            %_with_arg knem knem \
            %_with_arg rdmacm rdmacm \
+           %_with_arg musa musa \
            %_with_arg rocm rocm \
            %_with_arg xpmem xpmem \
            %_with_arg vfs fuse3 \
@@ -357,6 +359,19 @@ based connection establishment for RDMA-capable transports.
 %{_libdir}/ucx/libuct_rdmacm.so.*
 %endif
 
+%if %{with musa}
+%package musa
+Requires: %{name}%{?_isa} = %{version}-%{release}
+Summary: UCX MUSA GPU support
+Group: System Environment/Libraries
+
+%description musa
+Provides Moore Threads MUSA memory domain discovery for UCX.
+
+%files musa
+%{_libdir}/ucx/libuct_musa.so.*
+%endif
+
 %if %{with rocm}
 %package rocm
 Requires: %{name}%{?_isa} = %{version}-%{release}
@@ -446,6 +461,8 @@ with the host CPU.
 %endif
 
 %changelog
+* Wed Nov 25 2026 Leonid Genkin <lgenkin@nvidia.com> 1.25.0-1
+- Bump version to 1.25.0
 * Wed Aug 26 2026 Leonid Genkin <lgenkin@nvidia.com> 1.24.0-1
 - Bump version to 1.24.0
 * Thu Jun 25 2026 Shachar Hasson <shasson@nvidia.com> 1.23.0-1

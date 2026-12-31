@@ -1,5 +1,5 @@
 /**
- * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+ * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -175,6 +175,21 @@ static inline const uct_md_attr_v2_t* ucp_ep_md_attr(ucp_ep_h ep, ucp_lane_index
 {
     ucp_context_h context = ep->worker->context;
     return &context->tl_mds[ucp_ep_md_index(ep, lane)].attr;
+}
+
+/* Stream-ordered short copies waive the legacy peer-pinning requirement. */
+static UCS_F_ALWAYS_INLINE unsigned
+ucp_stream_ordered_missing_mem_flags(unsigned mem_flags)
+{
+    return ~(mem_flags | UCS_MEM_FLAG_GDR_CAPABLE);
+}
+
+static UCS_F_ALWAYS_INLINE int
+ucp_stream_ordered_mem_flags_match(const uct_md_attr_v2_t *md_attr,
+                                   unsigned mem_flags)
+{
+    return !(md_attr->required_mem_flags &
+             ucp_stream_ordered_missing_mem_flags(mem_flags));
 }
 
 static UCS_F_ALWAYS_INLINE ucp_ep_flush_state_t* ucp_ep_flush_state(ucp_ep_h ep)

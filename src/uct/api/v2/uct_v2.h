@@ -50,6 +50,8 @@ typedef enum uct_ep_operation {
     UCT_EP_OP_RNDV_ZCOPY,   /**< Tag matching rendezvous */
     UCT_EP_OP_ATOMIC_POST,  /**< Atomic post */
     UCT_EP_OP_ATOMIC_FETCH, /**< Atomic fetch */
+    UCT_EP_OP_PUT_SGL_ZCOPY, /**< Scatter-gather zero-copy put */
+    UCT_EP_OP_GET_SGL_ZCOPY, /**< Scatter-gather zero-copy get */
     UCT_EP_OP_LAST
 } uct_ep_operation_t;
 
@@ -448,7 +450,10 @@ typedef enum {
     UCT_EP_CONNECT_TO_EP_PARAM_FIELD_DEVICE_ADDR_LENGTH = UCS_BIT(0),
 
     /** Endpoint address length */
-    UCT_EP_CONNECT_TO_EP_PARAM_FIELD_EP_ADDR_LENGTH     = UCS_BIT(1)
+    UCT_EP_CONNECT_TO_EP_PARAM_FIELD_EP_ADDR_LENGTH     = UCS_BIT(1),
+
+    /** The peer has enabled device notification reception. */
+    UCT_EP_CONNECT_TO_EP_FLAG_REMOTE_RX_NOTIF           = UCS_BIT(2)
 } uct_ep_connect_to_ep_param_field_t;
 
 
@@ -1096,7 +1101,13 @@ typedef enum uct_md_attr_field {
     UCT_MD_ATTR_FIELD_GVA_MEM_TYPES             = UCS_BIT(17),
 
     /** Memory flags required for registration by this MD. */
-    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18)
+    UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS        = UCS_BIT(18),
+
+    /** Indicate memory types supported for stream-ordered short copies. */
+    UCT_MD_ATTR_FIELD_STREAM_ORDERED_MEM_TYPES  = UCS_BIT(19),
+
+    /** Mask of all memory domain attributes defined by this header. */
+    UCT_MD_ATTR_FIELD_ALL                       = UCS_MASK(20)
 } uct_md_attr_field_t;
 
 
@@ -1217,6 +1228,12 @@ typedef struct {
      * Memory flags required for registration by this MD.
      */
     uint8_t           required_mem_flags;
+
+    /**
+     * Bitmap of buffer memory types supported for stream-ordered short copies
+     * without requiring @ref UCS_MEM_FLAG_GDR_CAPABLE.
+     */
+    uint64_t          stream_ordered_mem_types;
 } uct_md_attr_v2_t;
 
 
@@ -1313,6 +1330,9 @@ enum uct_iface_attr_field {
                                                                support token query, and
                                                                @ref uct_ep_outstanding_purge
                                                                is supported. */
+        /* Strided SGL capabilities */
+#define UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY UCS_BIT(3) /**< Zero-copy strided SGL put */
+#define UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY UCS_BIT(4) /**< Zero-copy strided SGL get */
 /**
  * @}
  */
@@ -1381,6 +1401,10 @@ typedef struct {
 /**
  * @ingroup UCT_MD
  * @brief Query for memory domain attributes.
+ *
+ * @note Use @ref UCT_MD_ATTR_FIELD_ALL to query all fields defined by this
+ *       header. A @c UINT64_MAX mask queries the legacy fields through
+ *       @ref UCT_MD_ATTR_FIELD_REQUIRED_MEM_FLAGS.
  *
  * @param [in]  md       Memory domain to query.
  * @param [out] md_attr  Filled with memory domain attributes.
@@ -1457,6 +1481,22 @@ ucs_status_t uct_md_mem_attach(uct_md_h md, const void *mkey_buffer,
  * @return Error code returned by the transport.
  */
 ucs_status_t uct_ep_query(uct_ep_h ep, uct_ep_attr_t *ep_attr);
+
+
+/**
+ * @ingroup UCT_RESOURCE
+ * @brief Activate an endpoint.
+ *
+ * The caller must ensure that both local and remote endpoints are ready for
+ * data transfer after initial connection setup or recovery.
+ *
+ * @param [in] ep Endpoint to activate.
+ *
+ * @return UCS_OK if activation succeeded or is not required. Any other return
+ *         value indicates activation failure and must be handled before
+ *         resuming data transfer on the endpoint.
+ */
+ucs_status_t uct_ep_activate(uct_ep_h ep);
 
 
 /**
@@ -1598,11 +1638,17 @@ ucs_status_t uct_ep_get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p);
  *                          @ref ::uct_rkey_unpack.
  * @param [in] counts       Array of repetition counts per element, or NULL.
  *                          When provided, element @a i represents @a counts[i]
- *                          blocks of @a lengths[i] bytes, each separated by
- *                          @a strides[i] bytes, starting at @a buffers[i] /
+ *                          local blocks of @a lengths[i] bytes, each separated
+ *                          by @a strides[i] bytes, starting at @a buffers[i],
+ *                          which are written contiguously starting at
  *                          @a remote_addrs[i]. When NULL, each element is
  *                          transferred once (equivalent to count=1, stride=0).
+ *                          Can be non-NULL only if the interface supports
+ *                          @ref UCT_IFACE_FLAG_V2_PUT_SGL_STRIDED_ZCOPY.
  * @param [in] strides      Array of strides in bytes per element, or NULL.
+ *                          Must be non-NULL if and only if @a counts is, and
+ *                          @a strides[i] must not be smaller than
+ *                          @a lengths[i].
  * @param [in] count        Number of elements in the arrays. Must not exceed
  *                          @ref uct_iface_attr_v2_max_put_sgl_zcopy_count
  *                          "uct_iface_attr_v2_t::max_put_sgl_zcopy_count".
@@ -1641,11 +1687,17 @@ uct_ep_put_sgl_zcopy(uct_ep_h ep, void * const *buffers,
  *                          @ref ::uct_rkey_unpack.
  * @param [in] counts       Array of repetition counts per element, or NULL.
  *                          When provided, element @a i represents @a counts[i]
- *                          blocks of @a lengths[i] bytes, each separated by
- *                          @a strides[i] bytes, starting at @a buffers[i] /
+ *                          local blocks of @a lengths[i] bytes, each separated
+ *                          by @a strides[i] bytes, starting at @a buffers[i],
+ *                          which are read contiguously starting at
  *                          @a remote_addrs[i]. When NULL, each element is
  *                          transferred once (equivalent to count=1, stride=0).
+ *                          Can be non-NULL only if the interface supports
+ *                          @ref UCT_IFACE_FLAG_V2_GET_SGL_STRIDED_ZCOPY.
  * @param [in] strides      Array of strides in bytes per element, or NULL.
+ *                          Must be non-NULL if and only if @a counts is, and
+ *                          @a strides[i] must not be smaller than
+ *                          @a lengths[i].
  * @param [in] count        Number of elements in the arrays. Must not exceed
  *                          @ref uct_iface_attr_v2_max_get_sgl_zcopy_count
  *                          "uct_iface_attr_v2_t::max_get_sgl_zcopy_count".
@@ -1706,7 +1758,11 @@ uct_rkey_compare(uct_component_h component, uct_rkey_t rkey1, uct_rkey_t rkey2,
  *       If the remote key buffer cannot be unpacked with the given component,
  *       UCS_ERR_INVALID_PARAM will be returned.
  *
- * @return UCS_OK on success or error code in case of failure.
+ * @return UCS_OK on success, UCS_ERR_UNREACHABLE if the remote device is not
+ *         accessible from the local one (so local memory is not expected to be
+ *         accessible from the remote device either), UCS_ERR_UNSUPPORTED if
+ *         only the remote memory described by this key is not accessible, or
+ *         another error code in case of failure.
  */
 ucs_status_t uct_rkey_unpack_v2(uct_component_h component,
                                 const void *rkey_buffer,
@@ -1764,6 +1820,9 @@ typedef enum uct_ep_op_info_field {
 
     /** Enables @ref uct_ep_op_info_t::atomic. */
     UCT_EP_OP_INFO_FIELD_ATOMIC    = UCS_BIT(4),
+
+    /** Enables @ref uct_ep_op_info_t::sgl. */
+    UCT_EP_OP_INFO_FIELD_SGL       = UCS_BIT(5),
 } uct_ep_op_info_field_t;
 
 
@@ -1890,6 +1949,7 @@ typedef enum {
  * - PUT_ZCOPY and GET_ZCOPY: @ref UCT_EP_OP_INFO_FIELD_RMA with @a rma.field_mask =
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_REMOTE_ADDR |
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_RKEY | @ref UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_ZCOPY.
+ * - PUT_SGL_ZCOPY and GET_SGL_ZCOPY: @ref UCT_EP_OP_INFO_FIELD_SGL.
  * - GET_SHORT: @ref UCT_EP_OP_INFO_FIELD_RMA with @a rma.field_mask =
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_REMOTE_ADDR |
  *   @ref UCT_EP_OP_INFO_RMA_FIELD_RKEY | @ref UCT_EP_OP_INFO_RMA_FIELD_PAYLOAD_DATA.
@@ -1925,7 +1985,12 @@ typedef struct uct_ep_op_info {
      */
     uct_ep_operation_t operation;
 
-    /* Original completion. */
+    /**
+     * Original completion, when @ref UCT_EP_OP_INFO_FIELD_COMP is set.
+     * The callback takes ownership of the original completion and must
+     * complete it once for the reported operation. Purge does not add
+     * references to the caller's completion count.
+     */
     uct_completion_t   *comp;
 
     union {
@@ -1991,6 +2056,18 @@ typedef struct uct_ep_op_info {
                 } unpack;
             } payload;
         } rma;
+
+        /** Parameters of one original SGL operation. Partially delivered
+         * operations are reported with all their original elements. Arrays are
+         * valid only inside the purge callback. Zero-length IOV entries have
+         * no buffer or memory handle. Memory handles and keys are reconstructed
+         * as for @ref UCT_EP_OP_INFO_FIELD_RMA. */
+        struct {
+            const uct_iov_t  *iov;          /**< One IOV per SGL element. */
+            const uint64_t   *remote_addrs; /**< Remote addresses. */
+            const uct_rkey_t *rkeys;        /**< Remote keys. */
+            size_t           count;         /**< Number of SGL elements. */
+        } sgl;
 
         /* Atomic operation parameters. */
         struct {
@@ -2074,6 +2151,10 @@ typedef struct {
  *
  * @ref uct_ep_outstanding_purge_params_t::cb is invoked once for each
  * undelivered outstanding operation, in the original endpoint posting order.
+ * A partially delivered SGL is reported once with all its elements, as
+ * @ref UCT_EP_OP_PUT_SGL_ZCOPY or @ref UCT_EP_OP_GET_SGL_ZCOPY. The original
+ * completion is transferred without changing its count. A fully delivered
+ * operation is completed by the transport without invoking @a cb.
  *
  * @note This routine should be called only after the error handler for @a ep
  *       returns @ref UCS_INPROGRESS. It can be used only if the interface

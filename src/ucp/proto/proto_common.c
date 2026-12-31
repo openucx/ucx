@@ -321,11 +321,11 @@ static void ucp_proto_common_tl_perf_reset(ucp_proto_common_tl_perf_t *tl_perf)
     tl_perf->send_post_overhead = 0;
     tl_perf->recv_overhead      = 0;
     tl_perf->bandwidth          = 0;
-    tl_perf->num_paths          = 1;
     tl_perf->latency            = 0;
     tl_perf->sys_latency        = 0;
     tl_perf->min_length         = 0;
     tl_perf->max_frag           = SIZE_MAX;
+    tl_perf->num_paths          = 1;
     tl_perf->node               = NULL;
 }
 
@@ -383,13 +383,13 @@ ucp_proto_common_get_lane_perf(const ucp_proto_common_init_params_t *params,
                                                  context->config.est_num_eps);
 
     perf_attr.field_mask        = UCT_PERF_ATTR_FIELD_OPERATION |
+                                  UCT_PERF_ATTR_FIELD_NUM_PATHS |
                                   UCT_PERF_ATTR_FIELD_SEND_PRE_OVERHEAD |
                                   UCT_PERF_ATTR_FIELD_SEND_POST_OVERHEAD |
                                   UCT_PERF_ATTR_FIELD_RECV_OVERHEAD |
                                   UCT_PERF_ATTR_FIELD_BANDWIDTH |
                                   UCT_PERF_ATTR_FIELD_PATH_BANDWIDTH |
-                                  UCT_PERF_ATTR_FIELD_LATENCY |
-                                  UCT_PERF_ATTR_FIELD_NUM_PATHS;
+                                  UCT_PERF_ATTR_FIELD_LATENCY;
     perf_attr.operation         = params->send_op;
     ucp_proto_common_perf_attr_set_mem_type(params, &perf_attr);
 
@@ -403,16 +403,16 @@ ucp_proto_common_get_lane_perf(const ucp_proto_common_init_params_t *params,
     tl_perf->recv_overhead      = perf_attr.recv_overhead + params->overhead;
     tl_perf->bandwidth          = ucp_proto_common_iface_bandwidth(
                                       context, &perf_attr.bandwidth);
-    tl_perf->path_ratio         = ucp_proto_common_iface_bandwidth(
-                                      context, &perf_attr.path_bandwidth) /
-                                  tl_perf->bandwidth;
-    tl_perf->num_paths          = perf_attr.num_paths;
+    tl_perf->path_bandwidth     = ucp_proto_common_iface_bandwidth(
+                                      context, &perf_attr.path_bandwidth);
+    tl_perf->path_ratio         = tl_perf->path_bandwidth / tl_perf->bandwidth;
     tl_perf->latency            = ucp_tl_iface_latency(context,
                                                        &perf_attr.latency) +
                                   params->latency;
     tl_perf->sys_latency        = 0;
     tl_perf->min_length         = ucs_max(params->min_length, tl_min_frag);
     tl_perf->max_frag           = tl_max_frag;
+    tl_perf->num_paths          = perf_attr.num_paths;
 
     ucp_proto_common_lane_perf_node(context, rsc_index, &perf_attr,
                                     &lane_perf_node);
@@ -892,6 +892,87 @@ void ucp_proto_request_restart(ucp_request_t *req)
     }
 }
 
+static void ucp_proto_request_restart_cancel(ucp_request_t *req,
+                                             ucs_status_t status)
+{
+    /* AM zcopy keeps the packed header for restart. */
+    if (ucp_proto_config_is_am(req->send.proto_config) &&
+        (req->send.msg_proto.am.header.reg_desc != NULL)) {
+        ucp_am_zcopy_release_header(req);
+    }
+
+    /* Preserve the first transport error unless the user closed the EP.
+     * Force close must cancel all outstanding requests. */
+    if (!(req->send.ep->flags & UCP_EP_FLAG_CLOSED)) {
+        uct_completion_update_status(&req->send.state.uct_comp, status);
+        status = req->send.state.uct_comp.status;
+    }
+
+    ucp_request_complete_send(req, status);
+}
+
+static unsigned ucp_proto_request_restart_progress(void *arg)
+{
+    ucp_request_t *req  = arg;
+    ucp_worker_h worker = req->send.ep->worker;
+
+    UCS_ASYNC_BLOCK(&worker->async);
+    ucp_worker_flush_ops_count_add(worker, -1);
+    if (req->send.ep->flags & UCP_EP_FLAG_FAILED) {
+        ucp_proto_request_restart_cancel(req, UCS_ERR_CANCELED);
+    } else {
+        ucp_proto_request_restart(req);
+    }
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return 1;
+}
+
+void ucp_proto_request_restart_from_completion(ucp_request_t *req)
+{
+    ucp_ep_h ep = req->send.ep;
+
+    /* Keep even a deferred AM visible to a graceful close. Requests with
+     * an ID are already tracked for remote completion. */
+    if (req->id == UCS_PTR_MAP_KEY_INVALID) {
+        ucp_ep_pending_rma_reqs_block_flush(ep, req);
+    }
+
+    /* A queued restart has no UCT work for worker flush to observe. */
+    ucp_worker_flush_ops_count_add(ep->worker, +1);
+    ucs_callbackq_add_oneshot(&ep->worker->uct->progress_q, ep,
+                              ucp_proto_request_restart_progress, req);
+    ucp_worker_signal_internal(ep->worker);
+}
+
+static int ucp_proto_request_restart_remove_filter(
+        const ucs_callbackq_elem_t *elem, void *arg)
+{
+    ucp_request_t *req = elem->arg;
+
+    if (elem->cb != ucp_proto_request_restart_progress) {
+        return 0;
+    }
+
+    ucp_request_purge_enqueue_cb(&req->send.uct, arg);
+    return 1;
+}
+
+void ucp_proto_request_restart_purge(ucp_ep_h ep, ucs_status_t status)
+{
+    ucs_queue_head_t queue;
+    ucp_request_t *req;
+
+    ucs_queue_head_init(&queue);
+    ucs_callbackq_remove_oneshot(&ep->worker->uct->progress_q, ep,
+                                 ucp_proto_request_restart_remove_filter,
+                                 &queue);
+    /* Complete outside the callback queue lock: completion can resume flush. */
+    ucs_queue_for_each_extract(req, &queue, send.uct.priv, 1) {
+        ucp_worker_flush_ops_count_add(ep->worker, -1);
+        ucp_proto_request_restart_cancel(req, status);
+    }
+}
+
 void ucp_proto_request_abort(ucp_request_t *req, ucs_status_t status)
 {
     ucs_assert(UCS_STATUS_IS_ERR(status));
@@ -928,6 +1009,20 @@ ucs_status_t ucp_proto_request_bcopy_id_reset(ucp_request_t *req)
     }
 
     return UCS_OK;
+}
+
+void ucp_proto_request_zcopy_reg_failed(ucp_request_t *req, ucs_status_t status)
+{
+    /* Retrying a local PUT/GET registration failure on the same lanes
+     * would repeat the error. Other protocols own their abort handling. */
+    if (ucp_proto_select_check_op(&req->send.proto_config->select_param,
+                                  UCS_BIT(UCP_OP_ID_PUT) |
+                                  UCS_BIT(UCP_OP_ID_GET))) {
+        ucp_datatype_iter_cleanup(&req->send.state.dt_iter, 1, UCP_DT_MASK_ALL);
+        ucp_request_complete_send(req, status);
+    } else {
+        ucp_proto_request_abort(req, status);
+    }
 }
 
 void ucp_proto_request_zcopy_abort(ucp_request_t *req, ucs_status_t status)
@@ -979,9 +1074,35 @@ void ucp_proto_fatal_invalid_stage(ucp_request_t *req, const char *func_name)
               func_name);
 }
 
+static void ucp_proto_offload_zcopy_reset_completion(uct_completion_t *self)
+{
+    ucp_request_t *req = ucs_container_of(self, ucp_request_t,
+                                          send.state.uct_comp);
+
+    if (self->status == UCS_OK) {
+        /* As on error, release registrations before deferring restart. */
+        ucp_datatype_iter_cleanup(&req->send.state.dt_iter, 1,
+                                  UCP_DT_MASK_ALL);
+        ucp_proto_request_restart_from_completion(req);
+    } else {
+        ucp_proto_request_zcopy_completion(self);
+    }
+}
+
 ucs_status_t ucp_proto_offload_zcopy_reset(ucp_request_t *req)
 {
     ucs_status_t status;
+
+    if ((req->flags & UCP_REQUEST_FLAG_PROTO_INITIALIZED) &&
+        (req->send.state.uct_comp.count > 1)) {
+        /* Drop the posting reference; registrations stay valid until every
+         * outstanding operation completes. Restart from worker progress. */
+        req->send.state.uct_comp.func =
+                ucp_proto_offload_zcopy_reset_completion;
+        ucs_assert(req->flags & UCP_REQUEST_FLAG_PENDING_RMA);
+        ucp_invoke_uct_completion(&req->send.state.uct_comp, UCS_OK);
+        return UCS_ERR_CANCELED;
+    }
 
     status = ucp_proto_request_zcopy_reset(req);
     if (status != UCS_OK) {
@@ -989,6 +1110,5 @@ ucs_status_t ucp_proto_offload_zcopy_reset(ucp_request_t *req)
     }
 
     ucp_datatype_iter_rewind(&req->send.state.dt_iter, UCP_DT_MASK_ALL);
-    req->flags &= ~UCP_REQUEST_FLAG_PROTO_INITIALIZED;
     return UCS_OK;
 }

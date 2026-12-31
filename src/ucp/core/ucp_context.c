@@ -112,6 +112,12 @@ static const char *ucp_fence_modes[] = {
     [UCP_FENCE_MODE_LAST]     = NULL
 };
 
+static const char *ucp_am_lane_modes[] = {
+    [UCP_AM_LANE_MODE_AUTO]      = "auto",
+    [UCP_AM_LANE_MODE_DEDICATED] = "dedicated",
+    [UCP_AM_LANE_MODE_LAST]      = NULL
+};
+
 static const char *ucp_failover_modes[] = {
     [UCP_FAILOVER_MODE_AUTO]  = "auto",
     [UCP_FAILOVER_MODE_SW]    = "sw",
@@ -127,6 +133,31 @@ static const char *ucp_gpu_nic_assignment_modes[] = {
     [UCP_GPU_NIC_ASSIGNMENT_MODE_SHARED]      = "shared",
     [UCP_GPU_NIC_ASSIGNMENT_MODE_LAST]        = NULL
 };
+
+enum {
+    UCP_RAILS_AUTO,
+    UCP_RAILS_INF,
+    UCP_RAILS_LAST
+};
+
+static const char *ucp_rails_names[] = {
+    [UCP_RAILS_AUTO] = "auto",
+    [UCP_RAILS_INF]  = "inf",
+    [UCP_RAILS_LAST] = NULL
+};
+
+#define UCP_CONFIG_TYPE_RAILS \
+    UCS_CONFIG_TYPE_KEY_VALUE( \
+            UCS_CONFIG_TYPE_UINT_ENUM(ucp_rails_names), \
+            {"default", "limit for buffers that 'assigned' doesn't cover", \
+             ucs_offsetof(ucp_max_rails_t, max_lanes)}, \
+            {"assigned", \
+             "limit for GPU buffers whose GPU has NICs assigned by " \
+             "UCX_GPU_NIC_ASSIGNMENT_MODE; 'auto' lifts the limit, so these " \
+             "buffers use every lane left after the assignment removes the " \
+             "lanes on other NICs", \
+             ucs_offsetof(ucp_max_rails_t, max_assigned_lanes)}, \
+            {NULL})
 
 static const char *ucp_rndv_modes[] = {
     [UCP_RNDV_MODE_AUTO]         = "auto",
@@ -240,6 +271,13 @@ static ucs_config_field_t ucp_context_config_table[] = {
    ucs_offsetof(ucp_context_config_t, multi_path_ratio),
    UCS_CONFIG_TYPE_POS_DOUBLE},
 
+  {"HOST_MEM_DEVICE_LANES", "n",
+   "Guarantee device API lanes over transports which can also access host\n"
+   "memory (e.g. network transports). If disabled, fewer resources are\n"
+   "allocated.",
+   ucs_offsetof(ucp_context_config_t, host_mem_device_lanes),
+   UCS_CONFIG_TYPE_BOOL},
+
   {"MAX_EAGER_LANES", NULL, "",
    ucs_offsetof(ucp_context_config_t, max_eager_lanes), UCS_CONFIG_TYPE_UINT},
 
@@ -247,27 +285,37 @@ static ucs_config_field_t ucp_context_config_table[] = {
    "Maximal number of devices on which an eager operation may be executed in parallel",
    ucs_offsetof(ucp_context_config_t, max_eager_lanes), UCS_CONFIG_TYPE_UINT},
 
-  {"MAX_RNDV_LANES", NULL,"",
-   ucs_offsetof(ucp_context_config_t, max_rndv_lanes_config),
-   UCS_CONFIG_TYPE_ULUNITS},
+  {"MAX_RNDV_LANES", NULL, "",
+   ucs_offsetof(ucp_context_config_t, max_rndv_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"MAX_RNDV_RAILS", "auto",
    "Maximal number of devices on which a rendezvous operation may be executed in parallel.\n"
    "An 'auto' value uses the default of 2 and lets multi-send GET operations use\n"
    "the number of paths recommended by the transport.",
-   ucs_offsetof(ucp_context_config_t, max_rndv_lanes_config),
-   UCS_CONFIG_TYPE_ULUNITS},
+   ucs_offsetof(ucp_context_config_t, max_rndv_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"MAX_RMA_LANES", NULL, "",
-   ucs_offsetof(ucp_context_config_t, max_rma_lanes_config),
-   UCS_CONFIG_TYPE_ULUNITS},
+   ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
 
   {"MAX_RMA_RAILS", "auto",
    "Maximal number of devices on which a RMA operation may be executed in parallel.\n"
    "An 'auto' value uses the default of 1 and lets multi-send GET operations use\n"
    "the number of paths recommended by the transport.",
-   ucs_offsetof(ucp_context_config_t, max_rma_lanes_config),
-   UCS_CONFIG_TYPE_ULUNITS},
+   ucs_offsetof(ucp_context_config_t, max_rma_rails), UCP_CONFIG_TYPE_RAILS},
+
+  {"AM_LANE_MODE", "auto",
+   "Controls whether the active-message lane is separated from high-bandwidth\n"
+   "RMA operations, including large PUT, GET, and rendezvous transfers. A\n"
+   "dedicated lane avoids head-of-line blocking of active messages behind RMA\n"
+   "operations, but may create an additional transport endpoint. Must be set\n"
+   "to the same value on all connected processes, and left to the default when\n"
+   "connecting to UCX versions without this option.\n"
+   " auto      - use a dedicated lane only on transports where transmit\n"
+   "             progress can depend on an unrelated receive completion.\n"
+   " dedicated - always use a dedicated lane when the tag-matching or\n"
+   "             active-message API is requested.",
+   ucs_offsetof(ucp_context_config_t, am_lane_mode),
+   UCS_CONFIG_TYPE_ENUM(ucp_am_lane_modes)},
 
   {"MIN_RNDV_CHUNK_SIZE", "16k",
    "Minimum chunk size to split the message sent with rendezvous protocol on\n"
@@ -504,8 +552,10 @@ static ucs_config_field_t ucp_context_config_table[] = {
 
   {"RECOVERY_RETRIES", "inf",
    "Maximum number of recovery rounds before a partially failed endpoint\n"
-   "is declared fully failed (inf - retry indefinitely, must be greater\n"
-   "than 0). Each round occurs after UCX_KEEPALIVE_INTERVAL.\n"
+   "is declared fully failed (inf - retry indefinitely while an\n"
+   "alternative path for recovery remains, must be greater than 0).\n"
+   "An endpoint with no alternative path for recovery fails immediately.\n"
+   "Each round occurs after UCX_KEEPALIVE_INTERVAL.\n"
    "Applies only to endpoints created with UCP_ERR_HANDLING_MODE_FAILOVER.",
    ucs_offsetof(ucp_context_config_t, recovery_retries),
    UCS_CONFIG_TYPE_UINT},
@@ -1732,7 +1782,7 @@ static ucs_status_t ucp_fill_tl_md(ucp_context_h context,
     }
 
     VALGRIND_MAKE_MEM_UNDEFINED(&tl_md->attr, sizeof(tl_md->attr));
-    tl_md->attr.field_mask = UINT64_MAX;
+    tl_md->attr.field_mask = UCT_MD_ATTR_FIELD_ALL;
     /* Save MD attributes */
     status                 = uct_md_query_v2(tl_md->md, &tl_md->attr);
     if (status != UCS_OK) {
@@ -2610,36 +2660,54 @@ ucp_dynamic_tl_switch_config_valid(const ucp_context_config_t *config)
 }
 
 static int ucp_max_rails_config_valid(const char *env_prefix, const char *name,
-                                      unsigned long max_rails)
+                                      unsigned max_rails)
 {
-    const unsigned max_lanes = ucs_min(UCP_MAX_LANES, UCP_PROTO_MAX_LANES);
+    UCS_STATIC_ASSERT(UCP_PROTO_MAX_LANES == UCP_MAX_LANES);
 
-    if (max_rails > max_lanes) {
-        ucs_error("%s%s %lu exceeds the maximal number of lanes %u", env_prefix,
-                  name, max_rails, max_lanes);
+    if (max_rails > UCP_MAX_LANES) {
+        ucs_error("%s%s %u exceeds the maximal number of lanes %d", env_prefix,
+                  name, max_rails, UCP_MAX_LANES);
         return 0;
     }
 
     return 1;
 }
 
-static ucs_status_t
-ucp_context_resolve_max_lanes(const char *env_prefix, const char *name,
-                              unsigned long config_value,
-                              unsigned default_value, unsigned *value_p)
+static int ucp_context_resolve_rails(const char *env_prefix, const char *name,
+                                     unsigned default_lanes,
+                                     ucp_max_rails_t *rails)
 {
-    if (config_value == UCS_ULUNITS_AUTO) {
-        config_value = default_value;
-    } else if (config_value == UCS_ULUNITS_INF) {
-        config_value = UCP_MAX_LANES;
+    rails->is_auto = UCS_CONFIG_UINT_ENUM_INDEX(rails->max_lanes) ==
+                     UCP_RAILS_AUTO;
+    if (rails->is_auto) {
+        rails->max_lanes = default_lanes;
+    } else if (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_lanes) == UCP_RAILS_INF) {
+        rails->max_lanes = UCP_MAX_LANES;
     }
 
-    if (!ucp_max_rails_config_valid(env_prefix, name, config_value)) {
-        return UCS_ERR_INVALID_PARAM;
+    /* Check the default limit first, so a plain number reports it */
+    if (!ucp_max_rails_config_valid(env_prefix, name, rails->max_lanes)) {
+        return 0;
     }
 
-    *value_p = config_value;
-    return UCS_OK;
+    if ((UCS_CONFIG_UINT_ENUM_INDEX(rails->max_assigned_lanes) ==
+         UCP_RAILS_AUTO) ||
+        (UCS_CONFIG_UINT_ENUM_INDEX(rails->max_assigned_lanes) ==
+         UCP_RAILS_INF)) {
+        rails->max_assigned_lanes = UCP_MAX_LANES;
+    } else if (!ucp_max_rails_config_valid(env_prefix, name,
+                                           rails->max_assigned_lanes)) {
+        return 0;
+    }
+
+    if ((rails->max_assigned_lanes == 0) != (rails->max_lanes == 0)) {
+        ucs_error("%s%s: 'default' and 'assigned' must both be 0 or both "
+                  "non-zero",
+                  env_prefix, name);
+        return 0;
+    }
+
+    return 1;
 }
 
 static ucs_status_t ucp_fill_config(ucp_context_h context,
@@ -2661,23 +2729,6 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
                                           ucp_context_config_table);
     if (status != UCS_OK) {
         goto err;
-    }
-
-    status = ucp_context_resolve_max_lanes(
-            config->env_prefix, "MAX_RNDV_RAILS",
-            context->config.ext.max_rndv_lanes_config,
-            UCP_MAX_RNDV_LANES_DEFAULT,
-            &context->config.ext.max_rndv_lanes);
-    if (status != UCS_OK) {
-        goto err_free_config_ext;
-    }
-
-    status = ucp_context_resolve_max_lanes(
-            config->env_prefix, "MAX_RMA_RAILS",
-            context->config.ext.max_rma_lanes_config,
-            UCP_MAX_RMA_LANES_DEFAULT, &context->config.ext.max_rma_lanes);
-    if (status != UCS_OK) {
-        goto err_free_config_ext;
     }
 
     if (context->config.ext.estimated_num_eps != UCS_ULUNITS_AUTO) {
@@ -2746,7 +2797,13 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
     }
 
     if (!ucp_max_rails_config_valid(config->env_prefix, "MAX_EAGER_RAILS",
-                                    context->config.ext.max_eager_lanes)) {
+                                    context->config.ext.max_eager_lanes) ||
+        !ucp_context_resolve_rails(config->env_prefix, "MAX_RNDV_RAILS",
+                                   UCP_MAX_RNDV_LANES_DEFAULT,
+                                   &context->config.ext.max_rndv_rails) ||
+        !ucp_context_resolve_rails(config->env_prefix, "MAX_RMA_RAILS",
+                                   UCP_MAX_RMA_LANES_DEFAULT,
+                                   &context->config.ext.max_rma_rails)) {
         status = UCS_ERR_INVALID_PARAM;
         goto err_free_config_ext;
     }
@@ -2900,7 +2957,7 @@ static ucs_status_t ucp_fill_config(ucp_context_h context,
         status = UCS_ERR_INVALID_PARAM;
         goto err_free_am_mpool_sizes;
     } else if (context->config.ext.fence_mode == UCP_FENCE_MODE_AUTO) {
-        if ((context->config.ext.max_rma_lanes > 1) ||
+        if ((context->config.ext.max_rma_rails.max_lanes > 1) ||
             context->config.ext.proto_enable) {
             context->config.worker_fence_mode = UCP_FENCE_MODE_STRONG;
         } else {
@@ -3506,20 +3563,6 @@ ucp_context_dev_tl_bitmap(ucp_context_h context, const char *dev_name,
         }
 
         UCS_STATIC_BITMAP_SET(tl_bitmap, tl_idx);
-    }
-}
-
-void
-ucp_context_dev_idx_tl_bitmap(ucp_context_h context, ucp_rsc_index_t dev_idx,
-                              ucp_tl_bitmap_t *tl_bitmap)
-{
-    ucp_rsc_index_t tl_idx;
-
-    UCS_STATIC_BITMAP_RESET_ALL(tl_bitmap);
-    UCP_TL_BITMAP_FOR_EACH_BIT(tl_idx, &context->tl_bitmap) {
-        if (context->tl_rscs[tl_idx].dev_index == dev_idx) {
-            UCS_STATIC_BITMAP_SET(tl_bitmap, tl_idx);
-        }
     }
 }
 

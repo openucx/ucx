@@ -1,5 +1,5 @@
 /**
-* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2021. ALL RIGHTS RESERVED.
+* Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) 2021 Broadcom. ALL RIGHTS RESERVED. The term "Broadcom"
 * refers to Broadcom Inc. and/or its subsidiaries.
 * Copyright (C) Huawei Technologies Co., Ltd. 2020.  ALL RIGHTS RESERVED.
@@ -23,6 +23,7 @@
 #include <ucs/type/serialize.h>
 #include <ucs/debug/log.h>
 #include <ucs/time/time.h>
+#include <ucs/sys/lib.h>
 #include <ucs/sys/netlink.h>
 #include <ucs/sys/sock.h>
 #include <net/if.h>
@@ -107,7 +108,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
    ucs_offsetof(uct_ib_iface_config_t, seg_size), UCS_CONFIG_TYPE_MEMUNITS},
 
   {"TX_QUEUE_LEN", "256",
-   "Length of send queue in the QP.",
+   "Length of send queue in the QP. Must be greater than 0.",
    ucs_offsetof(uct_ib_iface_config_t, tx.queue_len), UCS_CONFIG_TYPE_UINT},
 
   {"TX_MAX_BATCH", "16",
@@ -140,7 +141,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
       "in RC/DC and could cause deadlock or performance degradation."),
 
   {"RX_QUEUE_LEN", "4096",
-   "Length of receive queue in the QPs.",
+   "Length of receive queue in the QPs. Must be greater than 0.",
    ucs_offsetof(uct_ib_iface_config_t, rx.queue_len), UCS_CONFIG_TYPE_UINT},
 
   {"RX_MAX_BATCH", "16",
@@ -219,7 +220,7 @@ ucs_config_field_t uct_ib_iface_config_table[] = {
    "It must not be used together with UCX_IB_GID_INDEX.",
    ucs_offsetof(uct_ib_iface_config_t, rocev2_subnet_filter), UCS_CONFIG_TYPE_ALLOW_LIST},
 
-  {"ROCE_REACHABILITY_MODE", "route",
+  {"ROCE_REACHABILITY_MODE", "kernel",
    "The mode used for performing the reachability check\n"
    " - route        - all routable addresses are assumed as reachable\n"
    " - local_subnet - only addresses within the interface's subnet are assumed as reachable.\n"
@@ -1564,26 +1565,24 @@ void uct_ib_verbs_destroy_cq(uct_ib_iface_t *iface, uct_ib_dir_t dir)
     uct_ib_destroy_cq(iface->cq[dir], (dir == UCT_IB_DIR_RX) ? "RX" : "TX");
 }
 
-static unsigned uct_ib_iface_roce_lag_level(uct_ib_iface_t *iface)
-{
-    uct_ib_device_t *dev = uct_ib_iface_device(iface);
-
-    return (dev->lag_level != 0) ? dev->lag_level :
-           uct_ib_device_get_roce_lag_level(dev, iface->config.port_num,
-                                            iface->gid_info.gid_index);
-}
-
 static double
 uct_ib_iface_query_port_speed_gbps(uct_ib_iface_t *iface)
 {
 #if HAVE_DECL_IBV_QUERY_PORT_SPEED
     uct_ib_device_t *dev = uct_ib_iface_device(iface);
+    ucs_typeof(ibv_query_port_speed) *query_port_speed;
     ucs_log_level_t log_level;
     uint64_t port_speed;
     int ret;
 
-    ret = ibv_query_port_speed(dev->ibv_context, iface->config.port_num,
-                               &port_speed);
+    query_port_speed = UCS_SYS_LIB_FUNC("libibverbs.so.1",
+                                        ibv_query_port_speed);
+    if (query_port_speed == NULL) {
+        return 0.0;
+    }
+
+    ret = query_port_speed(dev->ibv_context, iface->config.port_num,
+                           &port_speed);
     if (ret != 0) {
         log_level = ((errno == EOPNOTSUPP) ||
                      (errno == EPROTONOSUPPORT) ||
@@ -1923,6 +1922,13 @@ UCS_CLASS_INIT_FUNC(uct_ib_iface_t, uct_iface_ops_t *tl_ops,
 
     if (!(params->open_mode & UCT_IFACE_OPEN_MODE_DEVICE)) {
         return UCS_ERR_UNSUPPORTED;
+    }
+
+    if ((config->tx.queue_len == 0) || (config->rx.queue_len == 0)) {
+        ucs_error("%s: TX_QUEUE_LEN %u and RX_QUEUE_LEN %u must be greater "
+                  "than 0", params->mode.device.dev_name, config->tx.queue_len,
+                  config->rx.queue_len);
+        return UCS_ERR_INVALID_PARAM;
     }
 
     if (params->field_mask & UCT_IFACE_PARAM_FIELD_CPU_MASK) {

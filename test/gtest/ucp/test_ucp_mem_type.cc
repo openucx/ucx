@@ -7,11 +7,16 @@
 
 #include "ucp_test.h"
 #include <common/mem_buffer.h>
+#include <common/memtype_map_guard.h>
 
 extern "C" {
+#include <ucm/event/event.h>
+#include <ucs/config/global_opts.h>
+#include <ucs/memory/memtype_cache.h>
 #include <uct/api/uct.h>
 #include <ucp/core/ucp_context.h>
 #include <ucp/core/ucp_mm.h>
+#include <ucp/core/ucp_mm.inl>
 #include <ucp/core/ucp_worker.h>
 #include <ucp/core/ucp_ep.inl>
 #include <ucp/dt/dt.h>
@@ -102,6 +107,275 @@ UCS_TEST_P(test_ucp_mem_type_alloc_before_init, xfer) {
 
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_mem_type_alloc_before_init, all, "all")
 
+/* Memory type cache without UCM events: only ranges mapped by ucp_mem_map() are
+ * cached, and they are removed by ucp_mem_unmap() */
+class test_ucp_memtype_map : public test_ucp_mem_type {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant>& variants) {
+        add_variant_memtypes(variants, get_test_variants_base,
+                             UCS_BIT(UCS_MEMORY_TYPE_CUDA) |
+                             UCS_BIT(UCS_MEMORY_TYPE_CUDA_MANAGED));
+    }
+
+    virtual void init() {
+        modify_config("MEMTYPE_CACHE", "y");
+        m_guard.enable();
+        ucp_test::init();
+    }
+
+protected:
+    ucs_status_t lookup(const void *address, size_t size,
+                        ucs_memory_info_t *info) const {
+        return ucs_memtype_lookup(address, size, info);
+    }
+
+    ucs_status_t map(void *address, size_t size, ucp_mem_h *memh_p,
+                     const ucs_memory_type_t *hint = NULL) {
+        ucp_mem_map_params_t params;
+
+        params.field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS |
+                            UCP_MEM_MAP_PARAM_FIELD_LENGTH;
+        params.address    = address;
+        params.length     = size;
+        if (hint != NULL) {
+            params.field_mask |= UCP_MEM_MAP_PARAM_FIELD_MEMORY_TYPE;
+            params.memory_type = *hint;
+        }
+
+        return ucp_mem_map(sender().ucph(), &params, memh_p);
+    }
+
+    void unmap(ucp_mem_h memh) {
+        ASSERT_UCS_OK(ucp_mem_unmap(sender().ucph(), memh));
+    }
+
+private:
+    memtype_map_guard m_guard;
+};
+
+UCS_TEST_P(test_ucp_memtype_map, map_unmap) {
+    const size_t size = 4096;
+    ucs_memory_info_t info;
+    ucp_mem_h memh;
+
+    mem_buffer b(size, mem_type());
+
+    /* Memory which was not mapped is not known to the cache */
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(b.ptr(), size, &info));
+
+    ASSERT_UCS_OK(map(b.ptr(), size, &memh));
+    ASSERT_UCS_OK(lookup(b.ptr(), size, &info));
+    EXPECT_EQ(mem_type(), info.type);
+
+    unmap(memh);
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(b.ptr(), size, &info));
+}
+
+/* The registration is removed even if the option is changed after the mapping */
+UCS_TEST_P(test_ucp_memtype_map, unmap_after_config_change) {
+    const size_t size = 4096;
+    ucs_memory_info_t info;
+    ucp_mem_h memh;
+
+    mem_buffer b(size, mem_type());
+
+    ASSERT_UCS_OK(map(b.ptr(), size, &memh));
+    ASSERT_UCS_OK(lookup(b.ptr(), size, &info));
+
+    ucs_global_opts.enable_memtype_cache = UCS_NO;
+    unmap(memh);
+    ucs_global_opts.enable_memtype_cache = UCS_YES;
+
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(b.ptr(), size, &info));
+}
+
+UCS_TEST_P(test_ucp_memtype_map, repeated_map) {
+    const size_t size = 4096;
+    ucs_memory_info_t info;
+    ucp_mem_h memh1, memh2;
+
+    mem_buffer b(size, mem_type());
+
+    ASSERT_UCS_OK(map(b.ptr(), size, &memh1));
+    ASSERT_UCS_OK(map(b.ptr(), size, &memh2));
+
+    /* The range stays cached until the last mapping is released */
+    unmap(memh1);
+    ASSERT_UCS_OK(lookup(b.ptr(), size, &info));
+    EXPECT_EQ(mem_type(), info.type);
+
+    unmap(memh2);
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(b.ptr(), size, &info));
+}
+
+UCS_TEST_P(test_ucp_memtype_map, map_with_hint) {
+    const size_t size                  = 4096;
+    const ucs_memory_type_t wrong_hint = UCS_MEMORY_TYPE_HOST;
+    ucs_memory_info_t info;
+    ucp_mem_h memh;
+    ucs_status_t status;
+
+    mem_buffer b(size, mem_type());
+
+    status = map(b.ptr(), size, &memh, &wrong_hint);
+    if (status != UCS_OK) {
+        UCS_TEST_SKIP_R("mapping with a different memory type hint failed");
+    }
+
+    /* The cache holds the detected type, not the user-provided hint */
+    ASSERT_UCS_OK(lookup(b.ptr(), size, &info));
+    EXPECT_EQ(mem_type(), info.type);
+
+    unmap(memh);
+}
+
+UCS_TEST_P(test_ucp_memtype_map, map_allocate) {
+    const size_t size = 4096;
+    ucp_mem_map_params_t params;
+    ucp_mem_attr_t attr;
+    ucs_memory_info_t info;
+    ucp_mem_h memh;
+
+    params.field_mask  = UCP_MEM_MAP_PARAM_FIELD_ADDRESS     |
+                         UCP_MEM_MAP_PARAM_FIELD_LENGTH      |
+                         UCP_MEM_MAP_PARAM_FIELD_FLAGS       |
+                         UCP_MEM_MAP_PARAM_FIELD_MEMORY_TYPE;
+    params.address     = NULL;
+    params.length      = size;
+    params.flags       = UCP_MEM_MAP_ALLOCATE;
+    params.memory_type = mem_type();
+    ASSERT_UCS_OK(ucp_mem_map(sender().ucph(), &params, &memh));
+
+    attr.field_mask = UCP_MEM_ATTR_FIELD_ADDRESS;
+    ASSERT_UCS_OK(ucp_mem_query(memh, &attr));
+
+    ASSERT_UCS_OK(lookup(attr.address, size, &info));
+    EXPECT_EQ(mem_type(), info.type);
+
+    unmap(memh);
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(attr.address, size, &info));
+}
+
+/* Short mem-type pack/unpack copies between a mapped GPU buffer and an
+ * unregistered host staging buffer. */
+UCS_TEST_P(test_ucp_memtype_map, pack_unpack_unregistered_host)
+{
+    static const uint64_t SEED = 0x1122334455667788lu;
+    const size_t size          = 4096;
+    std::vector<uint8_t> host_buf(size);
+    ucs_memory_info_t info;
+    ucp_memory_info_t mem_info;
+    ucp_mem_h memh;
+
+    if (sender().worker()->mem_type_ep[mem_type()] == NULL) {
+        UCS_TEST_SKIP_R("No mem-type endpoint for this memory type");
+    }
+
+    mem_buffer gpu_buf(size, mem_type());
+    ASSERT_UCS_OK(map(gpu_buf.ptr(), size, &memh));
+    ASSERT_UCS_OK(lookup(gpu_buf.ptr(), size, &info));
+    EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(host_buf.data(), size, &info));
+
+    mem_info = ucp_memory_info_from_memh(memh);
+    mem_buffer::pattern_fill(host_buf.data(), size, SEED);
+    mem_buffer::pattern_fill(gpu_buf.ptr(), size, 0, mem_type());
+
+    ucp_mem_type_unpack(sender().worker(), gpu_buf.ptr(), host_buf.data(),
+                        size, mem_type(), &mem_info);
+    mem_buffer::pattern_check(gpu_buf.ptr(), size, SEED, mem_type());
+
+    std::fill(host_buf.begin(), host_buf.end(), 0);
+    ucp_mem_type_pack(sender().worker(), host_buf.data(), gpu_buf.ptr(),
+                      size, mem_type(), &mem_info);
+    mem_buffer::pattern_check(host_buf.data(), size, SEED);
+
+    unmap(memh);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_memtype_map, self_cuda,
+                              "self,cuda_copy")
+
+/* Transfers from and to memory which is cached by ucp_mem_map(), where the
+ * operations get no memory handle, so the protocols look the memory up */
+class test_ucp_memtype_map_xfer : public test_ucp_memtype_map {
+public:
+    virtual void init() {
+        test_ucp_memtype_map::init();
+        sender().connect(&receiver(), get_ep_params());
+    }
+
+protected:
+    static const uint64_t SEED = 0x2222222222222222lu;
+
+    void send_recv(void *send_ptr, void *recv_ptr, size_t length,
+                   ucs_memory_type_t send_mem_type,
+                   ucs_memory_type_t recv_mem_type) {
+        ucp_request_param_t param;
+
+        param.op_attr_mask = 0;
+        mem_buffer::pattern_fill(send_ptr, length, SEED, send_mem_type);
+        mem_buffer::pattern_fill(recv_ptr, length, 0, recv_mem_type);
+
+        void *rreq = ucp_tag_recv_nbx(receiver().worker(), recv_ptr, length, 1,
+                                      1, &param);
+        void *sreq = ucp_tag_send_nbx(sender().ep(), send_ptr, length, 1,
+                                      &param);
+        EXPECT_UCS_OK(request_wait(sreq));
+        EXPECT_UCS_OK(request_wait(rreq));
+
+        mem_buffer::pattern_check(recv_ptr, length, SEED, recv_mem_type);
+    }
+
+    void test_tag_send_from_mapped_buffer(ucs_memory_type_t send_mem_type,
+                                          ucs_memory_type_t recv_mem_type) {
+        static const size_t size   = 256 * UCS_KBYTE;
+        static const size_t offset = 4 * UCS_KBYTE;
+        const size_t length        = size - (2 * offset);
+        ucs_memory_info_t info;
+        ucp_mem_h send_memh, recv_memh;
+
+        mem_buffer send_buf(size, send_mem_type);
+        mem_buffer recv_buf(size, recv_mem_type);
+        void *send_ptr = UCS_PTR_BYTE_OFFSET(send_buf.ptr(), offset);
+        void *recv_ptr = UCS_PTR_BYTE_OFFSET(recv_buf.ptr(), offset);
+
+        ASSERT_UCS_OK(map(send_buf.ptr(), size, &send_memh));
+        ASSERT_UCS_OK(map(recv_buf.ptr(), size, &recv_memh));
+
+        /* The lookup of a range inside the buffer reports the mapped range */
+        ASSERT_UCS_OK(lookup(send_ptr, length, &info));
+        EXPECT_EQ(send_mem_type, info.type);
+        EXPECT_EQ(send_buf.ptr(), info.base_address);
+        EXPECT_EQ(size, info.alloc_length);
+
+        send_recv(send_ptr, recv_ptr, length, send_mem_type, recv_mem_type);
+
+        unmap(send_memh);
+        unmap(recv_memh);
+        EXPECT_EQ(UCS_ERR_UNSUPPORTED, lookup(send_ptr, length, &info));
+
+        send_recv(send_ptr, recv_ptr, length, send_mem_type, recv_mem_type);
+    }
+};
+
+/* Send a rendezvous size message from an offset inside a mapped buffer, without
+ * passing the memory handle, and then send again after the buffers are
+ * unmapped, which falls back to the memory type detection */
+UCS_TEST_P(test_ucp_memtype_map_xfer, tag_send_from_mapped_buffer,
+           "RNDV_THRESH=0")
+{
+    test_tag_send_from_mapped_buffer(mem_type(), mem_type());
+}
+
+/* Send a rendezvous message from GPU to host with SHM pipeline enabled so
+ * rndv/rkey_ptr/mtype runs in explicit memtype map mode */
+UCS_TEST_P(test_ucp_memtype_map_xfer, tag_send_from_mapped_buffer_to_host,
+           "RNDV_THRESH=0", "RNDV_PIPELINE_SHM_ENABLE=y")
+{
+    test_tag_send_from_mapped_buffer(mem_type(), UCS_MEMORY_TYPE_HOST);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_memtype_map_xfer, all, "all")
 
 /*
  * The CUDA_COPY_DMABUF, ROCM_COPY_DMABUF and ZE_COPY_DMABUF settings decide
@@ -370,6 +644,7 @@ public:
         /* Type the stream-ordered allocations as plain CUDA memory, so they
          * reach the CUDA memory type endpoint where gdr_copy is selected */
         modify_config("CUDA_COPY_ASYNC_MEM_TYPE", "cuda", SETENV_IF_NOT_EXIST);
+        modify_config("GDR_COPY_CUDA_ASYNC", "no", SETENV_IF_NOT_EXIST);
         ucp_test::init();
     }
 

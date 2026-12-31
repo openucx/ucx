@@ -120,57 +120,59 @@ UCS_F_DEVICE void ucp_device_request_init(uct_device_ep_t *device_ep,
                     _index))
 
 
-UCS_F_DEVICE ucs_status_t ucp_device_prepare_send_remote(
-        const ucp_device_remote_mem_list_h dst_mem_list_h,
-        unsigned dst_mem_list_index, uint64_t &remote_address, unsigned lane,
+UCS_F_DEVICE ucs_status_t ucp_device_prepare_remote(
+        const ucp_device_remote_mem_list_h remote_mem_list_h,
+        unsigned remote_mem_list_index, uint64_t &remote_address, unsigned lane,
         ucp_device_request_t *req, uct_device_ep_t *&device_ep,
         const uct_device_mem_elem_t *&uct_elem, uct_device_completion_t *&comp)
 {
     ucs_status_t status;
 
-    status = ucp_device_check_params(dst_mem_list_h, dst_mem_list_index);
+    status = ucp_device_check_params(remote_mem_list_h, remote_mem_list_index);
     if (status != UCS_OK) {
         return status;
     }
 
-    const auto dst_mem_element = UCP_DEVICE_GET_ELEM(dst_mem_list_h,
-                                                     dst_mem_list_index);
-    remote_address             = dst_mem_element->addr;
-    device_ep                  = dst_mem_element->tl[lane].ep;
-    uct_elem                   = &dst_mem_element->tl[lane].uct;
+    const auto remote_mem_element = UCP_DEVICE_GET_ELEM(remote_mem_list_h,
+                                                        remote_mem_list_index);
+    remote_address                = remote_mem_element->addr;
+    device_ep                     = remote_mem_element->tl[lane].ep;
+    uct_elem                      = &remote_mem_element->tl[lane].uct;
     ucp_device_request_init(device_ep, req, comp);
 
     return UCS_OK;
 }
 
 
-UCS_F_DEVICE ucs_status_t ucp_device_prepare_send(
-        const ucp_device_local_mem_list_h src_mem_list_h,
-        unsigned src_mem_list_index,
-        const ucp_device_remote_mem_list_h dst_mem_list_h,
-        unsigned dst_mem_list_index, const void *&address,
-        uint64_t &remote_address, unsigned lane, ucp_device_request_t *req,
-        uct_device_ep_t *&device_ep, const uct_device_mem_elem_t *&src_uct_elem,
-        const uct_device_mem_elem_t *&uct_elem, uct_device_completion_t *&comp)
+UCS_F_DEVICE ucs_status_t
+ucp_device_prepare_rma(const ucp_device_local_mem_list_h local_mem_list_h,
+                       unsigned local_mem_list_index,
+                       const ucp_device_remote_mem_list_h remote_mem_list_h,
+                       unsigned remote_mem_list_index, void *&local_address,
+                       uint64_t &remote_address, unsigned lane,
+                       ucp_device_request_t *req, uct_device_ep_t *&device_ep,
+                       const uct_device_mem_elem_t *&local_uct_elem,
+                       const uct_device_mem_elem_t *&remote_uct_elem,
+                       uct_device_completion_t *&comp)
 {
     ucs_status_t status;
 
-    status = ucp_device_check_params(src_mem_list_h, src_mem_list_index);
+    status = ucp_device_check_params(local_mem_list_h, local_mem_list_index);
     if (status != UCS_OK) {
         return status;
     }
 
-    status = ucp_device_prepare_send_remote(dst_mem_list_h, dst_mem_list_index,
-                                            remote_address, lane, req,
-                                            device_ep, uct_elem, comp);
+    status = ucp_device_prepare_remote(remote_mem_list_h, remote_mem_list_index,
+                                       remote_address, lane, req, device_ep,
+                                       remote_uct_elem, comp);
     if (status != UCS_OK) {
         return status;
     }
 
-    const auto src_mem_elem = UCP_DEVICE_GET_ELEM(src_mem_list_h,
-                                                  src_mem_list_index);
-    src_uct_elem            = src_mem_elem->tl + lane;
-    address                 = src_mem_elem->addr;
+    const auto local_mem_elem = UCP_DEVICE_GET_ELEM(local_mem_list_h,
+                                                    local_mem_list_index);
+    local_uct_elem            = local_mem_elem->tl + lane;
+    local_address             = local_mem_elem->addr;
 
     return UCS_OK;
 }
@@ -223,7 +225,7 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
 {
     unsigned uct_channel_id;
     unsigned lane;
-    const void *address;
+    void *address;
     const uct_device_mem_elem_t *uct_elem;
     const uct_device_mem_elem_t *src_uct_elem;
     uint64_t remote_address;
@@ -233,10 +235,10 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
 
     UCP_DEVICE_GET_LANE(dst_mem_list_h, channel_id, lane, uct_channel_id);
 
-    status = ucp_device_prepare_send(src_mem_list_h, src_mem_list_index,
-                                     dst_mem_list_h, dst_mem_list_index,
-                                     address, remote_address, lane, req,
-                                     device_ep, src_uct_elem, uct_elem, comp);
+    status = ucp_device_prepare_rma(src_mem_list_h, src_mem_list_index,
+                                    dst_mem_list_h, dst_mem_list_index, address,
+                                    remote_address, lane, req, device_ep,
+                                    src_uct_elem, uct_elem, comp);
     if (status != UCS_OK) {
         return status;
     }
@@ -248,6 +250,197 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
                                     uct_channel_id, flags, comp);
 }
 
+
+/**
+ * @ingroup UCP_DEVICE
+ * @brief Posts one memory get operation.
+ *
+ * This device routine posts one get operation using descriptor list handles,
+ * reading remote memory into local memory. The @a dst_mem_list_index and
+ * @a src_mem_list_index are used to point at the respective mem_list entry to
+ * be used for the memory transfer. The @a dst_offset and @a src_offset
+ * parameters specify byte offsets within the selected memory list entry. The
+ * @a length, @a dst_offset and @a src_offset parameters must be valid for the
+ * used @a mem_list entry.
+ *
+ * The routine returns a request that can be progressed and checked for
+ * completion with @ref ucp_device_progress_req. The data is available in the
+ * local memory only after the request completes, or after a successful
+ * @ref ucp_device_flush on the same channel.
+ * The routine returns only after the message has been posted or an error has
+ * occurred.
+ *
+ * This routine can be called repeatedly with the same handles and different
+ * offsets and length. The flags parameter can be used to modify the behavior
+ * of the routine with bit from @ref ucp_device_flags_t.
+ *
+ * @tparam      level              Level of cooperation of the transfer.
+ * @param [in]  dst_mem_list_h     Local memory descriptor list handle to use.
+ * @param [in]  dst_mem_list_index Index in descriptor list pointing to the
+ *                                 local memory.
+ * @param [in]  dst_offset         Local offset to receive data to.
+ * @param [in]  src_mem_list_h     Remote memory descriptor list handle to use.
+ * @param [in]  src_mem_list_index Index in descriptor list pointing to the
+ *                                 remote memory.
+ * @param [in]  src_offset         Remote offset to read data from.
+ * @param [in]  length             Length in bytes of the data to read.
+ * @param [in]  channel_id         Channel ID to use for the transfer.
+ * @param [in]  flags              Flags usable to modify the function behavior.
+ * @param [out] req                Request populated by the call.
+ *
+ * @return UCS_INPROGRESS     - Operation successfully posted. If @a req is not
+ *                              NULL, use @ref ucp_device_progress_req to check
+ *                              for completion. If @a req is NULL, the caller
+ *                              must call @ref ucp_device_flush on the same
+ *                              channel before accessing the destination data.
+ * @return UCS_OK             - Operation completed successfully.
+ * @return Error code as defined by @ref ucs_status_t
+ */
+template<ucs_device_level_t level = UCS_DEVICE_LEVEL_THREAD>
+UCS_F_DEVICE ucs_status_t
+ucp_device_get(ucp_device_local_mem_list_h dst_mem_list_h,
+               unsigned dst_mem_list_index, size_t dst_offset,
+               ucp_device_remote_mem_list_h src_mem_list_h,
+               unsigned src_mem_list_index, size_t src_offset, size_t length,
+               unsigned channel_id, uint64_t flags, ucp_device_request_t *req)
+{
+    unsigned uct_channel_id;
+    unsigned lane;
+    void *address;
+    const uct_device_mem_elem_t *uct_elem;
+    const uct_device_mem_elem_t *dst_uct_elem;
+    uint64_t remote_address;
+    uct_device_completion_t *comp;
+    uct_device_ep_t *device_ep;
+
+    UCP_DEVICE_GET_LANE(src_mem_list_h, channel_id, lane, uct_channel_id);
+
+    const ucs_status_t status = ucp_device_prepare_rma(
+            dst_mem_list_h, dst_mem_list_index, src_mem_list_h,
+            src_mem_list_index, address, remote_address, lane, req, device_ep,
+            dst_uct_elem, uct_elem, comp);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_get, device_ep, req,
+                                    dst_uct_elem, uct_elem,
+                                    UCS_PTR_BYTE_OFFSET(address, dst_offset),
+                                    remote_address + src_offset, length,
+                                    uct_channel_id, flags, comp);
+}
+
+
+/**
+ * @ingroup UCP_DEVICE
+ * @brief Posts a put operation with a 32-bit notification.
+ *
+ * The receiver reads @a notif with ucp_device_read_notif() on the same
+ * channel. A successful read makes this write and all earlier puts to the
+ * same peer on this channel visible to the reading thread.
+ *
+ * The sender must ensure that the number of outstanding notifications
+ * per peer and channel does not exceed the receiver's configured limit.
+ *
+ * @tparam      level              Level of cooperation of the transfer.
+ * @param [in]  src_mem_list_h     Local memory descriptor list handle to use.
+ * @param [in]  src_mem_list_index Index in descriptor list pointing to the memory
+ * @param [in]  src_offset         Local offset to send data from.
+ * @param [in]  dst_mem_list_h     Remote memory descriptor list handle to use.
+ * @param [in]  dst_mem_list_index Index in descriptor list pointing to the memory
+ * @param [in]  dst_offset         Remote offset to send data to.
+ * @param [in]  length             Length in bytes of the data to send.
+ * @param [in]  notif              32-bit notification value in host byte order.
+ * @param [in]  channel_id         Channel ID to use for the transfer.
+ * @param [in]  flags              Flags usable to modify the function behavior.
+ * @param [out] req                Request populated by the call.
+ *
+ * @return UCS_INPROGRESS        - Operation posted. If @a req is not NULL, use
+ *                                 ucp_device_progress_req() to check status.
+ * @return UCS_ERR_INVALID_PARAM - Parameter checking detected an invalid
+ *                                 memory list version or index.
+ * @return UCS_ERR_UNSUPPORTED   - The transport does not support notifications.
+ */
+template<ucs_device_level_t level = UCS_DEVICE_LEVEL_THREAD>
+UCS_F_DEVICE ucs_status_t ucp_device_put_with_notif(
+        ucp_device_local_mem_list_h src_mem_list_h, unsigned src_mem_list_index,
+        size_t src_offset, ucp_device_remote_mem_list_h dst_mem_list_h,
+        unsigned dst_mem_list_index, size_t dst_offset, size_t length,
+        uint32_t notif, unsigned channel_id, uint64_t flags,
+        ucp_device_request_t *req)
+{
+    unsigned uct_channel_id, lane;
+    void *address;
+    const uct_device_mem_elem_t *uct_elem, *src_uct_elem;
+    uint64_t remote_address;
+    uct_device_completion_t *comp;
+    uct_device_ep_t *device_ep;
+    ucs_status_t status;
+
+    UCP_DEVICE_GET_LANE(dst_mem_list_h, channel_id, lane, uct_channel_id);
+    status = ucp_device_prepare_rma(src_mem_list_h, src_mem_list_index,
+                                    dst_mem_list_h, dst_mem_list_index, address,
+                                    remote_address, lane, req, device_ep,
+                                    src_uct_elem, uct_elem, comp);
+    if (status != UCS_OK) {
+        return status;
+    }
+    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put_with_notif,
+                                    device_ep, req, src_uct_elem, uct_elem,
+                                    UCS_PTR_BYTE_OFFSET(address, src_offset),
+                                    remote_address + dst_offset, length, notif,
+                                    uct_channel_id, flags, comp);
+}
+
+/**
+ * @ingroup UCP_DEVICE
+ * @brief Reads a notification at the given index on an endpoint's channel.
+ *
+ * Notification indices start at zero on each channel of a new endpoint.
+ *
+ * On UCS_OK, the call performs a system-scope acquire and writes the
+ * notification to @a notif. Each reader increments its own notification
+ * index by one after a successful read.
+ *
+ * The receiver must successfully read each notification at least once
+ * to make room for new notifications. A notification remains outstanding
+ * until all intended readers have finished reading it.
+ *
+ * On the receiving rc_gda interface, UCX_RC_GDA_MAX_NOTIF_PER_CHANNEL sets the
+ * maximum number of outstanding notifications per channel. Values from
+ * 2 through 16384 are rounded up to a power of two. The default of 0
+ * disables notification reads.
+ *
+ * @param [in]  mem_list_h  Remote memory descriptor list handle.
+ * @param [in]  index       Index of the entry identifying the sending peer.
+ * @param [in]  channel_id  Channel ID used by the sender.
+ * @param [in]  notif_index Absolute notification index on this channel.
+ * @param [out] notif       32-bit value in host byte order, written only on
+ *                          success.
+ *
+ * @return UCS_OK                - Notification read successfully.
+ * @return UCS_INPROGRESS        - Notification pending. Retry with the same
+ *                                 @a notif_index.
+ * @return UCS_ERR_INVALID_PARAM - Parameter checking detected an invalid
+ *                                 memory list version or index.
+ * @return UCS_ERR_UNSUPPORTED   - Notifications are disabled or unsupported.
+ * @return UCS_ERR_IO_ERROR      - The transport reported an error or an
+ *                                 unexpected completion.
+ */
+UCS_F_DEVICE ucs_status_t ucp_device_read_notif(
+        const ucp_device_remote_mem_list_h mem_list_h, unsigned index,
+        unsigned channel_id, uint64_t notif_index, uint32_t *notif)
+{
+    ucs_status_t status = ucp_device_check_params(mem_list_h, index);
+    unsigned lane, uct_channel_id;
+    if (status != UCS_OK) {
+        return status;
+    }
+    UCP_DEVICE_GET_LANE(mem_list_h, channel_id, lane, uct_channel_id);
+    const auto elem = UCP_DEVICE_GET_ELEM(mem_list_h, index);
+    return uct_device_ep_read_notif(elem->tl[lane].ep, uct_channel_id,
+                                    notif_index, notif);
+}
 
 /**
  * @ingroup UCP_DEVICE
@@ -297,9 +490,9 @@ UCS_F_DEVICE ucs_status_t ucp_device_counter_inc(
 
     UCP_DEVICE_GET_LANE(mem_list_h, channel_id, lane, uct_channel_id);
 
-    status = ucp_device_prepare_send_remote(mem_list_h, mem_list_index,
-                                            remote_address, lane, req,
-                                            device_ep, uct_elem, comp);
+    status = ucp_device_prepare_remote(mem_list_h, mem_list_index,
+                                       remote_address, lane, req, device_ep,
+                                       uct_elem, comp);
     if (status != UCS_OK) {
         return status;
     }
