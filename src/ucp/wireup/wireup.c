@@ -2029,10 +2029,10 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
     ucp_wireup_lane_token_t rx_tokens[UCP_MAX_LANES];
     const void *address_ptr;
     size_t address_length;
-    ucp_wireup_msg_lanes_info_t current_lanes;
+    ucp_wireup_msg_lanes_info_t matched_lanes_info;
     ucp_ep_recovery_arg_t *recovery_arg;
     ucp_lane_index_t lane;
-    ucp_lane_map_t current;
+    ucp_lane_map_t matched;
     ucp_lane_map_t connected = 0;
     ucp_unpacked_address_t remote_address;
     ucs_status_t status;
@@ -2106,24 +2106,24 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
         if (ucp_ep_config(ep)->key.dst_version >=
             UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN) {
             recovery_arg = ucp_ep_recovery_arg(ep);
-            current      = 0;
+            matched      = 0;
             if (recovery_arg != NULL) {
                 ucs_for_each_bit(lane, lanes_info->requested_lane_map |
                                                lanes_info->provided_lane_map) {
                     if (recovery_arg->probe[lane].request_id == request_id) {
-                        current |= UCS_BIT(lane);
+                        matched |= UCS_BIT(lane);
                     }
                 }
             }
-            if (current == 0) {
+            if (matched == 0) {
                 goto out_free_address;
             }
-            current_lanes.requested_lane_map = lanes_info->requested_lane_map &
-                                               current;
-            current_lanes.provided_lane_map  = lanes_info->provided_lane_map &
-                                               current;
-            lanes_info                       = &current_lanes;
-            connected                       &= current;
+            matched_lanes_info.requested_lane_map =
+                    lanes_info->requested_lane_map & matched;
+            matched_lanes_info.provided_lane_map =
+                    lanes_info->provided_lane_map & matched;
+            lanes_info = &matched_lanes_info;
+            connected &= matched;
         }
         status = ucp_wireup_invalidate_unaware_failed_lanes(ep, lanes_info,
                                                             request_id,
