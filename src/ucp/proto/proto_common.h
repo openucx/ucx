@@ -175,6 +175,9 @@ typedef struct {
     /* Single path bandwidth, without the limits of the system distances */
     double path_bandwidth;
 
+    /* Transport performance flags */
+    uint64_t flags;
+
     /* Network latency */
     double latency;
 
