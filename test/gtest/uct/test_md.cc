@@ -1469,10 +1469,13 @@ UCS_TEST_P(test_md_sysv, force_hugetlb, "SYSV_HUGETLB_MODE=y")
 
     /* Without capability detection UCX can only use the HugeTLB group. */
     if (ucs_sys_get_proc_cap(&effective) != UCS_OK) {
-        long gid;
         int count = getgroups(0, nullptr);
+        long gid;
 
-        ASSERT_GE(count, 0);
+        if (count < 0) {
+            UCS_TEST_ABORT("getgroups() failed: " << strerror(errno));
+        }
+
         std::vector<gid_t> groups(count);
         ASSERT_EQ(count, getgroups(count, groups.data()));
         groups.push_back(getegid());
