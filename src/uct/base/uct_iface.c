@@ -728,6 +728,7 @@ UCS_CLASS_INIT_FUNC(uct_base_iface_t, uct_iface_ops_t *ops,
     ucs_assert(internal_ops->iface_vfs_refresh != NULL);
     ucs_assert(internal_ops->ep_query != NULL);
     ucs_assert(internal_ops->ep_invalidate != NULL);
+    ucs_assert(internal_ops->ep_put_short_v2 != NULL);
     ucs_assert(internal_ops->ep_outstanding_purge != NULL);
     ucs_assert(internal_ops->ep_activate != NULL);
 
@@ -1169,6 +1170,21 @@ ucs_status_t uct_ep_get_device_ep(uct_ep_h ep, uct_device_ep_h *device_ep_p)
 }
 
 ucs_status_t
+uct_ep_put_short_v2(uct_ep_h ep, const void *buffer, unsigned length,
+                    uint64_t remote_addr, uct_rkey_t rkey,
+                    uct_completion_t *comp)
+{
+    const uct_base_iface_t *iface = ucs_derived_of(ep->iface, uct_base_iface_t);
+
+    if (comp == NULL) {
+        return uct_ep_put_short(ep, buffer, length, remote_addr, rkey);
+    }
+
+    return iface->internal_ops->ep_put_short_v2(ep, buffer, length, remote_addr,
+                                                 rkey, comp);
+}
+
+ucs_status_t
 uct_ep_put_sgl_zcopy(uct_ep_h ep, void * const *buffers,
                      const size_t *lengths, uct_mem_h const *memhs,
                      const uint64_t *remote_addrs, uct_rkey_t const *rkeys,
@@ -1231,6 +1247,8 @@ static uct_iface_internal_ops_t uct_stub_internal_ops = {
     .ep_get_sgl_zcopy      = (uct_ep_get_sgl_zcopy_func_t)uct_stub_ep_return_status,
     .ep_activate           = (uct_ep_activate_func_t)uct_stub_ep_return_status,
     .ep_outstanding_purge  = (uct_ep_outstanding_purge_func_t)uct_stub_ep_return_status,
+    .ep_put_short_v2       =
+            (uct_ep_put_short_v2_func_t)uct_stub_ep_return_status,
 };
 
 ucs_status_t uct_stub_iface_open(ucs_status_t status, uct_iface_h *iface_p)

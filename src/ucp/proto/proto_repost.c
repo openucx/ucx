@@ -281,17 +281,17 @@ static uct_completion_t *ucp_proto_repost_origin_comp(const ucp_request_t *req)
 }
 
 /* Protocol v2 stores this completion in the origin request. */
-static ucp_request_t *ucp_proto_repost_origin_req(const ucp_request_t *req)
+static ucp_request_t *
+ucp_proto_repost_origin_req_from_comp(uct_completion_t *comp)
 {
-    uct_completion_t *origin = ucp_proto_repost_origin_comp(req);
     ucp_request_t *origin_req;
 
-    if (origin == NULL) {
+    if (comp == NULL) {
         return NULL;
     }
 
-    ucs_assert(origin->func != ucp_ep_flush_mem_completion);
-    origin_req = ucs_container_of(origin, ucp_request_t, send.state.uct_comp);
+    ucs_assert(comp->func != ucp_ep_flush_mem_completion);
+    origin_req = ucs_container_of(comp, ucp_request_t, send.state.uct_comp);
     ucs_assert(origin_req->flags & UCP_REQUEST_FLAG_PROTO_SEND);
     return origin_req;
 }
@@ -327,7 +327,8 @@ ucp_proto_repost_tl_rkey(ucp_request_t *req, ucp_lane_index_t lane,
         return UCS_OK;
     }
 
-    origin = ucp_proto_repost_origin_req(req);
+    origin = ucp_proto_repost_origin_req_from_comp(
+            ucp_proto_repost_origin_comp(req));
     if (origin == NULL) {
         return UCS_ERR_UNREACHABLE;
     }
@@ -353,7 +354,8 @@ static ucs_status_t
 ucp_proto_repost_zcopy_memh(ucp_request_t *req, ucp_lane_index_t lane)
 {
     uct_ep_op_info_t *op_info = req->send.repost.info;
-    ucp_request_t *origin     = ucp_proto_repost_origin_req(req);
+    ucp_request_t *origin     = ucp_proto_repost_origin_req_from_comp(
+            ucp_proto_repost_origin_comp(req));
     ucp_md_index_t md_index;
     uct_mem_h uct_memh;
     ucp_mem_h memh;
@@ -638,6 +640,16 @@ ucp_proto_repost_submit(ucp_ep_h ep, const uct_ep_op_info_t *op_info)
              (req->send.state.dt_iter.dt_class == UCP_DATATYPE_SGL))) {
             return UCS_ERR_CANCELED;
         }
+    }
+
+    /* A tracked short is a whole request. Reselect PUT with its original
+     * remote address and rkey on the current endpoint configuration. */
+    if ((op_info->operation == UCT_EP_OP_PUT_SHORT) &&
+        (op_info->field_mask & UCT_EP_OP_INFO_FIELD_COMP) &&
+        (op_info->comp != NULL)) {
+        req = ucp_proto_repost_origin_req_from_comp(op_info->comp);
+        ucp_proto_request_restart(req);
+        return UCS_OK;
     }
 
     config = ucp_proto_repost_config(ep);
