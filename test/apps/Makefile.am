@@ -136,6 +136,15 @@ endif
 
 endif
 
+if HAVE_ROCM
+noinst_PROGRAMS            += test_rocm_ipc_exit
+test_rocm_ipc_exit_SOURCES  = test_rocm_ipc_exit.c
+test_rocm_ipc_exit_CPPFLAGS = $(BASE_CPPFLAGS) \
+                              -DHIP_LIB_PATH=$(ROCM_ROOT)/lib/libamdhip64.so
+test_rocm_ipc_exit_CFLAGS   = $(BASE_CFLAGS)
+test_rocm_ipc_exit_LDADD    = -ldl $(top_builddir)/src/ucp/libucp.la
+endif
+
 if HAVE_TCMALLOC
 noinst_PROGRAMS       += test_tcmalloc
 test_tcmalloc_SOURCES  = test_tcmalloc.c
