@@ -285,6 +285,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
             if (comp != nullptr) {
                 comp->wqe_idx    = wqe_base;
                 comp->channel_id = cid;
+                comp->sys_scope  = (opcode == MLX5_OPCODE_RDMA_READ);
             }
         }
 
@@ -419,6 +420,29 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_read_notif(uct_device_ep_h tl_ep,
 }
 
 template<ucs_device_level_t level>
+UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_get(
+        uct_device_ep_h tl_ep, const uct_device_mem_elem_t *dst_uct_elem,
+        const uct_device_mem_elem_t *tl_mem_elem, void *address,
+        uint64_t remote_address, size_t length, unsigned channel_id,
+        uint64_t flags, uct_device_completion_t *comp)
+{
+    auto ep       = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
+    auto mem_elem = reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
+            tl_mem_elem);
+    auto local_mem_elem =
+            reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
+                    dst_uct_elem);
+    const unsigned cid = channel_id & ep->channel_mask;
+
+    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
+                                            local_mem_elem->lkey,
+                                            remote_address, mem_elem->rkey,
+                                            length, cid, flags, comp,
+                                            MLX5_OPCODE_RDMA_READ, false, 0,
+                                            0);
+}
+
+template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_atomic_add(
         uct_device_ep_h tl_ep, const uct_device_mem_elem_t *tl_mem_elem,
         uint64_t value, uint64_t remote_address, unsigned channel_id,
@@ -459,20 +483,25 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_ep_progress(uct_device_ep_h tl_ep)
 {
 }
 
-UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
-                                                    unsigned cid,
-                                                    int64_t margin)
+UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(
+        uct_rc_gdaki_dev_ep_t *ep, const uct_rc_gda_completion_t &comp)
 {
+    unsigned cid              = comp.channel_id;
+    int64_t margin            = static_cast<int64_t>(comp.wqe_idx);
+    uint8_t sys_scope         = comp.sys_scope;
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> completed(
-            qp->sq_completed_index);
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> sys_completed(
+            qp->sq_sys_completed_index);
     uint16_t wqe_cnt, wqe_idx;
     uint8_t opcode;
     void *wqe_ptr;
     int64_t pi;
 
-    if (margin < static_cast<int64_t>(
-                         completed.load(cuda::std::memory_order_acquire))) {
+    /* GETs publish their completions through the system-scope watermark, so
+     * waiters can skip the CQE read. PUTs have no watermark: every waiter
+     * reads the CQE and fences at GPU scope. */
+    if (sys_scope && (margin < static_cast<int64_t>(sys_completed.load(
+                                       cuda::std::memory_order_acquire)))) {
         return UCS_OK;
     }
 
@@ -483,9 +512,16 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_check_cqe(uct_rc_gdaki_dev_ep_t *ep,
     }
 
     if (opcode != MLX5_CQE_REQ_ERR) {
-        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
-        completed.fetch_max(static_cast<uint64_t>(pi) + 1,
-                            cuda::std::memory_order_release);
+        if (sys_scope) {
+            doca_gpu_dev_verbs_fence_acquire<
+                    DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS>();
+            sys_completed.fetch_max(static_cast<uint64_t>(pi) + 1,
+                                    cuda::std::memory_order_release);
+        } else {
+            doca_gpu_dev_verbs_fence_acquire<
+                    DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
+        }
+
         return UCS_OK;
     }
 
@@ -500,10 +536,9 @@ template<ucs_device_level_t level>
 UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_check_completion(
         uct_device_ep_h tl_ep, uct_device_completion_t *tl_comp)
 {
-    auto ep   = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
-    auto comp = &tl_comp->rc_gda;
+    auto ep = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
 
-    return uct_rc_mlx5_gda_check_cqe(ep, comp->channel_id, comp->wqe_idx);
+    return uct_rc_mlx5_gda_check_cqe(ep, tl_comp->rc_gda);
 }
 
 template<ucs_device_level_t level>
@@ -541,15 +576,25 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_flush(uct_device_ep_h tl_ep,
         uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1,
                            flags | UCT_DEVICE_FLAG_NODELAY);
 
+        /* The flushed operations may include GETs */
+        uct_rc_gda_completion_t comp = {wqe_base, cid, 1};
         do {
-            status = uct_rc_mlx5_gda_check_cqe(ep, cid, wqe_base);
+            status = uct_rc_mlx5_gda_check_cqe(ep, comp);
         } while (status == UCS_INPROGRESS);
     }
 
     uct_dev_sync<level>();
 
-    return static_cast<ucs_status_t>(
+    status = static_cast<ucs_status_t>(
             uct_dev_bcast<level>(static_cast<int>(status), lane_id));
+    if ((status == UCS_OK) && (lane_id != 0)) {
+        /* Synchronize with the leader's release to observe GET data */
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> sys_completed(
+                uct_rc_mlx5_gda_get_qp(ep, cid)->sq_sys_completed_index);
+        sys_completed.load(cuda::std::memory_order_acquire);
+    }
+
+    return status;
 }
 
 #endif /* UCT_GDAKI_CUH_H */
