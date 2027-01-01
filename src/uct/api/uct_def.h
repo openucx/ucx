@@ -114,7 +114,6 @@ typedef struct uct_device_ep         *uct_device_ep_h;
 typedef union uct_device_mem_elem uct_device_mem_elem_t;
 typedef struct uct_device_local_mem_elem uct_device_local_mem_elem_t;
 typedef struct uct_device_remote_tl_elem uct_device_remote_tl_elem_t;
-typedef struct uct_device_remote_mem_elem uct_device_remote_mem_elem_t;
 
 /**
  * @}

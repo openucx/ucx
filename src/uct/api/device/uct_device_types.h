@@ -110,9 +110,4 @@ struct uct_device_remote_tl_elem {
     uct_device_mem_elem_t uct;
 };
 
-struct uct_device_remote_mem_elem {
-    uint64_t                    addr;
-    uct_device_remote_tl_elem_t tl[0];
-};
-
 #endif

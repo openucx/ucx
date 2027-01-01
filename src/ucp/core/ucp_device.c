@@ -15,6 +15,7 @@
 #include <ucp/dt/dt_contig.h>
 #include <ucp/api/device/ucp_host.h>
 #include <ucp/api/device/ucp_device_types.h>
+#include <ucs/datastruct/string_buffer.h>
 #include <ucs/type/param.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <uct/api/v2/uct_v2.h>
@@ -56,6 +57,21 @@ enum {
     UCP_DEVICE_TL_TYPE_LAST,
 };
 
+
+#define UCP_DEVICE_EP_MAX_LANES   8
+#define UCP_DEVICE_EP_RANDOM_STEP 39
+
+typedef struct ucp_device_ep_ctx {
+    ucp_device_ep_t        *dev;
+    uct_allocated_memory_t mem;
+    ucs_memory_type_t      mem_type;
+    ucs_sys_device_t       sys_dev;
+    unsigned               num_lanes;
+    unsigned               num_channels;
+    ucp_rsc_index_t        tl_id[UCP_DEVICE_EP_MAX_LANES];
+    double                 share[UCP_DEVICE_EP_MAX_LANES];
+    uint64_t               req[0];
+} ucp_device_ep_ctx_t;
 
 void ucp_device_init(void)
 {
@@ -266,14 +282,14 @@ static ucs_status_t ucp_device_local_mem_list_element_pack(
     return status;
 }
 
-static ucs_status_t ucp_device_mem_list_export_handle(
-        ucp_worker_h worker, const void *handle, size_t handle_size,
-        ucs_memory_type_t mem_type, ucs_sys_device_t local_sys_dev,
-        uct_allocated_memory_t *mem, const char *alloc_name)
+static ucs_status_t
+ucp_device_mem_alloc(ucp_worker_h worker, size_t size,
+                     ucs_memory_type_t mem_type, ucs_sys_device_t local_sys_dev,
+                     uct_allocated_memory_t *mem, const char *alloc_name)
 {
     ucs_status_t status;
 
-    status = ucp_mem_do_alloc(worker->context, NULL, handle_size,
+    status = ucp_mem_do_alloc(worker->context, NULL, size,
                               UCT_MD_MEM_ACCESS_LOCAL_READ |
                                       UCT_MD_MEM_ACCESS_LOCAL_WRITE,
                               mem_type, local_sys_dev, alloc_name, mem);
@@ -282,6 +298,21 @@ static ucs_status_t ucp_device_mem_list_export_handle(
                   alloc_name, ucs_memory_type_names[mem_type],
                   ucs_topo_sys_device_get_name(local_sys_dev),
                   ucs_status_string(status));
+    }
+
+    return status;
+}
+
+static ucs_status_t ucp_device_mem_list_export_handle(
+        ucp_worker_h worker, const void *handle, size_t handle_size,
+        ucs_memory_type_t mem_type, ucs_sys_device_t local_sys_dev,
+        uct_allocated_memory_t *mem, const char *alloc_name)
+{
+    ucs_status_t status;
+
+    status = ucp_device_mem_alloc(worker, handle_size, mem_type, local_sys_dev,
+                                  mem, alloc_name);
+    if (status != UCS_OK) {
         return status;
     }
 
@@ -525,6 +556,213 @@ static int ucp_device_ep_check_lanes(const ucp_device_mem_list_elem_t *elem,
     return 1;
 }
 
+static ucp_device_ep_t *
+ucp_device_ep_get(ucp_ep_h ep, const ucp_tl_bitmap_t *tl_bitmap,
+                  size_t num_lanes, ucs_memory_type_t mem_type,
+                  ucs_sys_device_t sys_dev)
+{
+    ucp_worker_h worker    = ep->worker;
+    ucp_device_ep_t *dev   = NULL;
+    unsigned lane_channels = 0;
+    const uct_iface_attr_t *iface_attr;
+    ucp_device_ep_ctx_t *ctx;
+    ucp_device_ep_t header;
+    ucp_rsc_index_t tl_id;
+    ucs_status_t status;
+    unsigned num_channels;
+    unsigned i = 0;
+
+    if (!worker->context->config.ext.device_lb || (num_lanes < 2) ||
+        (num_lanes > UCP_DEVICE_EP_MAX_LANES)) {
+        return NULL;
+    }
+
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, tl_bitmap) {
+        iface_attr = ucp_worker_iface_get_attr(worker, tl_id);
+        if (iface_attr->num_channels == 0) {
+            return NULL;
+        }
+
+        ucs_assertv((lane_channels == 0) ||
+                    (lane_channels == iface_attr->num_channels),
+                    "tl_id %u has %u channels, other lanes have %u", tl_id,
+                    iface_attr->num_channels, lane_channels);
+        lane_channels = iface_attr->num_channels;
+    }
+
+    num_channels = ucs_roundup_pow2(num_lanes * lane_channels);
+
+    UCS_ASYNC_BLOCK(&worker->async);
+
+    ctx = ep->ext->device_ep;
+    if (ctx != NULL) {
+        if ((ctx->sys_dev == sys_dev) && (ctx->num_lanes == num_lanes)) {
+            dev = ctx->dev;
+        }
+
+        /* TODO handle different sys_dev case */
+        goto out;
+    }
+
+    ctx = ucs_calloc(1, sizeof(*ctx) + (num_channels * sizeof(ctx->req[0])),
+                     "ucp_device_ep_ctx");
+    if (ctx == NULL) {
+        goto out;
+    }
+
+    ctx->mem_type     = mem_type;
+    ctx->sys_dev      = sys_dev;
+    ctx->num_lanes    = num_lanes;
+    ctx->num_channels = num_channels;
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, tl_bitmap) {
+        ctx->tl_id[i] = tl_id;
+        ctx->share[i] = 1.0;
+        ++i;
+    }
+
+    ucs_assert(i == num_lanes);
+    for (i = 0; i < num_channels; ++i) {
+        ctx->req[i] = i % num_lanes;
+    }
+
+    status = ucp_device_mem_alloc(
+            worker, sizeof(header) + (2 * num_channels * sizeof(ctx->req[0])),
+            mem_type, sys_dev, &ctx->mem, "ucp_device_ep_t");
+    if (status != UCS_OK) {
+        goto err;
+    }
+
+    ctx->dev            = ctx->mem.address;
+    header.num_channels = num_channels;
+    ucp_mem_type_unpack(worker, ctx->dev, &header, sizeof(header), mem_type,
+                        NULL);
+    ucp_mem_type_unpack(worker, ctx->dev->entry, ctx->req,
+                        num_channels * sizeof(ctx->req[0]), mem_type, NULL);
+    ucp_mem_type_unpack(worker, &ctx->dev->entry[num_channels], ctx->req,
+                        num_channels * sizeof(ctx->req[0]), mem_type, NULL);
+
+    ep->ext->device_ep = ctx;
+    dev                = ctx->dev;
+
+out:
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return dev;
+
+err:
+    ucs_free(ctx);
+    goto out;
+}
+
+void ucp_device_ep_cleanup(ucp_ep_h ep)
+{
+    ucp_device_ep_ctx_t *ctx = ep->ext->device_ep;
+
+    if (ctx == NULL) {
+        return;
+    }
+
+    uct_mem_free(&ctx->mem);
+    ucs_free(ctx);
+    ep->ext->device_ep = NULL;
+}
+
+void ucp_device_ep_set_bandwidth(ucp_ep_h ep, ucp_lane_index_t lane,
+                                 double bandwidth, double path_bandwidth)
+{
+    ucp_device_ep_ctx_t *ctx       = ep->ext->device_ep;
+    ucp_context_h context          = ep->worker->context;
+    const ucp_ep_config_key_t *key = &ucp_ep_config(ep)->key;
+    ucp_lane_index_t dev_lane;
+    double share;
+    unsigned i;
+
+    share = (bandwidth < path_bandwidth) ? (bandwidth / path_bandwidth) : 1.0;
+    for (i = 0; i < ctx->num_lanes; ++i) {
+        dev_lane = ucp_device_ep_find_lane(ep, ctx->tl_id[i]);
+        if ((dev_lane != UCP_NULL_LANE) &&
+            (context->tl_rscs[key->lanes[dev_lane].rsc_index].dev_index ==
+             context->tl_rscs[key->lanes[lane].rsc_index].dev_index) &&
+            (key->lanes[dev_lane].dst_md_index ==
+             key->lanes[lane].dst_md_index)) {
+            ctx->share[i] = share;
+        }
+    }
+}
+
+void ucp_device_ep_rebalance(ucp_ep_h ep)
+{
+    ucp_device_ep_ctx_t *ctx            = ep->ext->device_ep;
+    unsigned num_channels               = ctx->num_channels;
+    int counts[UCP_DEVICE_EP_MAX_LANES] = {};
+    int left                            = num_channels;
+    double total                        = 0;
+    unsigned moved                      = 0;
+    int targets[UCP_DEVICE_EP_MAX_LANES];
+    ucs_string_buffer_t strb;
+    unsigned i, j, idx, src, dst = 0;
+    int max;
+
+    for (i = 0; i < ctx->num_lanes; ++i) {
+        total += ctx->share[i];
+    }
+
+    if (total <= 0) {
+        return;
+    }
+
+    for (i = 0; i < ctx->num_lanes - 1; ++i) {
+        targets[i] = ucs_double_to_sizet(ctx->share[i] / total * left, left);
+        left      -= targets[i];
+        total     -= ctx->share[i];
+    }
+
+    targets[i] = left;
+
+    for (i = 0; i < num_channels; ++i) {
+        ++counts[ctx->req[i]];
+    }
+
+    for (i = 0; i < num_channels; ++i) {
+        idx = (i * UCP_DEVICE_EP_RANDOM_STEP) % num_channels;
+        src = ctx->req[idx];
+        if (counts[src] <= targets[src]) {
+            continue;
+        }
+
+        max = 0;
+        for (j = 0; j < ctx->num_lanes; ++j) {
+            if ((targets[j] - counts[j]) > max) {
+                max = targets[j] - counts[j];
+                dst = j;
+            }
+        }
+
+        ctx->req[idx] = dst;
+        --counts[src];
+        ++counts[dst];
+        ++moved;
+    }
+
+    if (moved == 0) {
+        return;
+    }
+
+    if (ucs_log_is_enabled(UCS_LOG_LEVEL_DEBUG)) {
+        ucs_string_buffer_init(&strb);
+        for (i = 0; i < ctx->num_lanes; ++i) {
+            ucs_string_buffer_appendf(&strb, "%s%d", (i > 0) ? "," : "",
+                                      counts[i]);
+        }
+        ucs_debug("ep %p: moved %u device channels, channels per lane: %s", ep,
+                  moved, ucs_string_buffer_cstr(&strb));
+        ucs_string_buffer_cleanup(&strb);
+    }
+
+    ucp_mem_type_unpack(ep->worker, &ctx->dev->entry[num_channels], ctx->req,
+                        num_channels * sizeof(ctx->req[0]), ctx->mem_type,
+                        NULL);
+}
+
 static ucs_status_t ucp_device_remote_mem_list_element_pack(
         const ucp_device_mem_list_elem_t *element, ucp_rsc_index_t tl_id,
         uct_device_remote_tl_elem_t *mem_element,
@@ -624,7 +862,7 @@ static ucp_ep_h ucp_device_remote_mem_list_get_first_ep(
 static ucs_status_t ucp_device_remote_mem_list_fill(
         const ucp_device_mem_list_elem_t *ucp_element,
         const ucp_tl_bitmap_t *tl_bitmap, size_t num_lanes,
-        uct_device_remote_mem_elem_t *uct_element,
+        ucp_device_remote_mem_elem_t *mem_element,
         ucp_device_mem_elem_release_handles_t *release_handles)
 {
     uct_device_remote_tl_elem_t *tl_element;
@@ -632,8 +870,8 @@ static ucs_status_t ucp_device_remote_mem_list_fill(
     ucs_status_t status;
     size_t i;
 
-    uct_element->addr = ucp_element->remote_addr;
-    tl_element        = uct_element->tl;
+    mem_element->addr = ucp_element->remote_addr;
+    tl_element        = mem_element->tl;
     for (i = 0; i < num_lanes;) {
         UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, tl_bitmap) {
             status = ucp_device_remote_mem_list_element_pack(ucp_element, tl_id,
@@ -657,12 +895,12 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
         uct_allocated_memory_t *mem,
         ucp_device_mem_elem_release_handles_t *release_handles)
 {
-    size_t uct_elem_size;
+    size_t mem_elem_size;
     size_t handle_size         = 0;
     ucp_tl_bitmap_t tl_bitmap[UCP_DEVICE_TL_TYPE_LAST] = {};
     const ucp_device_mem_list_elem_t *ucp_element;
     ucp_device_remote_mem_list_t *handle;
-    uct_device_remote_mem_elem_t *uct_element;
+    ucp_device_remote_mem_elem_t *mem_element;
     size_t i, num_lanes;
     ucs_status_t status;
     int tl_type;
@@ -686,16 +924,16 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
     }
 
     ucp_element   = params->elements;
-    uct_elem_size = sizeof(uct_device_remote_mem_elem_t) +
+    mem_elem_size = sizeof(ucp_device_remote_mem_elem_t) +
                     (sizeof(uct_device_remote_tl_elem_t) * num_lanes);
-    handle_size   = sizeof(*handle) + (params->num_elements * uct_elem_size);
+    handle_size   = sizeof(*handle) + (params->num_elements * mem_elem_size);
     handle        = ucs_calloc(1, handle_size, "ucp_device_remote_mem_list_t");
     if (handle == NULL) {
         ucs_error("failed to allocate ucp_device_remote_mem_list_t");
         return UCS_ERR_NO_MEMORY;
     }
 
-    uct_element = UCS_PTR_TYPE_OFFSET(handle, *handle);
+    mem_element = UCS_PTR_TYPE_OFFSET(handle, *handle);
     for (i = 0; i < params->num_elements; i++) {
         if (!UCP_DEVICE_MEM_ELEMENT_IS_GAP(ucp_element)) {
             for (tl_type = UCP_DEVICE_TL_TYPE_FIRST;
@@ -714,13 +952,20 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
 
             status = ucp_device_remote_mem_list_fill(ucp_element,
                                                      &tl_bitmap[tl_type],
-                                                     num_lanes, uct_element,
+                                                     num_lanes, mem_element,
                                                      release_handles);
             if (status != UCS_OK) {
                 goto out;
             }
+
+            if (tl_type == UCP_DEVICE_TL_TYPE_LKEY) {
+                mem_element->dev_ep = ucp_device_ep_get(ucp_element->ep,
+                                                        &tl_bitmap[tl_type],
+                                                        num_lanes, mem_type,
+                                                        local_sys_dev);
+            }
         }
-        uct_element = UCS_PTR_BYTE_OFFSET(uct_element, uct_elem_size);
+        mem_element = UCS_PTR_BYTE_OFFSET(mem_element, mem_elem_size);
         ucp_element = UCS_PTR_BYTE_OFFSET(ucp_element, params->element_size);
     }
 

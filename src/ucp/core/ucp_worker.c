@@ -1134,6 +1134,10 @@ ucp_worker_ep_path_bw_update(ucp_ep_h ep, const ucp_worker_iface_t *wiface,
          * TODO: measure the bandwidth of get, and balance get by it */
         state->bandwidth[lane][UCP_EP_PATH_BW_OP_GET] =
                 state->bandwidth[lane][UCP_EP_PATH_BW_OP_PUT];
+
+        if (ep->ext->device_ep != NULL) {
+            ucp_device_ep_set_bandwidth(ep, lane, bandwidth, path_bandwidth);
+        }
     }
 
     if (state == NULL) {
@@ -1141,6 +1145,10 @@ ucp_worker_ep_path_bw_update(ucp_ep_h ep, const ucp_worker_iface_t *wiface,
     }
 
     ucp_worker_ep_path_bw_update_flag(ep, state);
+
+    if (ep->ext->device_ep != NULL) {
+        ucp_device_ep_rebalance(ep);
+    }
 }
 
 static unsigned ucp_worker_iface_path_bw_progress(void *arg)

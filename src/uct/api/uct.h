@@ -1195,6 +1195,9 @@ struct uct_iface_attr {
 
     ucs_sys_device_t ctl_device;           /**< System device controlling this iface,
                                                 if it's not CPU. */
+
+    unsigned         num_channels;         /**< Number of channels of a device
+                                                endpoint. */
 };
 
 

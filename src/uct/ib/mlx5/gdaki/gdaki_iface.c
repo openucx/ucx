@@ -348,6 +348,8 @@ uct_rc_gdaki_iface_query(uct_iface_h tl_iface, uct_iface_attr_t *iface_attr)
 
     if (iface->rx_qp_len != 0) {
         iface_attr->cap.flags |= UCT_IFACE_FLAG_DEVICE_RX_NOTIF;
+    } else {
+        iface_attr->num_channels = iface->num_channels;
     }
 
     iface_attr->ep_addr_len    = sizeof(uct_ib_uint24_t) * iface->num_channels;
