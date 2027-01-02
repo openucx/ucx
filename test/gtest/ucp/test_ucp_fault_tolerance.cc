@@ -1018,16 +1018,15 @@ protected:
         }
     }
 
-    std::vector<ucp_lane_index_t> get_p2p_am_lanes()
+    ucp_lane_index_t get_p2p_am_lane()
     {
-        std::vector<ucp_lane_index_t> lanes;
         for (ucp_lane_index_t lane : get_lanes(TEST_OP_AM)) {
             if (ucp_ep_is_lane_p2p(sender().ep(0, INJECTED_EP_INDEX), lane) &&
                 ucp_ep_is_lane_p2p(receiver().ep(0, INJECTED_EP_INDEX), lane)) {
-                lanes.push_back(lane);
+                return lane;
             }
         }
-        return lanes;
+        return UCP_NULL_LANE;
     }
 
     static ucs_status_t recovery_probe_fail(uct_ep_h ep, unsigned flags,
@@ -1582,12 +1581,11 @@ void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
 {
     skip_unless_rc_probe_gate();
     flush_workers();
-    const auto lanes = get_p2p_am_lanes();
-    if (lanes.empty()) {
+    const auto lane = get_p2p_am_lane();
+    if (lane == UCP_NULL_LANE) {
         UCS_TEST_SKIP_R("no p2p AM bandwidth lane");
     }
 
-    const auto lane     = lanes.front();
     const auto lane_map = UCS_BIT(lane);
     ucp_ep_h ep         = sender().ep(0, INJECTED_EP_INDEX);
     ucp_ep_h peer_ep    = receiver().ep(0, INJECTED_EP_INDEX);
@@ -1672,21 +1670,20 @@ void test_ucp_fault_tolerance::run_activate_failure()
 {
     skip_unless_rc_probe_gate();
     flush_workers();
-    const auto lanes = get_p2p_am_lanes();
-    if (lanes.empty()) {
+    const auto lane = get_p2p_am_lane();
+    if (lane == UCP_NULL_LANE) {
         UCS_TEST_SKIP_R("no p2p AM bandwidth lane");
     }
 
     ucp_ep_h ep = sender().ep(0, INJECTED_EP_INDEX);
-    auto *iface = ucs_derived_of(ucp_ep_get_lane(ep, lanes.front())->iface,
+    auto *iface = ucs_derived_of(ucp_ep_get_lane(ep, lane)->iface,
                                  uct_base_iface_t);
     ucs::mock mock;
     m_activate_count = 0;
     mock.setup(&iface->internal_ops->ep_activate, recovery_activate_fail);
     scoped_log_handler slh(wrap_errors_logger);
 
-    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(ep, lanes.front()),
-                                            0);
+    ucs_status_t status = uct_ep_invalidate(ucp_ep_get_lane(ep, lane), 0);
     if (status == UCS_ERR_UNSUPPORTED) {
         UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
     }
@@ -1705,12 +1702,8 @@ void test_ucp_fault_tolerance::run_connect_failure(unsigned failures)
     flush_workers();
     ucp_ep_h ep           = sender().ep(0, INJECTED_EP_INDEX);
     ucp_ep_h peer_ep      = receiver().ep(0, INJECTED_EP_INDEX);
-    ucp_lane_index_t lane = UCP_NULL_LANE;
+    ucp_lane_index_t lane = get_p2p_am_lane();
 
-    const auto lanes = get_p2p_am_lanes();
-    if (!lanes.empty()) {
-        lane = lanes.front();
-    }
     if (lane == UCP_NULL_LANE) {
         UCS_TEST_SKIP_R("no p2p AM bandwidth lane");
     }
