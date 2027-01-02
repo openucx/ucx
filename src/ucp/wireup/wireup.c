@@ -1982,6 +1982,15 @@ ucp_wireup_parse_lanes_addr(ucp_ep_h ep, const ucp_wireup_msg_t *msg,
         return UCS_ERR_INVALID_PARAM;
     }
 
+    if ((msg->type == UCP_WIREUP_MSG_LANES_ADDR_ACK) &&
+        ((lanes_info->connected_lane_map & ~lanes_info->requested_lane_map) !=
+         0)) {
+        ucs_warn("ep %p: dropping LANES_ADDR_ACK with unrequested connected "
+                 "lanes 0x%" PRIx64,
+                 ep, (uint64_t)lanes_info->connected_lane_map);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
     if (!ucp_wireup_ep_supports_tokens(ep)) {
         /* The peer adds no token trailer, the addresses follow the lanes info
          * directly */
