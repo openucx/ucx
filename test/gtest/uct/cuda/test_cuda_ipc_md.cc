@@ -617,7 +617,7 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_posix_fd_handle_not_opened) {
     uct_cuda_ipc_extended_rkey_t rkey = {};
     uct_mem_h memh;
 
-    ASSERT_UCS_OK(pack_posix_fd_key(buf, buf.size(), &memh, &rkey.super));
+    ASSERT_UCS_OK(pack_posix_fd_key(buf, buf.size(), &memh, &rkey));
     ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD, rkey.super.ph.handle_type);
 
     test_unpack_handle_not_opened(&rkey);
@@ -1613,7 +1613,7 @@ UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
         ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8((CUdeviceptr)bufs[i]->ptr(),
                                            patterns[i], size));
         ASSERT_UCS_OK(pack_posix_fd_key(*bufs[i], size, &memhs[i],
-                                        &rkeys[i].super));
+                                        &rkeys[i]));
         ASSERT_EQ(UCT_CUDA_IPC_KEY_HANDLE_TYPE_POSIX_FD,
                   rkeys[i].super.ph.handle_type);
     }
