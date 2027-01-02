@@ -3,6 +3,7 @@
  * Copyright (c) UT-Battelle, LLC. 2014-2019. ALL RIGHTS RESERVED.
  * Copyright (C) ARM Ltd. 2016-2017.  ALL RIGHTS RESERVED.
  * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
+ * Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
  *
  * See file LICENSE for terms.
  */
@@ -24,6 +25,7 @@
 #include <ucm/util/sys.h>
 
 #include <unistd.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/shm.h>
@@ -49,6 +51,25 @@
 
 #if HAVE_SYS_CAPABILITY_H
 #  include <sys/capability.h>
+#endif
+
+/* Old build headers may predate pidfd support on the deployment kernel.
+ * Define only the missing syscall numbers, falling back to the generic Linux
+ * LP64 numbers where they are known to be correct. */
+#if !defined(SYS_pidfd_open) && defined(__NR_pidfd_open)
+#  define SYS_pidfd_open __NR_pidfd_open
+#endif
+#if !defined(SYS_pidfd_getfd) && defined(__NR_pidfd_getfd)
+#  define SYS_pidfd_getfd __NR_pidfd_getfd
+#endif
+#if defined(__linux__) && defined(__LP64__) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#  ifndef SYS_pidfd_open
+#    define SYS_pidfd_open 434
+#  endif
+#  ifndef SYS_pidfd_getfd
+#    define SYS_pidfd_getfd 438
+#  endif
 #endif
 
 /* Default huge page size is 2 MBytes */
@@ -991,30 +1012,32 @@ int ucs_sys_ptrace_enable_peers()
 ucs_status_t
 ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p)
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
-    ucs_status_t status;
-    int pidfd, local_fd;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+    int pidfd, local_fd, err;
 
     pidfd = syscall(SYS_pidfd_open, pid, 0);
     if (pidfd < 0) {
+        err = errno;
         ucs_log(err_level, "pidfd_open(pid %d) failed: %m", pid);
-        return UCS_ERR_IO_ERROR;
+        goto err_out;
     }
 
     local_fd = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
     if (local_fd < 0) {
+        err = errno;
         ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) failed: %m", pid, fd);
-        status = UCS_ERR_IO_ERROR;
-        goto out_close_pidfd;
+        close(pidfd);
+        goto err_out;
     }
 
-    ucs_debug("duplicated fd %d of pid %d to fd %d", fd, pid, local_fd);
-    *fd_p  = local_fd;
-    status = UCS_OK;
-
-out_close_pidfd:
     close(pidfd);
-    return status;
+    ucs_debug("duplicated fd %d of pid %d to fd %d", fd, pid, local_fd);
+    *fd_p = local_fd;
+    return UCS_OK;
+
+err_out:
+    errno = err;
+    return (err == ENOSYS) ? UCS_ERR_UNSUPPORTED : UCS_ERR_IO_ERROR;
 #else
     ucs_log(err_level, "pidfd_getfd(pid %d, fd %d) is not supported", pid, fd);
     return UCS_ERR_UNSUPPORTED;
@@ -1023,7 +1046,7 @@ out_close_pidfd:
 
 void ucs_sys_pidfd_enable_peers()
 {
-#if HAVE_DECL_SYS_PIDFD_GETFD
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
     ucs_sys_ptrace_enable_peers();
 #endif
 }

@@ -563,8 +563,9 @@ int ucs_sys_ptrace_enable_peers();
  * @param [out] fd_p       Filled with the new file descriptor, which has
  *                         close-on-exec set.
  *
- * @return UCS_OK, UCS_ERR_UNSUPPORTED if UCX is built without pidfd_open() and
- *         pidfd_getfd(), or UCS_ERR_IO_ERROR.
+ * @return UCS_OK, UCS_ERR_UNSUPPORTED if either system call is missing at
+ *         build time or returns ENOSYS at runtime, or UCS_ERR_IO_ERROR. When
+ *         a system call fails, errno is set by the failing call.
  */
 ucs_status_t
 ucs_sys_pidfd_getfd(pid_t pid, int fd, ucs_log_level_t err_level, int *fd_p);

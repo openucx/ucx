@@ -1,6 +1,7 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
 * Copyright (C) Intel Corporation, 2026. ALL RIGHTS RESERVED.
+* Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -112,29 +113,6 @@ protected:
         ucs_memunits_to_str(cache, memunits, sizeof(memunits));
         UCS_TEST_MESSAGE << name << " cache: " << memunits;
     }
-
-    /* The kernel or a seccomp filter can reject the system calls at runtime */
-    static void skip_if_no_pidfd_getfd()
-    {
-#if HAVE_DECL_SYS_PIDFD_GETFD
-        int pidfd, fd, err;
-
-        pidfd = syscall(SYS_pidfd_open, getpid(), 0);
-        if ((pidfd < 0) && ((errno == ENOSYS) || (errno == EPERM))) {
-            UCS_TEST_SKIP_R(std::string("pidfd_open: ") + strerror(errno));
-        }
-        ASSERT_GE(pidfd, 0) << "pidfd_open: " << strerror(errno);
-
-        fd  = syscall(SYS_pidfd_getfd, pidfd, pidfd, 0);
-        err = errno;
-        close(pidfd);
-        if ((fd < 0) && ((err == ENOSYS) || (err == EPERM))) {
-            UCS_TEST_SKIP_R(std::string("pidfd_getfd: ") + strerror(err));
-        }
-        ASSERT_GE(fd, 0) << "pidfd_getfd: " << strerror(err);
-        close(fd);
-#endif
-    }
 };
 
 UCS_TEST_F(test_sys, read_file_number) {
@@ -236,19 +214,19 @@ UCS_TEST_F(test_sys, fcntl) {
 }
 
 UCS_TEST_F(test_sys, pidfd_getfd) {
-    const bool supported = HAVE_DECL_SYS_PIDFD_GETFD;
     struct stat st = {}, dup_st = {};
     int pipefd[2], fd;
     ucs_status_t status;
 
-    skip_if_no_pidfd_getfd();
-
-    EXPECT_EQ(supported ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
-              ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
-
     ASSERT_EQ(0, pipe(pipefd));
     status = ucs_sys_pidfd_getfd(getpid(), pipefd[1], UCS_LOG_LEVEL_DEBUG, &fd);
-    EXPECT_EQ(supported ? UCS_OK : UCS_ERR_UNSUPPORTED, status);
+    if ((status == UCS_ERR_IO_ERROR) && (errno == EPERM)) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        UCS_TEST_SKIP_R("pidfd access denied by system policy");
+    }
+
+    EXPECT_TRUE((status == UCS_OK) || (status == UCS_ERR_UNSUPPORTED));
     if (status == UCS_OK) {
         /* The new file descriptor refers to the write end of the same pipe */
         EXPECT_NE(pipefd[1], fd);
@@ -263,6 +241,34 @@ UCS_TEST_F(test_sys, pidfd_getfd) {
 
     close(pipefd[0]);
     close(pipefd[1]);
+
+    EXPECT_EQ((status == UCS_OK) ? UCS_ERR_IO_ERROR : UCS_ERR_UNSUPPORTED,
+              ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd));
+}
+
+UCS_TEST_F(test_sys, pidfd_getfd_attempts_syscalls) {
+#if defined(__linux__) && defined(__LP64__) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+    int fd;
+    ucs_status_t status;
+
+    /* An invalid fd lets pidfd_open() succeed and makes pidfd_getfd() fail
+     * with EBADF, so both syscall attempts are observable. A helper built
+     * without the syscall numbers returns UCS_ERR_UNSUPPORTED immediately. */
+    errno  = 0;
+    status = ucs_sys_pidfd_getfd(getpid(), -1, UCS_LOG_LEVEL_DEBUG, &fd);
+    if ((status == UCS_ERR_UNSUPPORTED) && (errno == ENOSYS)) {
+        UCS_TEST_SKIP_R("pidfd syscalls are not available in this kernel");
+    }
+    if ((status == UCS_ERR_IO_ERROR) && (errno == EPERM)) {
+        UCS_TEST_SKIP_R("pidfd access denied by system policy");
+    }
+
+    EXPECT_EQ(UCS_ERR_IO_ERROR, status);
+    EXPECT_EQ(EBADF, errno);
+#else
+    UCS_TEST_SKIP_R("pidfd syscall numbers are not known for this target");
+#endif
 }
 
 UCS_TEST_F(test_sys, memory) {

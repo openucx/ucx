@@ -1,5 +1,6 @@
 /**
 * Copyright (c) NVIDIA CORPORATION & AFFILIATES, 2001-2026. ALL RIGHTS RESERVED.
+* Copyright (c) Devin Huang, 2026. ALL RIGHTS RESERVED.
 *
 * See file LICENSE for terms.
 */
@@ -26,6 +27,27 @@ std::vector<std::string> test_base::m_warnings;
 std::vector<std::string> test_base::m_first_warns_and_errors;
 std::set<int> test_base::m_prev_open_fds;
 size_t test_base::m_total_fd_increases = 0;
+
+/* Skip transport tests if the kernel or security policy prevents import.
+ * Failure to create the probe pipe aborts the test. */
+bool test_base::has_pidfd_getfd()
+{
+    int pipefd[2], fd;
+    ucs_status_t status;
+
+    if (pipe(pipefd) != 0) {
+        UCS_TEST_ABORT("pipe() failed: " << strerror(errno));
+    }
+
+    status = ucs_sys_pidfd_getfd(getpid(), pipefd[0], UCS_LOG_LEVEL_DEBUG, &fd);
+    if (status == UCS_OK) {
+        close(fd);
+    }
+
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return status == UCS_OK;
+}
 
 test_base::test_base() :
     m_state(NEW),
