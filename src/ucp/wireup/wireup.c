@@ -1752,10 +1752,7 @@ static UCS_F_NOINLINE void ucp_wireup_process_lanes_addr_request(
         immediate.provided_lane_map  = lanes_info->provided_lane_map;
         immediate.skip_lanes         = invalidated;
         memcpy(immediate.rx_tokens, rx_tokens, sizeof(immediate.rx_tokens));
-        memset(rx_tokens, 0, sizeof(rx_tokens));
         ucp_wireup_lanes_addr_request_reply(ep, &immediate, remote_address);
-        ucp_wireup_free_lane_tokens(immediate.provided_lane_map,
-                                    immediate.rx_tokens);
     }
 
     goto out;
