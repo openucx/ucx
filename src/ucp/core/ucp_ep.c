@@ -2373,7 +2373,8 @@ void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane)
      * A stale success would skip arming the next probe. */
     ucp_ep_recovery_reset_probe(&arg->probe[lane]);
 
-    /* A probe can finish after connect failed. That lane stays failed. */
+    /* The lane failed again or already became ready while its probe was
+     * in flight. That lane stays as it is. */
     if ((wireup_ep == NULL) ||
         (wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY)) {
         return;
@@ -2484,8 +2485,15 @@ ucp_ep_recovery_rebuild_p2p_lane(
     ucs_assert(wireup_ep != NULL);
     probe = &ucp_ep_recovery_arg(ep)->probe[lane];
 
-    /* Connect with the address in hand. FAILED stays set until the probe
-     * succeeds, including when that success is already known here. */
+    /* Connect with the address in hand. */
+    status = ucp_wireup_ep_connect_to_ep_v2(ucp_ep_get_lane(ep, lane),
+                                            address_entry, ep_entry);
+    if (status != UCS_OK) {
+        ucs_diag("ep %p: connect_to_ep_v2 failed for recovery p2p lane %d: %s",
+                 ep, lane, ucs_status_string(status));
+        return status;
+    }
+
     status = ucp_ep_recovery_probe_status(probe);
     if (status != UCS_INPROGRESS) {
         if ((status == UCS_ERR_NO_RESOURCE) && (wireup_ep->aux_ep != NULL)) {
@@ -2505,25 +2513,6 @@ ucp_ep_recovery_rebuild_p2p_lane(
             ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
             ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
         }
-    }
-
-    status = ucp_wireup_ep_connect_to_ep_v2(ucp_ep_get_lane(ep, lane),
-                                            address_entry, ep_entry);
-    if (status != UCS_OK) {
-        ucs_diag("ep %p: connect_to_ep_v2 failed for recovery p2p lane %d: %s",
-                 ep, lane, ucs_status_string(status));
-        /* The transport owns an in-flight completion. A finished probe is
-         * dropped, and progress counts the round from PROBING. */
-        if (ucp_ep_recovery_probe_status(probe) != UCS_INPROGRESS) {
-            arg = ucp_ep_recovery_arg(ep);
-            ucp_ep_recovery_reset_probe(probe);
-            if ((arg->state == UCP_EP_RECOVERY_STATE_IDLE) ||
-                (arg->state == UCP_EP_RECOVERY_STATE_PROBE_OK)) {
-                arg->state = UCP_EP_RECOVERY_STATE_PROBING;
-            }
-        }
-
-        return status;
     }
 
     if (ucp_ep_recovery_probe_status(probe) == UCS_OK) {
