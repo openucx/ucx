@@ -159,9 +159,12 @@ typedef struct ucp_wireup_msg_lanes_info_t {
     /* Lanes the sender asked about. Empty in a REQUEST, which answers nothing.
      * When the token trailer is present, these are also the RX-token lanes. */
     ucp_lane_map_t         requested_lane_map;
-    /* Lanes whose addresses are carried here. When the token trailer is
-     * present, these are also the TX-token lanes. */
-    ucp_lane_map_t         provided_lane_map;
+    union {
+        /* REQUEST/REPLY lanes whose addresses and TX tokens are carried. */
+        ucp_lane_map_t provided_lane_map;
+        /* ACK reports locally connected lanes, without TX tokens. */
+        ucp_lane_map_t connected_lane_map;
+    };
     /* @ref ucp_wireup_msg_tokens_info_t (only towards peers of release version
      * UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN and above), then packed addresses
      * follow */
@@ -178,11 +181,13 @@ typedef struct ucp_wireup_msg_tokens_info_t {
      * against the tokens once they are carried. Starts from 1, so that 0 tells
      * the receiver the message came without a trailer at all. */
     uint32_t request_id;
-    /* uint8_t tx_lengths[popcount(provided_lane_map)] followed by the TX
+    /* REPLY adds a ucp_lane_map_t of locally connected lanes here, independently
+     * of the addresses and TX tokens in provided_lane_map.
+     * uint8_t tx_lengths[popcount(provided_lane_map)] followed by the TX
      * tokens, then uint8_t rx_lengths[popcount(requested_lane_map)] followed by
      * the RX tokens, then the packed addresses. A zero length means that lane
      * has no token. TX tokens belong to provided lanes and RX tokens to
-     * requested lanes. */
+     * requested lanes. ACK omits the TX lengths and tokens. */
 } UCS_S_PACKED ucp_wireup_msg_tokens_info_t;
 
 
@@ -231,14 +236,11 @@ const char* ucp_wireup_msg_str(uint8_t msg_type);
  */
 ucs_status_t ucp_wireup_msg_progress(uct_pending_req_t *self);
 
-ucs_status_t
-ucp_wireup_msg_prepare(ucp_ep_h ep, uint8_t type,
-                       const ucp_tl_bitmap_t *tl_bitmap,
-                       const ucp_lane_index_t *lanes2remote,
-                       ucp_lane_map_t requested_lane_map,
-                       ucp_lane_map_t provided_lane_map,
-                       ucp_wireup_msg_t *msg_hdr, void **address_p,
-                       size_t *address_length_p);
+ucs_status_t ucp_wireup_msg_prepare(
+        ucp_ep_h ep, uint8_t type, const ucp_tl_bitmap_t *tl_bitmap,
+        const ucp_lane_index_t *lanes2remote, ucp_lane_map_t requested_lane_map,
+        ucp_lane_map_t provided_lane_map, ucp_lane_map_t connected_lane_map,
+        ucp_wireup_msg_t *msg_hdr, void **address_p, size_t *address_length_p);
 
 int ucp_wireup_msg_ack_cb_pred(const ucs_callbackq_elem_t *elem, void *arg);
 
@@ -310,11 +312,15 @@ typedef struct ucp_wireup_lane_token {
  * exchange and is echoed by the peer. @a rx_tokens supplies the RX section,
  * indexed by lane; NULL sends an empty one. The TX section is the snapshotted
  * token of each provided lane that was published for @a request_id.
+ * @a connected_lane_map reports locally connected lanes in REPLY and ACK.
+ * For ACK, @a provided_lane_map is empty: no lane addresses or TX tokens.
  */
-void ucp_wireup_send_lanes_addr_msg(
-        ucp_ep_h ep, uint8_t msg_type, ucp_lane_map_t requested_lane_map,
-        ucp_lane_map_t provided_lane_map, uint32_t request_id,
-        const ucp_wireup_lane_token_t *rx_tokens);
+void ucp_wireup_send_lanes_addr_msg(ucp_ep_h ep, uint8_t msg_type,
+                                    ucp_lane_map_t requested_lane_map,
+                                    ucp_lane_map_t provided_lane_map,
+                                    ucp_lane_map_t connected_lane_map,
+                                    uint32_t request_id,
+                                    const ucp_wireup_lane_token_t *rx_tokens);
 
 
 /* Drop @a lanes from a parked LANES_ADDR reply. The reply is sent once

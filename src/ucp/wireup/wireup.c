@@ -238,14 +238,11 @@ out:
     return status;
 }
 
-ucs_status_t
-ucp_wireup_msg_prepare(ucp_ep_h ep, uint8_t type,
-                       const ucp_tl_bitmap_t *tl_bitmap,
-                       const ucp_lane_index_t *lanes2remote,
-                       ucp_lane_map_t requested_lane_map,
-                       ucp_lane_map_t provided_lane_map,
-                       ucp_wireup_msg_t *msg_hdr, void **address_p,
-                       size_t *address_length_p)
+ucs_status_t ucp_wireup_msg_prepare(
+        ucp_ep_h ep, uint8_t type, const ucp_tl_bitmap_t *tl_bitmap,
+        const ucp_lane_index_t *lanes2remote, ucp_lane_map_t requested_lane_map,
+        ucp_lane_map_t provided_lane_map, ucp_lane_map_t connected_lane_map,
+        ucp_wireup_msg_t *msg_hdr, void **address_p, size_t *address_length_p)
 {
     ucp_context_h context = ep->worker->context;
     unsigned pack_flags   = ucp_worker_default_address_pack_flags(ep->worker) |
@@ -268,9 +265,15 @@ ucp_wireup_msg_prepare(ucp_ep_h ep, uint8_t type,
     if (ucp_wireup_msg_is_lanes_addr(type)) {
         lanes_info = (ucp_wireup_msg_lanes_info_t *)(msg_hdr + 1);
         lanes_info->requested_lane_map = requested_lane_map;
-        lanes_info->provided_lane_map  = provided_lane_map;
+        if (type == UCP_WIREUP_MSG_LANES_ADDR_ACK) {
+            ucs_assert(provided_lane_map == 0);
+            lanes_info->connected_lane_map = connected_lane_map;
+        } else {
+            lanes_info->provided_lane_map = provided_lane_map;
+        }
     } else {
-        ucs_assert((requested_lane_map == 0) && (provided_lane_map == 0));
+        ucs_assert((requested_lane_map == 0) && (provided_lane_map == 0) &&
+                   (connected_lane_map == 0));
     }
 
     /* pack all addresses */
@@ -367,14 +370,44 @@ ucp_wireup_write_token_section(uint8_t *ptr, ucp_ep_h ep,
     return tokens;
 }
 
-/* Replace the packed address by a payload holding the token trailer followed by
- * the address, as described by @ref ucp_wireup_msg_tokens_info_t. */
-static ucs_status_t
-ucp_wireup_pack_token_payload(ucp_ep_h ep, ucp_lane_map_t requested_lane_map,
-                              ucp_lane_map_t provided_lane_map,
-                              uint32_t request_id,
-                              const ucp_wireup_lane_token_t *rx_tokens,
-                              void **payload_p, size_t *payload_length_p)
+static ucp_lane_map_t
+ucp_wireup_lanes_connected(ucp_ep_h ep, ucp_lane_map_t lanes,
+                           const ucp_unpacked_address_t *remote_address)
+{
+    const ucp_address_entry_t *address_entry;
+    const ucp_address_entry_ep_addr_t *ep_entry;
+    ucp_lane_map_t connected = 0;
+    ucp_wireup_ep_t *wireup_ep;
+    ucp_lane_index_t lane;
+
+    ucs_for_each_bit(lane, lanes) {
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+        if ((wireup_ep == NULL) ||
+            !(wireup_ep->flags & (UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED |
+                                  UCP_WIREUP_EP_FLAG_READY))) {
+            continue;
+        }
+
+        if ((remote_address != NULL) && ucp_ep_is_lane_p2p(ep, lane) &&
+            ((ucp_wireup_find_remote_p2p_addr(ep, lane, remote_address,
+                                              &address_entry,
+                                              &ep_entry) != UCS_OK) ||
+             !ucp_wireup_is_lane_connected(ep, lane, address_entry))) {
+            continue;
+        }
+
+        connected |= UCS_BIT(lane);
+    }
+
+    return connected;
+}
+
+/* Prepend connection state and tokens to the packed address. */
+static ucs_status_t ucp_wireup_pack_token_payload(
+        ucp_ep_h ep, uint8_t type, ucp_lane_map_t requested_lane_map,
+        ucp_lane_map_t provided_lane_map, ucp_lane_map_t connected_lane_map,
+        uint32_t request_id, const ucp_wireup_lane_token_t *rx_tokens,
+        void **payload_p, size_t *payload_length_p)
 {
     void *address         = *payload_p;
     size_t address_length = *payload_length_p;
@@ -386,12 +419,15 @@ ucp_wireup_pack_token_payload(ucp_ep_h ep, ucp_lane_map_t requested_lane_map,
     size_t rx_bytes       = ucp_wireup_rx_section_bytes(requested_lane_map,
                                                         rx_tokens);
     ucp_wireup_msg_tokens_info_t *tokens_info;
+    size_t connected_length = (type == UCP_WIREUP_MSG_LANES_ADDR_REPLY) ?
+                                      sizeof(ucp_lane_map_t) :
+                                      0;
     size_t payload_length;
     uint8_t *ptr;
     void *payload;
 
-    payload_length = sizeof(*tokens_info) + num_lengths + tx_bytes + rx_bytes +
-                     address_length;
+    payload_length = sizeof(*tokens_info) + connected_length + num_lengths +
+                     tx_bytes + rx_bytes + address_length;
 
     payload = ucs_malloc(payload_length, "wireup_lanes_addr_payload");
     if (payload == NULL) {
@@ -404,8 +440,12 @@ ucp_wireup_pack_token_payload(ucp_ep_h ep, ucp_lane_map_t requested_lane_map,
     tokens_info->request_id = request_id;
     ptr                     = UCS_PTR_TYPE_OFFSET(tokens_info,
                                                   ucp_wireup_msg_tokens_info_t);
-    ptr                     = ucp_wireup_write_token_section(
-            ptr, ep, provided_lane_map, request_id, 1, NULL);
+    if (connected_length != 0) {
+        memcpy(ptr, &connected_lane_map, sizeof(connected_lane_map));
+        ptr += sizeof(connected_lane_map);
+    }
+    ptr = ucp_wireup_write_token_section(ptr, ep, provided_lane_map, request_id,
+                                         1, NULL);
     ptr                     = ucp_wireup_write_token_section(
             ptr, ep, requested_lane_map, request_id, 0, rx_tokens);
     ucs_assert(ptr == UCS_PTR_BYTE_OFFSET(payload,
@@ -420,13 +460,11 @@ ucp_wireup_pack_token_payload(ucp_ep_h ep, ucp_lane_map_t requested_lane_map,
     return UCS_OK;
 }
 
-static ucs_status_t
-ucp_wireup_msg_send_full(ucp_ep_h ep, uint8_t type,
-                         const ucp_tl_bitmap_t *tl_bitmap,
-                         const ucp_lane_index_t *lanes2remote,
-                         ucp_lane_map_t requested_lane_map,
-                         ucp_lane_map_t provided_lane_map, uint32_t request_id,
-                         const ucp_wireup_lane_token_t *rx_tokens)
+static ucs_status_t ucp_wireup_msg_send_full(
+        ucp_ep_h ep, uint8_t type, const ucp_tl_bitmap_t *tl_bitmap,
+        const ucp_lane_index_t *lanes2remote, ucp_lane_map_t requested_lane_map,
+        ucp_lane_map_t provided_lane_map, ucp_lane_map_t connected_lane_map,
+        uint32_t request_id, const ucp_wireup_lane_token_t *rx_tokens)
 {
     ucp_request_t *req;
     ucs_status_t status;
@@ -457,6 +495,7 @@ ucp_wireup_msg_send_full(ucp_ep_h ep, uint8_t type,
 
     status = ucp_wireup_msg_prepare(ep, type, tl_bitmap, lanes2remote,
                                     requested_lane_map, provided_lane_map,
+                                    connected_lane_map,
                                     &req->send.wireup.msg_hdr,
                                     &req->send.buffer, &req->send.length);
     if (status != UCS_OK) {
@@ -466,8 +505,9 @@ ucp_wireup_msg_send_full(ucp_ep_h ep, uint8_t type,
 
     if (ucp_wireup_msg_is_lanes_addr(type) &&
         ucp_wireup_ep_supports_tokens(ep)) {
-        status = ucp_wireup_pack_token_payload(ep, requested_lane_map,
-                                               provided_lane_map, request_id,
+        status = ucp_wireup_pack_token_payload(ep, type, requested_lane_map,
+                                               provided_lane_map,
+                                               connected_lane_map, request_id,
                                                rx_tokens, &req->send.buffer,
                                                &req->send.length);
         if (status != UCS_OK) {
@@ -491,7 +531,7 @@ ucp_wireup_msg_send(ucp_ep_h ep, uint8_t type, const ucp_tl_bitmap_t *tl_bitmap,
                     const ucp_lane_index_t *lanes2remote)
 {
     return ucp_wireup_msg_send_full(ep, type, tl_bitmap, lanes2remote, 0, 0, 0,
-                                    NULL);
+                                    0, NULL);
 }
 
 static ucp_tl_bitmap_t
@@ -695,6 +735,7 @@ unsigned ucp_wireup_eps_progress(void *arg)
     ucp_wireup_ep_t *wireup_ep;
     ucs_queue_head_t tmp_pending_queue;
     ucp_lane_index_t lane;
+    ucs_status_t status;
 
     UCS_ASYNC_BLOCK(&ucp_ep->worker->async);
 
@@ -713,6 +754,23 @@ unsigned ucp_wireup_eps_progress(void *arg)
         ucs_trace("ep %p: not switching wireup eps to ready state because of "
                   "error", ucp_ep);
         goto out_unblock;
+    }
+
+    /* Keep proxies and their pending requests until activation succeeds. */
+    for (lane = 0; lane < ucp_ep_num_lanes(ucp_ep); ++lane) {
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ucp_ep, lane));
+        if ((wireup_ep == NULL) ||
+            !(wireup_ep->flags & UCP_WIREUP_EP_FLAG_READY) ||
+            (ucp_ep_get_failed_lanes(ucp_ep) & UCS_BIT(lane))) {
+            continue;
+        }
+
+        status = ucp_ep_lane_activate(ucp_ep, lane, wireup_ep->super.uct_ep);
+        if (status != UCS_OK) {
+            wireup_ep->flags &= ~UCP_WIREUP_EP_FLAG_READY;
+            ucp_ep_set_lanes_failed_schedule(ucp_ep, UCS_BIT(lane), status);
+            goto out_unblock;
+        }
     }
 
     /* Move wireup pending queue to temporary queue and remove references to
@@ -1204,6 +1262,7 @@ ucp_wireup_augment_aux_tls(ucp_ep_h ep, ucp_lane_map_t lane_map,
 void ucp_wireup_send_lanes_addr_msg(ucp_ep_h ep, uint8_t msg_type,
                                     ucp_lane_map_t requested_lane_map,
                                     ucp_lane_map_t provided_lane_map,
+                                    ucp_lane_map_t connected_lane_map,
                                     uint32_t request_id,
                                     const ucp_wireup_lane_token_t *rx_tokens)
 {
@@ -1214,16 +1273,19 @@ void ucp_wireup_send_lanes_addr_msg(ucp_ep_h ep, uint8_t msg_type,
     ucp_wireup_augment_aux_tls(ep, provided_lane_map, &tl_bitmap);
 
     ucs_debug("ep %p: send %s requested=0x%" PRIx64 " provided=0x%" PRIx64
-              " request_id=0x%" PRIx32,
+              " connected=0x%" PRIx64 " request_id=0x%" PRIx32,
               ep, ucp_wireup_msg_str(msg_type), (uint64_t)requested_lane_map,
-              (uint64_t)provided_lane_map, request_id);
+              (uint64_t)provided_lane_map, (uint64_t)connected_lane_map,
+              request_id);
 
     status = ucp_wireup_msg_send_full(ep, msg_type, &tl_bitmap, NULL,
                                       requested_lane_map, provided_lane_map,
-                                      request_id, rx_tokens);
+                                      connected_lane_map, request_id,
+                                      rx_tokens);
     if (status != UCS_OK) {
         ucs_diag("ep %p: failed to send %s: %s", ep,
                  ucp_wireup_msg_str(msg_type), ucs_status_string(status));
+        return;
     }
 }
 
@@ -1323,8 +1385,8 @@ ucp_wireup_free_lane_tokens(ucp_lane_map_t lane_map,
     }
 }
 
-/* Reply saved until every lane in waiting has an error completion. A later
- * request updates this same reply: the sender matches only the new id.
+/* A saved reply waits for old endpoint error completions. A later request
+ * updates this same reply: the sender matches only the new id.
  * The address bytes are a copy of the request payload. The unpacked form
  * points into the message and does not outlive that handler. */
 typedef struct {
@@ -1397,6 +1459,8 @@ ucp_wireup_lanes_addr_request_reply(ucp_ep_h ep, ucp_wireup_tf_reply_t *reply,
                                     const ucp_unpacked_address_t *remote_address)
 {
     ucp_lane_map_t peer_unaware, to_rebuild, rebuilt, provided;
+    ucp_lane_index_t lane;
+    ucp_ep_recovery_arg_t *arg;
     ucs_status_t status;
 
     /* Lanes still up take the software path. A lane invalidated for this
@@ -1422,10 +1486,19 @@ ucp_wireup_lanes_addr_request_reply(ucp_ep_h ep, ucp_wireup_tf_reply_t *reply,
 
     to_rebuild = reply->provided_lane_map & ucp_ep_get_failed_lanes(ep);
     rebuilt    = ucp_ep_recovery_rebuild_lanes(ep, to_rebuild, remote_address);
-    /* Publish a lane as soon as its replacement queue pair exists. A lane
-     * whose aux probe is still running is not ready, and is not switched
-     * onto the data path. */
-    provided   = rebuilt | ucp_wireup_lanes_with_next(ep, to_rebuild);
+
+    provided = rebuilt | ucp_wireup_lanes_with_next(ep, to_rebuild);
+    arg      = ucp_ep_recovery_arg(ep);
+    if (arg != NULL) {
+        ucs_for_each_bit(lane, to_rebuild) {
+            if (!ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
+                continue;
+            }
+
+            arg->probe[lane].peer_request_id = reply->request_id;
+        }
+    }
+
     ucs_debug("ep %p: LANES_ADDR_REQ requested=0x%" PRIx64
               " provided=0x%" PRIx64 " to_rebuild=0x%" PRIx64
               " rebuilt=0x%" PRIx64,
@@ -1433,7 +1506,7 @@ ucp_wireup_lanes_addr_request_reply(ucp_ep_h ep, ucp_wireup_tf_reply_t *reply,
               (uint64_t)reply->provided_lane_map, (uint64_t)to_rebuild,
               (uint64_t)rebuilt);
 
-    if (rebuilt != 0) {
+    if (rebuilt & ~ucp_ep_config(ep)->p2p_lanes) {
         ucp_wireup_eps_progress_sched(ep);
     }
 
@@ -1442,6 +1515,8 @@ ucp_wireup_lanes_addr_request_reply(ucp_ep_h ep, ucp_wireup_tf_reply_t *reply,
      * so its RX tokens belong to them. */
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REPLY,
                                    reply->provided_lane_map, provided,
+                                   ucp_wireup_lanes_connected(ep, provided,
+                                                              NULL),
                                    reply->request_id, reply->rx_tokens);
 }
 
@@ -1710,6 +1785,31 @@ ucp_wireup_lanes_with_tokens(ucp_lane_map_t lane_map,
 }
 
 static void
+ucp_wireup_recovery_remote_connected(ucp_ep_h ep, ucp_lane_map_t lanes,
+                                     uint32_t request_id, int from_ack)
+{
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+    ucp_lane_map_t connected   = 0;
+    ucp_lane_index_t lane;
+
+    if ((arg == NULL) || (request_id == 0)) {
+        return;
+    }
+
+    ucs_for_each_bit(lane, lanes) {
+        if (request_id == (from_ack ? arg->probe[lane].peer_request_id :
+                                      arg->probe[lane].request_id)) {
+            connected |= UCS_BIT(lane);
+        }
+    }
+
+    ucp_wireup_update_flags(ep, connected, UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED);
+    ucs_for_each_bit(lane, connected) {
+        ucp_ep_recovery_lane_ready(ep, lane);
+    }
+}
+
+static void
 ucp_wireup_store_rx_tokens(ucp_ep_h ep,
                            const ucp_wireup_msg_lanes_info_t *lanes_info,
                            uint32_t request_id, int from_ack,
@@ -1782,6 +1882,7 @@ static UCS_F_NOINLINE void
 ucp_wireup_process_lanes_addr_reply(
         ucp_worker_h worker, ucp_ep_h ep, const ucp_wireup_msg_t *msg,
         const ucp_wireup_msg_lanes_info_t *lanes_info, uint32_t request_id,
+        ucp_lane_map_t remote_connected,
         const ucp_wireup_lane_token_t *tx_tokens,
         const ucp_unpacked_address_t *remote_address)
 {
@@ -1790,9 +1891,10 @@ ucp_wireup_process_lanes_addr_reply(
 
     ucp_ep_update_remote_id(ep, msg->src_ep_id);
 
-    rebuilt = ucp_ep_recovery_rebuild_lanes(
-            ep, lanes_info->provided_lane_map & ucp_ep_get_failed_lanes(ep),
-            remote_address);
+    rebuilt = ucp_ep_recovery_rebuild_lanes(ep,
+                                            lanes_info->provided_lane_map &
+                                                    ucp_ep_get_failed_lanes(ep),
+                                            remote_address);
     ucp_ep_recovery_on_reply_received(ep);
 
     ucs_debug("ep %p: LANES_ADDR_REP requested=0x%" PRIx64
@@ -1800,7 +1902,7 @@ ucp_wireup_process_lanes_addr_reply(
               ep, lanes_info->requested_lane_map, lanes_info->provided_lane_map,
               rebuilt);
 
-    if (rebuilt != 0) {
+    if (rebuilt & ~ucp_ep_config(ep)->p2p_lanes) {
         ucp_wireup_eps_progress_sched(ep);
     }
 
@@ -1808,8 +1910,7 @@ ucp_wireup_process_lanes_addr_reply(
      * cadence; do not clear or re-send inline here. */
 
     if (!ucp_wireup_ep_supports_tokens(ep)) {
-        /* The ACK exists only to carry tokens, and a peer which does not add
-         * the trailer would not know the message type either */
+        /* A peer without token support does not know the ACK message. */
         return;
     }
 
@@ -1824,11 +1925,12 @@ ucp_wireup_process_lanes_addr_reply(
     acked = ucp_wireup_lanes_with_tokens(lanes_info->provided_lane_map,
                                          rx_tokens);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_ACK,
-                                   lanes_info->provided_lane_map, 0, request_id,
-                                   rx_tokens);
+                                   lanes_info->provided_lane_map, 0, rebuilt,
+                                   request_id, rx_tokens);
     ucp_wireup_free_lane_tokens(lanes_info->provided_lane_map, rx_tokens);
     ucp_ep_tf_lanes_purge_outstanding(ep, lanes_info->requested_lane_map,
                                       request_id, 0, acked);
+    ucp_wireup_recovery_remote_connected(ep, remote_connected, request_id, 0);
 }
 
 /* Locate the lanes info and the optional token trailer of a LANES_ADDR
@@ -1839,7 +1941,7 @@ static ucs_status_t
 ucp_wireup_parse_lanes_addr(ucp_ep_h ep, const ucp_wireup_msg_t *msg,
                             size_t length,
                             const ucp_wireup_msg_lanes_info_t **lanes_info_p,
-                            uint32_t *request_id_p,
+                            uint32_t *request_id_p, ucp_lane_map_t *connected_p,
                             ucp_wireup_lane_token_t *tx_tokens,
                             ucp_wireup_lane_token_t *rx_tokens,
                             const void **address_p)
@@ -1863,6 +1965,7 @@ ucp_wireup_parse_lanes_addr(ucp_ep_h ep, const ucp_wireup_msg_t *msg,
     remain        = length - sizeof(*msg) - sizeof(*lanes_info);
     *lanes_info_p = lanes_info;
     *request_id_p = 0;
+    *connected_p  = 0;
 
     /* A bit past this endpoint indexes ep->ext->uct_eps, which is NULL while
      * the endpoint has at most UCP_MAX_FAST_PATH_LANES lanes. */
@@ -1873,6 +1976,15 @@ ucp_wireup_parse_lanes_addr(ucp_ep_h ep, const ucp_wireup_msg_t *msg,
                  ep, ucp_wireup_msg_str(msg->type),
                  (uint64_t)lanes_info->requested_lane_map,
                  (uint64_t)lanes_info->provided_lane_map, num_lanes);
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    if ((msg->type == UCP_WIREUP_MSG_LANES_ADDR_ACK) &&
+        ((lanes_info->connected_lane_map & ~lanes_info->requested_lane_map) !=
+         0)) {
+        ucs_warn("ep %p: dropping LANES_ADDR_ACK with unrequested connected "
+                 "lanes 0x%" PRIx64,
+                 ep, (uint64_t)lanes_info->connected_lane_map);
         return UCS_ERR_INVALID_PARAM;
     }
 
@@ -1894,9 +2006,31 @@ ucp_wireup_parse_lanes_addr(ucp_ep_h ep, const ucp_wireup_msg_t *msg,
                                       ucp_wireup_msg_tokens_info_t);
     remain     -= sizeof(*tokens_info);
 
+    if (msg->type == UCP_WIREUP_MSG_LANES_ADDR_REPLY) {
+        if (remain < sizeof(*connected_p)) {
+            ucs_warn("ep %p: dropping LANES_ADDR_REP without connected lanes",
+                     ep);
+            return UCS_ERR_MESSAGE_TRUNCATED;
+        }
+
+        memcpy(connected_p, ptr, sizeof(*connected_p));
+        if (*connected_p & ~lanes_info->provided_lane_map) {
+            ucs_warn("ep %p: dropping LANES_ADDR_REP with unprovided connected "
+                     "lanes 0x%" PRIx64,
+                     ep, (uint64_t)*connected_p);
+            return UCS_ERR_INVALID_PARAM;
+        }
+
+        ptr     = UCS_PTR_BYTE_OFFSET(ptr, sizeof(*connected_p));
+        remain -= sizeof(*connected_p);
+    }
+
     ucs_assert((tx_tokens != NULL) && (rx_tokens != NULL));
-    status = ucp_wireup_read_token_section(lanes_info->provided_lane_map, ptr,
-                                           remain, &consumed, tx_tokens);
+    status = ucp_wireup_read_token_section(
+            (msg->type == UCP_WIREUP_MSG_LANES_ADDR_ACK) ?
+                    0 :
+                    lanes_info->provided_lane_map,
+            ptr, remain, &consumed, tx_tokens);
     if (status == UCS_OK) {
         ptr     = UCS_PTR_BYTE_OFFSET(ptr, consumed);
         remain -= consumed;
@@ -1927,6 +2061,12 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
     ucp_wireup_lane_token_t tx_tokens[UCP_MAX_LANES];
     ucp_wireup_lane_token_t rx_tokens[UCP_MAX_LANES];
     const void *address_ptr;
+    size_t address_length;
+    ucp_wireup_msg_lanes_info_t matched_lanes_info;
+    ucp_ep_recovery_arg_t *recovery_arg;
+    ucp_lane_index_t lane;
+    ucp_lane_map_t matched;
+    ucp_lane_map_t connected = 0;
     ucp_unpacked_address_t remote_address;
     ucs_status_t status;
 
@@ -1952,12 +2092,17 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
         memset(tx_tokens, 0, sizeof(tx_tokens));
         memset(rx_tokens, 0, sizeof(rx_tokens));
         status = ucp_wireup_parse_lanes_addr(ep, msg, length, &lanes_info,
-                                             &request_id, tx_tokens, rx_tokens,
-                                             &address_ptr);
-        if (status != UCS_OK) {
+                                             &request_id, &connected, tx_tokens,
+                                             rx_tokens, &address_ptr);
+        if ((status != UCS_OK) ||
+            ((msg->type == UCP_WIREUP_MSG_LANES_ADDR_ACK) &&
+             (msg->src_ep_id != ucp_ep_remote_id(ep)))) {
             goto out;
         }
     }
+
+    address_length = UCS_PTR_BYTE_DIFF(address_ptr,
+                                       UCS_PTR_BYTE_OFFSET(data, length));
 
     status = ucp_address_unpack(worker, address_ptr, UCP_ADDRESS_PACK_FLAGS_ALL,
                                 &remote_address);
@@ -1985,21 +2130,42 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
         ucp_ep_set_lanes_failed_schedule(ep, 0, UCS_ERR_CONNECTION_RESET);
     } else if (msg->type == UCP_WIREUP_MSG_LANES_ADDR_REQUEST) {
         ucs_assert(lanes_info != NULL);
-        ucp_wireup_process_lanes_addr_request(
-                worker, ep, msg, lanes_info, request_id, tx_tokens,
-                &remote_address, address_ptr,
-                UCS_PTR_BYTE_DIFF(address_ptr,
-                                  UCS_PTR_BYTE_OFFSET(data, length)));
+        ucp_wireup_process_lanes_addr_request(worker, ep, msg, lanes_info,
+                                              request_id, tx_tokens,
+                                              &remote_address, address_ptr,
+                                              address_length);
     } else if (msg->type == UCP_WIREUP_MSG_LANES_ADDR_REPLY) {
         ucs_assert(lanes_info != NULL);
+        if (ucp_ep_config(ep)->key.dst_version >=
+            UCP_MIN_DST_VERSION_WIREUP_ADDR_TOKEN) {
+            recovery_arg = ucp_ep_recovery_arg(ep);
+            matched      = 0;
+            if (recovery_arg != NULL) {
+                ucs_for_each_bit(lane, lanes_info->requested_lane_map |
+                                               lanes_info->provided_lane_map) {
+                    if (recovery_arg->probe[lane].request_id == request_id) {
+                        matched |= UCS_BIT(lane);
+                    }
+                }
+            }
+            if (matched == 0) {
+                goto out_free_address;
+            }
+            matched_lanes_info.requested_lane_map =
+                    lanes_info->requested_lane_map & matched;
+            matched_lanes_info.provided_lane_map =
+                    lanes_info->provided_lane_map & matched;
+            lanes_info = &matched_lanes_info;
+            connected &= matched;
+        }
         status = ucp_wireup_invalidate_unaware_failed_lanes(ep, lanes_info,
                                                             request_id,
                                                             tx_tokens,
                                                             rx_tokens);
         if (status == UCS_OK) {
             ucp_wireup_process_lanes_addr_reply(worker, ep, msg, lanes_info,
-                                                request_id, tx_tokens,
-                                                &remote_address);
+                                                request_id, connected,
+                                                tx_tokens, &remote_address);
         }
     } else if (msg->type == UCP_WIREUP_MSG_LANES_ADDR_ACK) {
         ucs_assert(lanes_info != NULL);
@@ -2010,10 +2176,13 @@ static ucs_status_t ucp_wireup_msg_handler(void *arg, void *data,
         ucp_ep_tf_lanes_purge_outstanding(ep, lanes_info->requested_lane_map,
                                           request_id, 1,
                                           lanes_info->requested_lane_map);
+        ucp_wireup_recovery_remote_connected(ep, lanes_info->connected_lane_map,
+                                             request_id, 1);
     } else {
         ucs_bug("invalid wireup message");
     }
 
+out_free_address:
     ucs_free(remote_address.address_list);
 
 out:
@@ -2182,6 +2351,13 @@ ucp_wireup_connect_lane_to_iface(ucp_ep_h ep, ucp_lane_index_t lane,
         ucs_assert(ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane)));
         ucs_assert(ucp_proxy_ep_extract(ucp_ep_get_lane(ep, lane)) == NULL);
         ucp_wireup_ep_lane_set_next_ep(ep, lane, uct_ep);
+    }
+
+    if (!(ucp_ep_get_failed_lanes(ep) & UCS_BIT(lane))) {
+        status = ucp_ep_lane_activate(ep, lane, ucp_ep_get_lane(ep, lane));
+        if (status != UCS_OK) {
+            return status;
+        }
     }
 
     if (ucp_wireup_should_activate_wiface(wiface, ep, lane)) {
@@ -3241,11 +3417,11 @@ static void ucp_wireup_msg_dump(ucp_worker_h worker, uct_am_trace_type_t type,
     char *p, *end;
     ucp_rsc_index_t tl;
 
-    /* LANES_ADDR_REQ/REPLY carry a ucp_wireup_msg_lanes_info_t between the
-     * wireup header and the packed address; skip it before unpacking. */
-    if ((msg->type == UCP_WIREUP_MSG_LANES_ADDR_REQUEST) ||
-        (msg->type == UCP_WIREUP_MSG_LANES_ADDR_REPLY)) {
-        addr_ptr = UCS_PTR_TYPE_OFFSET(addr_ptr, ucp_wireup_msg_lanes_info_t);
+    if (ucp_wireup_msg_is_lanes_addr(msg->type)) {
+        snprintf(buffer, max,
+                 "WIREUP %s src_ep_id 0x%" PRIx64 " dst_ep_id 0x%" PRIx64,
+                 ucp_wireup_msg_str(msg->type), msg->src_ep_id, msg->dst_ep_id);
+        return;
     }
 
     status = ucp_address_unpack(worker, addr_ptr,

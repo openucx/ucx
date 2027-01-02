@@ -3361,9 +3361,10 @@ UCS_TEST_P(test_rc_mlx5, ep_activate) {
         return UCS_OK;
     };
     ops.ep_cleanup = [](void *arg) { ++static_cast<ext_state*>(arg)->cleanup; };
-    e->create_ep(0);
     iface->ext_ops = &ops;
     iface->ext_ctx = &state;
+
+    e->create_ep(0);
     {
         scoped_log_handler slh(wrap_errors_logger);
         EXPECT_EQ(UCS_ERR_NOT_CONNECTED, uct_ep_activate(e->ep(0)));
@@ -3375,9 +3376,7 @@ UCS_TEST_P(test_rc_mlx5, ep_activate) {
     EXPECT_EQ(0u, state.init);
     EXPECT_EQ(0u, state.cleanup);
 
-    iface->ext_ops = nullptr;
     e->create_ep(0);
-    iface->ext_ops = &ops;
     e->connect_p2p_ep(e->ep(0), m_e2->ep(0));
     EXPECT_EQ(UCS_ERR_IO_ERROR, uct_ep_activate(e->ep(0)));
     EXPECT_EQ(1u, state.init);

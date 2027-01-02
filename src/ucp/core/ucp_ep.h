@@ -512,6 +512,8 @@ typedef struct ucp_ep_recovery_probe {
     uct_completion_t  comp;
     ucp_ep_h          ep;
     ucp_lane_index_t  lane;
+    uint32_t          request_id;
+    uint32_t          peer_request_id;
 } ucp_ep_recovery_probe_t;
 
 
@@ -1150,6 +1152,11 @@ ucs_status_t ucp_ep_flush_mem_progress(uct_pending_req_t *self);
 ucp_lane_map_t ucp_ep_config_get_failed_lanes(const ucp_ep_config_key_t *key);
 
 
+/* Activate a transport before making its lane available for data transfer. */
+ucs_status_t
+ucp_ep_lane_activate(ucp_ep_h ep, ucp_lane_index_t lane, uct_ep_h uct_ep);
+
+
 /**
  * @brief Clear UCP_LANE_TYPE_FAILED for a subset of previously failed lanes
  *        that have just been recovered and reconfigure the endpoint.
@@ -1299,10 +1306,13 @@ void ucp_ep_recovery_on_reply_received(ucp_ep_h ep);
  */
 int ucp_ep_recovery_progress(ucp_ep_h ep);
 
+void ucp_ep_recovery_lane_ready(ucp_ep_h ep, ucp_lane_index_t lane);
+
 
 /**
  * Rebuild UCT endpoints for the given set of currently-failed lanes using the
- * peer addresses in @a remote_address. Returns the bitmap of lanes rebuilt.
+ * peer addresses in @a remote_address.
+ * Returns the bitmap of lanes connected.
  */
 ucp_lane_map_t
 ucp_ep_recovery_rebuild_lanes(ucp_ep_h ep, ucp_lane_map_t lanes_to_rebuild,
