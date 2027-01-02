@@ -1890,20 +1890,14 @@ ucp_wireup_process_lanes_addr_reply(
         const ucp_unpacked_address_t *remote_address)
 {
     ucp_wireup_lane_token_t rx_tokens[UCP_MAX_LANES];
-    ucp_lane_map_t rebuilt, connected, acked;
+    ucp_lane_map_t rebuilt, acked;
 
     ucp_ep_update_remote_id(ep, msg->src_ep_id);
 
-    rebuilt   = ucp_ep_recovery_rebuild_lanes(ep,
-                                              lanes_info->provided_lane_map &
-                                                      ucp_ep_get_failed_lanes(ep),
-                                              remote_address);
-    connected = rebuilt |
-                ucp_wireup_lanes_connected(ep,
-                                           lanes_info->provided_lane_map &
-                                                   ucp_ep_get_failed_lanes(ep) &
-                                                   ~rebuilt,
-                                           remote_address);
+    rebuilt = ucp_ep_recovery_rebuild_lanes(ep,
+                                            lanes_info->provided_lane_map &
+                                                    ucp_ep_get_failed_lanes(ep),
+                                            remote_address);
     ucp_ep_recovery_on_reply_received(ep);
 
     ucs_debug("ep %p: LANES_ADDR_REP requested=0x%" PRIx64
@@ -1934,7 +1928,7 @@ ucp_wireup_process_lanes_addr_reply(
     acked = ucp_wireup_lanes_with_tokens(lanes_info->provided_lane_map,
                                          rx_tokens);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_ACK,
-                                   lanes_info->provided_lane_map, 0, connected,
+                                   lanes_info->provided_lane_map, 0, rebuilt,
                                    request_id, rx_tokens);
     ucp_wireup_free_lane_tokens(lanes_info->provided_lane_map, rx_tokens);
     ucp_ep_tf_lanes_purge_outstanding(ep, lanes_info->requested_lane_map,

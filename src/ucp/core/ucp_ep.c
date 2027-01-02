@@ -2507,26 +2507,26 @@ ucp_ep_recovery_rebuild_p2p_lane(
             if (status != UCS_OK) {
                 ucs_debug("ep %p: cannot create aux for p2p lane %d: %s", ep,
                           lane, ucs_status_string(status));
-                return UCS_INPROGRESS;
+            } else {
+                ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
+                ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
             }
-
-            ucp_wireup_ep_set_aux(wireup_ep, aux_ep, aux_rsc_index, 1);
-            ucp_ep_recovery_arm_probe(ep, lane, aux_ep);
         }
     }
 
     if (ucp_ep_recovery_probe_status(probe) == UCS_OK) {
         ucp_ep_recovery_lane_ready(ep, lane);
-        return UCS_OK;
     }
 
-    return UCS_INPROGRESS;
+    return UCS_OK;
 }
 
 /* For each lane in `lanes_to_rebuild`, bring its UCT resources back online.
  * Dispatches to the iface-connect or p2p helper based on lane type. Returns
- * the bitmap of lanes successfully rebuilt; lanes not in the returned bitmap
- * stay UCP_LANE_TYPE_FAILED and will be retried on a future recovery round. */
+ * the bitmap of lanes connected to the peer's current endpoints, including
+ * p2p lanes whose readiness still waits for the auxiliary probe; lanes not
+ * in the returned bitmap stay UCP_LANE_TYPE_FAILED and will be retried on a
+ * future recovery round. */
 ucp_lane_map_t
 ucp_ep_recovery_rebuild_lanes(ucp_ep_h ep, ucp_lane_map_t lanes_to_rebuild,
                               const ucp_unpacked_address_t *remote_address)
