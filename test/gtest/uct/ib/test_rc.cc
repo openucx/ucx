@@ -14,6 +14,7 @@
 
 extern "C" {
 #include <ucs/arch/cpu.h>
+#include <ucs/debug/memtrack_int.h>
 #include <uct/api/v2/uct_v2.h>
 }
 
@@ -93,6 +94,68 @@ UCS_TEST_SKIP_COND_P(test_rc, stress_iface_ops,
     }
 
     test_iface_ops(cq_len);
+}
+
+/* Check only rc_tx_ops since stats nodes can be retained until exit. */
+static void get_rc_tx_ops_size(size_t &bytes)
+{
+    char *buf;
+    size_t length;
+    FILE *stream;
+    const char *entry;
+    int parsed;
+
+    stream = open_memstream(&buf, &length);
+    ASSERT_NE(nullptr, stream);
+    ucs_memtrack_dump(stream);
+    fclose(stream);
+
+    entry  = strstr(buf, "rc_tx_ops:");
+    parsed = (entry == nullptr) ? 0 :
+             sscanf(entry, "rc_tx_ops: size: %zu", &bytes);
+    free(buf);
+
+    ASSERT_EQ(1, parsed);
+}
+
+UCS_TEST_P(test_rc, tx_ops_init_failure, "MEMTRACK_DEST=/dev/null")
+{
+    const bool was_tracking = ucs_memtrack_is_enabled();
+    size_t before           = 0;
+    size_t after            = 0;
+    uct_iface_h iface;
+    ucs_status_t status;
+
+    if (was_tracking) {
+        get_rc_tx_ops_size(before);
+    } else {
+        ucs_memtrack_init();
+    }
+
+    {
+        /* The send pools share a writable ops table. Clear a mandatory
+         * callback so mpool init fails after rc_tx_ops is allocated. */
+        auto *ops = const_cast<ucs_mpool_ops_t*>(
+                rc_iface(m_e1)->tx.send_op_mp.data->ops);
+        ucs::mock mock;
+        scoped_log_handler slh(wrap_errors_logger);
+
+        mock.setup<ucs_mpool_chunk_alloc_func_t>(&ops->chunk_alloc, nullptr);
+        status = uct_iface_open(m_e1->md(), m_e1->worker(),
+                                &m_e1->iface_params(), m_iface_config, &iface);
+    }
+
+    if (status == UCS_OK) {
+        uct_iface_close(iface);
+    }
+
+    get_rc_tx_ops_size(after);
+    if (!was_tracking) {
+        ucs_memtrack_cleanup();
+    }
+
+    ASSERT_EQ(UCS_ERR_INVALID_PARAM, status);
+    EXPECT_EQ(before, after);
 }
 
 UCS_TEST_P(test_rc, tx_cq_moderation) {
