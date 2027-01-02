@@ -2667,6 +2667,31 @@ ucp_ep_recovery_get_ready_lanes(ucp_ep_h ep, ucp_lane_map_t failed_lanes)
     return ready_lanes;
 }
 
+static ucp_lane_map_t
+ucp_ep_recovery_get_ack_waiting_lanes(ucp_ep_h ep, ucp_lane_map_t lanes)
+{
+    ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+    ucp_lane_map_t waiting     = 0;
+    ucp_wireup_ep_t *wireup_ep;
+    ucp_lane_index_t lane;
+
+    if (arg == NULL) {
+        return 0;
+    }
+
+    ucs_for_each_bit(lane, lanes) {
+        wireup_ep = ucp_wireup_ep(ucp_ep_get_lane(ep, lane));
+        if ((wireup_ep != NULL) &&
+            (ucp_ep_recovery_probe_status(&arg->probe[lane]) == UCS_OK) &&
+            (wireup_ep->flags & UCP_WIREUP_EP_FLAG_LOCAL_CONNECTED) &&
+            !(wireup_ep->flags & UCP_WIREUP_EP_FLAG_REMOTE_CONNECTED)) {
+            waiting |= UCS_BIT(lane);
+        }
+    }
+
+    return waiting;
+}
+
 ucs_status_t ucp_ep_recovery_arm(ucp_ep_h ep)
 {
     ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
@@ -2761,7 +2786,7 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     ucp_worker_h worker = ep->worker;
     int ret             = 0;
     int resend;
-    ucp_lane_map_t failed, ready, held, recovered, lanes;
+    ucp_lane_map_t failed, ready, held, recovered, lanes, waiting_ack;
     ucp_lane_index_t lane;
     ucp_wireup_ep_t *wireup_ep;
     ucp_ep_recovery_arg_t *arg;
@@ -2917,7 +2942,8 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
 
     /* Every remaining lane is rebuilt and is only waiting for the ACK.
      * Another request would republish it. */
-    if (ucp_ep_recovery_get_ready_lanes(ep, failed) == failed) {
+    waiting_ack = ucp_ep_recovery_get_ack_waiting_lanes(ep, failed);
+    if ((ucp_ep_recovery_get_ready_lanes(ep, failed) | waiting_ack) == failed) {
         if (--arg->retries_left == 0) {
             goto exhausted;
         }
@@ -2944,6 +2970,8 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
             lanes &= ~UCS_BIT(lane);
         }
     }
+
+    lanes &= ~waiting_ack;
 
     if (lanes == 0) {
         /* Nothing new. The next round retries the lanes already sent. */
