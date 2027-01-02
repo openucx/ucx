@@ -624,7 +624,7 @@ UCS_TEST_P(test_cuda_ipc_md, unpack_posix_fd_handle_not_opened) {
 
     mem_dereg(memh);
 #else
-    UCS_TEST_SKIP_R("built without pidfd support");
+    UCS_TEST_SKIP_R("built without CUDA POSIX FD IPC support");
 #endif
 }
 
@@ -1593,6 +1593,10 @@ UCS_TEST_P(test_cuda_ipc_md, posix_fd_same_node_ipc)
 UCS_TEST_P(test_cuda_ipc_md, remote_cache_key_includes_gpu_uuid)
 {
 #if HAVE_CUDA_MEMPOOL
+    if (!has_pidfd_getfd()) {
+        UCS_TEST_SKIP_R("pidfd import unavailable");
+    }
+
     static const uint8_t patterns[] = {0xAA, 0xBB};
     const size_t size               = 4096;
     cuda_posix_fd_mem_buffer buf_a(size, UCS_MEMORY_TYPE_CUDA);
