@@ -486,6 +486,9 @@ static ucs_status_t uct_rc_iface_tx_ops_init(uct_rc_iface_t *iface)
     mp_params.ops             = &uct_rc_send_op_mpool_ops;
     mp_params.name            = "send-ops-mpool";
     status = ucs_mpool_init(&mp_params, &iface->tx.send_op_mp);
+    if (status != UCS_OK) {
+        ucs_free(iface->tx.ops_buffer);
+    }
 
     return status;
 }
