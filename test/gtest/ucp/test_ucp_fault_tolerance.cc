@@ -1140,7 +1140,17 @@ protected:
     void run_worker_flush_during_recovery();
     void run_recovery_retries_exhausted_live_lanes();
 
-    void run_probe_ok_with_peer_traffic();
+    void run_probe_after_peer_recovery(ucs_status_t probe_status);
+
+    void run_probe_error_with_peer_traffic()
+    {
+        run_probe_after_peer_recovery(UCS_ERR_ENDPOINT_TIMEOUT);
+    }
+
+    void run_probe_ok_with_peer_traffic()
+    {
+        run_probe_after_peer_recovery(UCS_OK);
+    }
 
     void run_activate_failure();
 
@@ -1567,7 +1577,8 @@ void test_ucp_fault_tolerance::run_recovery_retries_exhausted_live_lanes()
             << "data did not flow on live lanes after recovery give-up";
 }
 
-void test_ucp_fault_tolerance::run_probe_ok_with_peer_traffic()
+void test_ucp_fault_tolerance::run_probe_after_peer_recovery(
+        ucs_status_t probe_status)
 {
     skip_unless_rc_probe_gate();
     flush_workers();
@@ -1630,7 +1641,7 @@ void test_ucp_fault_tolerance::run_probe_ok_with_peer_traffic()
     EXPECT_EQ(0, ucp_ep_get_failed_lanes(peer_ep) & lane_map);
 
     UCP_WORKER_THREAD_CS_ENTER_CONDITIONAL(ep->worker);
-    mock_invoke_completion(UCS_OK);
+    mock_invoke_completion(probe_status);
     UCP_WORKER_THREAD_CS_EXIT_CONDITIONAL(ep->worker);
     wait_for_cond(
             [ep, peer_ep]() {
@@ -1640,7 +1651,11 @@ void test_ucp_fault_tolerance::run_probe_ok_with_peer_traffic()
             [this]() { short_progress_loop(); });
     ASSERT_EQ(0, ucp_ep_get_failed_lanes(ep));
     ASSERT_EQ(0, ucp_ep_get_failed_lanes(peer_ep));
-    EXPECT_EQ(2u, m_activate_count);
+    if (probe_status == UCS_OK) {
+        EXPECT_EQ(2u, m_activate_count);
+    } else {
+        EXPECT_GE(m_activate_count, 2u);
+    }
     const unsigned activate_count = m_activate_count;
 
     EXPECT_UCS_OK(do_am_send_and_wait(ep, UCS_MBYTE, true));
@@ -1858,6 +1873,10 @@ UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_idle_recovery_probe, rcx, "rc_x")
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2") \
     UCP_FT_TEST(_fixture, probe_ok_with_peer_traffic, "MAX_EAGER_LANES=8", \
+                "RECOVERY_RETRIES=inf", "KEEPALIVE_INTERVAL=0.1s", \
+                "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
+                "RC_RETRY_COUNT?=2") \
+    UCP_FT_TEST(_fixture, probe_error_with_peer_traffic, "MAX_EAGER_LANES=8", \
                 "RECOVERY_RETRIES=inf", "KEEPALIVE_INTERVAL=0.1s", \
                 "IB_NUM_PATHS?=2", "RNDV_THRESH=inf", "RC_TIMEOUT?=1ms", \
                 "RC_RETRY_COUNT?=2")
